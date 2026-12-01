@@ -1,0 +1,418 @@
+{
+  "communities": {
+    "0": [
+      "core_transactions_invoke_tweakrevert",
+      "enginepath",
+      "tweakcore_export_registrykey",
+      "tweakcore_new_safetybackup",
+      "tweakcore_new_safetyrestorepoint",
+      "tweakcore_optimize_competitivegaming",
+      "tweakcore_optimize_storagelatency",
+      "tweakcore_psm1_tweakcore",
+      "tweakcore_reset_antiransomware",
+      "tweakcore_reset_attacksurface",
+      "tweakcore_reset_autorun",
+      "tweakcore_reset_backgroundapps",
+      "tweakcore_reset_contextmenutools",
+      "tweakcore_reset_coreisolation",
+      "tweakcore_reset_cpucoreunparking",
+      "tweakcore_reset_cpuschedulingquantum",
+      "tweakcore_reset_cs2",
+      "tweakcore_reset_diskio",
+      "tweakcore_reset_dnsconfiguration",
+      "tweakcore_reset_encrypteddns",
+      "tweakcore_reset_exploitguard",
+      "tweakcore_reset_gamemode",
+      "tweakcore_reset_gamingnetwork",
+      "tweakcore_reset_graphicspipeline",
+      "tweakcore_reset_inputlatency",
+      "tweakcore_reset_intelhybridpcores",
+      "tweakcore_reset_kerneldma",
+      "tweakcore_reset_llmnrnetbios",
+      "tweakcore_reset_lsa",
+      "tweakcore_reset_memorymanagement",
+      "tweakcore_reset_microsoftedgedeep",
+      "tweakcore_reset_msimode",
+      "tweakcore_reset_network",
+      "tweakcore_reset_networkexposure",
+      "tweakcore_reset_onedrive",
+      "tweakcore_reset_performance",
+      "tweakcore_reset_powerthrottling",
+      "tweakcore_reset_privacysensors",
+      "tweakcore_reset_rdpports",
+      "tweakcore_reset_remoteaccess",
+      "tweakcore_reset_scripthost",
+      "tweakcore_reset_services",
+      "tweakcore_reset_smb1",
+      "tweakcore_reset_startup",
+      "tweakcore_reset_stickykeys",
+      "tweakcore_reset_storagelatency",
+      "tweakcore_reset_telemetry",
+      "tweakcore_reset_timerresolution",
+      "tweakcore_reset_windows11ui",
+      "tweakcore_reset_windowscopilot",
+      "tweakcore_reset_windowscustomerexperience",
+      "tweakcore_reset_windowsrecallandai",
+      "tweakcore_reset_xboxoverlays",
+      "tweakcore_start_autogameboosterwatcher",
+      "tweakcore_stop_autogameboosterwatcher",
+      "tweakcore_write_consolemessage"
+    ],
+    "1": [
+      "core_catalog",
+      "core_catalog_get_tweakcatalog",
+      "core_operations_clear_safedirectory",
+      "core_operations_protect_attacksurface",
+      "core_transactions_set_reg",
+      "core_transactions_set_tweakservicestate",
+      "tweakcore_add_contextmenutools",
+      "tweakcore_clear_extendedcaches",
+      "tweakcore_clear_shadercache",
+      "tweakcore_clear_systemcaches",
+      "tweakcore_clear_winsxs",
+      "tweakcore_disable_backgroundapps",
+      "tweakcore_disable_coreisolation",
+      "tweakcore_disable_privacysensors",
+      "tweakcore_disable_stickykeys",
+      "tweakcore_disable_telemetry",
+      "tweakcore_disable_windowscopilot",
+      "tweakcore_disable_xboxoverlays",
+      "tweakcore_enable_gamemode",
+      "tweakcore_enable_windowsprotection",
+      "tweakcore_optimize_cpuschedulingquantum",
+      "tweakcore_optimize_cs2",
+      "tweakcore_optimize_diskio",
+      "tweakcore_optimize_gamingnetwork",
+      "tweakcore_optimize_graphicspipeline",
+      "tweakcore_optimize_inputlatency",
+      "tweakcore_optimize_memorymanagement",
+      "tweakcore_optimize_msimode",
+      "tweakcore_optimize_network",
+      "tweakcore_optimize_powerthrottling",
+      "tweakcore_optimize_ramusage",
+      "tweakcore_optimize_services",
+      "tweakcore_optimize_startup",
+      "tweakcore_optimize_windows11ui",
+      "tweakcore_protect_antiransomware",
+      "tweakcore_protect_autorun",
+      "tweakcore_protect_kerneldma",
+      "tweakcore_protect_llmnrnetbios",
+      "tweakcore_protect_lsa",
+      "tweakcore_protect_networkexposure",
+      "tweakcore_protect_rdpports",
+      "tweakcore_protect_remoteaccess",
+      "tweakcore_protect_scripthost",
+      "tweakcore_protect_smb1",
+      "tweakcore_purge_microsoftedgedeep",
+      "tweakcore_purge_provisionedpackagesdeep",
+      "tweakcore_purge_windowscustomerexperience",
+      "tweakcore_purge_windowsrecallandai",
+      "tweakcore_rebuild_iconcache",
+      "tweakcore_remove_debloatapps",
+      "tweakcore_remove_onedrive",
+      "tweakcore_set_safeperformance",
+      "tweakcore_set_safeprivacy",
+      "tweakcore_write_log"
+    ],
+    "2": [
+      "core_operations_start_asyncprocesswithlogs",
+      "core_transactions_save_serviceoriginalstate",
+      "tweakcore_export_htmlbenchmarkreport",
+      "tweakcore_export_systemreport",
+      "tweakcore_get_activationstatus",
+      "tweakcore_get_coreisolationstatus",
+      "tweakcore_get_fastregvalue",
+      "tweakcore_get_securityhealthsummary",
+      "tweakcore_get_startupprograms",
+      "tweakcore_get_systemstats",
+      "tweakcore_get_tweakappliedstate",
+      "tweakcore_install_directxruntimes",
+      "tweakcore_install_selectedwingetapps",
+      "tweakcore_install_visualcppallinone",
+      "tweakcore_repair_audioandnetwork",
+      "tweakcore_repair_microsoftstore",
+      "tweakcore_repair_spoolerandprefetch",
+      "tweakcore_repair_systemfiles",
+      "tweakcore_repair_windowsupdate",
+      "tweakcore_reset_networkstack",
+      "tweakcore_stop_backgroundprocesses",
+      "tweakcore_test_diskhealth",
+      "tweakcore_test_wingetavailable",
+      "tweakcore_update_allwingetapps",
+      "win10_tweak_tool",
+      "win10_tweak_tool_add_modernoptioncard",
+      "win10_tweak_tool_add_navtab",
+      "win10_tweak_tool_add_statcard",
+      "win10_tweak_tool_enable_doublebuffering",
+      "win10_tweak_tool_enable_wheelscroll",
+      "win10_tweak_tool_invoke_uiaction",
+      "win10_tweak_tool_new_styledbutton",
+      "win10_tweak_tool_refresh_startuplistview",
+      "win10_tweak_tool_set_applanguage",
+      "win10_tweak_tool_set_apptheme",
+      "win10_tweak_tool_set_uibusystate",
+      "win10_tweak_tool_show_actionresult",
+      "win10_tweak_tool_switch_tab",
+      "win10_tweak_tool_update_activepresetvisual",
+      "win10_tweak_tool_update_bottombuttonslayout",
+      "win10_tweak_tool_update_responsivelayout",
+      "win10_tweak_tool_update_statsdisplay"
+    ],
+    "3": [
+      "core_operations_clear_standbylist",
+      "core_operations_invoke_tweakbatch",
+      "core_operations_measure_dnsserverlatency",
+      "core_operations_stop_autoramcleaner",
+      "core_presets_assert_tweakprofilekeys",
+      "core_presets_export_tweakprofile",
+      "core_presets_get_tweakpresets",
+      "core_presets_get_tweaksnapshots",
+      "core_presets_import_tweakprofile",
+      "core_presets_ps1_core_presets",
+      "core_presets_restore_tweaksnapshotfile",
+      "core_readiness",
+      "core_readiness_get_toolreadiness",
+      "core_readiness_get_tweakplan",
+      "core_transactions_restore_defaults",
+      "stop",
+      "tests_isolation",
+      "tests_isolation_new_isolatedengine",
+      "tests_regression_tests",
+      "tests_regression_tests_assert_equal",
+      "tests_regression_tests_assert_throws",
+      "tests_regression_tests_assert_true",
+      "tests_regression_tests_test_case",
+      "tweakcore_clear_workingsets",
+      "tweakcore_get_hardwarediagnostics",
+      "tweakcore_test_dnslatencyfast",
+      "win10_tweak_cli",
+      "win10_tweak_cli_invoke_clichoice",
+      "win10_tweak_cli_invoke_clipreset",
+      "win10_tweak_cli_show_cliresult",
+      "win10_tweak_cli_write_clijson",
+      "win10_tweak_tool_set_preset",
+      "win10_tweak_tool_set_presetfromcatalog"
+    ],
+    "4": [
+      "core_operations",
+      "core_operations_enable_encrypteddns",
+      "core_operations_invoke_autogameboostertick",
+      "core_operations_invoke_maintenanceaction",
+      "core_operations_protect_exploitguard",
+      "core_operations_resolve_safecleanuppath",
+      "core_operations_set_dnsconfiguration",
+      "core_operations_start_autoramcleaner",
+      "core_transactions",
+      "core_transactions_add_snapshotentry",
+      "core_transactions_assert_registrypath",
+      "core_transactions_complete_tweaksnapshot",
+      "core_transactions_get_activepowerscheme",
+      "core_transactions_invoke_checkednative",
+      "core_transactions_open_tweakregistrykey",
+      "core_transactions_remove_regvalue",
+      "core_transactions_restore_tweaksnapshot",
+      "core_transactions_save_dnsoriginalstate",
+      "core_transactions_save_poweroriginalstate",
+      "core_transactions_save_registryoriginalstate",
+      "core_transactions_save_tweaksnapshot",
+      "core_transactions_set_tweakbcdvalue",
+      "core_transactions_set_tweakpowerscheme",
+      "core_transactions_set_tweakpowervalue",
+      "core_transactions_start_tweaksnapshot",
+      "tests_integration_tests",
+      "tweakcore_optimize_cpucoreunparking",
+      "tweakcore_optimize_intelhybridpcores",
+      "tweakcore_optimize_performance",
+      "tweakcore_optimize_timerresolution",
+      "tweakcore_set_startupprogramstate"
+    ],
+    "5": [
+      "tests_release_tests",
+      "tests_release_tests_invoke_releaseprocess",
+      "tests_release_tests_read_successjson",
+      "tests_release_tests_test_release"
+    ],
+    "6": [
+      "build_executable"
+    ],
+    "7": [
+      "build_icon"
+    ],
+    "8": [
+      "build_release"
+    ],
+    "9": [
+      "core_presets_psm1_core_presets"
+    ],
+    "10": [
+      "run_tests"
+    ],
+    "11": [
+      "tests_tweakcore_tests"
+    ],
+    "12": [
+      "tweakcore_psd1_tweakcore"
+    ]
+  },
+  "cohesion": {
+    "0": 0.06623376623376623,
+    "1": 0.0992313067784766,
+    "2": 0.08362369337979095,
+    "3": 0.11363636363636363,
+    "4": 0.15053763440860216,
+    "5": 0.5,
+    "6": 1.0,
+    "7": 1.0,
+    "8": 1.0,
+    "9": 1.0,
+    "10": 1.0,
+    "11": 1.0,
+    "12": 1.0
+  },
+  "gods": [
+    {
+      "id": "tweakcore_write_log",
+      "label": "Write-Log()",
+      "degree": 67
+    },
+    {
+      "id": "core_catalog_get_tweakcatalog",
+      "label": "Get-TweakCatalog()",
+      "degree": 65
+    },
+    {
+      "id": "core_transactions_invoke_tweakrevert",
+      "label": "Invoke-TweakRevert()",
+      "degree": 52
+    },
+    {
+      "id": "core_transactions_set_reg",
+      "label": "Set-Reg()",
+      "degree": 50
+    },
+    {
+      "id": "win10_tweak_cli_invoke_clichoice",
+      "label": "Invoke-CliChoice()",
+      "degree": 19
+    },
+    {
+      "id": "core_transactions_invoke_checkednative",
+      "label": "Invoke-CheckedNative()",
+      "degree": 12
+    },
+    {
+      "id": "core_transactions_restore_tweaksnapshot",
+      "label": "Restore-TweakSnapshot()",
+      "degree": 11
+    },
+    {
+      "id": "core_operations_start_asyncprocesswithlogs",
+      "label": "Start-AsyncProcessWithLogs()",
+      "degree": 10
+    },
+    {
+      "id": "core_operations_invoke_tweakbatch",
+      "label": "Invoke-TweakBatch()",
+      "degree": 10
+    },
+    {
+      "id": "core_operations_clear_safedirectory",
+      "label": "Clear-SafeDirectory()",
+      "degree": 9
+    }
+  ],
+  "surprises": [
+    {
+      "source": "Get-TweakCatalog()",
+      "target": "Optimize-StorageLatency()",
+      "source_files": [
+        "Core/Catalog.ps1",
+        "TweakCore.psm1"
+      ],
+      "confidence": "INFERRED",
+      "relation": "calls",
+      "why": "inferred connection - not explicitly stated in source; connects across different repos/directories; bridges separate communities; peripheral node `Optimize-StorageLatency()` unexpectedly reaches hub `Get-TweakCatalog()`"
+    },
+    {
+      "source": "Get-TweakCatalog()",
+      "target": "Start-AutoGameBoosterWatcher()",
+      "source_files": [
+        "Core/Catalog.ps1",
+        "TweakCore.psm1"
+      ],
+      "confidence": "INFERRED",
+      "relation": "calls",
+      "why": "inferred connection - not explicitly stated in source; connects across different repos/directories; bridges separate communities; peripheral node `Start-AutoGameBoosterWatcher()` unexpectedly reaches hub `Get-TweakCatalog()`"
+    },
+    {
+      "source": "Reset-AntiRansomware()",
+      "target": "Invoke-TweakRevert()",
+      "source_files": [
+        "TweakCore.psm1",
+        "Core/Transactions.ps1"
+      ],
+      "confidence": "INFERRED",
+      "relation": "calls",
+      "why": "inferred connection - not explicitly stated in source; connects across different repos/directories; peripheral node `Reset-AntiRansomware()` unexpectedly reaches hub `Invoke-TweakRevert()`"
+    },
+    {
+      "source": "Reset-AttackSurface()",
+      "target": "Invoke-TweakRevert()",
+      "source_files": [
+        "TweakCore.psm1",
+        "Core/Transactions.ps1"
+      ],
+      "confidence": "INFERRED",
+      "relation": "calls",
+      "why": "inferred connection - not explicitly stated in source; connects across different repos/directories; peripheral node `Reset-AttackSurface()` unexpectedly reaches hub `Invoke-TweakRevert()`"
+    },
+    {
+      "source": "Reset-AutoRun()",
+      "target": "Invoke-TweakRevert()",
+      "source_files": [
+        "TweakCore.psm1",
+        "Core/Transactions.ps1"
+      ],
+      "confidence": "INFERRED",
+      "relation": "calls",
+      "why": "inferred connection - not explicitly stated in source; connects across different repos/directories; peripheral node `Reset-AutoRun()` unexpectedly reaches hub `Invoke-TweakRevert()`"
+    }
+  ],
+  "questions": [
+    {
+      "type": "bridge_node",
+      "question": "Why does `Get-TweakCatalog()` connect `Community 1` to `Community 0`, `Community 2`, `Community 3`, `Community 4`?",
+      "why": "High betweenness centrality (0.127) - this node is a cross-community bridge."
+    },
+    {
+      "type": "verify_inferred",
+      "question": "Are the 7 inferred relationships involving `Write-Log()` (e.g. with `Clear-SafeDirectory()` and `Invoke-AutoGameBoosterTick()`) actually correct?",
+      "why": "`Write-Log()` has 7 INFERRED edges - model-reasoned connections that need verification."
+    },
+    {
+      "type": "low_cohesion",
+      "question": "Should `Community 0` be split into smaller, more focused modules?",
+      "why": "Cohesion score 0.06623376623376623 - nodes in this community are weakly interconnected."
+    },
+    {
+      "type": "bridge_node",
+      "question": "Why does `Invoke-TweakRevert()` connect `Community 0` to `Community 2`, `Community 3`, `Community 4`?",
+      "why": "High betweenness centrality (0.123) - this node is a cross-community bridge."
+    },
+    {
+      "type": "verify_inferred",
+      "question": "Are the 64 inferred relationships involving `Get-TweakCatalog()` (e.g. with `Enable-EncryptedDns()` and `Protect-AttackSurface()`) actually correct?",
+      "why": "`Get-TweakCatalog()` has 64 INFERRED edges - model-reasoned connections that need verification."
+    },
+    {
+      "type": "low_cohesion",
+      "question": "Should `Community 1` be split into smaller, more focused modules?",
+      "why": "Cohesion score 0.0992313067784766 - nodes in this community are weakly interconnected."
+    },
+    {
+      "type": "bridge_node",
+      "question": "Why does `Write-Log()` connect `Community 1` to `Community 0`, `Community 2`, `Community 3`, `Community 4`?",
+      "why": "High betweenness centrality (0.073) - this node is a cross-community bridge."
+    }
+  ]
+}

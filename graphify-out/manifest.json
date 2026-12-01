@@ -1,0 +1,308 @@
+{
+  "README.md": {
+    "mtime": 1796154057.6193235,
+    "seen": 1796154065.8858478,
+    "ast_hash": "10dbe77790e031ef337a9d4af4ea476e",
+    "semantic_hash": ""
+  },
+  "Cargo.toml": {
+    "mtime": 1793980129.932843,
+    "seen": 1793986042.5485995,
+    "ast_hash": "3a9e05f0abeb4a8a7ad1e6a29f1b3a7f",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-cli/Cargo.toml": {
+    "mtime": 1796153617.8580642,
+    "seen": 1796154065.8858478,
+    "ast_hash": "b7ae72e0d91336414c63840f8bb297b1",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-cli/src/main.rs": {
+    "mtime": 1793980291.993146,
+    "seen": 1793986042.5485995,
+    "ast_hash": "1914c653468e1d6780ca2e1d22703c5c",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/Cargo.toml": {
+    "mtime": 1796153617.858599,
+    "seen": 1796154065.8858478,
+    "ast_hash": "09eb2ad4933e4cdd14d60befe42423a9",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/bcd.rs": {
+    "mtime": 1795213428.989778,
+    "seen": 1795269998.967331,
+    "ast_hash": "26d629a7decc182727289e10e8a11320",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/catalog.rs": {
+    "mtime": 1795621326.2409792,
+    "seen": 1795621811.2523277,
+    "ast_hash": "1f089c58a16ff714f76651f13f8ee304",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/cleaner.rs": {
+    "mtime": 1795621632.2401516,
+    "seen": 1795621811.2523277,
+    "ast_hash": "f214026d3252e1f8cd5448cc47a03286",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/error.rs": {
+    "mtime": 1794663968.9512775,
+    "seen": 1794667724.7363746,
+    "ast_hash": "9475627fb311a06926de2bc8520b23ac",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/journal.rs": {
+    "mtime": 1795621759.4404707,
+    "seen": 1795621811.2523277,
+    "ast_hash": "c9d7d09a39da4e6345629cf23860a3de",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/lib.rs": {
+    "mtime": 1795621759.469088,
+    "seen": 1795621811.2523277,
+    "ast_hash": "56a27eda1ba086df68e6de1ee5a8189c",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/models.rs": {
+    "mtime": 1795621326.375823,
+    "seen": 1795621811.2523277,
+    "ast_hash": "1c75b3b3568bba191786d11ed564c575",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/operations.rs": {
+    "mtime": 1795293531.172595,
+    "seen": 1795293767.349443,
+    "ast_hash": "35cd7b098a9f73506784445ff5e337f0",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/plan.rs": {
+    "mtime": 1795621632.2471514,
+    "seen": 1795621811.2523277,
+    "ast_hash": "9ce6908990408ac89b834a21682ce622",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/power.rs": {
+    "mtime": 1795621326.413529,
+    "seen": 1795621811.2523277,
+    "ast_hash": "bca2043bb54efe9fd1911ba22a28caa1",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/presets.rs": {
+    "mtime": 1796153613.8939505,
+    "seen": 1796154065.8858478,
+    "ast_hash": "f8b6f7bf6334b077d3f3ec05cee1843f",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/registry.rs": {
+    "mtime": 1795621759.6674457,
+    "seen": 1795621811.2523277,
+    "ast_hash": "e534ac857295f8d52c1e1f766f14cf1d",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/services.rs": {
+    "mtime": 1796153706.4467957,
+    "seen": 1796154065.8858478,
+    "ast_hash": "50cf1f3834fb8d5ce208fc61b8b020b3",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/tests/parity_tests.rs": {
+    "mtime": 1793969295.3467054,
+    "seen": 1793970686.2491238,
+    "ast_hash": "79ec6dc890960c877aa707918046c710",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-cli/src/lib.rs": {
+    "mtime": 1796153706.1453047,
+    "seen": 1796154065.8858478,
+    "ast_hash": "584daacba5f00bbf88899eafab8a9527",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-gui/Cargo.toml": {
+    "mtime": 1796153617.8712175,
+    "seen": 1796154065.8858478,
+    "ast_hash": "9b91dc66bc2ce736ef99e34541080b66",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-gui/src/lib.rs": {
+    "mtime": 1795621326.7501018,
+    "seen": 1795621811.2523277,
+    "ast_hash": "48c1673fbcc6ab2af1da5b2e7d3a1698",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-gui/src/main.rs": {
+    "mtime": 1793984092.166369,
+    "seen": 1793986042.5485995,
+    "ast_hash": "0f6920a1903331ea8f4f1ecda7b965f6",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-tool/Cargo.toml": {
+    "mtime": 1796153617.8868742,
+    "seen": 1796154065.8858478,
+    "ast_hash": "54b76aed5e1c3bb25f3d55dc62456af9",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-tool/build.rs": {
+    "mtime": 1795213219.2732608,
+    "seen": 1795269998.967331,
+    "ast_hash": "0fa90a493f8a3f043aa27a9c15e901b4",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-tool/src/main.rs": {
+    "mtime": 1795213181.170371,
+    "seen": 1795269998.967331,
+    "ast_hash": "84987584d23b39aa4475ae2057594126",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/tests/security_tests.rs": {
+    "mtime": 1795621326.5881538,
+    "seen": 1795621811.2523277,
+    "ast_hash": "3f0b1eb78e1940736c06d9cf4eb73c60",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/tests/journal_engine_tests.rs": {
+    "mtime": 1795621326.4950333,
+    "seen": 1795621811.2523277,
+    "ast_hash": "cdf53dc71a24898f08afdb638904367a",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/tests/presets_and_plan_tests.rs": {
+    "mtime": 1794666758.8597956,
+    "seen": 1794667724.7363746,
+    "ast_hash": "2d77db5da026d00a5c660f12fed9a6c5",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/tests/snapshot_edge_cases_tests.rs": {
+    "mtime": 1795621760.1395314,
+    "seen": 1795621811.2523277,
+    "ast_hash": "8c12486f43b573163c0213e3884d9c38",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/tests/perf_benchmarks.rs": {
+    "mtime": 1795621326.5107756,
+    "seen": 1795621811.2523277,
+    "ast_hash": "3a1c1bebea597c67f01bcb20683c24b9",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-gui/src/bidi.rs": {
+    "mtime": 1795213289.1860754,
+    "seen": 1795269998.967331,
+    "ast_hash": "df3bb459593a8632ace1065374d75923",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-gui/tests/text_tests.rs": {
+    "mtime": 1795621326.765133,
+    "seen": 1795621811.2523277,
+    "ast_hash": "5b90da9b6c0091e11e881ed8308a3367",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-cli/tests/cli_tests.rs": {
+    "mtime": 1795621326.106959,
+    "seen": 1795621811.2523277,
+    "ast_hash": "1027be5cff9fbe8c4fa6fe1b9b811352",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/debloat.rs": {
+    "mtime": 1795621759.1975956,
+    "seen": 1795621811.2523277,
+    "ast_hash": "c6eece08c7f51c1bbdb13064194217b2",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/hardware.rs": {
+    "mtime": 1796153587.399765,
+    "seen": 1796154065.8858478,
+    "ast_hash": "21b581714113b7374c863cf3a10e7f08",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/network.rs": {
+    "mtime": 1795621558.2837877,
+    "seen": 1795621811.2523277,
+    "ast_hash": "98a6871b9f47e283c3868a5e39ae52ea",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/restore_point.rs": {
+    "mtime": 1795213442.6456056,
+    "seen": 1795269998.967331,
+    "ast_hash": "d28cde567d9b384a5fa5094bc9b631e1",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/tests/hardware_and_advanced_engine_tests.rs": {
+    "mtime": 1795621558.3753402,
+    "seen": 1795621811.2523277,
+    "ast_hash": "57e8231ba1f066b86337698853f6fc21",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/anticheat.rs": {
+    "mtime": 1795213100.2000968,
+    "seen": 1795269998.967331,
+    "ast_hash": "1a24b45edd00137e00556d214d7e09bb",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/crypto.rs": {
+    "mtime": 1795621326.2599428,
+    "seen": 1795621811.2523277,
+    "ast_hash": "f40a1575b1d7c78515385eee0cd6dd33",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/daemon.rs": {
+    "mtime": 1795621632.245152,
+    "seen": 1795621811.2523277,
+    "ast_hash": "b5672931740c3c878d85ed6df65cefb0",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/tests/phase2_phase3_suite_tests.rs": {
+    "mtime": 1794920455.7396631,
+    "seen": 1794921166.8882565,
+    "ast_hash": "0ad9f7c55fa3fee930e59bc7f2acc3f5",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-cli/tests/read_only_plan.rs": {
+    "mtime": 1795080635.0879052,
+    "seen": 1795081292.063822,
+    "ast_hash": "dad199009852eb68d94bc2fe32ef650f",
+    "semantic_hash": ""
+  },
+  "ANTIGRAVITY-HANDOFF.md": {
+    "mtime": 1794922460.0478363,
+    "seen": 1795081292.063822,
+    "ast_hash": "1d09ed380d36873518ca511ab714920f",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/maintenance.rs": {
+    "mtime": 1796153628.9523947,
+    "seen": 1796154065.8858478,
+    "ast_hash": "6ee258512842918033c30276a1bef827",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/src/startup.rs": {
+    "mtime": 1795621326.4562109,
+    "seen": 1795621811.2523277,
+    "ast_hash": "8bbd21fded2c08189fe17a6a264fb523",
+    "semantic_hash": ""
+  },
+  ".github/copilot-instructions.md": {
+    "mtime": 1794661619.6681602,
+    "seen": 1794667724.7363746,
+    "ast_hash": "d6771b18cf02f754b6a89504492c9c48",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/tests/security_comprehensive_tests.rs": {
+    "mtime": 1795621632.249151,
+    "seen": 1795621811.2523277,
+    "ast_hash": "9193f6ad12a1892fead51ebacb01589f",
+    "semantic_hash": ""
+  },
+  "crates/win-tweak-core/tests/coverage_and_regression_tests.rs": {
+    "mtime": 1795621326.4733005,
+    "seen": 1795621811.2523277,
+    "ast_hash": "e7fc0b8728580a54018db034febdc9bc",
+    "semantic_hash": ""
+  },
+  "scripts/release.ps1": {
+    "mtime": 1796153703.6071134,
+    "seen": 1796154065.8858478,
+    "ast_hash": "47443c6810010b7400a3cda6e0cacb94",
+    "semantic_hash": ""
+  }
+}

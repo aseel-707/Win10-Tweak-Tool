@@ -1,0 +1,443 @@
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct RegistrySnapshotEntry {
+    pub path: String,
+    pub name: String,
+    pub key_existed: bool,
+    pub exists: bool,
+    pub kind: Option<String>,
+    pub value: Option<serde_json::Value>,
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct ServiceSnapshotEntry {
+    pub name: String,
+    pub start_mode: String,
+    pub status: String,
+    pub has_delayed_auto_start: bool,
+    pub delayed_auto_start: u32,
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct DnsSnapshotEntry {
+    pub interface_alias: String,
+    pub interface_guid: String,
+    pub address_family: String,
+    pub automatic: bool,
+    pub server_addresses: Vec<String>,
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct DohSnapshotEntry {
+    pub server_address: String,
+    pub doh_template: String,
+    pub auto_upgrade: bool,
+    pub allow_fallback_to_udp: bool,
+    pub exists: bool,
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct BcdSnapshotEntry {
+    pub name: String,
+    pub exists: bool,
+    pub value: Option<String>,
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct FileMoveSnapshotEntry {
+    pub source: String,
+    pub destination: String,
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct PowerSettingEntry {
+    pub scheme_guid: String,
+    pub subgroup_guid: String,
+    pub setting_guid: String,
+    pub ac_value_index: Option<u32>,
+    pub dc_value_index: Option<u32>,
+    pub exists: bool,
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct PowerSnapshot {
+    pub scheme: String,
+    #[serde(default)]
+    pub created_schemes: Vec<String>,
+    #[serde(default)]
+    pub settings: IndexMap<String, PowerSettingEntry>,
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum PowerSnapshotSerde {
+    Snapshot(PowerSnapshot),
+    LegacyScheme(String),
+}
+
+pub fn deserialize_power_opt<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<PowerSnapshot>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt: Option<PowerSnapshotSerde> = Option::deserialize(deserializer)?;
+    match opt {
+        Some(PowerSnapshotSerde::Snapshot(p)) => Ok(Some(p)),
+        Some(PowerSnapshotSerde::LegacyScheme(s)) => Ok(Some(PowerSnapshot {
+            scheme: s,
+            created_schemes: Vec::new(),
+            settings: IndexMap::new(),
+            owners: Vec::new(),
+        })),
+        None => Ok(None),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct AppxSnapshotEntry {
+    pub package_name: String,
+    pub package_family_name: String,
+    pub is_provisioned: bool,
+    pub manifest_path: Option<String>,
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct TcpGlobalSnapshotEntry {
+    pub autotuninglevel: String,
+    pub ecncapability: String,
+    pub rss: String,
+    pub congestionprovider: String,
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct RegistryDiffItem {
+    pub tweak_key: String,
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub current_value: Option<serde_json::Value>,
+    pub proposed_value: serde_json::Value,
+    pub will_change: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct ProfileDiffReport {
+    pub profile_path: Option<String>,
+    pub total_options: usize,
+    pub checksum_verified: Option<bool>,
+    pub expected_checksum: Option<String>,
+    pub calculated_checksum: Option<String>,
+    pub items: Vec<RegistryDiffItem>,
+    pub changes_count: usize,
+    pub unchanged_count: usize,
+    #[serde(default)]
+    pub uncovered_operations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct Snapshot {
+    pub version: u32,
+    pub created_at: String,
+    pub status: String,
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub registry: IndexMap<String, RegistrySnapshotEntry>,
+    #[serde(default)]
+    pub services: IndexMap<String, ServiceSnapshotEntry>,
+    #[serde(default)]
+    pub dns: IndexMap<String, DnsSnapshotEntry>,
+    #[serde(default)]
+    pub doh: IndexMap<String, DohSnapshotEntry>,
+    #[serde(default)]
+    pub bcd: IndexMap<String, BcdSnapshotEntry>,
+    #[serde(default)]
+    pub file_moves: IndexMap<String, FileMoveSnapshotEntry>,
+    #[serde(default)]
+    pub appx: IndexMap<String, AppxSnapshotEntry>,
+    #[serde(default, deserialize_with = "deserialize_power_opt")]
+    pub power: Option<PowerSnapshot>,
+    #[serde(default)]
+    pub tcp: Option<TcpGlobalSnapshotEntry>,
+    #[serde(default)]
+    pub restored_keys: Vec<String>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            version: 3,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            status: "InProgress".to_string(),
+            options: Vec::new(),
+            registry: IndexMap::new(),
+            services: IndexMap::new(),
+            dns: IndexMap::new(),
+            doh: IndexMap::new(),
+            bcd: IndexMap::new(),
+            file_moves: IndexMap::new(),
+            appx: IndexMap::new(),
+            power: None,
+            tcp: None,
+            restored_keys: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+}
+
+pub fn canonical_registry_id(path: &str, name: &str) -> String {
+    let trimmed = if path.len() >= "microsoft.powershell.core\\registry::".len()
+        && path.as_bytes()[.."microsoft.powershell.core\\registry::".len()]
+            .iter()
+            .zip(b"microsoft.powershell.core\\registry::")
+            .all(|(&a, &b)| {
+                let norm = if a == b'/' {
+                    b'\\'
+                } else {
+                    a.to_ascii_lowercase()
+                };
+                norm == b
+            }) {
+        &path["microsoft.powershell.core\\registry::".len()..]
+    } else if path.len() >= "registry::".len()
+        && path.as_bytes()[.."registry::".len()].eq_ignore_ascii_case(b"registry::")
+    {
+        &path["registry::".len()..]
+    } else {
+        path
+    };
+
+    let mut out = String::with_capacity(trimmed.len() + 1 + name.len());
+    for ch in trimmed.chars() {
+        if ch == '/' {
+            out.push('\\');
+        } else {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out.push('|');
+    for ch in name.chars() {
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+impl Snapshot {
+    pub fn find_registry_entry_mut(
+        &mut self,
+        path: &str,
+        name: &str,
+    ) -> Option<&mut RegistrySnapshotEntry> {
+        let target_id = canonical_registry_id(path, name);
+        if self.registry.contains_key(&target_id) {
+            return self.registry.get_mut(&target_id);
+        }
+        self.registry.iter_mut().find_map(|(k, v)| {
+            if let Some((p, n)) = k.split_once('|') {
+                if canonical_registry_id(p, n) == target_id {
+                    return Some(v);
+                }
+            } else if k.eq_ignore_ascii_case(&target_id) {
+                return Some(v);
+            }
+            None
+        })
+    }
+
+    pub fn find_registry_entry(&self, path: &str, name: &str) -> Option<&RegistrySnapshotEntry> {
+        let target_id = canonical_registry_id(path, name);
+        if let Some(entry) = self.registry.get(&target_id) {
+            return Some(entry);
+        }
+        self.registry.iter().find_map(|(k, v)| {
+            if let Some((p, n)) = k.split_once('|') {
+                if canonical_registry_id(p, n) == target_id {
+                    return Some(v);
+                }
+            } else if k.eq_ignore_ascii_case(&target_id) {
+                return Some(v);
+            }
+            None
+        })
+    }
+
+    pub fn find_service_entry_mut(&mut self, name: &str) -> Option<&mut ServiceSnapshotEntry> {
+        if self.services.contains_key(name) {
+            return self.services.get_mut(name);
+        }
+        self.services.iter_mut().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(name) {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn find_service_entry(&self, name: &str) -> Option<&ServiceSnapshotEntry> {
+        if let Some(entry) = self.services.get(name) {
+            return Some(entry);
+        }
+        self.services.iter().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(name) {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn find_bcd_entry_mut(&mut self, name: &str) -> Option<&mut BcdSnapshotEntry> {
+        if self.bcd.contains_key(name) {
+            return self.bcd.get_mut(name);
+        }
+        self.bcd.iter_mut().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(name) {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn find_bcd_entry(&self, name: &str) -> Option<&BcdSnapshotEntry> {
+        if let Some(entry) = self.bcd.get(name) {
+            return Some(entry);
+        }
+        self.bcd.iter().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(name) {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn find_dns_entry_mut(&mut self, alias_or_index: &str) -> Option<&mut DnsSnapshotEntry> {
+        if self.dns.contains_key(alias_or_index) {
+            return self.dns.get_mut(alias_or_index);
+        }
+        self.dns.iter_mut().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(alias_or_index)
+                || v.interface_alias.eq_ignore_ascii_case(alias_or_index)
+            {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn find_dns_entry(&self, alias_or_index: &str) -> Option<&DnsSnapshotEntry> {
+        if let Some(entry) = self.dns.get(alias_or_index) {
+            return Some(entry);
+        }
+        self.dns.iter().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(alias_or_index)
+                || v.interface_alias.eq_ignore_ascii_case(alias_or_index)
+            {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn find_appx_entry_mut(&mut self, name: &str) -> Option<&mut AppxSnapshotEntry> {
+        if self.appx.contains_key(name) {
+            return self.appx.get_mut(name);
+        }
+        self.appx.iter_mut().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(name)
+                || v.package_name.eq_ignore_ascii_case(name)
+                || v.package_family_name.eq_ignore_ascii_case(name)
+            {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn find_appx_entry(&self, name: &str) -> Option<&AppxSnapshotEntry> {
+        if let Some(entry) = self.appx.get(name) {
+            return Some(entry);
+        }
+        self.appx.iter().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(name)
+                || v.package_name.eq_ignore_ascii_case(name)
+                || v.package_family_name.eq_ignore_ascii_case(name)
+            {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn find_doh_entry(&self, server: &str) -> Option<&DohSnapshotEntry> {
+        if let Some(entry) = self.doh.get(server) {
+            return Some(entry);
+        }
+        self.doh.iter().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(server) || v.server_address.eq_ignore_ascii_case(server) {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn find_power_setting_entry(&self, setting_guid: &str) -> Option<&PowerSettingEntry> {
+        if let Some(p) = &self.power {
+            p.settings.iter().find_map(|(k, v)| {
+                if k.eq_ignore_ascii_case(setting_guid)
+                    || v.setting_guid.eq_ignore_ascii_case(setting_guid)
+                {
+                    Some(v)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        }
+    }
+}

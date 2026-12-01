@@ -1,0 +1,359 @@
+use clap::Parser;
+use tempfile::tempdir;
+use win_tweak_cli::CliArgs;
+
+#[test]
+fn test_cli_parse_presets() {
+    let args_safe = CliArgs::try_parse_from(["win-tweak-cli", "--safe"]).unwrap();
+    assert!(args_safe.safe);
+    assert!(!args_safe.gaming);
+
+    let args_gaming = CliArgs::try_parse_from(["win-tweak-cli", "--gaming"]).unwrap();
+    assert!(args_gaming.gaming);
+
+    let args_boost = CliArgs::try_parse_from(["win-tweak-cli", "--boost"]).unwrap();
+    assert!(args_boost.performance);
+
+    let args_perf = CliArgs::try_parse_from(["win-tweak-cli", "--perf"]).unwrap();
+    assert!(args_perf.performance);
+
+    let args_max = CliArgs::try_parse_from(["win-tweak-cli", "--max"]).unwrap();
+    assert!(args_max.max);
+
+    let args_restore = CliArgs::try_parse_from(["win-tweak-cli", "--restore-defaults"]).unwrap();
+    assert!(args_restore.restore_defaults);
+
+    let args_restore_alias = CliArgs::try_parse_from(["win-tweak-cli", "--restore"]).unwrap();
+    assert!(args_restore_alias.restore_defaults);
+}
+
+#[test]
+fn test_cli_parse_individual_tweaks_and_positional() {
+    let args = CliArgs::try_parse_from([
+        "win-tweak-cli",
+        "-t",
+        "telemetry",
+        "--tweak",
+        "gamemode",
+        "cs2",
+        "msimode",
+    ])
+    .unwrap();
+
+    assert_eq!(args.tweaks, vec!["telemetry", "gamemode"]);
+    assert_eq!(args.keys, vec!["cs2", "msimode"]);
+}
+
+#[test]
+fn test_cli_parse_profile_and_flags() {
+    let tmp = tempdir().unwrap();
+    let profile_path = tmp.path().join("my_profile.json");
+    std::fs::write(&profile_path, r#"["safe", "telemetry"]"#).unwrap();
+
+    let args = CliArgs::try_parse_from([
+        "win-tweak-cli",
+        "--profile",
+        profile_path.to_str().unwrap(),
+        "--plan",
+        "--json",
+        "--silent",
+    ])
+    .unwrap();
+
+    assert_eq!(args.profile, Some(profile_path));
+    assert!(args.plan);
+    assert!(args.json);
+    assert!(args.silent);
+}
+
+#[test]
+fn test_cli_parse_check() {
+    let args = CliArgs::try_parse_from(["win-tweak-cli", "--check"]).unwrap();
+    assert!(args.check);
+}
+
+#[test]
+fn test_cli_parse_explicit_cli_flag() {
+    let args = CliArgs::try_parse_from(["win-tweak-cli", "--cli", "--check"]).unwrap();
+    assert!(args.cli);
+    assert!(args.check);
+
+    let args_short = CliArgs::try_parse_from(["win-tweak-cli", "-c", "--safe"]).unwrap();
+    assert!(args_short.cli);
+    assert!(args_short.safe);
+}
+
+#[test]
+fn test_cli_parse_export_profile_and_run() {
+    let tmp = tempdir().unwrap();
+    let export_path = tmp.path().join("exported_safe.json");
+
+    let args = CliArgs::try_parse_from([
+        "win-tweak-cli",
+        "--safe",
+        "--export-profile",
+        export_path.to_str().unwrap(),
+        "--json",
+    ])
+    .unwrap();
+
+    assert_eq!(args.export_profile, Some(export_path.clone()));
+    let code = win_tweak_cli::run_cli_with_args(args);
+    assert_eq!(code, 0, "Export profile must succeed with code 0");
+    assert!(export_path.exists(), "Exported profile file must exist");
+
+    // Verify file content can be imported
+    let keys = win_tweak_core::presets::import_profile(&export_path).unwrap();
+    assert!(!keys.is_empty(), "Exported profile must contain keys");
+}
+
+#[test]
+fn test_cli_run_no_action_returns_code_2() {
+    let args = CliArgs::try_parse_from(["win-tweak-cli", "--json"]).unwrap();
+    let code = win_tweak_cli::run_cli_with_args(args);
+    assert_eq!(code, 2, "No-op invocation must return code 2");
+}
+
+#[test]
+fn test_cli_run_check_action_returns_code_0() {
+    let args = CliArgs::try_parse_from(["win-tweak-cli", "--check", "--json"]).unwrap();
+    let code = win_tweak_cli::run_cli_with_args(args);
+    assert_eq!(code, 0, "Check action must succeed with code 0");
+}
+
+#[test]
+fn test_cli_run_recommend_action_returns_code_0() {
+    let args = CliArgs::try_parse_from(["win-tweak-cli", "--recommend", "--json"]).unwrap();
+    assert!(args.recommend);
+    let code = win_tweak_cli::run_cli_with_args(args);
+    assert_eq!(code, 0, "Recommend action must succeed with code 0");
+}
+
+#[test]
+fn test_cli_run_dpc_action_returns_code_0() {
+    let args = CliArgs::try_parse_from(["win-tweak-cli", "--dpc", "--json"]).unwrap();
+    assert!(args.dpc);
+    let code = win_tweak_cli::run_cli_with_args(args);
+    assert_eq!(code, 0, "DPC latency action must succeed with code 0");
+}
+
+#[test]
+fn test_cli_run_dns_bench_action_returns_code_0() {
+    let args = CliArgs::try_parse_from(["win-tweak-cli", "--dns-bench", "--json"]).unwrap();
+    assert!(args.dns_bench);
+    let code = win_tweak_cli::run_cli_with_args(args);
+    assert_eq!(code, 0, "DNS benchmark action must succeed with code 0");
+}
+
+#[test]
+fn test_cli_run_debloat_list_action_returns_code_0() {
+    let args = CliArgs::try_parse_from(["win-tweak-cli", "--debloat-list", "--json"]).unwrap();
+    assert!(args.debloat_list);
+    let code = win_tweak_cli::run_cli_with_args(args);
+    assert_eq!(code, 0, "Debloat list action must succeed with code 0");
+}
+
+#[test]
+fn test_cli_run_anticheat_check_returns_code_0() {
+    let args = CliArgs::try_parse_from(["win-tweak-cli", "--anticheat-check", "--json"]).unwrap();
+    assert!(args.anticheat_check);
+    let code = win_tweak_cli::run_cli_with_args(args);
+    assert_eq!(code, 0, "Anti-cheat check action must succeed with code 0");
+}
+
+#[test]
+fn test_cli_run_diff_profile_valid_and_tampered() {
+    let tmp = tempdir().unwrap();
+    let profile_path = tmp.path().join("gaming_signed.json");
+
+    // 1. Export Gaming profile with SHA-256
+    let export_args = CliArgs::try_parse_from([
+        "win-tweak-cli",
+        "--gaming",
+        "--export-profile",
+        profile_path.to_str().unwrap(),
+        "--json",
+    ])
+    .unwrap();
+    assert_eq!(win_tweak_cli::run_cli_with_args(export_args), 0);
+
+    // 2. Run --diff-profile on valid signed profile
+    let diff_args = CliArgs::try_parse_from([
+        "win-tweak-cli",
+        "--diff-profile",
+        profile_path.to_str().unwrap(),
+        "--json",
+    ])
+    .unwrap();
+    assert_eq!(diff_args.diff_profile, Some(profile_path.clone()));
+    assert_eq!(win_tweak_cli::run_cli_with_args(diff_args), 0);
+
+    // 3. Tamper with keys inside exported profile JSON while keeping old checksum
+    let raw = std::fs::read_to_string(&profile_path).unwrap();
+    let tampered = raw.replace("\"safe\"", "\"aggressive\"");
+    assert_ne!(raw, tampered);
+    std::fs::write(&profile_path, tampered).unwrap();
+
+    // --diff-profile must fail integrity check with code 1
+    let diff_tampered_args = CliArgs::try_parse_from([
+        "win-tweak-cli",
+        "--diff-profile",
+        profile_path.to_str().unwrap(),
+        "--json",
+    ])
+    .unwrap();
+    assert_eq!(win_tweak_cli::run_cli_with_args(diff_tampered_args), 1);
+
+    // --profile --plan must also fail integrity check with code 1
+    let plan_tampered_args = CliArgs::try_parse_from([
+        "win-tweak-cli",
+        "--profile",
+        profile_path.to_str().unwrap(),
+        "--plan",
+        "--json",
+    ])
+    .unwrap();
+    assert_eq!(win_tweak_cli::run_cli_with_args(plan_tampered_args), 1);
+}
+
+#[test]
+fn test_cli_run_daemon_once_returns_code_0() {
+    let args = CliArgs::try_parse_from([
+        "win-tweak-cli",
+        "--daemon",
+        "--daemon-once",
+        "--daemon-interval",
+        "1000",
+        "--json",
+    ])
+    .unwrap();
+    assert!(args.daemon);
+    assert!(args.daemon_once);
+    assert_eq!(args.daemon_interval, 1000);
+    let code = win_tweak_cli::run_cli_with_args(args);
+    assert_eq!(code, 0, "Daemon single cycle must succeed with code 0");
+}
+
+#[test]
+fn test_cli_parse_balanced_and_privacy_presets() {
+    let args_balanced = CliArgs::try_parse_from(["win-tweak-cli", "--balanced"]).unwrap();
+    assert!(args_balanced.balanced);
+    assert!(!args_balanced.privacy);
+
+    let args_privacy = CliArgs::try_parse_from(["win-tweak-cli", "--privacy"]).unwrap();
+    assert!(args_privacy.privacy);
+    assert!(!args_privacy.balanced);
+}
+
+#[test]
+fn test_cli_run_hardware_diag_and_startup_list_return_code_0() {
+    let hw_args = CliArgs::try_parse_from(["win-tweak-cli", "--hardware-diag", "--json"]).unwrap();
+    assert!(hw_args.hardware_diag);
+    assert_eq!(win_tweak_cli::run_cli_with_args(hw_args), 0);
+
+    let hw_alias = CliArgs::try_parse_from(["win-tweak-cli", "--hardware"]).unwrap();
+    assert!(hw_alias.hardware_diag);
+
+    let startup_args =
+        CliArgs::try_parse_from(["win-tweak-cli", "--startup-list", "--json"]).unwrap();
+    assert!(startup_args.startup);
+    assert_eq!(win_tweak_cli::run_cli_with_args(startup_args), 0);
+}
+
+#[test]
+fn test_cli_run_repair_unknown_task_and_non_elevated_rejection() {
+    let args = CliArgs::try_parse_from(["win-tweak-cli", "--repair", "unknown_task_xyz", "--json"])
+        .unwrap();
+    let code = win_tweak_cli::run_cli_with_args(args);
+    if win_tweak_core::is_elevated() {
+        assert_eq!(
+            code, 1,
+            "Elevated --repair with unknown task must return code 1"
+        );
+    } else {
+        assert_eq!(
+            code, 5,
+            "Non-elevated --repair must fail closed with code 5"
+        );
+    }
+}
+
+#[test]
+fn test_cli_run_export_profile_without_tweaks_returns_code_2() {
+    let tmp = tempdir().unwrap();
+    let export_path = tmp.path().join("empty_export.json");
+    let args = CliArgs::try_parse_from([
+        "win-tweak-cli",
+        "--export-profile",
+        export_path.to_str().unwrap(),
+        "--json",
+    ])
+    .unwrap();
+    let code = win_tweak_cli::run_cli_with_args(args);
+    assert_eq!(
+        code, 2,
+        "Export profile without selected tweaks must return code 2"
+    );
+    assert!(!export_path.exists());
+}
+
+#[test]
+fn test_cli_run_missing_profile_returns_code_1() {
+    let tmp = tempdir().unwrap();
+    let missing = tmp.path().join("does_not_exist_profile.json");
+    let args = CliArgs::try_parse_from([
+        "win-tweak-cli",
+        "--profile",
+        missing.to_str().unwrap(),
+        "--plan",
+        "--json",
+    ])
+    .unwrap();
+    let code = win_tweak_cli::run_cli_with_args(args);
+    assert_eq!(code, 1, "Missing profile file must return code 1");
+}
+
+#[test]
+fn test_cli_plan_success_text_and_json_and_key_deduplication() {
+    use std::process::Command;
+
+    // 1. Text output mode for valid --plan
+    let text_out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+        .args(["--balanced", "--plan"])
+        .output()
+        .unwrap();
+    assert_eq!(text_out.status.code(), Some(0));
+    let stdout_text = String::from_utf8(text_out.stdout).unwrap();
+    assert!(stdout_text.contains("== Execution Plan Preview =="));
+    assert!(stdout_text.contains("[SUPPORTED]"));
+
+    // 2. JSON output mode + deduplication across preset (--safe), -t, and positional keys
+    // Safe preset already includes "safe" and "telemetry"; passing them again via -t and positional
+    // must be deduplicated cleanly rather than failing with "Duplicate profile options."
+    let json_out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+        .args([
+            "--safe",
+            "-t",
+            "telemetry",
+            "safe",
+            "gamemode",
+            "--plan",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(report["Success"], true);
+    assert_eq!(report["ReadOnly"], true);
+    let items = report["Items"].as_array().unwrap();
+    let keys: Vec<&str> = items.iter().map(|i| i["Key"].as_str().unwrap()).collect();
+    let safe_count = keys.iter().filter(|&&k| k == "safe").count();
+    let tel_count = keys.iter().filter(|&&k| k == "telemetry").count();
+    assert_eq!(safe_count, 1, "Key 'safe' must be deduplicated");
+    assert_eq!(tel_count, 1, "Key 'telemetry' must be deduplicated");
+    assert!(
+        keys.contains(&"gamemode"),
+        "Positional key 'gamemode' must be included"
+    );
+}

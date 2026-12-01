@@ -1,0 +1,323 @@
+#[cfg(test)]
+mod tests {
+    use eframe::egui;
+    use std::time::{Duration, Instant};
+    use win_tweak_gui::bidi::{shape_arabic, shape_arabic_wrapped};
+    use win_tweak_gui::TweakToolApp;
+
+    #[test]
+    fn test_arabic_reshaping_and_bidi() {
+        let sample1 = "تطبيق التعديلات المختارة";
+        let res1 = shape_arabic(sample1);
+        assert!(!res1.is_empty());
+        println!("Sample 1: '{}' -> '{}'", sample1, res1);
+
+        let sample2 = "🚀 أداة تحسين ويندوز 10 و 11 (نسخة Rust الأصلية)";
+        let res2 = shape_arabic(sample2);
+        assert!(!res2.is_empty());
+        println!("Sample 2: '{}' -> '{}'", sample2, res2);
+
+        let sample3 = "الأمان والخصوصية";
+        let res3 = shape_arabic(sample3);
+        assert!(!res3.is_empty());
+        println!("Sample 3: '{}' -> '{}'", sample3, res3);
+    }
+
+    #[test]
+    fn test_rtl_layout_in_egui() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut val = true;
+                    let resp = ui.checkbox(&mut val, shape_arabic("الخصوصية والأداء الأساسي"));
+                    assert!(resp.rect.width() > 0.0);
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn test_bidi_parentheses_and_brackets_not_inverted() {
+        // Test pure Arabic with parentheses
+        let ar_parens = shape_arabic("حظر البرامج (غير الموثوقة)");
+        println!("ar_parens: {}", ar_parens);
+        // Test mixed Arabic + English with parentheses
+        let mixed_parens = shape_arabic("🚀 أداة تحسين ويندوز 10 و 11 (نسخة Rust الأصلية)");
+        println!("mixed_parens: {}", mixed_parens);
+        // Test tab badge with Arabic
+        let badge = shape_arabic("🛡️ الأمان والخصوصية (5)");
+        println!("tab_badge: {}", badge);
+        // Test status badge
+        let pass_badge = shape_arabic("[PASS - آمن للعب]");
+        println!("pass_badge: {}", pass_badge);
+
+        // In visual left-to-right order, an opening '(' must appear to the LEFT of its matching ')'
+        // whenever they belong to the same pair!
+        let check_paren_order = |s: &str, label: &str| {
+            let open_pos = s
+                .find('(')
+                .unwrap_or_else(|| panic!("{}: missing '(' in {:?}", label, s));
+            let close_pos = s
+                .find(')')
+                .unwrap_or_else(|| panic!("{}: missing ')' in {:?}", label, s));
+            assert!(
+                open_pos < close_pos,
+                "{}: inverted parentheses in visual string {:?} (open={}, close={})",
+                label,
+                s,
+                open_pos,
+                close_pos
+            );
+        };
+        check_paren_order(&ar_parens, "ar_parens");
+        check_paren_order(&mixed_parens, "mixed_parens");
+        check_paren_order(&badge, "tab_badge");
+
+        let open_sq = pass_badge.find('[').unwrap();
+        let close_sq = pass_badge.find(']').unwrap();
+        assert!(
+            open_sq < close_sq,
+            "pass_badge: inverted brackets in {:?} (open={}, close={})",
+            pass_badge,
+            open_sq,
+            close_sq
+        );
+    }
+
+    #[test]
+    fn test_shape_arabic_ascii_fast_path_and_cache_hit_latency() {
+        let ascii_sample = "CPU: 14.2% | RAM: 8.4 / 16.0 GB (52%) | Selected: 12 tweaks";
+        let ar_sample = "تطبيق التعديلات المختارة وحفظ لقطة الاسترجاع الآمن";
+
+        // Warm up the Arabic cache entry once
+        let expected_ar = shape_arabic(ar_sample);
+        assert!(!expected_ar.is_empty());
+
+        let t_ascii = Instant::now();
+        for _ in 0..10_000 {
+            let out = shape_arabic(ascii_sample);
+            assert_eq!(out, ascii_sample);
+        }
+        let ascii_elapsed = t_ascii.elapsed();
+
+        let t_ar = Instant::now();
+        for _ in 0..10_000 {
+            let out = shape_arabic(ar_sample);
+            assert_eq!(out, expected_ar);
+        }
+        let ar_elapsed = t_ar.elapsed();
+
+        println!(
+            "shape_arabic 10,000 calls: ASCII fast-path = {:?}, Arabic cache-hit = {:?}",
+            ascii_elapsed, ar_elapsed
+        );
+        assert!(
+            ascii_elapsed < Duration::from_secs(2),
+            "ASCII fast-path too slow: {:?}",
+            ascii_elapsed
+        );
+        assert!(
+            ar_elapsed < Duration::from_secs(2),
+            "Arabic cache-hit too slow: {:?}",
+            ar_elapsed
+        );
+    }
+
+    #[test]
+    fn test_shape_arabic_wrapped_repeated_frame_and_bounded_cache() {
+        let paragraph = "تقوم الأداة بإنشاء لقطة احتياطية تلقائياً لكل مفتاح سجل أو خدمة قبل تعديلها لضمان إمكانية الاسترجاع الكامل بدون فقدان أي بيانات.";
+        let first = shape_arabic_wrapped(paragraph, 55);
+        assert!(first.lines().count() >= 2);
+
+        let t_repeat = Instant::now();
+        for _ in 0..1_000 {
+            let out = shape_arabic_wrapped(paragraph, 55);
+            assert_eq!(out, first);
+        }
+        let repeat_elapsed = t_repeat.elapsed();
+        println!(
+            "shape_arabic_wrapped 1,000 repeated cache-hit calls = {:?}",
+            repeat_elapsed
+        );
+        assert!(
+            repeat_elapsed < Duration::from_secs(2),
+            "shape_arabic_wrapped repeated cache-hit too slow: {:?}",
+            repeat_elapsed
+        );
+
+        // Stress bounded caches with 5,000 unique dynamic telemetry strings
+        let t_stress = Instant::now();
+        for i in 0..5_000 {
+            let dynamic_tel = format!(
+                "الذاكرة: {:.2} / 32.00 جيجابايت | المعالج: {:.1}% | دورة {}",
+                4.0 + (i as f32) * 0.001,
+                (i % 100) as f32 * 0.7,
+                i
+            );
+            let s1 = shape_arabic(&dynamic_tel);
+            assert!(!s1.is_empty());
+            let s2 = shape_arabic_wrapped(&dynamic_tel, 44);
+            assert!(!s2.is_empty());
+        }
+        let stress_elapsed = t_stress.elapsed();
+        println!(
+            "Bounded cache stress (5,000 unique dynamic strings x2) = {:?}",
+            stress_elapsed
+        );
+        assert!(
+            stress_elapsed < Duration::from_secs(15),
+            "Bounded cache stress took too long: {:?}",
+            stress_elapsed
+        );
+    }
+
+    fn collect_text_shapes<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::TextShape>) {
+        match shape {
+            egui::Shape::Text(ts) => out.push(ts),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_text_shapes(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn find_text_center_filtered(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+        max_x: Option<f32>,
+    ) -> Option<egui::Pos2> {
+        let mut texts = Vec::new();
+        for clipped in shapes {
+            collect_text_shapes(&clipped.shape, &mut texts);
+        }
+        texts
+            .into_iter()
+            .find(|ts| {
+                let center = ts.visual_bounding_rect().center();
+                let x_ok = match max_x {
+                    Some(limit) => center.x <= limit,
+                    None => true,
+                };
+                x_ok && ts.galley.text().contains(needle)
+            })
+            .map(|ts| ts.visual_bounding_rect().center())
+    }
+
+    fn click_point(
+        ctx: &egui::Context,
+        app: &mut TweakToolApp,
+        size: egui::Vec2,
+        pos: egui::Pos2,
+    ) -> egui::FullOutput {
+        let press = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(press, |ctx| app.render_ui(ctx));
+
+        let release = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        ctx.run(release, |ctx| app.render_ui(ctx))
+    }
+
+    #[test]
+    fn test_headless_render_ui_frame_times_all_tabs_and_apps_no_stall() {
+        let mut app = TweakToolApp::default();
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1040.0, 720.0);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // Warm up initial frames and toggle to English for deterministic sidebar matching
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let en_pos = find_text_center_filtered(&out.shapes, "English", None)
+            .expect("English toggle button must be rendered");
+        let mut last_out = click_point(&ctx, &mut app, size, en_pos);
+
+        let tab_needles = [
+            "Security & Privacy",
+            "Gaming & Boost",
+            "CPU Tuning",
+            "Disk & Cache",
+            "Network & DNS",
+            "Windows 11 UI",
+            "Deep Debloat",
+            "App Manager",
+            "Startup & Services",
+            "System Repair",
+            "Hardening & ASR",
+            "Snapshots & Rollback",
+        ];
+
+        let all_tabs_start = Instant::now();
+        for needle in tab_needles {
+            let pos = find_text_center_filtered(&last_out.shapes, needle, Some(235.0))
+                .unwrap_or_else(|| panic!("Sidebar tab '{}' must be rendered", needle));
+            let _ = click_point(&ctx, &mut app, size, pos);
+            let frame_start = Instant::now();
+            last_out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            let frame_elapsed = frame_start.elapsed();
+            assert!(
+                !last_out.shapes.is_empty(),
+                "Expected non-empty UI shapes on tab '{}'",
+                needle
+            );
+            assert!(
+                frame_elapsed < Duration::from_secs(2),
+                "Tab '{}' frame render stalled: {:?}",
+                needle,
+                frame_elapsed
+            );
+        }
+        let all_tabs_elapsed = all_tabs_start.elapsed();
+        println!("Rendered all 12 tabs headlessly in {:?}", all_tabs_elapsed);
+
+        // Specifically verify Apps tab does NOT stall across 15 consecutive frames (WinGet probe is async/cached)
+        let apps_pos = find_text_center_filtered(&last_out.shapes, "App Manager", Some(235.0))
+            .expect("App Manager sidebar tab must be rendered");
+        let _ = click_point(&ctx, &mut app, size, apps_pos);
+
+        let apps_start = Instant::now();
+        for _ in 0..15 {
+            let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            assert!(!out.shapes.is_empty());
+        }
+        let apps_elapsed = apps_start.elapsed();
+        println!(
+            "Apps tab 15 consecutive frames = {:?} ({:?}/frame)",
+            apps_elapsed,
+            apps_elapsed / 15
+        );
+        assert!(
+            apps_elapsed < Duration::from_secs(3),
+            "Apps tab appears to stall per-frame (WinGet probe not cached/async): {:?}",
+            apps_elapsed
+        );
+    }
+}

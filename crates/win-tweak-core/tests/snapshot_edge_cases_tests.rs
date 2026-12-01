@@ -1,0 +1,397 @@
+use serde_json::json;
+use std::fs;
+use tempfile::tempdir;
+use win_tweak_core::error::TweakError;
+use win_tweak_core::journal::Journal;
+use win_tweak_core::models::Snapshot;
+
+#[test]
+fn test_corrupted_snapshot_binary_garbage() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    // 1. Non-UTF8 binary garbage triggers IO InvalidData
+    let bad_file = tmp.path().join("snapshot_corrupted_binary.json");
+    fs::write(&bad_file, [0xFF, 0xFE, 0x00, 0xAA, 0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+
+    let res = journal.restore_snapshot(&bad_file, &[]);
+    assert!(res.is_err(), "Restoring binary garbage must fail");
+    match res.unwrap_err() {
+        TweakError::Io(err) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+        TweakError::Json(_) => {}
+        other => panic!("Expected Io(InvalidData) or Json error, got: {:?}", other),
+    }
+
+    // 2. Valid UTF-8 text that is not JSON triggers Json error
+    let text_garbage_file = tmp.path().join("snapshot_corrupted_text.json");
+    fs::write(&text_garbage_file, "NOT_JSON_DATA_AT_ALL").unwrap();
+    let res_text = journal.restore_snapshot(&text_garbage_file, &[]);
+    assert!(res_text.is_err(), "Restoring non-JSON text must fail");
+    match res_text.unwrap_err() {
+        TweakError::Json(_) => {}
+        other => panic!("Expected TweakError::Json, got: {:?}", other),
+    }
+}
+
+#[test]
+fn test_corrupted_snapshot_empty_file() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    let empty_file = tmp.path().join("snapshot_empty.json");
+    fs::write(&empty_file, b"").unwrap();
+
+    let res = journal.restore_snapshot(&empty_file, &[]);
+    assert!(res.is_err(), "Restoring an empty file must fail");
+    match res.unwrap_err() {
+        TweakError::Json(_) => {} // EOF while parsing JSON
+        other => panic!("Expected TweakError::Json, got: {:?}", other),
+    }
+}
+
+#[test]
+fn test_malformed_truncated_json() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    let truncated_file = tmp.path().join("snapshot_truncated.json");
+    fs::write(
+        &truncated_file,
+        r#"{"Version": 3, "Status": "Completed", "Options": ["safe""#,
+    )
+    .unwrap();
+
+    let res = journal.restore_snapshot(&truncated_file, &[]);
+    assert!(res.is_err(), "Restoring truncated JSON must fail");
+    match res.unwrap_err() {
+        TweakError::Json(_) => {}
+        other => panic!("Expected TweakError::Json, got: {:?}", other),
+    }
+}
+
+#[test]
+fn test_snapshot_missing_mandatory_fields() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    // Missing 'Status' and 'Options'
+    let missing_fields_file = tmp.path().join("snapshot_missing_fields.json");
+    fs::write(
+        &missing_fields_file,
+        r#"{"Version": 3, "CreatedAt": "2026-11-06T00:00:00Z"}"#,
+    )
+    .unwrap();
+
+    let res = journal.restore_snapshot(&missing_fields_file, &[]);
+    assert!(
+        res.is_err(),
+        "Restoring JSON with missing required fields must fail"
+    );
+    match res.unwrap_err() {
+        TweakError::Json(_) => {}
+        other => panic!("Expected TweakError::Json, got: {:?}", other),
+    }
+}
+
+#[test]
+fn test_snapshot_invalid_version_boundaries() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    // Version 0
+    let v0_file = tmp.path().join("snapshot_v0.json");
+    let v0_json = json!({
+        "Version": 0,
+        "CreatedAt": "2026-11-06T00:00:00Z",
+        "Status": "Completed",
+        "Options": ["safe"]
+    });
+    fs::write(&v0_file, serde_json::to_string(&v0_json).unwrap()).unwrap();
+    let res0 = journal.restore_snapshot(&v0_file, &[]);
+    assert!(res0.is_err());
+    match res0.unwrap_err() {
+        TweakError::Journal(msg) => assert!(msg.contains("Invalid configuration snapshot version")),
+        other => panic!("Expected Journal error, got: {:?}", other),
+    }
+
+    // Version 1
+    let v1_file = tmp.path().join("snapshot_v1.json");
+    let v1_json = json!({
+        "Version": 1,
+        "CreatedAt": "2026-11-06T00:00:00Z",
+        "Status": "Completed",
+        "Options": ["safe"]
+    });
+    fs::write(&v1_file, serde_json::to_string(&v1_json).unwrap()).unwrap();
+    let res1 = journal.restore_snapshot(&v1_file, &[]);
+    assert!(res1.is_err());
+    match res1.unwrap_err() {
+        TweakError::Journal(msg) => assert!(msg.contains("Invalid configuration snapshot version")),
+        other => panic!("Expected Journal error, got: {:?}", other),
+    }
+
+    // Version 4 (unsupported future version)
+    let v4_file = tmp.path().join("snapshot_v4.json");
+    let v4_json = json!({
+        "Version": 4,
+        "CreatedAt": "2026-11-06T00:00:00Z",
+        "Status": "Completed",
+        "Options": ["safe"]
+    });
+    fs::write(&v4_file, serde_json::to_string(&v4_json).unwrap()).unwrap();
+    let res4 = journal.restore_snapshot(&v4_file, &[]);
+    assert!(res4.is_err());
+    match res4.unwrap_err() {
+        TweakError::Journal(msg) => assert!(msg.contains("Invalid configuration snapshot version")),
+        other => panic!("Expected Journal error, got: {:?}", other),
+    }
+}
+
+#[test]
+fn test_legacy_snapshot_v2_selective_restore_rejected() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    let v2_file = tmp.path().join("snapshot_v2.json");
+    let v2_json = json!({
+        "Version": 2,
+        "CreatedAt": "2026-11-06T00:00:00Z",
+        "Status": "Completed",
+        "Options": ["safe", "telemetry"]
+    });
+    fs::write(&v2_file, serde_json::to_string(&v2_json).unwrap()).unwrap();
+
+    // Selective restore on v2 should be rejected
+    let res = journal.restore_snapshot(&v2_file, &["safe".to_string()]);
+    assert!(res.is_err());
+    match res.unwrap_err() {
+        TweakError::Journal(msg) => {
+            assert!(msg.contains("Legacy snapshots support full restoration only"))
+        }
+        other => panic!(
+            "Expected Journal error for v2 selective restore, got: {:?}",
+            other
+        ),
+    }
+}
+
+#[test]
+fn test_restore_nonexistent_file_returns_io_error() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    let non_existent = tmp.path().join("snapshot_ghost_file.json");
+    let res = journal.restore_snapshot(&non_existent, &[]);
+    assert!(res.is_err());
+    match res.unwrap_err() {
+        TweakError::Io(_) => {} // Expected file not found IO error
+        other => panic!("Expected TweakError::Io, got: {:?}", other),
+    }
+}
+
+#[test]
+fn test_restore_fails_when_transaction_is_active() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    let snap_path = journal.start_snapshot(&["safe".to_string()]).unwrap();
+
+    // Restoring while snapshot is active must be rejected
+    let res = journal.restore_snapshot(&snap_path, &[]);
+    assert!(res.is_err());
+    match res.unwrap_err() {
+        TweakError::Journal(msg) => {
+            assert!(msg.contains("Finish the active transaction before restoring"))
+        }
+        other => panic!("Expected Journal error, got: {:?}", other),
+    }
+
+    let _ = journal.complete_snapshot("Completed", &[]);
+}
+
+#[test]
+fn test_revert_gracefully_tolerates_corrupted_files_in_directory() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    // Drop multiple corrupted/malformed snapshots in the journal directory
+    let corrupt1 = tmp.path().join("snapshot_20261106_000000_bad1.json");
+    fs::write(&corrupt1, b"corrupted garbage content").unwrap();
+
+    let corrupt2 = tmp.path().join("snapshot_20261106_000001_bad2.json");
+    fs::write(&corrupt2, b"{\"Version\": 999}").unwrap();
+
+    let corrupt3 = tmp.path().join("snapshot_20261106_000002_bad3.json");
+    fs::write(&corrupt3, b"").unwrap();
+
+    // Attempting revert when only corrupted files exist must fail gracefully without panic
+    let res = journal.revert(&["safe".to_string()]);
+    assert!(
+        res.is_err(),
+        "Revert must return Err when no valid journal exists"
+    );
+    match res.unwrap_err() {
+        TweakError::Journal(msg) => {
+            assert!(msg.contains("No unrestored journal found for: safe"));
+        }
+        other => panic!("Expected Journal error, got: {:?}", other),
+    }
+}
+
+#[test]
+fn test_snapshot_optional_fields_serde_resilience() {
+    // Test that Snapshot deserializes cleanly even when optional containers are omitted
+    let minimal_json = r#"{
+        "Version": 3,
+        "CreatedAt": "2026-11-06T12:00:00Z",
+        "Status": "Completed",
+        "Options": ["safe", "telemetry"]
+    }"#;
+
+    let snap: Snapshot = serde_json::from_str(minimal_json).unwrap();
+    assert_eq!(snap.version, 3);
+    assert_eq!(snap.status, "Completed");
+    assert_eq!(snap.options, vec!["safe", "telemetry"]);
+    assert!(snap.registry.is_empty());
+    assert!(snap.services.is_empty());
+    assert!(snap.dns.is_empty());
+    assert!(snap.doh.is_empty());
+    assert!(snap.bcd.is_empty());
+    assert!(snap.file_moves.is_empty());
+    assert!(snap.power.is_none());
+    assert!(snap.restored_keys.is_empty());
+    assert!(snap.notes.is_empty());
+}
+
+#[test]
+fn test_snapshot_rejects_parent_dir_in_file_moves() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    for (src, dst) in [
+        (
+            "C:\\Users\\Alice\\Startup\\..\\Desktop\\evil.lnk",
+            "C:\\Users\\Alice\\Startup\\evil.lnk.disabled",
+        ),
+        (
+            "C:\\Users\\Alice\\Startup\\ok.lnk",
+            "C:\\Users\\Alice\\Startup\\..\\Desktop\\ok.lnk.disabled",
+        ),
+    ] {
+        let mut snap = Snapshot {
+            version: 3,
+            created_at: "2026-11-17T00:00:00Z".to_string(),
+            status: "Completed".to_string(),
+            options: vec!["startup_item:evil".to_string()],
+            ..Default::default()
+        };
+        snap.file_moves.insert(
+            src.to_string(),
+            win_tweak_core::models::FileMoveSnapshotEntry {
+                source: src.to_string(),
+                destination: dst.to_string(),
+                owners: vec!["startup_item:evil".to_string()],
+            },
+        );
+        let snap_path = tmp.path().join("snapshot_traversal_filemove.json");
+        fs::write(&snap_path, serde_json::to_string(&snap).unwrap()).unwrap();
+        let res = journal.restore_snapshot(&snap_path, &[]);
+        assert!(res.is_err(), "ParentDir in file_moves must be rejected");
+        assert!(res.unwrap_err().to_string().contains("Invalid file move"));
+    }
+}
+
+#[test]
+fn dry_run_restore_does_not_write_snapshot_or_create_a_lock() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().into())).unwrap();
+    journal.set_dry_run(true);
+    let path = tmp.path().join("snapshot_preview.json");
+    let snapshot = Snapshot {
+        options: vec!["preview".into()],
+        ..Default::default()
+    };
+    let original = serde_json::to_vec(&snapshot).unwrap();
+    fs::write(&path, &original).unwrap();
+    journal.restore_snapshot(&path, &[]).unwrap();
+    assert_eq!(journal.revert(&[]).unwrap(), 1);
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert!(!tmp.path().join(".journal.lock").exists());
+}
+
+#[test]
+fn failed_completion_keeps_transaction_locked_and_retryable() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().into())).unwrap();
+    let second = Journal::new(Some(tmp.path().into())).unwrap();
+    let path = journal.start_snapshot(&["retry".into()]).unwrap();
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    assert!(journal
+        .complete_snapshot("Completed", &["done".into()])
+        .is_err());
+    assert!(journal.is_active());
+    assert!(second.start_snapshot(&["other".into()]).is_err());
+    drop(reader);
+    journal
+        .complete_snapshot("Completed", &["done".into()])
+        .unwrap();
+    assert!(!journal.is_active());
+    let saved = Journal::read_json_snapshot(&path).unwrap();
+    assert_eq!(saved.notes, ["done"]);
+    assert_eq!(saved.status, "Completed");
+}
+
+#[test]
+fn baseline_write_failure_must_be_retried_before_reuse() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().into())).unwrap();
+    let path = journal.start_snapshot(&["retry".into()]).unwrap();
+    journal.set_current_key(Some("retry".into()));
+    let key = r"HKCU:\Software\WinTweakTest\ReadOnlyCapture";
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    assert!(journal.save_registry_original_state(key, "value").is_err());
+    assert!(journal.save_registry_original_state(key, "value").is_err());
+    drop(reader);
+    journal.save_registry_original_state(key, "value").unwrap();
+    assert_eq!(
+        Journal::read_json_snapshot(&path).unwrap().registry.len(),
+        1
+    );
+}
+
+#[test]
+fn malformed_registry_baselines_are_rejected_before_restore() {
+    use win_tweak_core::models::RegistrySnapshotEntry;
+    for (kind, value) in [
+        ("DWord", json!(4294967296u64)),
+        ("Binary", json!([256])),
+        ("MultiString", json!(["ok", 7])),
+    ] {
+        let mut snapshot = Snapshot::default();
+        snapshot.registry.insert(
+            "invalid".into(),
+            RegistrySnapshotEntry {
+                path: r"HKCU:\Software\WinTweakTest\InvalidBaseline".into(),
+                name: "value".into(),
+                key_existed: true,
+                exists: true,
+                kind: Some(kind.into()),
+                value: Some(value),
+                owners: vec![],
+            },
+        );
+        assert!(Journal::validate_snapshot_for_restore(&snapshot, &[]).is_err());
+    }
+}

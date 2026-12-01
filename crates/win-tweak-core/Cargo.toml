@@ -1,0 +1,39 @@
+[package]
+name = "win-tweak-core"
+version = "5.3.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Core engine for Windows 10 & 11 Tweak Tool"
+
+[dependencies]
+winreg = "0.52"
+windows = { version = "0.58", features = [
+    "ApplicationModel",
+    "Foundation_Collections",
+    "Management_Deployment",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_System_Services",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Console",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.10", features = ["v4"] }
+thiserror = "1.0"
+dunce = "1.0"
+indexmap = { version = "2.6", features = ["serde"] }
+
+[dev-dependencies]
+tempfile = "3.12"

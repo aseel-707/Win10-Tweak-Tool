@@ -1,0 +1,2048 @@
+use crate::error::{Result, TweakError};
+use crate::models::{
+    canonical_registry_id, BcdSnapshotEntry, RegistrySnapshotEntry, ServiceSnapshotEntry, Snapshot,
+};
+use crate::registry::{
+    reg_get_raw, reg_get_raw_with_key_status, reg_remove_key_if_empty, reg_remove_value,
+    reg_set_raw,
+};
+use indexmap::IndexMap;
+use serde_json::Value;
+use std::fs;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use uuid::Uuid;
+
+const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+struct RestoreFlagGuard<'a>(&'a Mutex<bool>);
+
+impl<'a> Drop for RestoreFlagGuard<'a> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = false;
+    }
+}
+
+pub struct JournalLock {
+    #[allow(dead_code)]
+    file: Option<fs::File>,
+    #[allow(dead_code)]
+    path: PathBuf,
+}
+
+impl JournalLock {
+    pub fn acquire(dir: &Path) -> Result<Self> {
+        let lock_path = dir.join(".journal.lock");
+        if lock_path.ancestors().any(crate::cleaner::is_reparse_point) {
+            return Err(TweakError::Safety(format!(
+                "Journal path contains a reparse point: {lock_path:?}"
+            )));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&lock_path)
+                .map_err(|e| {
+                    TweakError::Journal(format!(
+                        "Another tweak tool process is currently modifying settings (lock error on {}: {}). Please wait for it to finish.",
+                        lock_path.display(),
+                        e
+                    ))
+                })?;
+            Ok(Self {
+                file: Some(file),
+                path: lock_path,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {
+                file: None,
+                path: lock_path,
+            })
+        }
+    }
+}
+
+pub struct Journal {
+    snapshot_dir: PathBuf,
+    active_snapshot: Mutex<Option<(PathBuf, Snapshot)>>,
+    baseline_pending: std::sync::atomic::AtomicBool,
+    active_lock: Mutex<Option<JournalLock>>,
+    current_key: Mutex<Option<String>>,
+    is_restoring: Mutex<bool>,
+    dry_run: Mutex<bool>,
+    recorded_diffs: Mutex<IndexMap<String, crate::models::RegistryDiffItem>>,
+}
+
+impl Default for Journal {
+    fn default() -> Self {
+        Self::new(None).unwrap_or_else(|_| Self::at_directory(Self::default_dir(), false))
+    }
+}
+
+impl Journal {
+    pub fn default_dir() -> PathBuf {
+        let user_profile = std::env::var("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("C:\\"));
+        user_profile.join("WindowsTweakTool_Backup")
+    }
+
+    pub fn new(custom_dir: Option<PathBuf>) -> Result<Self> {
+        let dir = match custom_dir {
+            Some(d) => d,
+            None => Self::default_dir(),
+        };
+
+        fs::create_dir_all(&dir)?;
+        Ok(Self::at_directory(dir, false))
+    }
+
+    fn at_directory(dir: PathBuf, dry_run: bool) -> Self {
+        Self {
+            snapshot_dir: dir,
+            active_snapshot: Mutex::new(None),
+            active_lock: Mutex::new(None),
+            baseline_pending: std::sync::atomic::AtomicBool::new(false),
+            current_key: Mutex::new(None),
+            is_restoring: Mutex::new(false),
+            dry_run: Mutex::new(dry_run),
+            recorded_diffs: Mutex::new(IndexMap::new()),
+        }
+    }
+
+    /// Creates a journal for previews without creating a backup directory.
+    pub fn new_dry_run() -> Self {
+        Self::at_directory(std::env::temp_dir().join("WindowsTweakTool_DryRun"), true)
+    }
+
+    pub fn set_dry_run(&self, dry_run: bool) {
+        *self.dry_run.lock().unwrap_or_else(|p| p.into_inner()) = dry_run;
+    }
+
+    pub fn is_dry_run(&self) -> bool {
+        *self.dry_run.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn clear_recorded_diffs(&self) {
+        self.recorded_diffs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    pub fn get_recorded_diffs(&self) -> Vec<crate::models::RegistryDiffItem> {
+        self.recorded_diffs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn snapshot_dir(&self) -> &Path {
+        &self.snapshot_dir
+    }
+
+    pub fn set_current_key(&self, key: Option<String>) {
+        let mut cur = self.current_key.lock().unwrap_or_else(|p| p.into_inner());
+        *cur = key;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
+    pub fn active_snapshot_path(&self) -> Option<PathBuf> {
+        self.active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|(p, _)| p.clone())
+    }
+
+    pub fn start_snapshot(&self, options: &[String]) -> Result<PathBuf> {
+        if self.is_dry_run() {
+            return Ok(self.snapshot_dir.join("dry_run_preview.json"));
+        }
+
+        let mut active = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if active.is_some() {
+            return Err(TweakError::Journal(
+                "A configuration transaction is already active.".to_string(),
+            ));
+        }
+
+        let lock = JournalLock::acquire(&self.snapshot_dir)?;
+
+        let now = chrono::Local::now();
+        let stamp = format!(
+            "{}_{}",
+            now.format("%Y%m%d_%H%M%S_%3f"),
+            Uuid::new_v4().simple()
+        );
+        let path = self.snapshot_dir.join(format!("snapshot_{}.json", stamp));
+
+        let snapshot = Snapshot {
+            options: options.to_vec(),
+            ..Default::default()
+        };
+
+        // Write initially to disk atomically
+        self.write_snapshot_to_disk(&path, &snapshot)?;
+
+        *self.active_lock.lock().unwrap_or_else(|p| p.into_inner()) = Some(lock);
+        *active = Some((path.clone(), snapshot));
+        Ok(path)
+    }
+
+    pub fn complete_snapshot(&self, status: &str, notes: &[String]) -> Result<()> {
+        if self.is_dry_run() {
+            return Ok(());
+        }
+        let mut active = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((path, snapshot)) = active.as_ref() {
+            let mut completed = snapshot.clone();
+            completed.status = status.to_string();
+            completed.notes.extend_from_slice(notes);
+            self.write_snapshot_to_disk(path, &completed)?;
+            active.take();
+            self.active_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+        }
+        Ok(())
+    }
+
+    pub fn save_registry_original_state(&self, path: &str, name: &str) -> Result<()> {
+        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+            return Ok(());
+        }
+
+        let mut active_lock = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (snapshot_path, snapshot) = active_lock.as_mut().ok_or_else(|| {
+            TweakError::Journal(
+                "A saved configuration transaction is required before changing settings."
+                    .to_string(),
+            )
+        })?;
+
+        let current_key_val = self
+            .current_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let changed = if let Some(entry) = snapshot.find_registry_entry_mut(path, name) {
+            if let Some(k) = &current_key_val {
+                if !entry.owners.contains(k) {
+                    entry.owners.push(k.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            let (key_existed, raw_opt) = reg_get_raw_with_key_status(path, name)?;
+
+            let (exists, kind, value) = match raw_opt {
+                Some((k, v)) => (true, Some(k), Some(v)),
+                None => (false, None, None),
+            };
+
+            let owners = if let Some(k) = current_key_val {
+                vec![k]
+            } else {
+                Vec::new()
+            };
+
+            let entry = RegistrySnapshotEntry {
+                path: path.to_string(),
+                name: name.to_string(),
+                key_existed,
+                exists,
+                kind,
+                value,
+                owners,
+            };
+
+            let id = canonical_registry_id(path, name);
+            snapshot.registry.insert(id, entry);
+            true
+        };
+
+        self.persist_baseline(snapshot_path, snapshot, changed)?;
+        Ok(())
+    }
+
+    pub fn record_file_move(&self, source: &str, destination: &str) -> Result<()> {
+        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+            return Ok(());
+        }
+
+        let mut active_lock = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (snapshot_path, snapshot) = active_lock.as_mut().ok_or_else(|| {
+            TweakError::Journal(
+                "A saved configuration transaction is required before changing settings."
+                    .to_string(),
+            )
+        })?;
+
+        let current_key_val = self
+            .current_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let owners = if let Some(k) = current_key_val {
+            vec![k]
+        } else {
+            Vec::new()
+        };
+
+        let entry = crate::models::FileMoveSnapshotEntry {
+            source: source.to_string(),
+            destination: destination.to_string(),
+            owners,
+        };
+        snapshot.file_moves.insert(source.to_string(), entry);
+        self.persist_baseline(snapshot_path, snapshot, true)?;
+        Ok(())
+    }
+
+    pub fn set_reg(&self, path: &str, name: &str, value: &Value, kind: &str) -> Result<()> {
+        if self.is_dry_run() {
+            let cur_opt = reg_get_raw(path, name).ok().flatten();
+            let (current_value, will_change) = match cur_opt {
+                Some((cur_kind, cur_val)) => {
+                    let equiv = Self::values_equivalent(&cur_kind, kind, &cur_val, value);
+                    (Some(cur_val), !equiv)
+                }
+                None => (None, true),
+            };
+
+            let tweak_key = self
+                .current_key
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .unwrap_or_default();
+
+            let diff = crate::models::RegistryDiffItem {
+                tweak_key,
+                path: path.to_string(),
+                name: name.to_string(),
+                kind: kind.to_string(),
+                current_value,
+                proposed_value: value.clone(),
+                will_change,
+            };
+
+            let target_id = canonical_registry_id(path, name);
+            let mut diffs = self
+                .recorded_diffs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = diffs.get_mut(&target_id) {
+                existing.path = diff.path;
+                existing.name = diff.name;
+                existing.kind = diff.kind;
+                existing.proposed_value = diff.proposed_value;
+                existing.will_change = diff.will_change;
+                existing.tweak_key = diff.tweak_key;
+            } else {
+                diffs.insert(target_id, diff);
+            }
+            return Ok(());
+        }
+
+        self.save_registry_original_state(path, name)?;
+        reg_set_raw(path, name, value, kind)
+    }
+
+    pub fn remove_reg_value(&self, path: &str, name: &str) -> Result<()> {
+        if self.is_dry_run() {
+            let cur_opt = reg_get_raw(path, name).ok().flatten();
+            let will_change = cur_opt.is_some();
+            let current_value = cur_opt.map(|(_, v)| v);
+            let tweak_key = self
+                .current_key
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .unwrap_or_default();
+
+            let diff = crate::models::RegistryDiffItem {
+                tweak_key,
+                path: path.to_string(),
+                name: name.to_string(),
+                kind: "DeleteValue".to_string(),
+                current_value,
+                proposed_value: Value::Null,
+                will_change,
+            };
+
+            let target_id = canonical_registry_id(path, name);
+            let mut diffs = self
+                .recorded_diffs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = diffs.get_mut(&target_id) {
+                existing.path = diff.path;
+                existing.name = diff.name;
+                existing.kind = diff.kind;
+                existing.proposed_value = diff.proposed_value;
+                existing.will_change = diff.will_change;
+                existing.tweak_key = diff.tweak_key;
+            } else {
+                diffs.insert(target_id, diff);
+            }
+            return Ok(());
+        }
+
+        self.save_registry_original_state(path, name)?;
+        reg_remove_value(path, name)
+    }
+
+    fn values_equivalent(cur_kind: &str, prop_kind: &str, cur: &Value, prop: &Value) -> bool {
+        if !cur_kind.eq_ignore_ascii_case(prop_kind) {
+            return false;
+        }
+        if cur == prop {
+            return true;
+        }
+        if prop_kind.eq_ignore_ascii_case("DWord") {
+            let parse_u32 = |v: &Value| -> Option<u32> {
+                if let Some(n) = v.as_u64() {
+                    Some(n as u32)
+                } else if let Some(n) = v.as_i64() {
+                    Some(n as u32)
+                } else if let Some(b) = v.as_bool() {
+                    Some(if b { 1 } else { 0 })
+                } else if let Some(s) = v.as_str() {
+                    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        s.parse::<u32>().ok()
+                    }
+                } else {
+                    None
+                }
+            };
+            match (parse_u32(cur), parse_u32(prop)) {
+                (Some(c), Some(p)) => c == p,
+                _ => false,
+            }
+        } else if prop_kind.eq_ignore_ascii_case("QWord") {
+            let parse_u64 = |v: &Value| -> Option<u64> {
+                if let Some(n) = v.as_u64() {
+                    Some(n)
+                } else if let Some(n) = v.as_i64() {
+                    Some(n as u64)
+                } else if let Some(b) = v.as_bool() {
+                    Some(if b { 1 } else { 0 })
+                } else if let Some(s) = v.as_str() {
+                    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                        u64::from_str_radix(hex, 16).ok()
+                    } else {
+                        s.parse::<u64>().ok()
+                    }
+                } else {
+                    None
+                }
+            };
+            match (parse_u64(cur), parse_u64(prop)) {
+                (Some(c), Some(p)) => c == p,
+                _ => false,
+            }
+        } else if prop_kind.eq_ignore_ascii_case("String")
+            || prop_kind.eq_ignore_ascii_case("ExpandString")
+        {
+            let coerce_str = |v: &Value| -> Option<String> {
+                if let Some(s) = v.as_str() {
+                    Some(s.to_string())
+                } else if let Some(n) = v.as_i64() {
+                    Some(n.to_string())
+                } else if let Some(n) = v.as_u64() {
+                    Some(n.to_string())
+                } else {
+                    v.as_bool().map(|b| b.to_string())
+                }
+            };
+            match (cur.as_str(), coerce_str(prop)) {
+                (Some(c), Some(p)) => c == p,
+                _ => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    pub fn save_service_original_state(&self, name: &str) -> Result<()> {
+        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+            return Ok(());
+        }
+        if !crate::is_valid_service_name(name) {
+            return Err(TweakError::Safety(format!(
+                "Invalid Windows service name: {:?}",
+                name
+            )));
+        }
+
+        let mut active_lock = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (snapshot_path, snapshot) = active_lock.as_mut().ok_or_else(|| {
+            TweakError::Journal(
+                "A saved configuration transaction is required before changing settings."
+                    .to_string(),
+            )
+        })?;
+
+        let current_key_val = self
+            .current_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let changed = if let Some(entry) = snapshot.find_service_entry_mut(name) {
+            if let Some(k) = &current_key_val {
+                if !entry.owners.contains(k) {
+                    entry.owners.push(k.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", name);
+            let (exists, start_value) = reg_get_raw_with_key_status(&reg_path, "Start")?;
+            if !exists {
+                let owners = if let Some(k) = current_key_val {
+                    vec![k]
+                } else {
+                    Vec::new()
+                };
+                let entry = ServiceSnapshotEntry {
+                    name: name.to_string(),
+                    start_mode: "Unknown".to_string(),
+                    status: "NotFound".to_string(),
+                    has_delayed_auto_start: false,
+                    delayed_auto_start: 0,
+                    owners,
+                };
+                snapshot.services.insert(name.to_string(), entry);
+            } else {
+                let dword = |field: &str, value: Option<(String, Value)>| -> Result<u32> {
+                    value
+                        .filter(|(kind, _)| kind == "DWord")
+                        .and_then(|(_, val)| val.as_u64())
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            TweakError::Service(format!(
+                                "Missing or invalid {name} {field} baseline"
+                            ))
+                        })
+                };
+                let start_mode = dword("Start", start_value)?.to_string();
+                if Self::parse_allowed_service_startup_mode(&start_mode, "").is_none() {
+                    return Err(TweakError::Service(format!(
+                        "Unsupported startup mode {start_mode} for {name}"
+                    )));
+                }
+                let delayed = reg_get_raw(&reg_path, "DelayedAutoStart")?;
+                let has_delayed = delayed.is_some();
+                let delayed_val = if has_delayed {
+                    dword("DelayedAutoStart", delayed)?
+                } else {
+                    0
+                };
+                let runtime_status = crate::services::query_service_status(name)?;
+                crate::services::service_was_running(name, &runtime_status)?;
+
+                let owners = if let Some(k) = current_key_val {
+                    vec![k]
+                } else {
+                    Vec::new()
+                };
+
+                let entry = ServiceSnapshotEntry {
+                    name: name.to_string(),
+                    start_mode,
+                    status: runtime_status,
+                    has_delayed_auto_start: has_delayed,
+                    delayed_auto_start: delayed_val,
+                    owners,
+                };
+
+                snapshot.services.insert(name.to_string(), entry);
+            }
+            true
+        };
+
+        self.persist_baseline(snapshot_path, snapshot, changed)?;
+        Ok(())
+    }
+
+    pub fn set_service_startup(&self, name: &str, startup_type: u32) -> Result<()> {
+        if self.is_dry_run() {
+            return Ok(());
+        }
+        self.save_service_original_state(name)?;
+        crate::services::ServiceManager::set_service_startup(name, startup_type)
+    }
+
+    pub fn save_power_setting(&self, subgroup: &str, setting: &str) -> Result<()> {
+        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+            return Ok(());
+        }
+
+        self.capture_power_setting(subgroup, setting).map(|_| ())
+    }
+
+    fn capture_power_setting(&self, subgroup: &str, setting: &str) -> Result<String> {
+        let mut active_lock = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (snapshot_path, snapshot) = active_lock.as_mut().ok_or_else(|| {
+            TweakError::Journal(
+                "A saved configuration transaction is required before changing settings."
+                    .to_string(),
+            )
+        })?;
+
+        let current_key_val = self
+            .current_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let key_id = format!("{}/{}", subgroup, setting).to_ascii_lowercase();
+
+        let mut changed = snapshot.power.is_none();
+        let power_snap = match snapshot.power {
+            Some(ref mut power) => power,
+            None => snapshot.power.insert(crate::models::PowerSnapshot {
+                scheme: crate::power::get_active_power_scheme()?,
+                owners: vec![],
+                created_schemes: vec![],
+                settings: IndexMap::new(),
+            }),
+        };
+
+        if let Some(k) = &current_key_val {
+            if !power_snap.owners.contains(k) {
+                power_snap.owners.push(k.clone());
+                changed = true;
+            }
+        }
+
+        if let Some(entry) = power_snap.settings.get_mut(&key_id) {
+            if let Some(k) = &current_key_val {
+                if !entry.owners.contains(k) {
+                    entry.owners.push(k.clone());
+                    changed = true;
+                }
+            }
+        } else {
+            let active_scheme = if power_snap.scheme.is_empty() {
+                crate::power::get_active_power_scheme()?
+            } else {
+                power_snap.scheme.clone()
+            };
+
+            let (ac, dc) =
+                crate::power::get_power_setting_value(&active_scheme, subgroup, setting)?;
+            if ac.is_none() {
+                return Err(TweakError::Power(format!(
+                    "Cannot change {setting} without its original AC value"
+                )));
+            }
+            let owners = if let Some(k) = current_key_val {
+                vec![k]
+            } else {
+                Vec::new()
+            };
+
+            let entry = crate::models::PowerSettingEntry {
+                scheme_guid: active_scheme,
+                subgroup_guid: subgroup.to_string(),
+                setting_guid: setting.to_string(),
+                ac_value_index: ac,
+                dc_value_index: dc,
+                exists: ac.is_some() || dc.is_some(),
+                owners,
+            };
+
+            power_snap.settings.insert(key_id, entry);
+            changed = true;
+        }
+
+        let scheme = power_snap.scheme.clone();
+        self.persist_baseline(snapshot_path, snapshot, changed)?;
+        Ok(scheme)
+    }
+
+    pub fn set_power_setting(&self, subgroup: &str, setting: &str, value: u32) -> Result<()> {
+        if self.is_dry_run() {
+            return Ok(());
+        }
+        let scheme = self.capture_power_setting(subgroup, setting)?;
+        crate::power::set_scheme_values(&scheme, &[(subgroup, setting, value)])
+    }
+
+    pub fn save_bcd_original_state(&self, name: &str) -> Result<()> {
+        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+            return Ok(());
+        }
+        if !crate::is_valid_bcd_element(name) {
+            return Err(TweakError::Safety(format!(
+                "Invalid or disallowed BCD element name: {:?}",
+                name
+            )));
+        }
+
+        let mut active_lock = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (snapshot_path, snapshot) = active_lock.as_mut().ok_or_else(|| {
+            TweakError::Journal(
+                "A saved configuration transaction is required before changing settings."
+                    .to_string(),
+            )
+        })?;
+
+        let current_key_val = self
+            .current_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let changed = if let Some(entry) = snapshot.find_bcd_entry_mut(name) {
+            if let Some(k) = &current_key_val {
+                if !entry.owners.contains(k) {
+                    entry.owners.push(k.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            let owners = if let Some(k) = current_key_val {
+                vec![k]
+            } else {
+                Vec::new()
+            };
+
+            let bcd = crate::get_system32_exe("bcdedit.exe")?;
+            let output = std::process::Command::new(bcd)
+                .args(["/enum", "{current}"])
+                .output()
+                .map_err(|e| TweakError::Bcd(format!("Failed to execute bcdedit: {}", e)))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(TweakError::Bcd(format!(
+                    "bcdedit /enum {{current}} failed: {}",
+                    stderr
+                )));
+            }
+
+            let text = String::from_utf8_lossy(&output.stdout);
+            let mut found = false;
+            let mut found_val = None;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                let mut iter = trimmed.split_whitespace();
+                if let Some(first) = iter.next() {
+                    if first.eq_ignore_ascii_case(name) {
+                        found = true;
+                        let rest: Vec<&str> = iter.collect();
+                        if !rest.is_empty() {
+                            found_val = Some(rest.join(" "));
+                        }
+                        break;
+                    }
+                }
+            }
+            let (exists, value) = (found, found_val);
+
+            let entry = BcdSnapshotEntry {
+                name: name.to_string(),
+                exists,
+                value,
+                owners,
+            };
+
+            snapshot.bcd.insert(name.to_string(), entry);
+            true
+        };
+
+        self.persist_baseline(snapshot_path, snapshot, changed)?;
+        Ok(())
+    }
+
+    pub fn set_bcd(&self, name: &str, value: &str) -> Result<()> {
+        if self.is_dry_run() {
+            return Ok(());
+        }
+        self.save_bcd_original_state(name)?;
+        crate::bcd::set_bcd_value(name, value)
+    }
+
+    pub fn save_tcp_global_original_state(&self) -> Result<()> {
+        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+            return Ok(());
+        }
+
+        let mut active_lock = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (snapshot_path, snapshot) = active_lock.as_mut().ok_or_else(|| {
+            TweakError::Journal(
+                "A saved configuration transaction is required before changing settings."
+                    .to_string(),
+            )
+        })?;
+
+        let current_key_val = self
+            .current_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let changed = if let Some(entry) = snapshot.tcp.as_mut() {
+            if let Some(k) = &current_key_val {
+                if !entry.owners.contains(k) {
+                    entry.owners.push(k.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            let settings = crate::network::query_tcp_global_settings();
+            let owners = if let Some(k) = current_key_val {
+                vec![k]
+            } else {
+                Vec::new()
+            };
+
+            let entry = crate::models::TcpGlobalSnapshotEntry {
+                autotuninglevel: settings.autotuninglevel,
+                ecncapability: settings.ecncapability,
+                rss: settings.rss,
+                congestionprovider: settings.congestionprovider,
+                owners,
+            };
+
+            snapshot.tcp = Some(entry);
+            true
+        };
+
+        self.persist_baseline(snapshot_path, snapshot, changed)?;
+        Ok(())
+    }
+
+    pub fn save_dns_original_state(&self, interface_alias: &str) -> Result<()> {
+        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+            return Ok(());
+        }
+        self.capture_dns_state(
+            interface_alias,
+            crate::network::adapter_guid(interface_alias)?,
+        )
+    }
+
+    pub(crate) fn capture_dns_state(&self, interface_alias: &str, guid: uuid::Uuid) -> Result<()> {
+        let mut active_lock = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (snapshot_path, snapshot) = active_lock.as_mut().ok_or_else(|| {
+            TweakError::Journal(
+                "A saved configuration transaction is required before changing settings."
+                    .to_string(),
+            )
+        })?;
+
+        let current_key_val = self
+            .current_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let changed = if let Some(entry) = snapshot.find_dns_entry_mut(interface_alias) {
+            if entry.interface_guid != guid.to_string() {
+                return Err(TweakError::Network(format!(
+                    "Adapter identity changed for {interface_alias}"
+                )));
+            }
+            if let Some(k) = &current_key_val {
+                if !entry.owners.contains(k) {
+                    entry.owners.push(k.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            let owners = if let Some(k) = current_key_val {
+                vec![k]
+            } else {
+                Vec::new()
+            };
+
+            let reg_path = format!(
+                r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{{{guid}}}"
+            );
+            let (exists, configured) = reg_get_raw_with_key_status(&reg_path, "NameServer")?;
+            if !exists {
+                return Err(TweakError::Network(format!(
+                    "No IPv4 configuration for adapter {guid}"
+                )));
+            }
+            let server_addresses = crate::network::configured_ipv4_servers(configured)?;
+            let entry = crate::models::DnsSnapshotEntry {
+                interface_alias: interface_alias.to_string(),
+                interface_guid: guid.to_string(),
+                address_family: "IPv4".into(),
+                automatic: server_addresses.is_empty(),
+                server_addresses,
+                owners,
+            };
+
+            snapshot.dns.insert(interface_alias.to_string(), entry);
+            true
+        };
+
+        self.persist_baseline(snapshot_path, snapshot, changed)?;
+        Ok(())
+    }
+
+    pub fn save_appx_original_state(
+        &self,
+        package_name: &str,
+        package_family: &str,
+        is_provisioned: bool,
+        manifest_path: Option<String>,
+    ) -> Result<()> {
+        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+            return Ok(());
+        }
+
+        let mut active_lock = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (snapshot_path, snapshot) = active_lock.as_mut().ok_or_else(|| {
+            TweakError::Journal(
+                "A saved configuration transaction is required before changing settings."
+                    .to_string(),
+            )
+        })?;
+
+        let current_key_val = self
+            .current_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let changed = if let Some(entry) = snapshot.find_appx_entry_mut(package_name) {
+            if let Some(k) = &current_key_val {
+                if !entry.owners.contains(k) {
+                    entry.owners.push(k.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            let owners = if let Some(k) = current_key_val {
+                vec![k]
+            } else {
+                Vec::new()
+            };
+
+            let entry = crate::models::AppxSnapshotEntry {
+                package_name: package_name.to_string(),
+                package_family_name: package_family.to_string(),
+                is_provisioned,
+                manifest_path,
+                owners,
+            };
+
+            snapshot.appx.insert(package_name.to_string(), entry);
+            true
+        };
+
+        self.persist_baseline(snapshot_path, snapshot, changed)?;
+        Ok(())
+    }
+
+    // Callers hold active_snapshot while editing and persisting the same baseline.
+    fn persist_baseline(&self, path: &Path, snapshot: &Snapshot, changed: bool) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if changed || self.baseline_pending.load(Relaxed) {
+            self.baseline_pending.store(true, Relaxed);
+            self.write_snapshot_to_disk(path, snapshot)?;
+            self.baseline_pending.store(false, Relaxed);
+        }
+        Ok(())
+    }
+
+    fn write_snapshot_to_disk(&self, path: &Path, snapshot: &Snapshot) -> Result<()> {
+        if crate::cleaner::is_reparse_point(path) {
+            return Err(TweakError::Safety(format!(
+                "Refusing to overwrite snapshot reparse point: {:?}",
+                path
+            )));
+        }
+
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let temp_name = format!(".snapshot_{}.tmp", Uuid::new_v4().simple());
+        let temp_path = parent.join(temp_name);
+
+        let write_result = (|| -> Result<()> {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut writer, snapshot)?;
+            writer.flush()?;
+            let inner_file = writer
+                .into_inner()
+                .map_err(|e| TweakError::Io(e.into_error()))?;
+            inner_file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(e);
+        }
+
+        if let Err(e) = fs::rename(&temp_path, path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(TweakError::Io(e));
+        }
+        Ok(())
+    }
+
+    pub fn read_json_snapshot(path: &Path) -> Result<Snapshot> {
+        if crate::cleaner::is_reparse_point(path) {
+            return Err(TweakError::Safety(format!(
+                "Refusing to read snapshot from reparse point or symlink: {:?}",
+                path
+            )));
+        }
+        let file = fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SNAPSHOT_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
+            return Err(TweakError::Journal(format!(
+                "Snapshot {:?} exceeds maximum allowed size ({} bytes).",
+                path, MAX_SNAPSHOT_BYTES
+            )));
+        }
+        let slice = if bytes.starts_with(b"\xef\xbb\xbf") {
+            &bytes[3..]
+        } else {
+            &bytes[..]
+        };
+        let snapshot: Snapshot = serde_json::from_slice(slice)?;
+        Ok(snapshot)
+    }
+
+    fn parse_allowed_service_startup_mode(start_mode: &str, status: &str) -> Option<Option<u32>> {
+        if status.eq_ignore_ascii_case("NotFound") && start_mode.eq_ignore_ascii_case("Unknown") {
+            return Some(None);
+        }
+        match start_mode {
+            "2" | "Auto" | "Automatic" => Some(Some(2)),
+            "3" | "Manual" | "Demand" => Some(Some(3)),
+            "4" | "Disabled" => Some(Some(4)),
+            _ => None,
+        }
+    }
+
+    pub fn validate_snapshot_for_restore(snapshot: &Snapshot, keys: &[String]) -> Result<()> {
+        if snapshot.version < 2 || snapshot.version > 3 {
+            return Err(TweakError::Journal(
+                "Invalid configuration snapshot version.".to_string(),
+            ));
+        }
+
+        if !keys.is_empty() && snapshot.version != 3 {
+            return Err(TweakError::Journal(
+                "Legacy snapshots support full restoration only. Selective restoration requires a v3 snapshot.".to_string(),
+            ));
+        }
+
+        if snapshot.version < 3 && !snapshot.dns.is_empty() {
+            return Err(TweakError::Journal(
+                "Legacy snapshot did not record DNS automatic/static mode; DNS was preserved."
+                    .to_string(),
+            ));
+        }
+
+        // 1. Validate Registry entries (allowed hives + mutable subpath)
+        for reg_entry in snapshot.registry.values() {
+            let (_root, subpath) = crate::registry::parse_registry_path(&reg_entry.path)?;
+            crate::registry::validate_mutable_registry_subpath(&reg_entry.path, &subpath)?;
+            if reg_entry.name.contains('\0') {
+                return Err(TweakError::Journal("Invalid registry value name".into()));
+            }
+            if reg_entry.exists {
+                let (Some(kind), Some(value)) = (&reg_entry.kind, &reg_entry.value) else {
+                    return Err(TweakError::Journal("Missing registry baseline data".into()));
+                };
+                crate::registry::encode_reg_value(&reg_entry.path, &reg_entry.name, value, kind)?;
+            }
+        }
+
+        // 2. Validate Service entries (valid service name + startup_type in {2, 3, 4})
+        for svc_entry in snapshot.services.values() {
+            if !crate::is_valid_service_name(&svc_entry.name) {
+                return Err(TweakError::Journal(format!(
+                    "Invalid service name in snapshot: {:?}",
+                    svc_entry.name
+                )));
+            }
+            if Self::parse_allowed_service_startup_mode(&svc_entry.start_mode, &svc_entry.status)
+                .is_none()
+            {
+                return Err(TweakError::Journal(format!(
+                    "Invalid service startup mode '{}' for service '{}' (allowed: Auto/2, Manual/3, Disabled/4).",
+                    svc_entry.start_mode, svc_entry.name
+                )));
+            }
+        }
+
+        // 3. Validate BCD entries
+        for bcd_entry in snapshot.bcd.values() {
+            if !crate::is_valid_bcd_element(&bcd_entry.name) {
+                return Err(TweakError::Journal(format!(
+                    "Invalid or disallowed BCD element in snapshot: {:?}",
+                    bcd_entry.name
+                )));
+            }
+            if bcd_entry.exists && bcd_entry.value.is_none() {
+                return Err(TweakError::Journal("Missing BCD baseline value".into()));
+            }
+            if let Some(val) = &bcd_entry.value {
+                if !crate::is_valid_bcd_value(val) {
+                    return Err(TweakError::Journal(format!(
+                        "Invalid BCD value {:?} for element {:?}",
+                        val, bcd_entry.name
+                    )));
+                }
+            }
+        }
+
+        // 4. Validate Power entries (strict GUIDs)
+        if let Some(power_snap) = &snapshot.power {
+            if !power_snap.scheme.is_empty() && !crate::is_valid_guid(&power_snap.scheme) {
+                return Err(TweakError::Journal(format!(
+                    "Invalid power scheme GUID in snapshot: {:?}",
+                    power_snap.scheme
+                )));
+            }
+            for created in &power_snap.created_schemes {
+                if !crate::is_valid_guid(created)
+                    || created.eq_ignore_ascii_case(&power_snap.scheme)
+                {
+                    return Err(TweakError::Journal(format!(
+                        "Invalid created power scheme GUID in snapshot: {:?}",
+                        created
+                    )));
+                }
+            }
+            for setting in power_snap.settings.values() {
+                if !crate::is_valid_guid(&setting.scheme_guid)
+                    || !crate::is_valid_guid(&setting.subgroup_guid)
+                    || !crate::is_valid_guid(&setting.setting_guid)
+                {
+                    return Err(TweakError::Journal(format!(
+                        "Invalid power setting GUID in snapshot: {}/{}/{}",
+                        setting.scheme_guid, setting.subgroup_guid, setting.setting_guid
+                    )));
+                }
+            }
+        }
+
+        // 5. Validate DNS entries
+        for dns_entry in snapshot.dns.values() {
+            crate::network::validate_dns_entry(dns_entry)
+                .map_err(|e| TweakError::Journal(e.to_string()))?;
+        }
+
+        // 6. Validate DoH entries
+        for doh_entry in snapshot.doh.values() {
+            if !crate::is_valid_ip_str(&doh_entry.server_address) {
+                return Err(TweakError::Journal(format!(
+                    "Invalid DoH server IP address in snapshot: {:?}",
+                    doh_entry.server_address
+                )));
+            }
+            if (doh_entry.exists || !doh_entry.doh_template.is_empty())
+                && !crate::is_valid_doh_template(&doh_entry.doh_template)
+            {
+                return Err(TweakError::Journal(format!(
+                    "Invalid DoH template URL in snapshot: {:?}",
+                    doh_entry.doh_template
+                )));
+            }
+        }
+
+        // 7. Validate AppX entries
+        for appx_entry in snapshot.appx.values() {
+            if !crate::is_valid_appx_name(&appx_entry.package_name) {
+                return Err(TweakError::Journal(format!(
+                    "Invalid AppX package name in snapshot: {:?}",
+                    appx_entry.package_name
+                )));
+            }
+            if !appx_entry.package_family_name.is_empty()
+                && !crate::is_valid_appx_name(&appx_entry.package_family_name)
+            {
+                return Err(TweakError::Journal(format!(
+                    "Invalid AppX package family name in snapshot: {:?}",
+                    appx_entry.package_family_name
+                )));
+            }
+            if let Some(manifest) = &appx_entry.manifest_path {
+                if !crate::is_safe_appx_manifest_path(Path::new(manifest)) {
+                    return Err(TweakError::Journal(format!(
+                        "Unsafe or invalid AppX manifest path in snapshot: {:?}",
+                        manifest
+                    )));
+                }
+            }
+        }
+
+        // 8. Validate FileMove entries (strictly inside user Startup folder, .disabled pairing, no reparse points)
+        if !snapshot.file_moves.is_empty() {
+            let startup_dir = crate::startup::get_user_startup_dir().ok_or_else(|| {
+                TweakError::Journal(
+                    "Invalid file move: unable to resolve user Startup directory.".to_string(),
+                )
+            })?;
+            if crate::cleaner::is_reparse_point(&startup_dir) {
+                return Err(TweakError::Journal(
+                    "Invalid file move: user Startup directory is a reparse point.".to_string(),
+                ));
+            }
+            let startup_norm = dunce::canonicalize(&startup_dir)
+                .unwrap_or(startup_dir)
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            let startup_norm_trimmed = startup_norm.trim_end_matches(['\\', '/']);
+
+            for file_entry in snapshot.file_moves.values() {
+                let src = Path::new(&file_entry.source);
+                let dst = Path::new(&file_entry.destination);
+                if !src.is_absolute()
+                    || !dst.is_absolute()
+                    || src
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    || dst
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(TweakError::Journal(format!(
+                        "Invalid file move path (must be absolute without '..'): {} -> {}",
+                        file_entry.source, file_entry.destination
+                    )));
+                }
+
+                if crate::cleaner::is_reparse_point(src) || crate::cleaner::is_reparse_point(dst) {
+                    return Err(TweakError::Journal(format!(
+                        "Invalid file move: reparse point detected ({} -> {})",
+                        file_entry.source, file_entry.destination
+                    )));
+                }
+
+                let (Some(src_parent), Some(dst_parent)) = (src.parent(), dst.parent()) else {
+                    return Err(TweakError::Journal(format!(
+                        "Invalid file move: missing parent directory ({} -> {})",
+                        file_entry.source, file_entry.destination
+                    )));
+                };
+
+                let norm_parent = |p: &Path| -> String {
+                    dunce::canonicalize(p)
+                        .unwrap_or_else(|_| p.to_path_buf())
+                        .to_string_lossy()
+                        .replace('/', "\\")
+                        .to_ascii_lowercase()
+                        .trim_end_matches('\\')
+                        .to_string()
+                };
+
+                if norm_parent(src_parent) != startup_norm_trimmed
+                    || norm_parent(dst_parent) != startup_norm_trimmed
+                {
+                    return Err(TweakError::Journal(format!(
+                        "Invalid file move: paths must reside directly inside user Startup folder ({} -> {})",
+                        file_entry.source, file_entry.destination
+                    )));
+                }
+
+                let (Some(src_name), Some(dst_name)) = (
+                    src.file_name().and_then(|n| n.to_str()),
+                    dst.file_name().and_then(|n| n.to_str()),
+                ) else {
+                    return Err(TweakError::Journal(format!(
+                        "Invalid file move: invalid filename ({} -> {})",
+                        file_entry.source, file_entry.destination
+                    )));
+                };
+
+                let src_lower = src_name.to_ascii_lowercase();
+                let dst_lower = dst_name.to_ascii_lowercase();
+                let valid_pair = dst_lower == format!("{}.disabled", src_lower)
+                    || src_lower == format!("{}.disabled", dst_lower);
+                if !valid_pair {
+                    return Err(TweakError::Journal(format!(
+                        "Invalid file move: source and destination must form a .disabled pair ({} -> {})",
+                        file_entry.source, file_entry.destination
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn restore_snapshot(&self, snapshot_path: &Path, keys: &[String]) -> Result<()> {
+        if self.is_active() {
+            return Err(TweakError::Journal(
+                "Finish the active transaction before restoring.".to_string(),
+            ));
+        }
+        let _lock = if !self.is_dry_run() {
+            Some(JournalLock::acquire(&self.snapshot_dir)?)
+        } else {
+            None
+        };
+        self.restore_snapshot_unlocked(snapshot_path, None, keys)
+    }
+
+    fn restore_snapshot_unlocked(
+        &self,
+        snapshot_path: &Path,
+        preloaded: Option<Snapshot>,
+        keys: &[String],
+    ) -> Result<()> {
+        if self.is_active() {
+            return Err(TweakError::Journal(
+                "Finish the active transaction before restoring.".to_string(),
+            ));
+        }
+
+        let mut snapshot = match preloaded {
+            Some(s) => s,
+            None => Self::read_json_snapshot(snapshot_path)?,
+        };
+        Self::validate_snapshot_for_restore(&snapshot, keys)?;
+
+        let filename = snapshot_path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or_default();
+
+        {
+            for item in fs::read_dir(&self.snapshot_dir)? {
+                let file_p = item?.path();
+                let f_name = file_p
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or_default();
+                if f_name.starts_with("snapshot_") && f_name.ends_with(".json") && f_name > filename
+                {
+                    let newer_snap = Self::read_json_snapshot(&file_p).map_err(|e| {
+                            TweakError::Journal(format!(
+                                "Cannot evaluate rollback safety because newer snapshot {} is corrupt: {}",
+                                f_name, e
+                            ))
+                        })?;
+                    if newer_snap.status != "Restored"
+                        && (keys.is_empty() || newer_snap.version != 3)
+                    {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer snapshot first: {f_name}"
+                        )));
+                    }
+                    if newer_snap.version == 3 {
+                        // 1. Check registry overlaps
+                        for reg_entry in snapshot.registry.values() {
+                            let has_selected_owner =
+                                reg_entry.owners.iter().any(|o| keys.contains(o));
+                            if has_selected_owner {
+                                if let Some(newer_entry) =
+                                    newer_snap.find_registry_entry(&reg_entry.path, &reg_entry.name)
+                                {
+                                    let has_unrestored = newer_entry
+                                        .owners
+                                        .iter()
+                                        .any(|o| !newer_snap.restored_keys.contains(o));
+                                    if has_unrestored {
+                                        return Err(TweakError::Journal(format!(
+                                            "Restore newer dependent options first: {} (Registry).",
+                                            f_name
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Check service overlaps
+                        for svc_entry in snapshot.services.values() {
+                            let has_selected_owner =
+                                svc_entry.owners.iter().any(|o| keys.contains(o));
+                            if has_selected_owner {
+                                if let Some(newer_entry) =
+                                    newer_snap.find_service_entry(&svc_entry.name)
+                                {
+                                    let has_unrestored = newer_entry
+                                        .owners
+                                        .iter()
+                                        .any(|o| !newer_snap.restored_keys.contains(o));
+                                    if has_unrestored {
+                                        return Err(TweakError::Journal(format!(
+                                                "Restore newer dependent options first: {} (Service {}).",
+                                                f_name, svc_entry.name
+                                            )));
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. Check BCD overlaps
+                        for bcd_entry in snapshot.bcd.values() {
+                            let has_selected_owner =
+                                bcd_entry.owners.iter().any(|o| keys.contains(o));
+                            if has_selected_owner {
+                                if let Some(newer_entry) =
+                                    newer_snap.find_bcd_entry(&bcd_entry.name)
+                                {
+                                    let has_unrestored = newer_entry
+                                        .owners
+                                        .iter()
+                                        .any(|o| !newer_snap.restored_keys.contains(o));
+                                    if has_unrestored {
+                                        return Err(TweakError::Journal(format!(
+                                            "Restore newer dependent options first: {} (BCD {}).",
+                                            f_name, bcd_entry.name
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4. Check DNS overlaps
+                        for dns_entry in snapshot.dns.values() {
+                            let has_selected_owner =
+                                dns_entry.owners.iter().any(|o| keys.contains(o));
+                            if has_selected_owner {
+                                if let Some(newer_entry) = newer_snap.dns.values().find(|newer| {
+                                    newer
+                                        .interface_alias
+                                        .eq_ignore_ascii_case(&dns_entry.interface_alias)
+                                        || (!dns_entry.interface_guid.is_empty()
+                                            && newer
+                                                .interface_guid
+                                                .eq_ignore_ascii_case(&dns_entry.interface_guid))
+                                }) {
+                                    let has_unrestored = newer_entry
+                                        .owners
+                                        .iter()
+                                        .any(|o| !newer_snap.restored_keys.contains(o));
+                                    if has_unrestored {
+                                        return Err(TweakError::Journal(format!(
+                                            "Restore newer dependent options first: {} (DNS {}).",
+                                            f_name, dns_entry.interface_alias
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+
+                        // 5. Check AppX overlaps
+                        for appx_entry in snapshot.appx.values() {
+                            let has_selected_owner =
+                                appx_entry.owners.iter().any(|o| keys.contains(o));
+                            if has_selected_owner {
+                                if let Some(newer_entry) =
+                                    newer_snap.find_appx_entry(&appx_entry.package_name)
+                                {
+                                    let has_unrestored = newer_entry
+                                        .owners
+                                        .iter()
+                                        .any(|o| !newer_snap.restored_keys.contains(o));
+                                    if has_unrestored {
+                                        return Err(TweakError::Journal(format!(
+                                            "Restore newer dependent options first: {} (AppX {}).",
+                                            f_name, appx_entry.package_name
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+
+                        // 6. Check TCP global settings overlaps
+                        if let Some(tcp_entry) = &snapshot.tcp {
+                            let has_selected_owner =
+                                tcp_entry.owners.iter().any(|o| keys.contains(o));
+                            if has_selected_owner {
+                                if let Some(newer_tcp) = &newer_snap.tcp {
+                                    let has_unrestored = newer_tcp
+                                        .owners
+                                        .iter()
+                                        .any(|o| !newer_snap.restored_keys.contains(o));
+                                    if has_unrestored {
+                                        return Err(TweakError::Journal(format!(
+                                                "Restore newer dependent options first: {} (TCP Global Settings).",
+                                                f_name
+                                            )));
+                                    }
+                                }
+                            }
+                        }
+
+                        // 7. Check Power overlaps
+                        if let Some(power_snap) = &snapshot.power {
+                            if let Some(newer_power) = &newer_snap.power {
+                                let has_selected_owner =
+                                    power_snap.owners.iter().any(|o| keys.contains(o))
+                                        || power_snap
+                                            .settings
+                                            .values()
+                                            .any(|s| s.owners.iter().any(|o| keys.contains(o)));
+                                if has_selected_owner {
+                                    let has_unrestored = newer_power
+                                        .owners
+                                        .iter()
+                                        .any(|o| !newer_snap.restored_keys.contains(o))
+                                        || newer_power.settings.values().any(|s| {
+                                            s.owners
+                                                .iter()
+                                                .any(|o| !newer_snap.restored_keys.contains(o))
+                                        });
+                                    if has_unrestored {
+                                        return Err(TweakError::Journal(format!(
+                                                "Restore newer dependent options first: {} (Power policy changes).",
+                                                f_name
+                                            )));
+                                    }
+                                }
+                            }
+                        }
+
+                        // 8. Check DoH overlaps
+                        for doh_entry in snapshot.doh.values() {
+                            let has_selected_owner =
+                                doh_entry.owners.iter().any(|o| keys.contains(o));
+                            if has_selected_owner {
+                                if let Some(newer_doh) =
+                                    newer_snap.find_doh_entry(&doh_entry.server_address)
+                                {
+                                    let has_unrestored = newer_doh
+                                        .owners
+                                        .iter()
+                                        .any(|o| !newer_snap.restored_keys.contains(o));
+                                    if has_unrestored {
+                                        return Err(TweakError::Journal(format!(
+                                            "Restore newer dependent options first: {} (DoH {}).",
+                                            f_name, doh_entry.server_address
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.is_dry_run() {
+            return Ok(());
+        }
+
+        *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        let _restore_guard = RestoreFlagGuard(&self.is_restoring);
+        let mut errors = Vec::new();
+        let mut failed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        let should_restore = |owners: &[String]| {
+            if owners.is_empty() {
+                return keys.is_empty();
+            }
+            let pending = || {
+                owners
+                    .iter()
+                    .filter(|o| !snapshot.restored_keys.contains(o))
+            };
+            pending().next().is_some() && (keys.is_empty() || pending().all(|o| keys.contains(o)))
+        };
+
+        // Restore registry entries in reverse order
+        let mut reg_entries: Vec<RegistrySnapshotEntry> =
+            snapshot.registry.values().cloned().collect();
+        reg_entries.reverse();
+
+        for entry in reg_entries {
+            if !should_restore(&entry.owners) {
+                continue;
+            }
+
+            if entry.exists {
+                if let (Some(kind), Some(val)) = (&entry.kind, &entry.value) {
+                    if let Err(e) = reg_set_raw(&entry.path, &entry.name, val, kind) {
+                        for o in &entry.owners {
+                            failed_keys.insert(o.clone());
+                        }
+                        errors.push(format!(
+                            "Registry set error ({}|{}): {}",
+                            entry.path, entry.name, e
+                        ));
+                    }
+                }
+            } else {
+                if let Err(e) = reg_remove_value(&entry.path, &entry.name) {
+                    for o in &entry.owners {
+                        failed_keys.insert(o.clone());
+                    }
+                    errors.push(format!(
+                        "Registry remove error ({}|{}): {}",
+                        entry.path, entry.name, e
+                    ));
+                }
+                if !entry.key_existed {
+                    if let Err(e) = reg_remove_key_if_empty(&entry.path) {
+                        failed_keys.extend(entry.owners.iter().cloned());
+                        errors.push(format!(
+                            "Cannot remove empty registry key {}: {e}",
+                            entry.path
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Restore service entries
+        let mut svc_entries: Vec<ServiceSnapshotEntry> =
+            snapshot.services.values().cloned().collect();
+        svc_entries.reverse();
+
+        for entry in svc_entries {
+            if !should_restore(&entry.owners) {
+                continue;
+            }
+
+            let Some(startup_type) =
+                Self::parse_allowed_service_startup_mode(&entry.start_mode, &entry.status)
+                    .flatten()
+            else {
+                continue;
+            };
+
+            if let Err(e) =
+                crate::services::ServiceManager::set_service_startup(&entry.name, startup_type)
+            {
+                failed_keys.extend(entry.owners.iter().cloned());
+                errors.push(format!(
+                    "Service startup restore error for {}: {}",
+                    entry.name, e
+                ));
+                continue;
+            }
+
+            let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", entry.name);
+            let delayed = if entry.has_delayed_auto_start {
+                reg_set_raw(
+                    &reg_path,
+                    "DelayedAutoStart",
+                    &serde_json::json!(entry.delayed_auto_start),
+                    "DWord",
+                )
+            } else {
+                reg_remove_value(&reg_path, "DelayedAutoStart")
+            };
+            if let Err(e) = delayed {
+                failed_keys.extend(entry.owners.iter().cloned());
+                errors.push(format!(
+                    "Delayed start restore error for {}: {e}",
+                    entry.name
+                ));
+            }
+
+            // Restore runtime state
+            if entry.status.eq_ignore_ascii_case("Running") {
+                if let Err(e) = crate::services::start_service(&entry.name) {
+                    for o in &entry.owners {
+                        failed_keys.insert(o.clone());
+                    }
+                    errors.push(format!("Service start error for {}: {}", entry.name, e));
+                }
+            } else if entry.status.eq_ignore_ascii_case("Stopped") {
+                if let Err(e) = crate::services::ServiceManager::stop_service(&entry.name) {
+                    let err_str = e.to_string();
+                    if !err_str.contains("1062")
+                        && !err_str.contains("0x80070426")
+                        && !err_str.contains("not active")
+                        && !err_str.contains("not been started")
+                    {
+                        for o in &entry.owners {
+                            failed_keys.insert(o.clone());
+                        }
+                        errors.push(format!("Service stop error for {}: {}", entry.name, e));
+                    }
+                }
+            }
+        }
+
+        // Restore BCD entries
+        let mut bcd_entries: Vec<BcdSnapshotEntry> = snapshot.bcd.values().cloned().collect();
+        bcd_entries.reverse();
+
+        for entry in bcd_entries {
+            if !should_restore(&entry.owners) {
+                continue;
+            }
+
+            if entry.exists {
+                if let Some(val) = &entry.value {
+                    if let Err(e) = crate::bcd::set_bcd_value(&entry.name, val) {
+                        for o in &entry.owners {
+                            failed_keys.insert(o.clone());
+                        }
+                        errors.push(format!("BCD restore error for {}: {}", entry.name, e));
+                    }
+                }
+            } else {
+                if let Err(e) = crate::bcd::delete_bcd_value(&entry.name) {
+                    let err_str = e.to_string();
+                    if !err_str.contains("not found")
+                        && !err_str.contains("The specified entry type is invalid")
+                    {
+                        for o in &entry.owners {
+                            failed_keys.insert(o.clone());
+                        }
+                        errors.push(format!("BCD delete error for {}: {}", entry.name, e));
+                    }
+                }
+            }
+        }
+
+        // Restore DNS entries
+        let mut dns_entries: Vec<crate::models::DnsSnapshotEntry> =
+            snapshot.dns.values().cloned().collect();
+        dns_entries.reverse();
+
+        for entry in dns_entries {
+            if !should_restore(&entry.owners) {
+                continue;
+            }
+
+            if let Err(e) = crate::network::restore_dns_entry(&entry) {
+                for o in &entry.owners {
+                    failed_keys.insert(o.clone());
+                }
+                errors.push(format!(
+                    "DNS restore error for {}: {}",
+                    entry.interface_alias, e
+                ));
+            }
+        }
+
+        // Restore DoH entries
+        let mut doh_entries: Vec<crate::models::DohSnapshotEntry> =
+            snapshot.doh.values().cloned().collect();
+        doh_entries.reverse();
+
+        for entry in doh_entries {
+            if !should_restore(&entry.owners) {
+                continue;
+            }
+
+            if let Err(e) = crate::network::restore_doh_server(&entry) {
+                for o in &entry.owners {
+                    failed_keys.insert(o.clone());
+                }
+                errors.push(format!(
+                    "DoH restore error for {}: {}",
+                    entry.server_address, e
+                ));
+            }
+        }
+
+        // Restore FileMove entries (destination -> source)
+        let mut file_moves: Vec<crate::models::FileMoveSnapshotEntry> =
+            snapshot.file_moves.values().cloned().collect();
+        file_moves.reverse();
+
+        for entry in file_moves {
+            if !should_restore(&entry.owners) {
+                continue;
+            }
+
+            let dest_path = Path::new(&entry.destination);
+            let src_path = Path::new(&entry.source);
+            if crate::cleaner::is_reparse_point(dest_path)
+                || crate::cleaner::is_reparse_point(src_path)
+            {
+                for o in &entry.owners {
+                    failed_keys.insert(o.clone());
+                }
+                errors.push(format!(
+                    "Refusing file move rollback involving reparse point ({} -> {})",
+                    entry.destination, entry.source
+                ));
+                continue;
+            }
+            if dest_path.exists() {
+                if src_path.exists() {
+                    for o in &entry.owners {
+                        failed_keys.insert(o.clone());
+                    }
+                    errors.push(format!(
+                        "Cannot restore startup file {} because its original path {} is already occupied.",
+                        entry.destination, entry.source
+                    ));
+                } else if let Err(e) = fs::rename(dest_path, src_path) {
+                    for o in &entry.owners {
+                        failed_keys.insert(o.clone());
+                    }
+                    errors.push(format!(
+                        "File move rollback error ({} -> {}): {}",
+                        entry.destination, entry.source, e
+                    ));
+                }
+            }
+        }
+
+        // Restore AppX entries
+        let mut appx_entries: Vec<crate::models::AppxSnapshotEntry> =
+            snapshot.appx.values().cloned().collect();
+        appx_entries.reverse();
+
+        for entry in appx_entries {
+            if !should_restore(&entry.owners) {
+                continue;
+            }
+
+            if let Err(e) = crate::debloat::restore_appx_package(&entry) {
+                for o in &entry.owners {
+                    failed_keys.insert(o.clone());
+                }
+                errors.push(format!(
+                    "AppX restore error for {}: {}",
+                    entry.package_name, e
+                ));
+            }
+        }
+
+        // Restore TCP global settings
+        if let Some(tcp_entry) = &snapshot.tcp {
+            if should_restore(&tcp_entry.owners) {
+                if let Err(e) = crate::network::restore_tcp_global_settings(tcp_entry) {
+                    failed_keys.extend(tcp_entry.owners.iter().cloned());
+                    errors.push(format!("TCP global restore error: {e}"));
+                }
+            }
+        }
+
+        if let Some(power) = &snapshot.power {
+            for setting in power
+                .settings
+                .values()
+                .filter(|s| should_restore(&s.owners))
+            {
+                if let Err(e) = crate::power::restore_power_setting(setting) {
+                    failed_keys.extend(setting.owners.iter().cloned());
+                    errors.push(format!("Power setting restore error: {e}"));
+                }
+            }
+            if should_restore(&power.owners) {
+                let activate = if power.scheme.is_empty() {
+                    Ok(())
+                } else {
+                    crate::power::set_active_scheme(&power.scheme)
+                };
+                match activate {
+                    Err(e) => {
+                        failed_keys.extend(power.owners.iter().cloned());
+                        errors.push(format!("Power scheme restore error: {e}"));
+                    }
+                    Ok(()) => {
+                        for created in &power.created_schemes {
+                            if let Err(e) = crate::power::delete_power_scheme(created) {
+                                failed_keys.extend(power.owners.iter().cloned());
+                                errors.push(format!("Power scheme removal error: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mark restored keys
+        let candidate_keys = if keys.is_empty() {
+            snapshot.options.clone()
+        } else {
+            keys.to_vec()
+        };
+
+        if !errors.is_empty() && (failed_keys.is_empty() || snapshot.version < 3) {
+            failed_keys.extend(candidate_keys.iter().cloned());
+        }
+        for k in candidate_keys {
+            if !failed_keys.contains(&k) && !snapshot.restored_keys.contains(&k) {
+                snapshot.restored_keys.push(k);
+            }
+        }
+
+        if snapshot
+            .options
+            .iter()
+            .all(|o| snapshot.restored_keys.contains(o))
+        {
+            snapshot.status = "Restored".to_string();
+        } else if !snapshot.restored_keys.is_empty() {
+            snapshot.status = "PartiallyRestored".to_string();
+        }
+
+        self.write_snapshot_to_disk(snapshot_path, &snapshot)?;
+
+        if !errors.is_empty() {
+            return Err(TweakError::Journal(errors.join("; ")));
+        }
+
+        Ok(())
+    }
+
+    pub fn revert(&self, keys: &[String]) -> Result<usize> {
+        let _lock = if !self.is_dry_run() {
+            Some(JournalLock::acquire(&self.snapshot_dir)?)
+        } else {
+            None
+        };
+
+        let mut remaining = keys.to_vec();
+        let mut restored_count = 0;
+
+        let mut files = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.snapshot_dir) {
+            for item in entries.flatten() {
+                let p = item.path();
+                let name = p
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if name.starts_with("snapshot_") && name.ends_with(".json") {
+                    files.push((name, p));
+                }
+            }
+        }
+
+        files.sort_by(|a, b| b.0.cmp(&a.0)); // Descending order
+
+        for (_, path) in files {
+            let snap = match Self::read_json_snapshot(&path) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if snap.version < 2 || snap.version > 3 {
+                continue;
+            }
+            if snap.version != 3 && !keys.is_empty() {
+                continue;
+            }
+            let pending: Vec<String> = snap
+                .options
+                .iter()
+                .filter(|o| !snap.restored_keys.contains(o))
+                .cloned()
+                .collect();
+
+            let selected: Vec<String> = if !keys.is_empty() {
+                pending
+                    .into_iter()
+                    .filter(|o| remaining.contains(o))
+                    .collect()
+            } else {
+                pending
+            };
+
+            if selected.is_empty() {
+                continue;
+            }
+
+            let restore_keys: &[String] = if keys.is_empty() { &[] } else { &selected };
+
+            self.restore_snapshot_unlocked(&path, Some(snap), restore_keys)?;
+            restored_count += selected.len();
+
+            remaining.retain(|k| !selected.contains(k));
+            if !keys.is_empty() && remaining.is_empty() {
+                break;
+            }
+        }
+
+        if !remaining.is_empty() || restored_count == 0 {
+            let msg = if remaining.is_empty() {
+                "No unrestored journal found. No guessed defaults written.".to_string()
+            } else {
+                format!(
+                    "No unrestored journal found for: {}. No guessed defaults written.",
+                    remaining.join(", ")
+                )
+            };
+            return Err(TweakError::Journal(msg));
+        }
+
+        Ok(restored_count)
+    }
+}

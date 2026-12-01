@@ -1,0 +1,1540 @@
+use serde_json::json;
+use std::fs::{self, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use tempfile::tempdir;
+use win_tweak_core::catalog::get_catalog;
+use win_tweak_core::cleaner::{
+    clear_safe_directory, clear_safe_directory_with_stats, is_scoped_temp_path,
+    validate_safe_cleanup_path, validate_spool_cleanup_path_with_root,
+    verify_ancestor_chain_handles,
+};
+use win_tweak_core::debloat::{
+    is_safe_to_remove, restore_appx_package, PROTECTED_APPX_PATTERNS, SAFE_DEBLOAT_PATTERNS,
+};
+use win_tweak_core::error::TweakError;
+use win_tweak_core::get_system32_exe;
+use win_tweak_core::journal::Journal;
+use win_tweak_core::models::{
+    canonical_registry_id, AppxSnapshotEntry, DnsSnapshotEntry, FileMoveSnapshotEntry,
+    RegistrySnapshotEntry, Snapshot,
+};
+use win_tweak_core::plan::get_tweak_plan;
+use win_tweak_core::presets::{export_profile, import_profile_with_info};
+use win_tweak_core::registry::{
+    parse_registry_path, reg_get_raw, reg_key_exists, reg_remove_key_if_empty, reg_remove_value,
+    reg_set_raw,
+};
+use win_tweak_core::startup::{set_startup_program_state, StartupProgram};
+
+static ENV_MUTEX: Mutex<()> = Mutex::new(());
+
+fn create_junction(link: &Path, target: &Path) -> bool {
+    Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link.as_os_str())
+        .arg(target.as_os_str())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &Path) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        if let Some(ref prev) = self.previous {
+            std::env::set_var(self.key, prev);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
+
+struct TestRegKeyGuard {
+    path: String,
+    values: Vec<String>,
+}
+
+impl TestRegKeyGuard {
+    fn new(suffix: &str) -> Self {
+        let pid = std::process::id();
+        Self {
+            path: format!("HKCU:\\Software\\WinTweakTest_Sec_{}_{}", pid, suffix),
+            values: Vec::new(),
+        }
+    }
+
+    fn track_value(&mut self, name: &str) {
+        self.values.push(name.to_string());
+    }
+}
+
+impl Drop for TestRegKeyGuard {
+    fn drop(&mut self) {
+        for v in &self.values {
+            let _ = reg_remove_value(&self.path, v);
+        }
+        let _ = reg_remove_key_if_empty(&self.path);
+    }
+}
+
+// =========================================================================
+// 1. Cleanup & Filesystem Boundary Security
+// =========================================================================
+
+#[test]
+fn test_cleaner_rejects_malformed_relative_unc_and_device_paths() {
+    let invalid_paths = [
+        "",
+        "   ",
+        "C:temp",
+        "D:relative\\subdir",
+        "relative\\path",
+        r"\\server\share",
+        r"\\.\C:\",
+        r"\\?\C:\Windows\System32",
+        r"C:\Temp\sub\..\..\Windows",
+    ];
+
+    for raw in invalid_paths {
+        let res = validate_safe_cleanup_path(Path::new(raw));
+        assert!(
+            matches!(res, Err(TweakError::Safety(_))),
+            "Expected TweakError::Safety for invalid cleanup path '{}', got {:?}",
+            raw,
+            res
+        );
+    }
+}
+
+#[test]
+fn test_cleaner_rejects_case_and_forward_slash_protected_paths() {
+    let protected = [
+        "c:/windows",
+        "c:/windows/system32",
+        "C:/Program Files",
+        "C:/Users",
+    ];
+
+    for raw in protected {
+        let res = validate_safe_cleanup_path(Path::new(raw));
+        assert!(
+            matches!(res, Err(TweakError::Safety(_))),
+            "Protected path '{}' must be rejected with Safety error, got {:?}",
+            raw,
+            res
+        );
+    }
+}
+
+#[test]
+fn test_cleaner_protects_current_exe_dir_and_backup_dir_and_ancestors() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let res_dir = validate_safe_cleanup_path(exe_dir);
+            assert!(
+                matches!(res_dir, Err(TweakError::Safety(_))),
+                "Current executable directory must be protected: {:?}",
+                res_dir
+            );
+
+            let sub = exe_dir.join("nested_subdir");
+            let res_sub = validate_safe_cleanup_path(&sub);
+            assert!(
+                matches!(res_sub, Err(TweakError::Safety(_))),
+                "Subdirectory of current executable directory must be protected: {:?}",
+                res_sub
+            );
+        }
+    }
+
+    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        let profile = PathBuf::from(&user_profile);
+        let backup_dir = profile.join("WindowsTweakTool_Backup");
+        let backup_sub = backup_dir.join("snapshots");
+        let appdata = profile.join("AppData");
+
+        for p in [&backup_dir, &backup_sub, &appdata] {
+            let res = validate_safe_cleanup_path(p);
+            assert!(
+                matches!(res, Err(TweakError::Safety(_))),
+                "Protected profile/backup/ancestor path {:?} must be rejected: {:?}",
+                p,
+                res
+            );
+        }
+    }
+}
+
+#[test]
+fn test_is_scoped_temp_path_boundaries() {
+    assert!(is_scoped_temp_path(Path::new(
+        r"C:\Users\Test\AppData\Local\Temp"
+    )));
+    assert!(is_scoped_temp_path(Path::new(r"D:\Work\temp\sub")));
+    assert!(!is_scoped_temp_path(Path::new(r"C:\Users\Test\Documents")));
+    assert!(!is_scoped_temp_path(Path::new(
+        r"C:\Users\Test\Temp\..\Desktop"
+    )));
+    assert!(!is_scoped_temp_path(Path::new(r"C:\")));
+}
+
+#[test]
+fn test_spool_cleanup_rejects_traversal_and_junction_ancestors() {
+    let tmp = tempdir().unwrap();
+    let fake_win = tmp.path().join("FakeWindows");
+    let spool_parent = fake_win.join("System32").join("spool");
+    let real_printers = spool_parent.join("PRINTERS");
+    let outside = tmp.path().join("OutsideTarget");
+    fs::create_dir_all(&real_printers).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    // Valid spool directory passes
+    assert!(validate_spool_cleanup_path_with_root(&real_printers, &fake_win).is_ok());
+
+    // Traversal escaping PRINTERS must fail
+    let escaped = real_printers.join("..").join("drivers");
+    let res = validate_spool_cleanup_path_with_root(&escaped, &fake_win);
+    assert!(matches!(res, Err(TweakError::Safety(_))));
+
+    // Spool PRINTERS replaced by a junction must fail
+    let fake_win_j = tmp.path().join("FakeWindowsJunction");
+    let spool_parent_j = fake_win_j.join("System32").join("spool");
+    fs::create_dir_all(&spool_parent_j).unwrap();
+    let printers_j = spool_parent_j.join("PRINTERS");
+    assert!(create_junction(&printers_j, &outside));
+
+    let res_j = validate_spool_cleanup_path_with_root(&printers_j, &fake_win_j);
+    assert!(
+        matches!(res_j, Err(TweakError::Safety(_))),
+        "Spool PRINTERS junction must be rejected, got {:?}",
+        res_j
+    );
+    let _ = fs::remove_dir(&printers_j);
+
+    // Ancestor `spool` replaced by a junction must also fail
+    let fake_win_anc = tmp.path().join("FakeWindowsAncJunction");
+    let sys32_anc = fake_win_anc.join("System32");
+    fs::create_dir_all(&sys32_anc).unwrap();
+    let outside_spool = tmp.path().join("OutsideSpool");
+    fs::create_dir_all(outside_spool.join("PRINTERS")).unwrap();
+    let spool_j = sys32_anc.join("spool");
+    assert!(create_junction(&spool_j, &outside_spool));
+
+    let res_anc = validate_spool_cleanup_path_with_root(&spool_j.join("PRINTERS"), &fake_win_anc);
+    assert!(
+        matches!(res_anc, Err(TweakError::Safety(_))),
+        "Spool ancestor junction must be rejected, got {:?}",
+        res_anc
+    );
+    let _ = fs::remove_dir(&spool_j);
+}
+
+#[test]
+fn test_verify_ancestor_chain_handles_blocks_sandbox_escape() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("sandbox_root");
+    let outside = tmp.path().join("outside_dir");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let canon_root = dunce::canonicalize(&root).unwrap();
+    let outside_file = outside.join("secret.txt");
+    fs::write(&outside_file, "secret").unwrap();
+
+    let res = verify_ancestor_chain_handles(&outside_file, &canon_root);
+    assert!(
+        matches!(res, Err(TweakError::Safety(_))),
+        "Path outside canonical_root must be rejected by verify_ancestor_chain_handles: {:?}",
+        res
+    );
+}
+
+#[test]
+fn test_cleaner_partial_failure_accounting_with_locked_file() {
+    let tmp = tempdir().unwrap();
+    let work_dir = tmp.path().join("partial_lock_dir");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let deletable = work_dir.join("deletable.tmp");
+    let locked = work_dir.join("locked.tmp");
+    fs::write(&deletable, b"0123456789").unwrap();
+    fs::write(&locked, b"locked_payload").unwrap();
+
+    // Open `locked` with share_mode(0) so Windows denies DELETE access.
+    let _lock_handle = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&locked)
+        .unwrap();
+
+    let stats = clear_safe_directory_with_stats(&work_dir).unwrap();
+    assert_eq!(stats.files_removed, 1);
+    assert_eq!(stats.files_failed, 1);
+    assert!(stats.bytes_freed >= 10);
+    assert!(!deletable.exists());
+    assert!(locked.exists());
+
+    // Calling clear_safe_directory on a directory with a remaining locked file must surface Safety error
+    let err_res = clear_safe_directory(&work_dir);
+    assert!(
+        matches!(err_res, Err(TweakError::Safety(_))),
+        "Expected Safety error when locked files fail to delete, got {:?}",
+        err_res
+    );
+}
+
+// =========================================================================
+// 2. Registry Boundary & Type Safety
+// =========================================================================
+
+#[test]
+fn test_registry_rejects_unauthorized_hives_and_malformed_prefixes() {
+    let bad_paths = [
+        "HKEY_CURRENT_CONFIG\\System",
+        "HKEY_PERFORMANCE_DATA\\Global",
+        "HKEY_DYN_DATA\\Config",
+        "Registry::HKCR\\exefile",
+        "Microsoft.PowerShell.Core\\Registry::HKU\\.DEFAULT",
+        "HKLM::\\Software\\Test",
+        "HKCR:\\.exe",
+        "HKU:\\.DEFAULT",
+    ];
+
+    for p in bad_paths {
+        let parsed = parse_registry_path(p);
+        assert!(
+            parsed.is_err(),
+            "Unauthorized/malformed registry path '{}' must fail parse_registry_path",
+            p
+        );
+        assert!(
+            !reg_key_exists(p),
+            "reg_key_exists must return false for rejected path '{}'",
+            p
+        );
+    }
+}
+
+#[test]
+fn test_registry_blocks_top_level_protected_keys_case_and_slashes() {
+    let protected = [
+        "HKLM:\\",
+        "HKCU:\\",
+        "hklm:\\SOFTWARE\\",
+        "HKLM:\\SAM",
+        "HKLM:\\SAM\\Domains\\Account",
+        "HKLM:\\SECURITY",
+        "HKLM:\\SECURITY\\Policy",
+        "HKLM:\\HARDWARE",
+        "HKLM:\\HARDWARE\\ACPI",
+        "hkcu:\\Software\\",
+    ];
+
+    for p in protected {
+        let res_set = reg_set_raw(p, "TestVal", &json!(1), "DWord");
+        assert!(
+            matches!(res_set, Err(TweakError::Safety(_))),
+            "reg_set_raw must reject protected key '{}' with Safety error, got {:?}",
+            p,
+            res_set
+        );
+        let res_del = reg_remove_value(p, "TestVal");
+        assert!(
+            matches!(res_del, Err(TweakError::Safety(_))),
+            "reg_remove_value must reject protected key '{}' with Safety error, got {:?}",
+            p,
+            res_del
+        );
+    }
+}
+
+#[test]
+fn test_registry_negative_dword_and_expand_string_roundtrip() {
+    let mut guard = TestRegKeyGuard::new("types");
+    guard.track_value("NegInt");
+    guard.track_value("NegStr");
+    guard.track_value("ExpPath");
+
+    reg_set_raw(&guard.path, "NegInt", &json!(-1), "DWord").unwrap();
+    let (kind_i, val_i) = reg_get_raw(&guard.path, "NegInt").unwrap().unwrap();
+    assert_eq!(kind_i, "DWord");
+    assert_eq!(val_i, json!(u32::MAX));
+
+    reg_set_raw(&guard.path, "NegStr", &json!("-1"), "DWord").unwrap();
+    let (kind_s, val_s) = reg_get_raw(&guard.path, "NegStr").unwrap().unwrap();
+    assert_eq!(kind_s, "DWord");
+    assert_eq!(val_s, json!(u32::MAX));
+
+    reg_set_raw(
+        &guard.path,
+        "ExpPath",
+        &json!("%SystemRoot%\\System32"),
+        "ExpandString",
+    )
+    .unwrap();
+    let (kind_e, val_e) = reg_get_raw(&guard.path, "ExpPath").unwrap().unwrap();
+    assert_eq!(kind_e, "ExpandString");
+    assert_eq!(val_e, json!("%SystemRoot%\\System32"));
+}
+
+// =========================================================================
+// 3. Journal Locking, Concurrency & Snapshot Integrity
+// =========================================================================
+
+#[test]
+fn test_journal_lock_blocks_concurrent_transactions_and_restores() {
+    let tmp = tempdir().unwrap();
+    let j1 = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let j2 = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    let snap_path = j1.start_snapshot(&["safe".to_string()]).unwrap();
+
+    // While j1 holds the exclusive lock, j2 must be blocked from starting, restoring, or reverting.
+    assert!(
+        j2.start_snapshot(&["safe".to_string()]).is_err(),
+        "Concurrent start_snapshot must fail while lock is held"
+    );
+    assert!(
+        j2.restore_snapshot(&snap_path, &[]).is_err(),
+        "Concurrent restore_snapshot must fail while lock is held"
+    );
+    assert!(
+        j2.revert(&[]).is_err(),
+        "Concurrent revert must fail while lock is held"
+    );
+
+    j1.complete_snapshot("Completed", &[]).unwrap();
+
+    // After j1 releases the lock, j2 can start and complete cleanly.
+    j2.start_snapshot(&["safe".to_string()]).unwrap();
+    j2.complete_snapshot("Completed", &[]).unwrap();
+}
+
+#[test]
+fn test_journal_reads_utf8_bom_snapshot() {
+    let tmp = tempdir().unwrap();
+    let snap_path = tmp.path().join("snapshot_bom.json");
+    let snap = Snapshot {
+        options: vec!["safe".to_string()],
+        ..Snapshot::default()
+    };
+    let json_body = serde_json::to_string_pretty(&snap).unwrap();
+    let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+    with_bom.extend_from_slice(json_body.as_bytes());
+    fs::write(&snap_path, with_bom).unwrap();
+
+    let parsed = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(parsed.version, 3);
+    assert_eq!(parsed.options, vec!["safe".to_string()]);
+}
+
+#[test]
+fn test_journal_rejects_legacy_v2_dns_snapshot_and_relative_file_moves() {
+    let mut legacy_dns = Snapshot {
+        version: 2,
+        options: vec!["dns_cf".to_string()],
+        ..Snapshot::default()
+    };
+    legacy_dns.dns.insert(
+        "Ethernet|IPv4".to_string(),
+        DnsSnapshotEntry {
+            interface_alias: "Ethernet".to_string(),
+            interface_guid: "{11111111-2222-3333-4444-555555555555}".to_string(),
+            address_family: "IPv4".to_string(),
+            automatic: true,
+            server_addresses: vec!["1.1.1.1".to_string()],
+            owners: vec!["dns_cf".to_string()],
+        },
+    );
+    let res_dns = Journal::validate_snapshot_for_restore(&legacy_dns, &[]);
+    assert!(
+        res_dns.is_err(),
+        "Legacy v2 DNS snapshot must be rejected by validate_snapshot_for_restore"
+    );
+
+    let mut bad_move = Snapshot {
+        options: vec!["startup_item:evil".to_string()],
+        ..Snapshot::default()
+    };
+    bad_move.file_moves.insert(
+        "move_1".to_string(),
+        FileMoveSnapshotEntry {
+            source: "relative\\src.lnk".to_string(),
+            destination: "relative\\src.lnk.disabled".to_string(),
+            owners: vec!["startup_item:evil".to_string()],
+        },
+    );
+    let res_move = Journal::validate_snapshot_for_restore(&bad_move, &[]);
+    assert!(
+        res_move.is_err(),
+        "Relative file_moves paths must be rejected by validate_snapshot_for_restore"
+    );
+}
+
+#[test]
+fn test_malicious_mixed_snapshot_aborts_before_any_registry_mutation() {
+    let tmp = tempdir().unwrap();
+    let mut guard = TestRegKeyGuard::new("mixed_snap");
+    guard.track_value("Sentinel");
+
+    // Pre-populate sentinel with known value
+    reg_set_raw(&guard.path, "Sentinel", &json!("ORIGINAL"), "String").unwrap();
+
+    let mut snap = Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["safe".to_string()],
+        ..Snapshot::default()
+    };
+    snap.registry.insert(
+        canonical_registry_id(&guard.path, "Sentinel"),
+        RegistrySnapshotEntry {
+            path: guard.path.clone(),
+            name: "Sentinel".to_string(),
+            key_existed: true,
+            exists: true,
+            kind: Some("String".to_string()),
+            value: Some(json!("MUTATED_BY_SNAPSHOT")),
+            owners: vec!["safe".to_string()],
+        },
+    );
+    snap.registry.insert(
+        canonical_registry_id("HKCR:\\.exe", "Bad"),
+        RegistrySnapshotEntry {
+            path: "HKCR:\\.exe".to_string(), // Unauthorized hive
+            name: "Bad".to_string(),
+            key_existed: true,
+            exists: false,
+            kind: None,
+            value: None,
+            owners: vec!["safe".to_string()],
+        },
+    );
+
+    let snap_path = tmp.path().join("snapshot_20260101_000001.json");
+    fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let res = journal.restore_snapshot(&snap_path, &[]);
+    assert!(
+        res.is_err(),
+        "Mixed malicious snapshot must fail validation"
+    );
+
+    // Sentinel MUST remain untouched
+    let (_, val) = reg_get_raw(&guard.path, "Sentinel").unwrap().unwrap();
+    assert_eq!(val, json!("ORIGINAL"));
+}
+
+#[test]
+fn test_corrupt_newer_snapshot_blocks_selective_restore_of_older_snapshot() {
+    let tmp = tempdir().unwrap();
+    let older_path = tmp.path().join("snapshot_20260101_000001.json");
+    let newer_corrupt_path = tmp.path().join("snapshot_20260102_000001.json");
+
+    let older = Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["safe".to_string()],
+        ..Snapshot::default()
+    };
+    fs::write(&older_path, serde_json::to_string_pretty(&older).unwrap()).unwrap();
+    fs::write(&newer_corrupt_path, "{ not valid json !!!").unwrap();
+
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let res = journal.restore_snapshot(&older_path, &["safe".to_string()]);
+    assert!(
+        res.is_err(),
+        "Selective restore of older snapshot must fail when a newer snapshot is unreadable"
+    );
+    let msg = res.unwrap_err().to_string();
+    assert!(
+        msg.contains("Cannot evaluate rollback safety"),
+        "Expected rollback safety error, got: {}",
+        msg
+    );
+}
+
+// =========================================================================
+// 4. Startup Item Sandbox & Traversal Security
+// =========================================================================
+
+#[test]
+fn test_startup_folder_sandbox_and_collision_guards() {
+    let _env_lock = ENV_MUTEX.lock().unwrap();
+    let tmp = tempdir().unwrap();
+    let fake_appdata = tmp.path().join("AppData");
+    let startup_dir = fake_appdata.join("Microsoft\\Windows\\Start Menu\\Programs\\Startup");
+    let outside_dir = tmp.path().join("Outside");
+    fs::create_dir_all(&startup_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let _guard = EnvGuard::set("APPDATA", &fake_appdata);
+    let journal = Journal::new(Some(tmp.path().join("journal"))).unwrap();
+
+    // 1. Escape outside Startup Folder must fail with Safety
+    let outside_file = outside_dir.join("escape.lnk");
+    fs::write(&outside_file, b"outside").unwrap();
+    let escape_item = StartupProgram {
+        name: "escape.lnk".to_string(),
+        command: outside_file.to_string_lossy().to_string(),
+        command_kind: "File".to_string(),
+        location: "Startup Folder".to_string(),
+        reg_path: outside_file.to_string_lossy().to_string(),
+        enabled: true,
+    };
+    let res_escape = set_startup_program_state(&escape_item, false, &journal);
+    assert!(matches!(res_escape, Err(TweakError::Safety(_))));
+    assert!(outside_file.exists());
+
+    // 2. Destination collision (.disabled already exists) must fail without overwriting
+    let inside_file = startup_dir.join("app.lnk");
+    let existing_disabled = startup_dir.join("app.lnk.disabled");
+    fs::write(&inside_file, b"active_payload").unwrap();
+    fs::write(&existing_disabled, b"preserved_disabled_payload").unwrap();
+    let collision_item = StartupProgram {
+        name: "app.lnk".to_string(),
+        command: inside_file.to_string_lossy().to_string(),
+        command_kind: "File".to_string(),
+        location: "Startup Folder".to_string(),
+        reg_path: inside_file.to_string_lossy().to_string(),
+        enabled: true,
+    };
+    let res_collision = set_startup_program_state(&collision_item, false, &journal);
+    assert!(matches!(res_collision, Err(TweakError::Safety(_))));
+    assert_eq!(
+        fs::read(&existing_disabled).unwrap(),
+        b"preserved_disabled_payload"
+    );
+
+    // 3. Enabling a Startup Folder item without `.disabled` suffix must fail
+    let bad_enable_item = StartupProgram {
+        name: "app.lnk".to_string(),
+        command: inside_file.to_string_lossy().to_string(),
+        command_kind: "File".to_string(),
+        location: "Startup Folder".to_string(),
+        reg_path: inside_file.to_string_lossy().to_string(),
+        enabled: false,
+    };
+    let res_bad_enable = set_startup_program_state(&bad_enable_item, true, &journal);
+    assert!(matches!(res_bad_enable, Err(TweakError::Safety(_))));
+
+    // 4. Unknown location must fail
+    let unknown_loc = StartupProgram {
+        name: "mystery".to_string(),
+        command: "cmd.exe".to_string(),
+        command_kind: "String".to_string(),
+        location: "Services".to_string(),
+        reg_path: "HKLM:\\SYSTEM".to_string(),
+        enabled: true,
+    };
+    let res_unknown = set_startup_program_state(&unknown_loc, false, &journal);
+    assert!(matches!(res_unknown, Err(TweakError::Safety(_))));
+}
+
+// =========================================================================
+// 5. Profile Cryptographic Integrity & Plan Conflict Validation
+// =========================================================================
+
+#[test]
+fn test_profile_import_rejects_malformed_checksums_and_payloads() {
+    let tmp = tempdir().unwrap();
+
+    let cases = [
+        (
+            "short_checksum.json",
+            json!({
+                "version": 3,
+                "keys": ["telemetry"],
+                "checksum": "a".repeat(63)
+            }),
+        ),
+        (
+            "long_checksum.json",
+            json!({
+                "version": 3,
+                "keys": ["telemetry"],
+                "checksum": "a".repeat(65)
+            }),
+        ),
+        (
+            "non_hex_checksum.json",
+            json!({
+                "version": 3,
+                "keys": ["telemetry"],
+                "checksum": "z".repeat(64)
+            }),
+        ),
+        (
+            "whitespace_checksum.json",
+            json!({
+                "version": 3,
+                "keys": ["telemetry"],
+                "checksum": "   "
+            }),
+        ),
+        (
+            "missing_checksum_v3.json",
+            json!({
+                "version": 3,
+                "keys": ["telemetry"]
+            }),
+        ),
+        (
+            "empty_keys.json",
+            json!({
+                "version": 2,
+                "keys": []
+            }),
+        ),
+        (
+            "non_string_keys.json",
+            json!({
+                "version": 2,
+                "keys": ["telemetry", 123]
+            }),
+        ),
+    ];
+
+    for (name, payload) in cases {
+        let p = tmp.path().join(name);
+        fs::write(&p, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+        let res = import_profile_with_info(&p);
+        assert!(
+            res.is_err(),
+            "Profile '{}' with malformed payload must be rejected",
+            name
+        );
+    }
+
+    // Sanity: exported valid profile passes verification
+    let valid_path = tmp.path().join("valid.json");
+    export_profile(&valid_path, &["telemetry".to_string()]).unwrap();
+    let info = import_profile_with_info(&valid_path).unwrap();
+    assert_eq!(info.checksum_verified, Some(true));
+    assert_eq!(info.keys, vec!["telemetry".to_string()]);
+}
+
+#[test]
+fn test_tweak_plan_rejects_unsupported_and_conflicting_keys() {
+    let catalog = get_catalog();
+    let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
+
+    // msimode is unsupported
+    let msi = get_tweak_plan(&["msimode".to_string()], &catalog_keys, false);
+    assert!(
+        !msi.success,
+        "msimode must be marked unsuccessful by get_tweak_plan"
+    );
+    assert!(
+        msi.items.iter().any(|i| i.key == "msimode" && !i.supported),
+        "msimode must be marked unsupported in plan items"
+    );
+
+    // coreisolation + harden_dma conflict
+    let dma_conflict = get_tweak_plan(
+        &["coreisolation".to_string(), "harden_dma".to_string()],
+        &catalog_keys,
+        false,
+    );
+    assert!(
+        !dma_conflict.success && !dma_conflict.errors.is_empty(),
+        "coreisolation + harden_dma must conflict"
+    );
+
+    // doh_encrypted + dns_cf conflict
+    let doh_conflict = get_tweak_plan(
+        &["doh_encrypted".to_string(), "dns_cf".to_string()],
+        &catalog_keys,
+        false,
+    );
+    assert!(
+        !doh_conflict.success && !doh_conflict.errors.is_empty(),
+        "doh_encrypted + dns_cf must conflict"
+    );
+
+    // GUI-only keys rejected in CLI mode
+    for gui_key in ["autoBooster", "autoRamClean"] {
+        let res = get_tweak_plan(&[gui_key.to_string()], &catalog_keys, false);
+        assert!(
+            !res.success && !res.errors.is_empty(),
+            "GUI-only key '{}' must be rejected in CLI mode",
+            gui_key
+        );
+    }
+}
+
+// =========================================================================
+// 6. Debloat Protection & Trusted Executable Resolver
+// =========================================================================
+
+#[test]
+fn test_debloat_protected_appx_dominates_and_unknown_rejected() {
+    for prot in PROTECTED_APPX_PATTERNS {
+        assert!(
+            !is_safe_to_remove(prot),
+            "Protected AppX '{}' must never be removable",
+            prot
+        );
+        // Even if combined with a safe pattern string, protected must win
+        let hybrid = format!("{}_{}", prot, SAFE_DEBLOAT_PATTERNS[0]);
+        assert!(
+            !is_safe_to_remove(&hybrid),
+            "Hybrid '{}' containing protected AppX must be blocked",
+            hybrid
+        );
+    }
+
+    // Arbitrary unknown packages are not removable
+    for unknown in [
+        "Contoso.CustomEnterpriseApp",
+        "Contoso.NetflixBackup",
+        "Microsoft.BingNewsroom",
+        "Microsoft.Windows.CriticalSystemComponent",
+        "",
+        "   ",
+    ] {
+        assert!(
+            !is_safe_to_remove(unknown),
+            "Unknown AppX '{}' must not be removable",
+            unknown
+        );
+    }
+
+    // Known safe debloat package with version suffix is allowed
+    assert!(is_safe_to_remove(
+        "Microsoft.BingNews_4.55.12345.0_x64__8wekyb3d8bbwe"
+    ));
+}
+
+#[test]
+fn test_restore_provisioned_appx_returns_explicit_irreversible_error() {
+    let entry = AppxSnapshotEntry {
+        package_name: "Microsoft.BingNews".to_string(),
+        package_family_name: "Microsoft.BingNews_8wekyb3d8bbwe".to_string(),
+        manifest_path: None,
+        is_provisioned: true,
+        owners: vec!["debloat".to_string()],
+    };
+    let res = restore_appx_package(&entry);
+    assert!(matches!(res, Err(TweakError::Debloat(_))));
+    let msg = res.unwrap_err().to_string();
+    assert!(
+        msg.contains("irreversible"),
+        "Expected irreversible error message, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn test_get_system32_exe_rejects_traversal_absolute_and_empty_inputs() {
+    let malicious = [
+        "",
+        "   ",
+        "..\x5cexplorer.exe",
+        "..\\..\\Windows\\notepad.exe",
+        "../explorer.exe",
+        r"C:\Windows\System32\cmd.exe",
+        r"C:\Windows\explorer.exe",
+        r"\\server\share\evil.exe",
+        "cmd.exe\0.txt",
+    ];
+
+    for input in malicious {
+        let res = get_system32_exe(input);
+        assert!(
+            matches!(res, Err(TweakError::Safety(_))),
+            "Expected TweakError::Safety for get_system32_exe({:?}), got {:?}",
+            input,
+            res
+        );
+    }
+
+    // Valid trusted executables still resolve inside System32
+    let cmd = get_system32_exe("cmd.exe").unwrap();
+    assert!(cmd.is_file());
+    let ps = get_system32_exe("powershell").unwrap();
+    assert!(ps.is_file());
+}
+
+// =========================================================================
+// 7. PowerShell Injection, Unicode Quote Breakout & Snapshot Validation
+// =========================================================================
+
+#[test]
+fn test_powershell_unicode_quotes_and_metacharacters_rejected() {
+    use win_tweak_core::network::{restore_dns_interface, restore_doh_server};
+    use win_tweak_core::{
+        create_system_restore_point, is_valid_powershell_safe_str, models::DohSnapshotEntry,
+    };
+
+    let payloads = [
+        "",
+        "Ethernet'; calc.exe #",
+        "Ethernet\u{2018}; calc.exe #",
+        "Ethernet\u{2019}; calc.exe #",
+        "Ethernet\u{201A}; calc.exe #",
+        "Ethernet\u{201B}; calc.exe #",
+        "Ethernet$(whoami)",
+        "Ethernet`nwhoami",
+        "Ethernet|calc",
+        "Ethernet&calc",
+        "Ethernet\0Null",
+        "Ethernet\r\ncalc",
+    ];
+
+    for payload in payloads {
+        assert!(
+            !is_valid_powershell_safe_str(payload),
+            "Payload {:?} must be rejected by is_valid_powershell_safe_str",
+            payload
+        );
+
+        let dns_res = restore_dns_interface(payload, true, &[]);
+        assert!(
+            matches!(dns_res, Err(TweakError::Safety(_))),
+            "restore_dns_interface must reject {:?} with Safety error, got {:?}",
+            payload,
+            dns_res
+        );
+
+        let rp_res = create_system_restore_point(payload);
+        assert!(
+            matches!(
+                rp_res,
+                Err(TweakError::Safety(_)) | Err(TweakError::AccessDenied)
+            ),
+            "create_system_restore_point must fail closed on {:?}, got {:?}",
+            payload,
+            rp_res
+        );
+    }
+
+    // Valid adapter aliases pass
+    assert!(is_valid_powershell_safe_str("Ethernet"));
+    assert!(is_valid_powershell_safe_str("Wi-Fi"));
+    assert!(is_valid_powershell_safe_str("vEthernet (Default Switch)"));
+
+    // Invalid DNS server IPs rejected even with valid alias
+    let bad_ip_res = restore_dns_interface(
+        "Ethernet",
+        false,
+        &["1.1.1.1\u{2019}; calc.exe #".to_string()],
+    );
+    assert!(matches!(bad_ip_res, Err(TweakError::Safety(_))));
+
+    // Malicious DoH server IP & template rejected
+    let bad_doh_ip = DohSnapshotEntry {
+        server_address: "1.1.1.1\u{2019}; calc #".to_string(),
+        doh_template: "https://cloudflare-dns.com/dns-query".to_string(),
+        auto_upgrade: true,
+        allow_fallback_to_udp: false,
+        exists: true,
+        owners: vec!["doh_encrypted".to_string()],
+    };
+    assert!(matches!(
+        restore_doh_server(&bad_doh_ip),
+        Err(TweakError::Safety(_))
+    ));
+
+    let bad_doh_tpl = DohSnapshotEntry {
+        server_address: "1.1.1.1".to_string(),
+        doh_template: "https://evil.example/q\u{2019};calc".to_string(),
+        auto_upgrade: true,
+        allow_fallback_to_udp: false,
+        exists: true,
+        owners: vec!["doh_encrypted".to_string()],
+    };
+    assert!(matches!(
+        restore_doh_server(&bad_doh_tpl),
+        Err(TweakError::Safety(_))
+    ));
+
+    // Malicious AppX manifest path & family name rejected
+    let tmp = tempdir().unwrap();
+    let fake_manifest = tmp.path().join("AppxManifest.xml");
+    fs::write(&fake_manifest, "<Package/>").unwrap();
+    let bad_appx_manifest = AppxSnapshotEntry {
+        package_name: "Microsoft.BingNews".to_string(),
+        package_family_name: "Microsoft.BingNews_8wekyb3d8bbwe".to_string(),
+        is_provisioned: false,
+        manifest_path: Some(fake_manifest.to_string_lossy().to_string()),
+        owners: vec!["debloat".to_string()],
+    };
+    assert!(matches!(
+        restore_appx_package(&bad_appx_manifest),
+        Err(TweakError::Safety(_))
+    ));
+
+    let bad_appx_family = AppxSnapshotEntry {
+        package_name: "Microsoft.BingNews".to_string(),
+        package_family_name: "Pkg\u{2019}; calc #".to_string(),
+        is_provisioned: false,
+        manifest_path: None,
+        owners: vec!["debloat".to_string()],
+    };
+    assert!(matches!(
+        restore_appx_package(&bad_appx_family),
+        Err(TweakError::Safety(_))
+    ));
+
+    // Snapshot pre-validation rejects malicious DNS, DoH, and AppX entries before execution
+    let mut bad_snap = Snapshot {
+        options: vec!["dns_cf".to_string()],
+        ..Snapshot::default()
+    };
+    bad_snap.dns.insert(
+        "evil".to_string(),
+        DnsSnapshotEntry {
+            interface_alias: "Ethernet\u{2019}; calc".to_string(),
+            interface_guid: String::new(),
+            address_family: "IPv4".to_string(),
+            automatic: false,
+            server_addresses: vec!["1.1.1.1".to_string()],
+            owners: vec!["dns_cf".to_string()],
+        },
+    );
+    assert!(Journal::validate_snapshot_for_restore(&bad_snap, &[]).is_err());
+
+    let mut bad_doh_snap = Snapshot {
+        options: vec!["doh_encrypted".to_string()],
+        ..Snapshot::default()
+    };
+    bad_doh_snap.doh.insert("1.1.1.1".to_string(), bad_doh_tpl);
+    assert!(Journal::validate_snapshot_for_restore(&bad_doh_snap, &[]).is_err());
+
+    let mut bad_appx_snap = Snapshot {
+        options: vec!["debloat".to_string()],
+        ..Snapshot::default()
+    };
+    bad_appx_snap
+        .appx
+        .insert("evil".to_string(), bad_appx_family);
+    assert!(Journal::validate_snapshot_for_restore(&bad_appx_snap, &[]).is_err());
+}
+
+// =========================================================================
+// 8. Explorer Context Menu Hardening Audit
+// =========================================================================
+
+#[test]
+fn test_contextmenu_tweak_eliminates_shell_injection_and_uses_qualified_paths() {
+    let report = win_tweak_core::presets::diff_keys(&["contextmenu".to_string()], false)
+        .expect("contextmenu dry-run diff must succeed");
+    assert!(!report.items.is_empty());
+
+    let mut saw_open_ps_cmd = false;
+    let mut saw_take_ownership_cmd = false;
+
+    for item in &report.items {
+        let path_lower = item.path.to_ascii_lowercase();
+        if path_lower.ends_with("\\command") {
+            let cmd = item
+                .proposed_value
+                .as_str()
+                .expect("command registry value must be a string");
+            assert_eq!(
+                item.kind, "ExpandString",
+                "Command entry {} must use ExpandString for %SystemRoot% expansion",
+                item.path
+            );
+            assert!(
+                cmd.contains("%SystemRoot%\\System32\\"),
+                "Command entry {} must reference a fully-qualified %SystemRoot%\\System32 binary, got: {}",
+                item.path,
+                cmd
+            );
+            assert!(
+                !cmd.contains("cmd.exe /c") && !cmd.contains("cmd /c"),
+                "Command entry {} must not invoke cmd.exe /c: {}",
+                item.path,
+                cmd
+            );
+
+            if path_lower.contains("openpsadmin") {
+                saw_open_ps_cmd = true;
+                assert!(
+                    !cmd.contains("%V") && !cmd.contains("%1"),
+                    "OpenPSAdmin must not interpolate raw %V/%1 into PowerShell -Command: {}",
+                    cmd
+                );
+            }
+            if path_lower.contains("takeownership") {
+                saw_take_ownership_cmd = true;
+                assert!(
+                    cmd.contains("*S-1-5-32-544:F"),
+                    "TakeOwnership must use locale-independent Administrators SID *S-1-5-32-544:F, got: {}",
+                    cmd
+                );
+                assert!(
+                    !cmd.to_ascii_lowercase().contains("administrators:f"),
+                    "TakeOwnership must not hardcode English group name administrators:F: {}",
+                    cmd
+                );
+            }
+        }
+    }
+
+    assert!(saw_open_ps_cmd, "Expected OpenPSAdmin command entry");
+    assert!(
+        saw_take_ownership_cmd,
+        "Expected TakeOwnership command entry"
+    );
+}
+
+// =========================================================================
+// 9. BCD & Powercfg Argument Injection Defense
+// =========================================================================
+
+#[test]
+fn test_bcd_and_power_reject_argument_injection_and_security_bypass() {
+    use win_tweak_core::bcd::{delete_bcd_value, set_bcd_value};
+    use win_tweak_core::models::PowerSettingEntry;
+    use win_tweak_core::power::{
+        delete_power_scheme, get_power_setting_value, restore_power_setting,
+        set_active_power_scheme, set_power_value,
+    };
+
+    for bad_elem in [
+        "/import",
+        "-export",
+        "testsigning",
+        "TESTSIGNING",
+        "nointegritychecks",
+        "disable_integrity_checks",
+        "debug",
+        "bootdebug",
+        "loadoptions",
+        "noexecute",
+        "bad elem",
+        "",
+    ] {
+        assert!(
+            matches!(set_bcd_value(bad_elem, "yes"), Err(TweakError::Safety(_))),
+            "set_bcd_value must reject element {:?}",
+            bad_elem
+        );
+        assert!(
+            matches!(delete_bcd_value(bad_elem), Err(TweakError::Safety(_))),
+            "delete_bcd_value must reject element {:?}",
+            bad_elem
+        );
+    }
+
+    for bad_val in ["/import", "-f", "yes; calc", "", "bad value"] {
+        assert!(
+            matches!(
+                set_bcd_value("disabledynamictick", bad_val),
+                Err(TweakError::Safety(_))
+            ),
+            "set_bcd_value must reject value {:?}",
+            bad_val
+        );
+    }
+
+    let valid_guid = "54533251-82be-4824-96c1-47b60b740d00";
+    for bad_guid in [
+        "/hibernate",
+        "-import",
+        "not-a-guid",
+        "..\\..\\Control\\Lsa",
+        "54533251-82be-4824-96c1-47b60b740d0g",
+        "",
+    ] {
+        assert!(matches!(
+            set_active_power_scheme(bad_guid),
+            Err(TweakError::Safety(_))
+        ));
+        assert!(matches!(
+            delete_power_scheme(bad_guid),
+            Err(TweakError::Safety(_))
+        ));
+        assert!(matches!(
+            get_power_setting_value(bad_guid, valid_guid, valid_guid),
+            Err(TweakError::Safety(_))
+        ));
+        assert!(matches!(
+            set_power_value(bad_guid, valid_guid, 100),
+            Err(TweakError::Safety(_))
+        ));
+        let bad_entry = PowerSettingEntry {
+            scheme_guid: bad_guid.to_string(),
+            subgroup_guid: valid_guid.to_string(),
+            setting_guid: valid_guid.to_string(),
+            ac_value_index: Some(100),
+            dc_value_index: None,
+            exists: true,
+            owners: vec!["cpu_unpark".to_string()],
+        };
+        assert!(matches!(
+            restore_power_setting(&bad_entry),
+            Err(TweakError::Safety(_))
+        ));
+    }
+}
+
+// =========================================================================
+// 10. Journal Rollback Boundary & Oversized Snapshot Protections
+// =========================================================================
+
+#[test]
+fn test_journal_rollback_rejects_escape_moves_bad_services_protected_reg_and_oversized() {
+    use win_tweak_core::models::{BcdSnapshotEntry, PowerSnapshot, ServiceSnapshotEntry};
+
+    // 1. file_moves outside Startup directory must be rejected
+    let mut outside_move = Snapshot {
+        options: vec!["startup_item:hijack".to_string()],
+        ..Snapshot::default()
+    };
+    outside_move.file_moves.insert(
+        "hijack".to_string(),
+        FileMoveSnapshotEntry {
+            source: r"C:\Windows\System32\hijack.dll".to_string(),
+            destination: r"C:\Users\Public\payload.dll".to_string(),
+            owners: vec!["startup_item:hijack".to_string()],
+        },
+    );
+    assert!(Journal::validate_snapshot_for_restore(&outside_move, &[]).is_err());
+
+    // 2. Service name traversal and invalid start_mode (0/1 boot/system) must be rejected
+    let mut bad_svc_name = Snapshot {
+        options: vec!["services".to_string()],
+        ..Snapshot::default()
+    };
+    bad_svc_name.services.insert(
+        "bad".to_string(),
+        ServiceSnapshotEntry {
+            name: "WinDefend\\Parameters".to_string(),
+            start_mode: "3".to_string(),
+            status: "Stopped".to_string(),
+            has_delayed_auto_start: false,
+            delayed_auto_start: 0,
+            owners: vec!["services".to_string()],
+        },
+    );
+    assert!(Journal::validate_snapshot_for_restore(&bad_svc_name, &[]).is_err());
+
+    let mut bad_svc_mode = Snapshot {
+        options: vec!["services".to_string()],
+        ..Snapshot::default()
+    };
+    bad_svc_mode.services.insert(
+        "DiagTrack".to_string(),
+        ServiceSnapshotEntry {
+            name: "DiagTrack".to_string(),
+            start_mode: "0".to_string(), // SERVICE_BOOT_START disallowed
+            status: "Stopped".to_string(),
+            has_delayed_auto_start: false,
+            delayed_auto_start: 0,
+            owners: vec!["services".to_string()],
+        },
+    );
+    assert!(Journal::validate_snapshot_for_restore(&bad_svc_mode, &[]).is_err());
+
+    // 3. Protected registry subpaths (SAM / SECURITY) rejected in pre-validation
+    for protected_reg in ["HKLM:\\SAM\\Domains\\Account", "HKLM:\\SECURITY\\Policy"] {
+        let mut bad_reg = Snapshot {
+            options: vec!["safe".to_string()],
+            ..Snapshot::default()
+        };
+        bad_reg.registry.insert(
+            canonical_registry_id(protected_reg, "Val"),
+            RegistrySnapshotEntry {
+                path: protected_reg.to_string(),
+                name: "Val".to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(json!(1)),
+                owners: vec!["safe".to_string()],
+            },
+        );
+        assert!(
+            Journal::validate_snapshot_for_restore(&bad_reg, &[]).is_err(),
+            "Protected registry path {} must be rejected by validate_snapshot_for_restore",
+            protected_reg
+        );
+    }
+
+    // 4. Malicious BCD & Power snapshot entries rejected in pre-validation
+    let mut bad_bcd = Snapshot {
+        options: vec!["timerres".to_string()],
+        ..Snapshot::default()
+    };
+    bad_bcd.bcd.insert(
+        "testsigning".to_string(),
+        BcdSnapshotEntry {
+            name: "testsigning".to_string(),
+            exists: true,
+            value: Some("on".to_string()),
+            owners: vec!["timerres".to_string()],
+        },
+    );
+    assert!(Journal::validate_snapshot_for_restore(&bad_bcd, &[]).is_err());
+
+    let bad_power = Snapshot {
+        options: vec!["cpu_unpark".to_string()],
+        power: Some(PowerSnapshot {
+            scheme: "/hibernate".to_string(),
+            created_schemes: Vec::new(),
+            settings: Default::default(),
+            owners: vec!["cpu_unpark".to_string()],
+        }),
+        ..Snapshot::default()
+    };
+    assert!(Journal::validate_snapshot_for_restore(&bad_power, &[]).is_err());
+
+    // 5. Oversized snapshot (> 16 MB) rejected cleanly without unbounded parsing
+    let tmp = tempdir().unwrap();
+    let huge_snap = tmp.path().join("snapshot_oversized.json");
+    fs::write(&huge_snap, vec![b' '; 16 * 1024 * 1024 + 64]).unwrap();
+    let res = Journal::read_json_snapshot(&huge_snap);
+    assert!(
+        res.is_err(),
+        "Oversized snapshot (>16 MB) must be rejected by read_json_snapshot"
+    );
+}
+
+// =========================================================================
+// 11. Startup Allowlist, Self-Rename & Reparse Point Protections
+// =========================================================================
+
+#[test]
+fn test_startup_rejects_arbitrary_run_key_self_rename_and_junctions() {
+    let _env_lock = ENV_MUTEX.lock().unwrap();
+    let tmp = tempdir().unwrap();
+    let fake_appdata = tmp.path().join("AppData");
+    let startup_dir = fake_appdata.join("Microsoft\\Windows\\Start Menu\\Programs\\Startup");
+    let outside_dir = tmp.path().join("Outside");
+    fs::create_dir_all(&startup_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let _guard = EnvGuard::set("APPDATA", &fake_appdata);
+    let journal = Journal::new(Some(tmp.path().join("journal"))).unwrap();
+
+    // 1. Arbitrary reg_path with "Run" in location must be rejected
+    let arbitrary_run = StartupProgram {
+        name: "EvilPolicy".to_string(),
+        command: "calc.exe".to_string(),
+        command_kind: "String".to_string(),
+        location: "HKLM Run".to_string(),
+        reg_path: "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender".to_string(),
+        enabled: true,
+    };
+    assert!(matches!(
+        set_startup_program_state(&arbitrary_run, false, &journal),
+        Err(TweakError::Safety(_))
+    ));
+
+    // 2. Targeting the Startup directory itself must be rejected
+    let self_dir_item = StartupProgram {
+        name: "Startup".to_string(),
+        command: startup_dir.to_string_lossy().to_string(),
+        command_kind: "File".to_string(),
+        location: "Startup Folder".to_string(),
+        reg_path: startup_dir.to_string_lossy().to_string(),
+        enabled: true,
+    };
+    assert!(matches!(
+        set_startup_program_state(&self_dir_item, false, &journal),
+        Err(TweakError::Safety(_))
+    ));
+
+    // 3. Reparse point / junction inside Startup Folder must be rejected
+    let junction_inside = startup_dir.join("evil_link");
+    assert!(create_junction(&junction_inside, &outside_dir));
+    let junction_item = StartupProgram {
+        name: "evil_link".to_string(),
+        command: junction_inside.to_string_lossy().to_string(),
+        command_kind: "File".to_string(),
+        location: "Startup Folder".to_string(),
+        reg_path: junction_inside.to_string_lossy().to_string(),
+        enabled: true,
+    };
+    let res_j = set_startup_program_state(&junction_item, false, &journal);
+    let _ = fs::remove_dir(&junction_inside);
+    assert!(matches!(res_j, Err(TweakError::Safety(_))));
+}
+
+// =========================================================================
+// 12. Cleaner Edge Cases & Registry Coercion / Protected Branch Guards
+// =========================================================================
+
+#[test]
+fn test_cleaner_rejects_unc_subpath_nul_dangling_junction_and_case_mismatched_protected() {
+    // 1. UNC subpath, device paths, and NUL bytes rejected
+    for bad in [
+        r"\\server\share\subdir",
+        r"//server/share/subdir",
+        r"\\.\C:\Temp",
+        r"\\?\C:\Temp",
+        "C:\\Temp\\foo\0bar",
+    ] {
+        assert!(
+            matches!(
+                validate_safe_cleanup_path(Path::new(bad)),
+                Err(TweakError::Safety(_))
+            ),
+            "Expected Safety error for {:?}",
+            bad
+        );
+    }
+
+    // 2. Dangling junction (exists() == false, is_reparse_point() == true) must be rejected
+    let tmp = tempdir().unwrap();
+    let ephemeral_target = tmp.path().join("ephemeral_target");
+    let dangling_junction = tmp.path().join("dangling_junction");
+    fs::create_dir_all(&ephemeral_target).unwrap();
+    assert!(create_junction(&dangling_junction, &ephemeral_target));
+    fs::remove_dir(&ephemeral_target).unwrap();
+    assert!(!dangling_junction.exists());
+
+    assert!(matches!(
+        validate_safe_cleanup_path(&dangling_junction),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        clear_safe_directory(&dangling_junction),
+        Err(TweakError::Safety(_))
+    ));
+    let _ = fs::remove_dir(&dangling_junction);
+
+    // 3. Case-mismatched non-existent protected subpath must still be rejected
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        let lower_backup_sub = format!(
+            "{}\\windowstweaktool_backup\\nonexistent_sub_999",
+            up.to_ascii_lowercase()
+        );
+        assert!(
+            matches!(
+                validate_safe_cleanup_path(Path::new(&lower_backup_sub)),
+                Err(TweakError::Safety(_))
+            ),
+            "Case-mismatched non-existent backup subpath must be rejected: {}",
+            lower_backup_sub
+        );
+    }
+}
+
+#[test]
+fn test_registry_blocks_protected_branch_delete_and_invalid_numeric_coercion() {
+    // Protected branch deletion rejected
+    for protected in [
+        "HKLM:\\SAM\\Test",
+        "HKLM:\\SECURITY\\Test",
+        "HKLM:\\HARDWARE\\Test",
+    ] {
+        assert!(
+            matches!(
+                reg_remove_key_if_empty(protected),
+                Err(TweakError::Safety(_))
+            ),
+            "reg_remove_key_if_empty must reject protected branch {}",
+            protected
+        );
+    }
+
+    // Invalid DWord / QWord string coercion must return Err instead of silently writing 0
+    let mut guard = TestRegKeyGuard::new("bad_numeric");
+    guard.track_value("BadDword");
+    guard.track_value("BadQword");
+    assert!(reg_set_raw(&guard.path, "BadDword", &json!("not_a_number"), "DWord").is_err());
+    assert!(reg_set_raw(&guard.path, "BadDword", &json!("0xZZZZ"), "DWord").is_err());
+    assert!(reg_set_raw(&guard.path, "BadQword", &json!("not_a_number"), "QWord").is_err());
+    assert!(reg_set_raw(&guard.path, "BadQword", &json!({}), "QWord").is_err());
+}
+
+// =========================================================================
+// 13. Maintenance, Profiles, Crypto & Hardware Bounds Hardening
+// =========================================================================
+
+#[test]
+fn test_winget_injection_html_escaping_profile_limits_and_crypto_ct() {
+    use win_tweak_core::crypto::{compute_sha256, constant_time_hex_eq, verify_sha256};
+    use win_tweak_core::maintenance::{
+        export_html_benchmark_report, html_escape, install_selected_winget_apps,
+        is_valid_winget_app_id,
+    };
+
+    // 1. WinGet flag injection rejected before spawning any process
+    for bad_id in [
+        "--override",
+        "-m",
+        "--source",
+        "7zip.7zip --override calc",
+        "../evil.pkg",
+        "no_dot_id",
+        "",
+    ] {
+        assert!(!is_valid_winget_app_id(bad_id));
+        assert!(
+            matches!(
+                install_selected_winget_apps(&[bad_id.to_string()]),
+                Err(TweakError::Safety(_))
+            ),
+            "install_selected_winget_apps must reject {:?}",
+            bad_id
+        );
+    }
+    assert!(is_valid_winget_app_id("7zip.7zip"));
+    assert!(is_valid_winget_app_id("Notepad++.Notepad++"));
+    assert!(is_valid_winget_app_id("Microsoft.VCRedist.2015+.x64"));
+
+    // 2. HTML escaping neutralizes XSS characters & HTML report rejects reparse output dir
+    let escaped = html_escape("<script>alert(\"x\" & 'y')</script>");
+    assert_eq!(
+        escaped,
+        "&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;"
+    );
+
+    let tmp = tempdir().unwrap();
+    let real_out = tmp.path().join("real_reports");
+    let link_out = tmp.path().join("link_reports");
+    fs::create_dir_all(&real_out).unwrap();
+    assert!(create_junction(&link_out, &real_out));
+    assert!(matches!(
+        export_html_benchmark_report(&link_out),
+        Err(TweakError::Safety(_))
+    ));
+    let _ = fs::remove_dir(&link_out);
+
+    // 3. Oversized profile (>256 KB) and >128-key profile rejected
+    let huge_profile = tmp.path().join("oversized_profile.json");
+    fs::write(&huge_profile, vec![b' '; 256 * 1024 + 64]).unwrap();
+    assert!(import_profile_with_info(&huge_profile).is_err());
+
+    let too_many_keys: Vec<String> = (0..129).map(|i| format!("key_{}", i)).collect();
+    let many_keys_path = tmp.path().join("too_many_keys.json");
+    fs::write(
+        &many_keys_path,
+        serde_json::to_string(&too_many_keys).unwrap(),
+    )
+    .unwrap();
+    assert!(import_profile_with_info(&many_keys_path).is_err());
+
+    // 4. Constant-time SHA-256 verification checks
+    let digest = compute_sha256(b"win-tweak-security-test").unwrap();
+    assert!(constant_time_hex_eq(&digest, &digest.to_uppercase()));
+    assert!(!constant_time_hex_eq(&digest, &"0".repeat(64)));
+    assert!(!constant_time_hex_eq(&digest, &digest[..63]));
+    assert!(verify_sha256(b"win-tweak-security-test", &digest));
+    assert!(verify_sha256(
+        b"win-tweak-security-test",
+        &format!("SHA256:{}", digest.to_uppercase())
+    ));
+    assert!(!verify_sha256(b"tampered", &digest));
+}

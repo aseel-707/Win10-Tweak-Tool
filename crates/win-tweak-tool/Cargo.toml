@@ -1,0 +1,11 @@
+[package]
+name = "win-tweak-tool"
+version = "5.3.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Windows 10 & 11 Tweak Tool - Unified Native Executable"
+
+[dependencies]
+win-tweak-core = { path = "../win-tweak-core" }
+win-tweak-cli = { path = "../win-tweak-cli" }
+win-tweak-gui = { path = "../win-tweak-gui" }

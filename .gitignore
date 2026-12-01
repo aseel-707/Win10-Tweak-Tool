@@ -1,0 +1,23 @@
+# Windows Tweak Tool Git Ignore
+# Backup and Snapshot directories
+WindowsTweakTool_Backup/
+*.tmp
+*.log
+
+# Rust build artifacts
+target/
+
+# Compiler outputs
+*.pdb
+*.obj
+
+# OS generated files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+TestResults/
+
+dist/
+Win10-Tweak-Tool.build_*.exe
