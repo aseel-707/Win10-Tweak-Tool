@@ -1,150 +1,151 @@
 # Windows 10 & 11 Tweak Tool (Rust Edition) v5.3.0
 
-أداة أصلية 100% بلغة **Rust** ومبنية مباشرة على واجهات برمجة تطبيقات ويندوز الأصلية (**Native Win32 APIs**) لتعديل، تحسين، وتصليد نظامي Windows 10 و Windows 11 بأعلى كفاءة وأمان وسرعة تنفيذ فائقة.
+**English** | [العربية](README.ar.md)
+
+A 100% native **Rust** tool built directly on **Native Win32 APIs** to tweak, optimize and harden Windows 10 and Windows 11 safely and fast.
 
 > [!NOTE]
-> تم استبدال جميع سكريبتات PowerShell وملفات الـ Batch ومغلفات C# القديمة بمحرك Rust أصلي متكامل يوفر أماناً على مستوى الذاكرة (Memory Safety)، وسرعة استجابة فورية (< 10ms)، واستقراراً معمارياً تاماً.
+> All legacy PowerShell scripts, Batch files and C# wrappers have been replaced by a single native Rust engine with memory safety, near-instant response (< 10 ms) and a stable architecture.
 
 ---
 
-## مميزات الإصدار الأصلي (Native Rust Engine)
+## Features (Native Rust Engine)
 
-1. **محرك أصلي فائق السرعة والأداء (Zero Latency)**:
-   - تكامل مباشر مع سجل النظام (Windows Registry عبر `RegOpenKeyExW`, `RegSetValueExW`).
-   - تحكم مباشر في الخدمات عبر مدير التحكم بالخدمات Win32 SCM (`OpenSCManagerW`, `ChangeServiceConfigW`).
-   - تعديل خطط الطاقة وإعدادات المعالج عبر Win32 Power Management API.
-   - حماية متقدمة عند تنظيف القرص تمنع تتبع نقاط التوجيه (`FILE_ATTRIBUTE_REPARSE_POINT` / Junctions) وتمنع تجاوز الحدود الجذرية.
-2. **محرك معاملات موثوق وتراجع ذكي (Transaction Journal Engine)**:
-   - متوافق 100% مع مواصفات JSON Schema v3.
-   - حفظ لقطات كاملة لكل قيمة قبل أي تعديل.
-   - تتبع مالكي المفاتيح (Ownership Tracking) والتراجع الانتقائي والآمن دون أي قيم افتراضية تخمينية.
-3. **واجهة رسومية حديثة ومسرعة بالعتاد (DirectX / GPU Accelerated GUI)**:
-   - مبنية على مكتبة `eframe` / `egui`.
-   - دعم كامل للغتين العربية والإنجليزية بتبديل فوري.
-   - 3 سمات داكنة حديثة: Dark Obsidian، Midnight OLED، Cyber Neon.
-   - مراقبة حية لاستهلاك المعالج والذاكرة العشوائية (RAM Telemetry).
-   - 12 قسماً تغطي كافة احتياجات النظام: الأمان، الألعاب، توجيه المعالج، التنظيف، الشبكة، واجهة ويندوز 11، إزالة المخلفات، وإدارة اللقطات.
-4. **أداة موحدة متعددة الأوضاع (Unified Executable)**:
-   - تشغيل تلقائي كواجهة رسومية GUI عند النقر المزدوج من مستكشف الملفات.
-   - تشغيل فوري في سطر الأوامر CLI عند تمرير معاملات في الطرفية.
-
----
-
-## بنية المشروع (Workspace Structure)
-
-المشروع مبني كـ Cargo Workspace موحد ومنظم:
-- `crates/win-tweak-core`: مكتبة النواة (Win32 APIs، السجل، الخدمات، محرك المعاملات واللقطات، كتالوج الـ 71 خياراً، والتحقق المسبق).
-- `crates/win-tweak-cli`: محرك سطر الأوامر (CLI) خفيف وفوري الحجم (~1 MB).
-- `crates/win-tweak-gui`: واجهة رسومية متطورة مسرعة رسومياً (~7.5 MB).
-- `crates/win-tweak-tool`: الحزمة الموحدة التي تجمع الواجهة والطرفية في ملف تنفيذي واحد مستقل (~7.8 MB).
+1. **Fast native engine**
+   - Direct Windows Registry access (`RegOpenKeyExW`, `RegSetValueExW`).
+   - Direct service control through the Win32 Service Control Manager (`OpenSCManagerW`, `ChangeServiceConfigW`).
+   - Power plans and processor settings through the Win32 Power Management API.
+   - Disk cleanup refuses to follow reparse points (`FILE_ATTRIBUTE_REPARSE_POINT` / junctions) and never escapes its root.
+2. **Transaction journal with safe rollback**
+   - Compatible with the JSON Schema v3 snapshot format.
+   - Every value is snapshotted before it is changed.
+   - Ownership tracking for selective, safe rollback, with no guessed default values.
+3. **Modern GPU-accelerated GUI**
+   - Built with `eframe` / `egui`.
+   - Full English and Arabic support with instant switching. The GUI starts in your Windows display language and remembers the last language you chose; exported reports use the selected language.
+   - 3 dark themes: Dark Obsidian, Midnight OLED, Cyber Neon.
+   - Live CPU and RAM telemetry.
+   - 12 tabs: security, gaming, CPU tuning, cleanup, network, Windows 11 UI, debloat, apps, startup, repair, hardening and snapshots.
+4. **Single unified executable**
+   - Double-click from Explorer to open the GUI.
+   - Pass arguments in a terminal to run the CLI.
 
 ---
 
-## البناء والتجميع (Build Instructions)
+## Workspace Structure
 
-يتطلب بناء المشروع تثبيت **Rust 1.89.0+** (المحدد في بيانات حزم `Cargo.lock` ومثبت على GNU أو MSVC):
+The project is a single Cargo workspace:
+- `crates/win-tweak-core`: core library (Win32 APIs, registry, services, transaction and snapshot engine, the 71-option catalog, and pre-flight validation).
+- `crates/win-tweak-cli`: lightweight command-line engine (~1 MB).
+- `crates/win-tweak-gui`: GPU-accelerated GUI (~7.5 MB).
+- `crates/win-tweak-tool`: the unified package that ships the GUI and CLI in one standalone executable (~7.8 MB).
+
+---
+
+## Build Instructions
+
+Requires **Rust 1.89.0+** (from the locked `Cargo.lock` dependency metadata; GNU or MSVC toolchain):
 
 ```powershell
-# بناء الحزم الموحدة في وضع Release مع التحقق من التثبيت المقفل
+# Build all crates in release mode with the locked dependency set
 cargo build --release --locked --workspace
 
-# تشغيل حزمة الاختبارات الشاملة المعزولة (Unit & Integration Tests)
+# Run the isolated unit and integration test suites
 cargo test --workspace --locked
 
-# إصدار كامل بأمر واحد: fmt + clippy + tests + build + SHA-256 + فحوصات قراءة فقط
-# (أضف -CopyToRoot لنسخ الملف التنفيذي إلى جذر المشروع)
+# One-command release: fmt + clippy + tests + build + SHA-256 + read-only smoke tests
+# (add -CopyToRoot to copy the executable to the project root)
 powershell -ExecutionPolicy Bypass -File scripts\release.ps1
 ```
 
-تتواجد الملفات التنفيذية الناتجة داخل المجلد:
-`target\release\`
-- `win-tweak-tool.exe` (الملف التنفيذي الشامل والموصى به مع الأيقونة والمانيفست المدمجين)
-- `win-tweak-cli.exe` (النسخة الطرفية المستقلة)
-- `win-tweak-gui.exe` (الواجهة الرسومية المستقلة)
+Build output in `target\release\`:
+- `win-tweak-tool.exe` (recommended all-in-one executable with embedded icon and manifest)
+- `win-tweak-cli.exe` (standalone CLI)
+- `win-tweak-gui.exe` (standalone GUI)
 
-### التوافقية وأدوات النظام (Platform Executables Disclosure)
-تعتمد الأداة على واجهات Win32 الأصلية في السجل والخدمات ومراقبة الذاكرة ومعالجة الملفات والواجهة الرسومية. بالنسبة للعمليات الإدارية الخاصة بالنظام التي تتطلب واجهات متخصصة لويندوز (مثل فحص سلامة الأقراص الفيزيائية، إعادة تسجيل حزم Windows Store، إصلاح ملفات النظام DISM/SFC، تنظيف كاش التحديثات، وتثبيت حزم الـ Runtimes الرسمية عبر WinGet)، يتم استدعاء أدوات النظام الموثوقة من مسار `%SystemRoot%\System32` بشكل آمن ومفحوص:
-- `powershell.exe` (للاستعلام عن `Get-PhysicalDisk` وإعادة تسجيل حزم Store).
-- `dism.exe` و `sfc.exe` (لإصلاح ملفات النظام المدمجة).
-- `netsh.exe` و `ipconfig.exe` (لإعادة ضبط مكدس TCP/IP والـ DNS).
-- `powercfg.exe` (لإدارة إعدادات خطط الطاقة المتقدمة).
-- `winget.exe` (للتثبيت والترقية الصامتة لحزم Visual C++ و DirectX والتطبيقات الرسمية).
+### Platform Executables Disclosure
+The tool uses native Win32 APIs for the registry, services, memory monitoring, file handling and the GUI. For system administration tasks that need specialized Windows interfaces (physical disk health, re-registering the Windows Store, DISM/SFC system-file repair, clearing the update cache, and installing official runtimes through WinGet), it calls trusted system tools from `%SystemRoot%\System32` with checked arguments:
+- `powershell.exe` (`Get-PhysicalDisk` queries and Store package re-registration).
+- `dism.exe` and `sfc.exe` (built-in system-file repair).
+- `netsh.exe` and `ipconfig.exe` (TCP/IP stack and DNS reset).
+- `powercfg.exe` (advanced power plan settings).
+- `winget.exe` (silent install and upgrade of Visual C++, DirectX and official apps).
 
 ---
 
-## الاستخدام عبر سطر الأوامر (CLI Usage)
+## CLI Usage
 
 ```powershell
-# التحقق من جاهزية النظام دون أي تعديل
+# Check system readiness without changing anything
 .\win-tweak-tool.exe --check
 
-# إخراج تقرير الجاهزية بصيغة JSON
+# Readiness report as JSON
 .\win-tweak-tool.exe --check --json
 
-# معاينة خطة التعديل لتجهيز الألعاب دون تطبيق
+# Preview the gaming plan without applying it
 .\win-tweak-tool.exe --gaming --plan
 
-# تطبيق تجهيز الخصوصية والأمان المستقر
+# Apply the stable privacy & security preset
 .\win-tweak-tool.exe --safe
 
-# تطبيق تجهيز ألعاب الرياضات الإلكترونية (Esports Boost)
+# Apply the Esports Boost gaming preset
 .\win-tweak-tool.exe --gaming
 
-# تطبيق تجهيز الأداء الأقصى (Max Performance)
+# Apply the Max Performance preset
 .\win-tweak-tool.exe --performance
 
-# تطبيق التجهيز الشامل (Max)
+# Apply the full Max preset
 .\win-tweak-tool.exe --max
 
-# استرجاع كافة الإعدادات الأصلية المسجلة في اللقطات (Rollback)
+# Roll back every setting recorded in the snapshots
 .\win-tweak-tool.exe --restore-defaults
 ```
 
-### المعاملات المدعومة (Options & Flags):
-| المعامل | الوظيفة |
+### Options & Flags
+| Option | Description |
 |---|---|
-| `--safe` | تطبيق تجهيز الأمان والخصوصية الأساسي المستقر |
-| `--gaming` | تطبيق تحسينات الألعاب والـ IFEO وحصص المعالج |
-| `--performance` | تطبيق تحسينات استجابة النظام وخطط الطاقة القصوى |
-| `--balanced` | تطبيق التجهيز المتوازن للاستخدام اليومي |
-| `--privacy` | تطبيق تخفيض استنزاف الخصوصية والقياس عن بعد (Telemetry) |
-| `--max` | تطبيق أقصى إزالة للمخلفات والتصليد الأمني |
-| `--restore-defaults` | استرجاع كافة التعديلات المسجلة وإعادتها لحالتها الأصلية |
-| `--plan` | معاينة خطة التنفيذ وفحص التوافق دون إجراء أي تعديل (قراءة فقط 100%) |
-| `--check` | فحص قدرات النظام وجاهزية البيئة التشغيلية |
-| `--hardware-diag` | تقرير تشخيص عتاد شامل (قنوات الرام، سرعة XMP، حالة TRIM و HAGS، والمعالج) |
-| `--flush-ram` | تحرير وتخفيف مجموعات العمل الخاملة للبرامج (Working Sets Trim) |
-| `--clean-caches` | تنظيف الكاش والملفات المؤقتة وسلة المحذوفات بشكل آمن ومحمي |
-| `--startup` | استعراض قائمة برامج بدء التشغيل وحالتها ومساراتها |
-| `--repair <task>` | تشغيل مهام الصيانة والإصلاح (`sfc`, `store`, `update`, `spooler`, `audio-net`) |
-| `--disk-health` | فحص سلامة وحدات التخزين الفيزيائية والحالة التشغيلية |
-| `--export-report [txt|html]` | تصدير تقرير فحص النظام الشامل كملف نصي أو صفحة HTML تفاعلية |
-| `--upgrade-apps` | ترقية كافة البرامج المثبتة عبر حزم WinGet الرسمية |
-| `--tweak`, `-t` | تحديد خيار أو أكثر من الكتالوج مباشرة (أو تمريرها كوسائط موضعية) |
-| `--profile <path>` | استيراد وتطبيق ملف تعريف مخصص بصيغة JSON |
-| `--export-profile <path>` | تصدير الخيارات المحددة إلى ملف JSON موقع بـ SHA-256 |
-| `--diff-profile <path>` | التحقق من بصمة SHA-256 ومعاينة تغييرات السجل بدون تعديل النظام |
-| `--recommend` | اكتشاف معمارية المعالج والعتاد واقتراح التجهيز الأنسب |
-| `--dpc` | قياس تشتت جدولة النظام وزمن الاستجابة (Responsiveness / Wake-up Jitter) |
-| `--dns-bench` | قياس زمن الاستجابة لمزودي DNS وترتيب الأسرع |
-| `--restore-point` | إنشاء نقطة استعادة نظام ويندوز يدوياً |
-| `--debloat-list` | عرض قائمة تطبيقات UWP غير الضرورية القابلة للإزالة بأمان |
-| `--anticheat-check` | فحص توافق إعدادات الأمان المحلية مع أنظمة مكافحة الغش |
-| `--daemon` | تشغيل خدمة تحسين الألعاب الخلفية التلقائية |
-| `--daemon-interval <ms>` | تحديد فترة الفحص لخدمة التحسين الخلفية بالمللي ثانية (الافتراضي 5000) |
-| `--daemon-once` | تشغيل دورة مراقبة واحدة لخدمة التحسين الخلفية ثم الخروج |
-| `--json` | إخراج النتائج بهيئة JSON مهيكلة للدمج البرمجي |
-| `--silent` | وضع التنفيذ الصامت بدون مطالبات تفاعلية (يتطلب تشغيلاً كمسؤول مسبقاً) |
-| `--gui`, `-g` | فرض تشغيل الواجهة الرسومية |
+| `--safe` | Apply the stable baseline security & privacy preset |
+| `--gaming` | Apply gaming optimizations (IFEO and CPU scheduling priority) |
+| `--performance` | Apply system responsiveness tweaks and the maximum power plan |
+| `--balanced` | Apply the balanced everyday preset |
+| `--privacy` | Reduce privacy leakage and telemetry |
+| `--max` | Maximum debloat and security hardening |
+| `--restore-defaults` | Roll back every recorded change to its original state |
+| `--plan` | Preview the execution plan and compatibility without changing anything (100% read-only) |
+| `--check` | Check system capabilities and environment readiness |
+| `--hardware-diag` | Full hardware diagnostics (RAM channels, XMP speed, TRIM and HAGS status, CPU) |
+| `--flush-ram` | Trim idle program working sets |
+| `--clean-caches` | Safely clean caches, temporary files and the Recycle Bin |
+| `--startup` | List startup programs with their state and paths |
+| `--repair <task>` | Run maintenance and repair tasks (`sfc`, `store`, `update`, `spooler`, `audio-net`) |
+| `--disk-health` | Check physical storage health and operational status |
+| `--export-report [txt\|html]` | Export a full system report as a text file or an HTML page (English) |
+| `--upgrade-apps` | Upgrade all installed apps through official WinGet packages |
+| `--tweak`, `-t` | Select one or more catalog options directly (or pass them as positional arguments) |
+| `--profile <path>` | Import and apply a custom JSON profile |
+| `--export-profile <path>` | Export the selected options to a SHA-256 checksummed JSON file |
+| `--diff-profile <path>` | Verify the SHA-256 checksum and preview registry changes without modifying the system |
+| `--recommend` | Detect the CPU and hardware and recommend the best preset |
+| `--dpc` | Measure scheduler wake-up jitter (a responsiveness estimate, not a DPC trace) |
+| `--dns-bench` | Measure DNS provider latency and rank the fastest |
+| `--restore-point` | Manually create a Windows System Restore point |
+| `--debloat-list` | List unnecessary UWP apps that can be removed safely |
+| `--anticheat-check` | Check local security settings against anti-cheat requirements |
+| `--daemon` | Run the automatic background game-boost service |
+| `--daemon-interval <ms>` | Background service polling interval in milliseconds (default 5000) |
+| `--daemon-once` | Run one background monitoring cycle, then exit |
+| `--json` | Output structured JSON for scripting |
+| `--silent` | Silent mode with no interactive prompts (must already run as administrator) |
+| `--gui`, `-g` | Force the GUI to open |
 
 ---
 
-## الحفظ والاسترجاع الآمن (Snapshots & Rollbacks)
+## Snapshots & Rollbacks
 
-- قبل إجراء أي تغيير على السجل أو الخدمات أو النظام، يتم تسجيل القيمة والنوع والبيانات الحالية تلقائياً في ملف لقطة JSON (`snapshot_*.json`) ضمن مجلد `%USERPROFILE%\WindowsTweakTool_Backup`.
-- عند استخدام خيار `--restore-defaults`، يُعاد النظام إلى حالته المحفوظة بدقة، مع مراعاة تبعيات التعديلات ومطابقة الأنواع المسجلة (`REG_DWORD`, `REG_SZ`, `REG_QWORD`, `REG_EXPAND_SZ`, إلخ).
+- Before any registry, service or system change, the current value, type and data are recorded automatically in a JSON snapshot (`snapshot_*.json`) under `%USERPROFILE%\WindowsTweakTool_Backup`.
+- `--restore-defaults` returns the system to its saved state exactly, respecting change dependencies and the recorded value types (`REG_DWORD`, `REG_SZ`, `REG_QWORD`, `REG_EXPAND_SZ`, etc.).
 
 ---
 
-## الترخيص (License)
-مرخص بموجب ترخيص MIT License.
+## License
+Licensed under the MIT License.

@@ -12,6 +12,7 @@ windows = { version = "0.58", features = [
     "Foundation_Collections",
     "Management_Deployment",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_System_Services",

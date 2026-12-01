@@ -496,6 +496,48 @@ pub struct TweakToolApp {
     worker_rx: mpsc::Receiver<WorkerMessage>,
 }
 
+fn lang_pref_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|d| {
+        std::path::PathBuf::from(d)
+            .join("WindowsTweakTool")
+            .join("language.txt")
+    })
+}
+
+fn parse_lang_pref(s: &str) -> Option<AppLang> {
+    match s.trim() {
+        "en" => Some(AppLang::English),
+        "ar" => Some(AppLang::Arabic),
+        _ => None,
+    }
+}
+
+/// Saved choice first; otherwise follow the Windows display language (Arabic → Arabic, else English).
+fn load_lang_pref() -> AppLang {
+    lang_pref_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| parse_lang_pref(&s))
+        .unwrap_or(if win_tweak_core::is_arabic_ui_language() {
+            AppLang::Arabic
+        } else {
+            AppLang::English
+        })
+}
+
+fn save_lang_pref(lang: AppLang) {
+    // Best-effort: a failed write only means the default language is used next launch.
+    if let Some(path) = lang_pref_path() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let code = match lang {
+            AppLang::English => "en",
+            AppLang::Arabic => "ar",
+        };
+        let _ = std::fs::write(path, code);
+    }
+}
+
 fn dirs_or_desktop() -> std::path::PathBuf {
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
         let desk = std::path::PathBuf::from(userprofile).join("Desktop");
@@ -633,6 +675,17 @@ impl TweakToolApp {
         };
         self.status_bilingual = Some((ar, en));
         self.status_is_error = is_error;
+    }
+
+    /// Switches the UI language and re-selects the current bilingual status message.
+    pub fn set_lang(&mut self, lang: AppLang) {
+        self.lang = lang;
+        if let Some((ref ar, ref en)) = self.status_bilingual {
+            self.status_message = match lang {
+                AppLang::Arabic => ar.clone(),
+                AppLang::English => en.clone(),
+            };
+        }
     }
 
     /// Stores a raw, unshaped dynamic status message (e.g. engine error string).
@@ -1106,15 +1159,16 @@ impl TweakToolApp {
             );
         }
         let out_dir = dirs_or_desktop();
+        let english = self.lang == AppLang::English;
         let tx = self.worker_tx.clone();
         let ctx_clone = ctx.clone();
         if std::thread::Builder::new()
             .name("win-tweak-report-export".to_string())
             .spawn(move || {
                 let result = if is_html {
-                    export_html_benchmark_report(&out_dir)
+                    export_html_benchmark_report(&out_dir, english)
                 } else {
-                    export_system_report(&out_dir)
+                    export_system_report(&out_dir, english)
                 }
                 .map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::ReportExported { is_html, result });
@@ -1435,16 +1489,12 @@ impl TweakToolApp {
                     "العربية"
                 };
                 if ui.button(lang_btn_label).clicked() {
-                    this.lang = match this.lang {
+                    let next = match this.lang {
                         AppLang::Arabic => AppLang::English,
                         AppLang::English => AppLang::Arabic,
                     };
-                    if let Some((ref ar, ref en)) = this.status_bilingual {
-                        this.status_message = match this.lang {
-                            AppLang::Arabic => ar.clone(),
-                            AppLang::English => en.clone(),
-                        };
-                    }
+                    this.set_lang(next);
+                    save_lang_pref(next);
                 }
 
                 // Theme selector
@@ -3597,7 +3647,9 @@ pub fn run_gui() -> eframe::Result<()> {
             }
 
             cc.egui_ctx.set_fonts(fonts);
-            Ok(Box::new(TweakToolApp::default()))
+            let mut app = TweakToolApp::default();
+            app.set_lang(load_lang_pref());
+            Ok(Box::new(app))
         }),
     )
 }
@@ -3606,6 +3658,24 @@ pub fn run_gui() -> eframe::Result<()> {
 mod tests {
     use super::*;
     use eframe::App;
+
+    #[test]
+    fn lang_pref_parses_saved_codes_only() {
+        assert_eq!(parse_lang_pref("en"), Some(AppLang::English));
+        assert_eq!(parse_lang_pref("ar\r\n"), Some(AppLang::Arabic));
+        assert_eq!(parse_lang_pref(""), None);
+        assert_eq!(parse_lang_pref("fr"), None);
+    }
+
+    #[test]
+    fn set_lang_switches_bilingual_status() {
+        let mut app = TweakToolApp::default();
+        app.set_status("مرحبا", "Hello", false);
+        app.set_lang(AppLang::English);
+        assert_eq!(app.status_message, "Hello");
+        app.set_lang(AppLang::Arabic);
+        assert_eq!(app.status_message, "مرحبا");
+    }
 
     fn contains_presentation_forms(s: &str) -> bool {
         s.chars().any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c))

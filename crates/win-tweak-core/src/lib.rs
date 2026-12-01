@@ -363,6 +363,12 @@ pub fn get_system32_exe(name: &str) -> Result<std::path::PathBuf> {
     )))
 }
 
+/// True when the Windows display (UI) language is Arabic (primary language ID `LANG_ARABIC` = 0x01).
+pub fn is_arabic_ui_language() -> bool {
+    let lang_id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+    lang_id & 0x3FF == 0x01
+}
+
 pub fn is_elevated() -> bool {
     static ELEVATED_CACHE: OnceLock<bool> = OnceLock::new();
     *ELEVATED_CACHE.get_or_init(|| unsafe {

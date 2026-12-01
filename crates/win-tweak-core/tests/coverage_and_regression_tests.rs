@@ -428,21 +428,32 @@ fn test_maintenance_report_exports_create_dir_and_format_content() {
     let nested_reports = tmp.path().join("deep").join("reports_out");
     assert!(!nested_reports.exists());
 
-    let txt_path = export_system_report(&nested_reports).expect("TXT report export must succeed");
-    assert!(txt_path.is_file());
-    assert_eq!(txt_path.extension().and_then(|e| e.to_str()), Some("txt"));
-    let txt_body = fs::read_to_string(&txt_path).unwrap();
-    assert!(txt_body.contains("WINDOWS 10 & 11 TWEAK TOOL"));
-    assert!(txt_body.contains("CPU"));
+    for english in [false, true] {
+        let txt_path =
+            export_system_report(&nested_reports, english).expect("TXT report export must succeed");
+        assert!(txt_path.is_file());
+        assert_eq!(txt_path.extension().and_then(|e| e.to_str()), Some("txt"));
+        let txt_body = fs::read_to_string(&txt_path).unwrap();
+        assert!(txt_body.contains("WINDOWS 10 & 11 TWEAK TOOL"));
+        assert!(txt_body.contains("CPU"));
+        assert_eq!(txt_body.contains("System Diagnostics Report"), english);
+        assert_eq!(txt_body.contains("تقرير تشخيص"), !english);
 
-    let html_path =
-        export_html_benchmark_report(&nested_reports).expect("HTML report export must succeed");
-    assert!(html_path.is_file());
-    assert_eq!(html_path.extension().and_then(|e| e.to_str()), Some("html"));
-    let html_body = fs::read_to_string(&html_path).unwrap();
-    assert!(html_body.starts_with("<!DOCTYPE html>"));
-    assert!(html_body.contains("</html>"));
-    assert!(html_body.contains("Windows Tweak Tool"));
+        let html_path = export_html_benchmark_report(&nested_reports, english)
+            .expect("HTML report export must succeed");
+        assert!(html_path.is_file());
+        assert_eq!(html_path.extension().and_then(|e| e.to_str()), Some("html"));
+        let html_body = fs::read_to_string(&html_path).unwrap();
+        assert!(html_body.starts_with("<!DOCTYPE html>"));
+        assert!(html_body.contains("</html>"));
+        assert!(html_body.contains("Windows Tweak Tool"));
+        let expected_tag = if english {
+            r#"<html lang="en" dir="ltr">"#
+        } else {
+            r#"<html lang="ar" dir="rtl">"#
+        };
+        assert!(html_body.contains(expected_tag));
+    }
 }
 
 #[test]

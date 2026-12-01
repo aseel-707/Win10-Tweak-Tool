@@ -1507,7 +1507,7 @@ fn test_winget_injection_html_escaping_profile_limits_and_crypto_ct() {
     fs::create_dir_all(&real_out).unwrap();
     assert!(create_junction(&link_out, &real_out));
     assert!(matches!(
-        export_html_benchmark_report(&link_out),
+        export_html_benchmark_report(&link_out, false),
         Err(TweakError::Safety(_))
     ));
     let _ = fs::remove_dir(&link_out);

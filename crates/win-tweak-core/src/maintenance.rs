@@ -580,44 +580,89 @@ fn write_report_file_no_overwrite(
     }
 }
 
-pub fn export_system_report(output_dir: &Path) -> Result<PathBuf> {
+/// Writes a plain-text system report in English (`english = true`) or Arabic.
+pub fn export_system_report(output_dir: &Path, english: bool) -> Result<PathBuf> {
     let diag = get_hardware_diagnostics();
     let safe_dir = validate_and_prepare_report_dir(output_dir)?;
+    let t = |ar: &'static str, en: &'static str| if english { en } else { ar };
+    let (xmp, trim, hags, rec) = if english {
+        (
+            &diag.xmp_status_en,
+            &diag.trim_status_en,
+            &diag.hags_status_en,
+            &diag.recommendation.name_en,
+        )
+    } else {
+        (
+            &diag.xmp_status_ar,
+            &diag.trim_status_ar,
+            &diag.hags_status_ar,
+            &diag.recommendation.name_ar,
+        )
+    };
 
     let mut report = String::new();
     report.push_str(
         "================================================================================\n",
     );
     report.push_str(&format!(
-        "       تقرير تشخيص وتحسين النظام - WINDOWS 10 & 11 TWEAK TOOL {}\n",
+        "       {} - WINDOWS 10 & 11 TWEAK TOOL {}\n",
+        t("تقرير تشخيص وتحسين النظام", "System Diagnostics Report"),
         env!("CARGO_PKG_VERSION")
     ));
     report.push_str(&format!(
-        "       تاريخ التقرير: {}\n",
+        "       {}: {}\n",
+        t("تاريخ التقرير", "Report date"),
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
     ));
     report.push_str(
         "================================================================================\n\n",
     );
 
-    report.push_str("[1. مواصفات العتاد والمعالج]\n");
-    report.push_str(&format!("  المعالج (CPU) : {}\n", diag.cpu_name));
-    report.push_str(&format!("  كرت الشاشة    : {}\n", diag.gpu_name));
+    report.push_str(t("[1. مواصفات العتاد والمعالج]\n", "[1. Hardware & CPU]\n"));
     report.push_str(&format!(
-        "  الذاكرة (RAM) : {:.1} GB ({})\n",
-        diag.total_ram_gb, diag.channel_mode
+        "  {} : {}\n",
+        t("المعالج (CPU)", "CPU          "),
+        diag.cpu_name
     ));
-    report.push_str(&format!("  حالة XMP/EXPO : {}\n", diag.xmp_status_en));
-    report.push_str(&format!("  حالة TRIM     : {}\n", diag.trim_status_en));
-    report.push_str(&format!("  حالة HAGS     : {}\n\n", diag.hags_status_en));
+    report.push_str(&format!(
+        "  {} : {}\n",
+        t("كرت الشاشة   ", "GPU          "),
+        diag.gpu_name
+    ));
+    report.push_str(&format!(
+        "  {} : {:.1} GB ({})\n",
+        t("الذاكرة (RAM)", "Memory (RAM) "),
+        diag.total_ram_gb,
+        diag.channel_mode
+    ));
+    report.push_str(&format!(
+        "  {} : {}\n",
+        t("حالة XMP/EXPO", "XMP/EXPO     "),
+        xmp
+    ));
+    report.push_str(&format!(
+        "  {} : {}\n",
+        t("حالة TRIM    ", "TRIM         "),
+        trim
+    ));
+    report.push_str(&format!(
+        "  {} : {}\n\n",
+        t("حالة HAGS    ", "HAGS         "),
+        hags
+    ));
 
-    report.push_str("[2. تفاصيل المعمارية والنظام]\n");
+    report.push_str(t(
+        "[2. تفاصيل المعمارية والنظام]\n",
+        "[2. Architecture & System Details]\n",
+    ));
     for detail in &diag.details {
         report.push_str(&format!("  - {}\n", detail));
     }
     report.push_str(&format!(
-        "\nالوضع الموصى به: {}\n",
-        diag.recommendation.name_en
+        "\n{}: {}\n",
+        t("الوضع الموصى به", "Recommended preset"),
+        rec
     ));
     report.push_str(
         "================================================================================\n",
@@ -626,19 +671,62 @@ pub fn export_system_report(output_dir: &Path) -> Result<PathBuf> {
     write_report_file_no_overwrite(&safe_dir, "SystemReport", "txt", report.as_bytes())
 }
 
-pub fn export_html_benchmark_report(output_dir: &Path) -> Result<PathBuf> {
+/// Writes an HTML benchmark report in English (`english = true`, LTR) or Arabic (RTL).
+pub fn export_html_benchmark_report(output_dir: &Path, english: bool) -> Result<PathBuf> {
     let diag = get_hardware_diagnostics();
     let safe_dir = validate_and_prepare_report_dir(output_dir)?;
+    let t = |ar: &'static str, en: &'static str| if english { en } else { ar };
+    let (lang, dir) = if english {
+        ("en", "ltr")
+    } else {
+        ("ar", "rtl")
+    };
+    let (trim, hags, xmp, rec) = if english {
+        (
+            &diag.trim_status_en,
+            &diag.hags_status_en,
+            &diag.xmp_status_en,
+            &diag.recommendation.name_en,
+        )
+    } else {
+        (
+            &diag.trim_status_ar,
+            &diag.hags_status_ar,
+            &diag.xmp_status_ar,
+            &diag.recommendation.name_ar,
+        )
+    };
 
     let ver = env!("CARGO_PKG_VERSION");
+    let title = t(
+        "تقرير أداء وتحسين النظام",
+        "System Performance & Optimization Report",
+    );
+    let heading = t(
+        "تقرير تحسين واستجابة النظام",
+        "System Optimization & Responsiveness Report",
+    );
+    let date_label = t("تاريخ التقرير", "Report date");
+    let cpu_label = t("المعالج (CPU)", "Processor (CPU)");
+    let gpu_label = t("كرت الشاشة (GPU)", "Graphics (GPU)");
+    let ram_label = t("حجم وقنوات الذاكرة (RAM)", "Memory size & channels (RAM)");
+    let diag_title = t(
+        "تشخيص الاستجابة والتسريع العتادي",
+        "Responsiveness & Hardware Acceleration",
+    );
+    let trim_label = t("حالة TRIM لوحدات التخزين", "Storage TRIM status");
+    let hags_label = t("حالة جدولة الرسومات HAGS", "GPU scheduling (HAGS)");
+    let xmp_label = t("ملف XMP/EXPO لسرعة الرام", "RAM XMP/EXPO profile");
+    let rec_label = t("الوضع الموصى به لجهازك", "Recommended preset for this PC");
+    let details_title = t("التفاصيل الفنية للنظام", "Technical System Details");
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="ar" dir="rtl">
+<html lang="{lang}" dir="{dir}">
 <head>
     <meta charset="UTF-8">
-    <title>تقرير أداء وتحسين النظام - Windows Tweak Tool {ver}</title>
+    <title>{title} - Windows Tweak Tool {ver}</title>
     <style>
-        body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #0d1117; color: #f0f6fc; margin: 0; padding: 24px; direction: rtl; }}
+        body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #0d1117; color: #f0f6fc; margin: 0; padding: 24px; direction: {dir}; }}
         .container {{ max-width: 960px; margin: 0 auto; background: #161b22; border-radius: 12px; padding: 32px; border: 1px solid #30363d; }}
         .header {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #30363d; padding-bottom: 20px; }}
         h1 {{ color: #10b981; margin: 0; font-size: 24px; }}
@@ -655,36 +743,36 @@ pub fn export_html_benchmark_report(output_dir: &Path) -> Result<PathBuf> {
     <div class="container">
         <div class="header">
             <div>
-                <h1>تقرير تحسين واستجابة النظام - Windows Tweak Tool</h1>
-                <p style="color: #8b949e; margin: 4px 0 0 0;">تاريخ التقرير: {}</p>
+                <h1>{heading} - Windows Tweak Tool</h1>
+                <p style="color: #8b949e; margin: 4px 0 0 0;">{date_label}: {}</p>
             </div>
             <span class="badge">Windows 10/11 v{ver}</span>
         </div>
 
         <div class="metrics-grid">
             <div class="card">
-                <div class="card-title">المعالج (CPU)</div>
+                <div class="card-title">{cpu_label}</div>
                 <div class="card-value">{}</div>
             </div>
             <div class="card">
-                <div class="card-title">كرت الشاشة (GPU)</div>
+                <div class="card-title">{gpu_label}</div>
                 <div class="card-value">{}</div>
             </div>
             <div class="card">
-                <div class="card-title">حجم وقنوات الذاكرة (RAM)</div>
+                <div class="card-title">{ram_label}</div>
                 <div class="card-value">{:.1} GB ({})</div>
             </div>
         </div>
 
-        <div class="section-title">تشخيص الاستجابة والتسريع العتادي</div>
+        <div class="section-title">{diag_title}</div>
         <ul>
-            <li><strong>حالة TRIM لوحدات التخزين:</strong> {}</li>
-            <li><strong>حالة جدولة الرسومات HAGS:</strong> {}</li>
-            <li><strong>ملف XMP/EXPO لسرعة الرام:</strong> {}</li>
-            <li><strong>الوضع الموصى به لجهازك:</strong> {}</li>
+            <li><strong>{trim_label}:</strong> {}</li>
+            <li><strong>{hags_label}:</strong> {}</li>
+            <li><strong>{xmp_label}:</strong> {}</li>
+            <li><strong>{rec_label}:</strong> {}</li>
         </ul>
 
-        <div class="section-title">التفاصيل الفنية للنظام</div>
+        <div class="section-title">{details_title}</div>
         <ul>
             {}
         </ul>
@@ -696,10 +784,10 @@ pub fn export_html_benchmark_report(output_dir: &Path) -> Result<PathBuf> {
         html_escape(&diag.gpu_name),
         diag.total_ram_gb,
         html_escape(&diag.channel_mode),
-        html_escape(&diag.trim_status_ar),
-        html_escape(&diag.hags_status_ar),
-        html_escape(&diag.xmp_status_ar),
-        html_escape(&diag.recommendation.name_ar),
+        html_escape(trim),
+        html_escape(hags),
+        html_escape(xmp),
+        html_escape(rec),
         diag.details
             .iter()
             .map(|d| format!("<li>{}</li>", html_escape(d)))

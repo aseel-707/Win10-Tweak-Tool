@@ -538,9 +538,9 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
         let reports_dir = win_tweak_core::Journal::default_dir().join("reports");
         let format_lower = format_str.to_ascii_lowercase();
         let path_res = if format_lower == "html" {
-            win_tweak_core::export_html_benchmark_report(&reports_dir)
+            win_tweak_core::export_html_benchmark_report(&reports_dir, true)
         } else {
-            win_tweak_core::export_system_report(&reports_dir)
+            win_tweak_core::export_system_report(&reports_dir, true)
         };
 
         match path_res {
