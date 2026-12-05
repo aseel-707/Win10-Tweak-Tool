@@ -189,7 +189,7 @@ pub fn get_active_network_interfaces() -> Vec<String> {
 
 fn active_interfaces() -> Result<Vec<String>> {
     let ps = crate::get_system32_exe("powershell.exe")?;
-    let script = r#"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $adapters = @(Get-NetAdapter -ErrorAction Stop | Where-Object Status -eq 'Up' | Select-Object -ExpandProperty Name); ConvertTo-Json -InputObject $adapters -Compress"#;
+    let script = r#"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $adapters = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object Status -eq 'Up' | Select-Object -ExpandProperty Name); ConvertTo-Json -InputObject $adapters -Compress"#;
     let out = Command::new(ps)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()?;
@@ -513,20 +513,9 @@ pub fn apply_network_latency_tuning(journal: &Journal) -> Result<()> {
         "DWord",
     )?;
 
-    // 3. Default TTL and TCP Offloading
-    journal.set_reg(
-        "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-        "DefaultTTL",
-        &json!(64),
-        "DWord",
-    )?;
-
-    journal.set_reg(
-        "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-        "EnableTCPA",
-        &json!(1),
-        "DWord",
-    )?;
+    // NOTE: DefaultTTL / EnableTCPA were removed. DefaultTTL=64 only changes the OS
+    // fingerprint (Windows default is 128) and EnableTCPA is a legacy offload switch;
+    // neither lowers latency on modern Windows.
 
     if journal.is_dry_run() {
         return Ok(());
@@ -535,30 +524,24 @@ pub fn apply_network_latency_tuning(journal: &Journal) -> Result<()> {
     // Save current netsh TCP state for atomic rollback
     journal.save_tcp_global_original_state()?;
 
-    // 4. Netsh global TCP settings
+    // Netsh global TCP settings. ECN is deliberately NOT forced on: many home routers and
+    // ISP middleboxes mishandle ECN-marked packets, causing stalled or dropped connections.
     run_netsh_checked(&["int", "tcp", "set", "global", "autotuninglevel=normal"])?;
-    run_netsh_checked(&["int", "tcp", "set", "global", "ecncapability=enabled"])?;
     enable_rss_checked()?;
 
-    // 5. TCP Congestion Provider tuning (Attempt BBR, fallback to Cubic / Default)
+    // Congestion provider: CUBIC (Windows default), fallback to "default".
+    // BBR/BBR2 is deliberately NOT used: on Windows 11 it breaks loopback (localhost) TCP,
+    // which freezes apps whose UI talks to a local process (Steam client, game launchers,
+    // Electron/CEF apps, dev servers).
     if run_netsh_checked(&[
         "int",
         "tcp",
         "set",
         "supplemental",
         "template=internet",
-        "congestionprovider=bbr",
+        "congestionprovider=cubic",
     ])
     .is_err()
-        && run_netsh_checked(&[
-            "int",
-            "tcp",
-            "set",
-            "supplemental",
-            "template=internet",
-            "congestionprovider=cubic",
-        ])
-        .is_err()
     {
         run_netsh_checked(&[
             "int",
@@ -573,7 +556,10 @@ pub fn apply_network_latency_tuning(journal: &Journal) -> Result<()> {
     Ok(())
 }
 
-/// Applies deep TCP/IP latency parameters (autotuninglevel, ECN, RSS, DCA, Ephemeral ports, TIMED_WAIT)
+/// Applies TCP/IP latency parameters (network throttling, system responsiveness, autotuning, RSS).
+///
+/// Legacy values (DisableTaskOffload, EnableDCA, MaxUserPort, TcpTimedWaitDelay, DefaultTTL)
+/// were removed: they are ignored or obsolete on Windows 10/11 and only add risk.
 pub fn apply_tcp_latency_engine(journal: &Journal) -> Result<()> {
     journal.set_reg(
         "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
@@ -589,49 +575,14 @@ pub fn apply_tcp_latency_engine(journal: &Journal) -> Result<()> {
         "DWord",
     )?;
 
-    journal.set_reg(
-        "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-        "DisableTaskOffload",
-        &json!(0),
-        "DWord",
-    )?;
-
-    journal.set_reg(
-        "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-        "EnableDCA",
-        &json!(1),
-        "DWord",
-    )?;
-
-    journal.set_reg(
-        "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-        "MaxUserPort",
-        &json!(65534),
-        "DWord",
-    )?;
-
-    journal.set_reg(
-        "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-        "TcpTimedWaitDelay",
-        &json!(30),
-        "DWord",
-    )?;
-
-    journal.set_reg(
-        "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-        "DefaultTTL",
-        &json!(64),
-        "DWord",
-    )?;
-
     if journal.is_dry_run() {
         return Ok(());
     }
 
     journal.save_tcp_global_original_state()?;
 
+    // ECN intentionally not forced (see apply_network_latency_tuning).
     run_netsh_checked(&["int", "tcp", "set", "global", "autotuninglevel=normal"])?;
-    run_netsh_checked(&["int", "tcp", "set", "global", "ecncapability=enabled"])?;
     enable_rss_checked()?;
 
     Ok(())

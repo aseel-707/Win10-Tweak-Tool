@@ -1262,8 +1262,13 @@ impl TweakToolApp {
         key.starts_with("dns_") || key == "doh_encrypted"
     }
 
+    /// Catalog entries kept only for old-profile compatibility; never selectable.
+    fn is_retired_key(key: &str) -> bool {
+        key == "msimode" || key == "large_system_cache"
+    }
+
     fn select_key(&mut self, key: &str) {
-        if key == "msimode" {
+        if Self::is_retired_key(key) {
             return;
         }
         if Self::is_dns_key(key) {
@@ -1281,7 +1286,7 @@ impl TweakToolApp {
         let mut has_dns_selected = self.selected_keys.iter().any(|k| Self::is_dns_key(k));
 
         for &k in tab.keys() {
-            if k == "msimode" {
+            if Self::is_retired_key(k) {
                 continue;
             }
             if Self::is_dns_key(k) {
@@ -2721,7 +2726,7 @@ impl TweakToolApp {
         ui: &mut egui::Ui,
         def: &win_tweak_core::catalog::TweakDefinition,
     ) {
-        let is_unsupported = def.key == "msimode";
+        let is_unsupported = Self::is_retired_key(def.key);
         let mut checked = if is_unsupported {
             false
         } else {
@@ -4503,8 +4508,8 @@ mod tests {
         for def in catalog {
             let keys = vec![def.key.to_string()];
             let plan = get_tweak_plan(&keys, &catalog_keys, true);
-            if def.key == "msimode" {
-                assert!(!plan.success, "msimode must be marked unsupported");
+            if def.key == "msimode" || def.key == "large_system_cache" {
+                assert!(!plan.success, "{} must be marked unsupported", def.key);
             } else {
                 assert!(
                     plan.success,

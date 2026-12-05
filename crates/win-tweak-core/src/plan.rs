@@ -57,7 +57,6 @@ fn build_plan(
         "disk_io",
         "memory_mgmt",
         "fast_startup",
-        "large_system_cache",
         "ntfs_perf",
         "hags_boost",
         "visual_effects_perf",
@@ -71,6 +70,7 @@ fn build_plan(
         "harden_scripthost",
         "harden_rdp",
         "harden_ransomware",
+        "hags_boost",
         "asr_rules",
         "exploit_guard",
         "services",
@@ -118,6 +118,18 @@ fn build_plan(
 
         if key == "msimode" {
             reasons.push("GPU MSI mode is marked unavailable: per-device PCI Interrupt Management cannot be safely verified on this machine.".to_string());
+        }
+
+        if key == "large_system_cache" {
+            reasons.push("LargeSystemCache is marked unavailable: it is a server-only setting that starves application memory on desktops and causes stutter and app hangs.".to_string());
+        }
+
+        if key == "hags_boost" {
+            advisories.push("HAGS depends on GPU and driver support; on some systems it causes black screens, crashes or frozen app windows. Leave it to Windows unless you need it.".to_string());
+        }
+
+        if key == "harden_ransomware" {
+            advisories.push("Controlled Folder Access silently blocks unrecognized apps (games, launchers, mods) from saving to Documents, Desktop and Pictures.".to_string());
         }
 
         let is_reversible = crate::catalog::find_tweak(key).is_some_and(|t| t.reversible);

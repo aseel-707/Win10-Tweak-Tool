@@ -158,8 +158,23 @@ fn test_new_gaming_and_tcp_tweaks_catalog_presets_and_plan() {
         json!(0xFFFFFFFFu32)
     ));
     assert!(has_reg("tcp_latency", "SystemResponsiveness", json!(0)));
-    assert!(has_reg("tcp_latency", "EnableDCA", json!(1)));
-    assert!(has_reg("tcp_latency", "DisableTaskOffload", json!(0)));
+    // Legacy/obsolete TCP values must no longer be written by tcp_latency.
+    for legacy in [
+        "EnableDCA",
+        "DisableTaskOffload",
+        "MaxUserPort",
+        "TcpTimedWaitDelay",
+        "DefaultTTL",
+    ] {
+        assert!(
+            !diff
+                .items
+                .iter()
+                .any(|i| i.tweak_key == "tcp_latency" && i.name == legacy),
+            "tcp_latency must not write legacy value '{}'",
+            legacy
+        );
+    }
     assert!(diff
         .uncovered_operations
         .iter()

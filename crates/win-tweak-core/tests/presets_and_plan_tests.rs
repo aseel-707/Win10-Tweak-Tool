@@ -402,15 +402,12 @@ fn test_new_performance_tweaks_catalog_and_preset_wiring() {
     let catalog_map: std::collections::HashMap<&str, &win_tweak_core::catalog::TweakDefinition> =
         catalog.iter().map(|t| (t.key, t)).collect();
 
-    let new_keys = [
-        "large_system_cache",
-        "ntfs_perf",
-        "hags_boost",
-        "visual_effects_perf",
-    ];
+    let new_keys = ["ntfs_perf", "visual_effects_perf"];
+    // Opt-in only / retired: must stay in the catalog (old profiles) but never ship in presets.
+    let opt_in_keys = ["large_system_cache", "hags_boost", "harden_ransomware"];
 
     // 1. Verify existence, reversibility, and localized names
-    for key in new_keys {
+    for key in new_keys.iter().chain(opt_in_keys.iter()).copied() {
         let def = catalog_map
             .get(key)
             .unwrap_or_else(|| panic!("Key '{}' must exist in catalog", key));
@@ -445,13 +442,28 @@ fn test_new_performance_tweaks_catalog_and_preset_wiring() {
             );
         }
     }
+    for (preset_id, p) in presets.iter() {
+        for key in opt_in_keys {
+            assert!(
+                !p.keys.contains(&key.to_string()),
+                "Preset '{}' must not include risky opt-in tweak '{}'",
+                preset_id,
+                key
+            );
+        }
+    }
+
+    // large_system_cache is retired: the plan must flag it unsupported.
+    let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
+    let lsc_plan = get_tweak_plan(&["large_system_cache".to_string()], &catalog_keys, false);
+    assert!(!lsc_plan.success);
+    assert!(!lsc_plan.items[0].supported);
 
     // 3. Verify plan generation and restart attributes
-    let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
     let plan_keys: Vec<String> = new_keys.iter().map(|k| k.to_string()).collect();
     let plan = get_tweak_plan(&plan_keys, &catalog_keys, false);
     assert!(plan.success);
-    assert_eq!(plan.items.len(), 4);
+    assert_eq!(plan.items.len(), 2);
     for item in &plan.items {
         assert!(
             item.requires_restart,

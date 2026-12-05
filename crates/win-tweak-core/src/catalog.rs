@@ -243,30 +243,10 @@ static CATALOG: &[TweakDefinition] = &[
                 &json!("0"),
                 "String",
             )?;
-            j.set_reg(
-                "HKCU:\\Control Panel\\Desktop",
-                "AutoEndTasks",
-                &json!("1"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKCU:\\Control Panel\\Desktop",
-                "WaitToKillAppTimeout",
-                &json!("2000"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKCU:\\Control Panel\\Desktop",
-                "HungAppTimeout",
-                &json!("1000"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKLM:\\SYSTEM\\CurrentControlSet\\Control",
-                "WaitToKillServiceTimeout",
-                &json!("2000"),
-                "String",
-            )?;
+            // NOTE: AutoEndTasks / WaitToKillAppTimeout / HungAppTimeout / WaitToKillServiceTimeout
+            // were removed on purpose. A 1s HungAppTimeout makes Windows flag any app that is busy
+            // for a second (Steam, game launchers, installers) as "Not Responding", and the short
+            // kill timeouts force-close apps and services before they can save state.
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
                 "SystemResponsiveness",
@@ -424,18 +404,9 @@ static CATALOG: &[TweakDefinition] = &[
                 &json!("31"),
                 "String",
             )?;
-            j.set_reg(
-                "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\kbdclass\\Parameters",
-                "KeyboardDataQueueSize",
-                &json!(32),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\mouclass\\Parameters",
-                "MouseDataQueueSize",
-                &json!(32),
-                "DWord",
-            )?;
+            // NOTE: KeyboardDataQueueSize / MouseDataQueueSize are intentionally left at the
+            // Windows default (100). Shrinking them to 32 does not lower latency and can drop
+            // input events under load (fast typing, high-polling-rate mice).
             Ok(())
         },
     },
@@ -1075,8 +1046,8 @@ static CATALOG: &[TweakDefinition] = &[
     },
     TweakDefinition {
         key: "harden_ransomware",
-        name_ar: "حماية المجلدات ضد فيروسات الفدية (Controlled Folder)",
-        name_en: "Anti-Ransomware Folder Protection",
+        name_ar: "حماية المجلدات ضد فيروسات الفدية (Controlled Folder) - قد تمنع الألعاب والبرامج من الحفظ",
+        name_en: "Anti-Ransomware Folder Protection (may block games/apps from saving)",
         reversible: true,
         gui_only: false,
         apply: |j| {
@@ -1343,18 +1314,21 @@ static CATALOG: &[TweakDefinition] = &[
     },
     TweakDefinition {
         key: "large_system_cache",
-        name_ar: "تفعيل التخزين المؤقت الموسع للنظام والألعاب (LargeSystemCache)",
-        name_en: "Enable Large System Cache for Games & I/O",
+        name_ar: "التخزين المؤقت الموسع LargeSystemCache (غير متاح - مخصص للسيرفرات ويسبب تقطيع وتعليق البرامج)",
+        name_en: "Large System Cache (Unavailable - server-only setting, causes stutter and app hangs)",
         reversible: true,
         gui_only: false,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management",
-                "LargeSystemCache",
-                &json!(1),
-                "DWord",
-            )?;
-            Ok(())
+            // LargeSystemCache=1 is a file-server setting: it lets the file cache starve
+            // application working sets on desktops, causing stutter, hangs and driver issues.
+            // Kept in the catalog only so old saved profiles still load.
+            if j.is_dry_run() {
+                return Ok(());
+            }
+            Err(crate::error::TweakError::Safety(
+                "LargeSystemCache is a server-only setting that degrades desktop and gaming performance; it is disabled to protect application stability."
+                    .to_string(),
+            ))
         },
     },
     TweakDefinition {
@@ -1381,8 +1355,8 @@ static CATALOG: &[TweakDefinition] = &[
     },
     TweakDefinition {
         key: "hags_boost",
-        name_ar: "تفعيل جدولة معالجة الرسومات المسرّعة بالعتاد (HAGS HwSchMode)",
-        name_en: "Enable Hardware Accelerated GPU Scheduling (HAGS)",
+        name_ar: "تفعيل جدولة معالجة الرسومات المسرّعة بالعتاد (HAGS) - اختياري، قد يسبب مشاكل مع بعض كروت الشاشة",
+        name_en: "Enable Hardware Accelerated GPU Scheduling (HAGS) - optional, can break some GPUs/apps",
         reversible: true,
         gui_only: false,
         apply: |j| {
