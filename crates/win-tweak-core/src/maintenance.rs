@@ -707,6 +707,7 @@ pub fn export_html_benchmark_report(output_dir: &Path, english: bool) -> Result<
         "System Optimization & Responsiveness Report",
     );
     let date_label = t("تاريخ التقرير", "Report date");
+    let metrics_title = t("مؤشرات العتاد الأساسية", "Hardware Metrics");
     let cpu_label = t("المعالج (CPU)", "Processor (CPU)");
     let gpu_label = t("كرت الشاشة (GPU)", "Graphics (GPU)");
     let ram_label = t("حجم وقنوات الذاكرة (RAM)", "Memory size & channels (RAM)");
@@ -724,58 +725,110 @@ pub fn export_html_benchmark_report(output_dir: &Path, english: bool) -> Result<
 <html lang="{lang}" dir="{dir}">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{title} - Windows Tweak Tool {ver}</title>
     <style>
-        body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #0d1117; color: #f0f6fc; margin: 0; padding: 24px; direction: {dir}; }}
-        .container {{ max-width: 960px; margin: 0 auto; background: #161b22; border-radius: 12px; padding: 32px; border: 1px solid #30363d; }}
-        .header {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #30363d; padding-bottom: 20px; }}
-        h1 {{ color: #10b981; margin: 0; font-size: 24px; }}
-        .badge {{ background: #10b98122; color: #10b981; border: 1px solid #10b981; padding: 4px 12px; border-radius: 20px; font-weight: bold; font-size: 13px; }}
-        .metrics-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin: 24px 0; }}
-        .card {{ background: #21262d; border-radius: 8px; padding: 16px; border: 1px solid #30363d; }}
-        .card-title {{ color: #8b949e; font-size: 13px; margin-bottom: 8px; }}
-        .card-value {{ color: #58a6ff; font-size: 20px; font-weight: bold; }}
-        .section-title {{ color: #f0f6fc; font-size: 18px; margin-top: 24px; border-bottom: 1px solid #30363d; padding-bottom: 8px; }}
-        ul {{ line-height: 1.8; color: #c9d1d9; }}
+        :root {{
+            --bg-page: #0d1117;
+            --bg-container: #161b22;
+            --bg-card: #21262d;
+            --border-color: #6e7681;
+            --text-primary: #f0f6fc;
+            --text-secondary: #c9d1d9;
+            --text-muted: #8b949e;
+            --accent-heading: #10b981;
+            --badge-bg: #10b98122;
+            --badge-text: #10b981;
+            --badge-border: #10b981;
+            --value-color: #58a6ff;
+        }}
+        @media (prefers-color-scheme: light) {{
+            :root {{
+                --bg-page: #f6f8fa;
+                --bg-container: #ffffff;
+                --bg-card: #f6f8fa;
+                --border-color: #6e7781;
+                --text-primary: #1f2328;
+                --text-secondary: #24292f;
+                --text-muted: #57606a;
+                --accent-heading: #047857;
+                --badge-bg: #ecfdf5;
+                --badge-text: #065f46;
+                --badge-border: #047857;
+                --value-color: #0969da;
+            }}
+        }}
+        *, *::before, *::after {{ box-sizing: border-box; }}
+        body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: var(--bg-page); color: var(--text-primary); margin: 0; padding: 24px; direction: {dir}; }}
+        .container {{ max-width: 960px; margin: 0 auto; background: var(--bg-container); border-radius: 12px; padding: 32px; border: 1px solid var(--border-color); }}
+        .header {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid var(--border-color); padding-bottom: 20px; }}
+        h1 {{ color: var(--accent-heading); margin: 0; font-size: 24px; overflow-wrap: anywhere; }}
+        .report-date {{ color: var(--text-muted); margin: 4px 0 0 0; }}
+        .badge {{ background: var(--badge-bg); color: var(--badge-text); border: 1px solid var(--badge-border); padding: 4px 12px; border-radius: 20px; font-weight: bold; font-size: 13px; }}
+        .metrics-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 16px; margin: 16px 0 24px 0; box-sizing: border-box; }}
+        .card {{ background: var(--bg-card); border-radius: 8px; padding: 16px; border: 1px solid var(--border-color); min-width: 0; }}
+        .card-title {{ color: var(--text-muted); font-size: 13px; margin-bottom: 8px; overflow-wrap: anywhere; }}
+        .card-value {{ color: var(--value-color); font-size: 20px; font-weight: bold; margin: 0; overflow-wrap: anywhere; }}
+        .section-title {{ color: var(--text-primary); font-size: 18px; margin: 24px 0 12px 0; border-bottom: 1px solid var(--border-color); padding-bottom: 8px; }}
+        ul {{ line-height: 1.8; color: var(--text-secondary); }}
+        li {{ overflow-wrap: anywhere; }}
+        @media (max-width: 640px) {{
+            body {{ padding: 16px 8px; }}
+            .container {{ padding: 16px; }}
+            ul {{ padding-inline-start: 20px; }}
+        }}
+        @media (forced-colors: active) {{
+            .container, .card, .badge {{ border: 1px solid CanvasText; }}
+            .header, .section-title {{ border-bottom: 1px solid CanvasText; }}
+        }}
     </style>
 </head>
 <body>
     <div class="container">
-        <div class="header">
+        <header class="header">
             <div>
                 <h1>{heading} - Windows Tweak Tool</h1>
-                <p style="color: #8b949e; margin: 4px 0 0 0;">{date_label}: {}</p>
+                <p class="report-date">{date_label}: {}</p>
             </div>
             <span class="badge">Windows 10/11 v{ver}</span>
-        </div>
+        </header>
 
-        <div class="metrics-grid">
-            <div class="card">
-                <div class="card-title">{cpu_label}</div>
-                <div class="card-value">{}</div>
-            </div>
-            <div class="card">
-                <div class="card-title">{gpu_label}</div>
-                <div class="card-value">{}</div>
-            </div>
-            <div class="card">
-                <div class="card-title">{ram_label}</div>
-                <div class="card-value">{:.1} GB ({})</div>
-            </div>
-        </div>
+        <main>
+            <section aria-labelledby="hardware-metrics-heading">
+                <h2 id="hardware-metrics-heading" class="section-title">{metrics_title}</h2>
+                <dl class="metrics-grid">
+                    <div class="card">
+                        <dt class="card-title">{cpu_label}</dt>
+                        <dd class="card-value">{}</dd>
+                    </div>
+                    <div class="card">
+                        <dt class="card-title">{gpu_label}</dt>
+                        <dd class="card-value">{}</dd>
+                    </div>
+                    <div class="card">
+                        <dt class="card-title">{ram_label}</dt>
+                        <dd class="card-value">{:.1} GB ({})</dd>
+                    </div>
+                </dl>
+            </section>
 
-        <div class="section-title">{diag_title}</div>
-        <ul>
-            <li><strong>{trim_label}:</strong> {}</li>
-            <li><strong>{hags_label}:</strong> {}</li>
-            <li><strong>{xmp_label}:</strong> {}</li>
-            <li><strong>{rec_label}:</strong> {}</li>
-        </ul>
+            <section aria-labelledby="diagnostics-heading">
+                <h2 id="diagnostics-heading" class="section-title">{diag_title}</h2>
+                <ul>
+                    <li><strong>{trim_label}:</strong> {}</li>
+                    <li><strong>{hags_label}:</strong> {}</li>
+                    <li><strong>{xmp_label}:</strong> {}</li>
+                    <li><strong>{rec_label}:</strong> {}</li>
+                </ul>
+            </section>
 
-        <div class="section-title">{details_title}</div>
-        <ul>
-            {}
-        </ul>
+            <section aria-labelledby="details-heading">
+                <h2 id="details-heading" class="section-title">{details_title}</h2>
+                <ul>
+                    {}
+                </ul>
+            </section>
+        </main>
     </div>
 </body>
 </html>"#,
@@ -792,7 +845,7 @@ pub fn export_html_benchmark_report(output_dir: &Path, english: bool) -> Result<
             .iter()
             .map(|d| format!("<li>{}</li>", html_escape(d)))
             .collect::<Vec<_>>()
-            .join("\n            ")
+            .join("\n                    ")
     );
 
     write_report_file_no_overwrite(&safe_dir, "TweakReport", "html", html.as_bytes())

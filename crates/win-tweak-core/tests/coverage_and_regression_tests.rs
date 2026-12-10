@@ -453,6 +453,21 @@ fn test_maintenance_report_exports_create_dir_and_format_content() {
             r#"<html lang="ar" dir="rtl">"#
         };
         assert!(html_body.contains(expected_tag));
+        assert!(html_body.contains(r#"<meta name="viewport""#));
+        assert!(html_body.contains("<header"));
+        assert!(html_body.contains("<main>"));
+        assert!(html_body.contains("<section"));
+        assert!(html_body.contains(r#"aria-labelledby=""#));
+        assert!(html_body.contains("<h2"));
+        assert!(html_body.contains("<dl"));
+        assert!(html_body.contains("<dt"));
+        assert!(html_body.contains("<dd"));
+        assert!(html_body.contains("#6e7681"));
+        assert!(!html_body.contains("#30363d"));
+        assert!(html_body.contains("repeat(auto-fit, minmax(min(220px, 100%), 1fr))"));
+        assert!(html_body.contains("prefers-color-scheme: light"));
+        assert!(html_body.contains("forced-colors: active"));
+        assert!(html_body.contains("overflow-wrap: anywhere"));
     }
 }
 
