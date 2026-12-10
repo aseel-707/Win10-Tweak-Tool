@@ -1,6 +1,7 @@
 //! Win-Tweak-GUI: Native Windows 10 & 11 Tweak Tool GUI (egui/eframe)
 //! 100% Rust implementation with Arabic typography shaping and BiDi support.
 
+pub mod a11y_controls;
 pub mod bidi;
 
 use bidi::{shape_arabic, shape_arabic_wrapped};
@@ -1488,12 +1489,16 @@ impl TweakToolApp {
             );
             let render_header_controls = |ui: &mut egui::Ui, this: &mut Self| {
                 // Language Toggle
-                let lang_btn_label = if this.lang == AppLang::Arabic {
-                    "English"
-                } else {
-                    "العربية"
-                };
-                if ui.button(lang_btn_label).clicked() {
+                if a11y_controls::labeled_action_button(
+                    ui,
+                    this.lang,
+                    "اللغة: English",
+                    "Language: Arabic",
+                    "تبديل اللغة إلى الإنجليزية (English)",
+                    "Switch language to Arabic",
+                )
+                .clicked()
+                {
                     let next = match this.lang {
                         AppLang::Arabic => AppLang::English,
                         AppLang::English => AppLang::Arabic,
@@ -1503,13 +1508,18 @@ impl TweakToolApp {
                 }
 
                 // Theme selector
-                egui::ComboBox::from_id_salt("theme_selector")
-                    .selected_text(match this.theme {
-                        AppTheme::DarkObsidian => "Dark Obsidian",
-                        AppTheme::MidnightOled => "Midnight OLED",
-                        AppTheme::CyberNeon => "Cyber Neon",
-                    })
-                    .show_ui(ui, |ui| {
+                let selected_theme_text = match this.theme {
+                    AppTheme::DarkObsidian => "Dark Obsidian",
+                    AppTheme::MidnightOled => "Midnight OLED",
+                    AppTheme::CyberNeon => "Cyber Neon",
+                };
+                a11y_controls::labeled_combo_box(
+                    ui,
+                    this.lang,
+                    "المظهر",
+                    "Theme",
+                    selected_theme_text,
+                    |ui| {
                         ui.selectable_value(
                             &mut this.theme,
                             AppTheme::DarkObsidian,
@@ -1521,7 +1531,8 @@ impl TweakToolApp {
                             "Midnight OLED",
                         );
                         ui.selectable_value(&mut this.theme, AppTheme::CyberNeon, "Cyber Neon");
-                    });
+                    },
+                );
 
                 // Admin / Privilege Indicator
                 if this.is_admin {
@@ -1880,14 +1891,27 @@ impl TweakToolApp {
             // Top Toolbar: Search Bar + Select All / Deselect All
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                let search_hint = self.tr_fmt("🔍 ابحث في التعديلات...", "🔍 Search tweaks...");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text(search_hint)
-                        .desired_width(220.0),
+                a11y_controls::labeled_search_input(
+                    ui,
+                    self.lang,
+                    &mut self.search_query,
+                    "البحث:",
+                    "Search:",
+                    "🔍 ابحث في التعديلات...",
+                    "🔍 Search tweaks...",
+                    220.0,
                 );
 
-                if !self.search_query.is_empty() && ui.button("✖").clicked() {
+                if !self.search_query.is_empty()
+                    && a11y_controls::min_target_icon_button(
+                        ui,
+                        self.lang,
+                        "✖",
+                        "مسح البحث",
+                        "Clear search",
+                    )
+                    .clicked()
+                {
                     self.search_query.clear();
                 }
 
@@ -4519,6 +4543,102 @@ mod tests {
                 let batch = invoke_tweak_batch(&keys, true, &dry_journal)
                     .unwrap_or_else(|e| panic!("Tweak '{}' dry-run failed: {}", def.key, e));
                 assert!(batch.success, "Tweak '{}' dry-run item failed", def.key);
+            }
+        }
+    }
+
+    #[test]
+    fn test_header_and_search_controls_expose_accesskit_metadata() {
+        use egui::accesskit::Role;
+
+        for (lang, expected_lang_btn, expected_theme_label, expected_search_label, expected_clear) in
+            [
+                (
+                    AppLang::English,
+                    "Switch language to Arabic",
+                    "Theme",
+                    "Search:",
+                    "Clear search",
+                ),
+                (
+                    AppLang::Arabic,
+                    "تبديل اللغة إلى الإنجليزية (English)",
+                    "المظهر",
+                    "البحث:",
+                    "مسح البحث",
+                ),
+            ]
+        {
+            let mut app = TweakToolApp::default();
+            app.lang = lang;
+            app.search_query = "telemetry".to_string();
+
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1040.0, 720.0),
+                )),
+                ..Default::default()
+            };
+
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            let out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit update must be emitted");
+
+            // 1. Language toggle button exposes explicit localized accessible name
+            assert!(
+                update
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.role() == Role::Button && n.name() == Some(expected_lang_btn)),
+                "Missing language toggle accessible name for {:?}",
+                lang
+            );
+
+            // 2. Theme ComboBox exposes persistent localized label and selected theme value
+            let (_, combo_node) = update
+                .nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == Role::ComboBox && n.name() == Some(expected_theme_label)
+                })
+                .unwrap_or_else(|| panic!("Missing theme ComboBox node for {:?}", lang));
+            assert_eq!(combo_node.value(), Some("Dark Obsidian"));
+
+            // 3. Search TextEdit is bound via labelled_by to a persistent localized Label
+            let (_, search_node) = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::TextInput)
+                .expect("Missing search TextInput node");
+            let label_id = *search_node
+                .labelled_by()
+                .first()
+                .expect("Search TextInput must reference its persistent label via labelled_by");
+            let (_, label_node) = update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == label_id)
+                .expect("Referenced search label node must exist");
+            assert_eq!(label_node.name(), Some(expected_search_label));
+
+            // 4. Clear search button exposes localized accessible name and >= 24x24 target
+            let (_, clear_node) = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Button && n.name() == Some(expected_clear))
+                .unwrap_or_else(|| panic!("Missing clear search button node for {:?}", lang));
+            if let Some(bounds) = clear_node.bounds() {
+                assert!(
+                    (bounds.x1 - bounds.x0) >= 24.0 && (bounds.y1 - bounds.y0) >= 24.0,
+                    "Clear button bounds must be >= 24x24, got {:?}",
+                    bounds
+                );
             }
         }
     }
