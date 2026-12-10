@@ -456,6 +456,38 @@ fn tr_text_wrapped(lang: AppLang, ar: &str, en: &str, max_chars: usize) -> Strin
     }
 }
 
+fn secondary_caption_color(theme: AppTheme) -> egui::Color32 {
+    match theme {
+        AppTheme::DarkObsidian => egui::Color32::from_rgb(186, 200, 216),
+        AppTheme::MidnightOled => egui::Color32::from_rgb(203, 213, 225),
+        AppTheme::CyberNeon => egui::Color32::from_rgb(165, 228, 243),
+    }
+}
+
+fn inline_requirement_note(ui: &mut egui::Ui, theme: AppTheme, text: &str) {
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .small()
+                .color(secondary_caption_color(theme)),
+        )
+        .wrap(),
+    );
+}
+
+fn disabled_reason_caption(ui: &mut egui::Ui, theme: AppTheme, lang: AppLang, ar: &str, en: &str) {
+    let max_chars = ((ui.available_width() - 16.0) / 8.5).max(26.0) as usize;
+    let text = tr_text_wrapped(lang, ar, en, max_chars);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .small()
+                .color(secondary_caption_color(theme)),
+        )
+        .wrap(),
+    );
+}
+
 fn is_hklm_startup(prog: &StartupProgram) -> bool {
     prog.reg_path.to_ascii_uppercase().starts_with("HKLM:")
         || prog.location.to_ascii_uppercase().contains("HKLM")
@@ -2019,6 +2051,7 @@ impl TweakToolApp {
             self.start_anticheat_audit(ui.ctx(), false);
         }
         let lang = self.lang;
+        let theme = self.theme;
         let can_audit = !self.is_busy && !self.anticheat_probing;
         let mut refresh_clicked = false;
 
@@ -2236,7 +2269,7 @@ impl TweakToolApp {
                                         badge_color,
                                         egui::RichText::new(badge_str).monospace().strong(),
                                     );
-                                    ui.strong(check_title).on_hover_text(&item.requirement);
+                                    ui.strong(check_title);
                                 });
                                 ui.colored_label(
                                     badge_color,
@@ -2248,7 +2281,7 @@ impl TweakToolApp {
                                         badge_color,
                                         egui::RichText::new(badge_str).monospace().strong(),
                                     );
-                                    ui.strong(check_title).on_hover_text(&item.requirement);
+                                    ui.strong(check_title);
 
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -2263,6 +2296,8 @@ impl TweakToolApp {
                                     );
                                 });
                             }
+
+                            inline_requirement_note(ui, theme, &item.requirement);
 
                             let details = tr_text_wrapped(
                                 lang,
@@ -2750,11 +2785,7 @@ impl TweakToolApp {
 
                 ui.horizontal(|ui| {
                     if is_unsupported {
-                        let tooltip = self.tr_fmt(
-                            "غير متاح حالياً لحماية استقرار برامج تشغيل العتاد وبطاقة الشاشة.",
-                            "Currently unavailable to protect hardware and graphics driver stability.",
-                        );
-                        ui.add_enabled(false, egui::Checkbox::new(&mut checked, title)).on_hover_text(tooltip);
+                        ui.add_enabled(false, egui::Checkbox::new(&mut checked, title));
                     } else if ui.checkbox(&mut checked, title).changed() {
                         if checked {
                             self.select_key(def.key);
@@ -2784,6 +2815,17 @@ impl TweakToolApp {
                         }
                     });
                 });
+
+                if is_unsupported {
+                    ui.add_space(4.0);
+                    disabled_reason_caption(
+                        ui,
+                        self.theme,
+                        self.lang,
+                        "غير متاح حالياً لحماية استقرار برامج تشغيل العتاد وبطاقة الشاشة.",
+                        "Currently unavailable to protect hardware and graphics driver stability.",
+                    );
+                }
             });
 
         ui.add_space(4.0);
@@ -2893,6 +2935,7 @@ impl TweakToolApp {
         }
 
         let lang = self.lang;
+        let theme = self.theme;
         let is_admin = self.is_admin;
         let is_busy = self.is_busy;
         let mut selected_idx = self.startup_selected_idx;
@@ -2936,6 +2979,7 @@ impl TweakToolApp {
                     ui.colored_label(egui::Color32::from_rgb(148, 163, 184), summary);
                     ui.add_space(6.0);
 
+                    let mut show_hklm_admin_notice = false;
                     ui.horizontal_wrapped(|ui| {
                         let refresh_btn = tr_text(lang, "🔄 تحديث القائمة", "🔄 Refresh List");
                         if ui
@@ -2955,11 +2999,9 @@ impl TweakToolApp {
                             if let Some(selected) = progs.get(idx) {
                                 let requires_admin = is_hklm_startup(selected);
                                 let can_toggle = !is_busy && (!requires_admin || is_admin);
-                                let disabled_tip = tr_text(
-                                    lang,
-                                    "تعديل برامج HKLM يتطلب تشغيل الأداة كمسؤول.",
-                                    "Modifying HKLM startup entries requires Administrator privileges.",
-                                );
+                                if requires_admin && !is_admin {
+                                    show_hklm_admin_notice = true;
+                                }
                                 if selected.enabled {
                                     let disable_btn =
                                         tr_text(lang, "🛑 تعطيل المحدد", "🛑 Disable Selected");
@@ -2972,8 +3014,6 @@ impl TweakToolApp {
                                     );
                                     if resp.clicked() {
                                         toggle_target = Some((selected.clone(), false));
-                                    } else if requires_admin && !is_admin {
-                                        resp.on_disabled_hover_text(disabled_tip);
                                     }
                                 } else {
                                     let enable_btn =
@@ -2987,13 +3027,22 @@ impl TweakToolApp {
                                     );
                                     if resp.clicked() {
                                         toggle_target = Some((selected.clone(), true));
-                                    } else if requires_admin && !is_admin {
-                                        resp.on_disabled_hover_text(disabled_tip);
                                     }
                                 }
                             }
                         }
                     });
+
+                    if show_hklm_admin_notice {
+                        ui.add_space(4.0);
+                        disabled_reason_caption(
+                            ui,
+                            theme,
+                            lang,
+                            "تعديل برامج HKLM يتطلب تشغيل الأداة كمسؤول.",
+                            "Modifying HKLM startup entries requires Administrator privileges.",
+                        );
+                    }
 
                     ui.add_space(8.0);
 
@@ -4521,5 +4570,252 @@ mod tests {
                 assert!(batch.success, "Tweak '{}' dry-run item failed", def.key);
             }
         }
+    }
+
+    fn collect_rendered_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        let mut texts = Vec::new();
+        for clipped in shapes {
+            collect_shape_rec(clipped.clip_rect, &clipped.shape, &mut texts);
+        }
+        texts
+            .into_iter()
+            .map(|(_, ts)| ts.galley.text().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_anticheat_requirements_render_inline_without_hover() {
+        let mut app = TweakToolApp::default();
+        app.anticheat_probing = false;
+        let requirements = [
+            "Required on Windows 11 (Riot Vanguard), Strongly Recommended on Windows 10",
+            "Must be Enforced. Unsigned driver bypasses or kernel debugging lead to immediate anti-cheat rejection.",
+        ];
+        app.anticheat_report = Some(AntiCheatComplianceReport {
+            is_safe_to_play: true,
+            is_fully_compliant: false,
+            compliance_score: 80,
+            supported_anticheats: vec!["Vanguard".to_string(), "EAC".to_string()],
+            checks: vec![
+                win_tweak_core::AntiCheatCheckItem {
+                    id: "secure_boot".to_string(),
+                    name: "UEFI SecureBoot".to_string(),
+                    status: ComplianceStatus::Compliant,
+                    current_value: "Enabled (1)".to_string(),
+                    requirement: requirements[0].to_string(),
+                    details_ar: "الإقلاع الآمن SecureBoot مفعّل ومتوافق مع متطلبات الألعاب.".to_string(),
+                    details_en: "UEFI SecureBoot is enabled and compliant.".to_string(),
+                },
+                win_tweak_core::AntiCheatCheckItem {
+                    id: "dse_integrity".to_string(),
+                    name: "Driver Signature Enforcement (DSE)".to_string(),
+                    status: ComplianceStatus::Warning,
+                    current_value: "Enforced".to_string(),
+                    requirement: requirements[1].to_string(),
+                    details_ar: "فرض توقيع التعريفات مفعّل.".to_string(),
+                    details_en: "Driver Signature Enforcement is active.".to_string(),
+                },
+            ],
+            summary_ar: "النظام متوافق مع معظم متطلبات مكافحة الغش.".to_string(),
+            summary_en: "System meets most anti-cheat requirements.".to_string(),
+            disclaimer_en: String::new(),
+            disclaimer_ar: String::new(),
+        });
+
+        let ctx = egui::Context::default();
+        for (w, h) in [(1040.0, 720.0), (520.0, 720.0)] {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            for lang in [AppLang::English, AppLang::Arabic] {
+                app.lang = lang;
+                let out = ctx.run(raw_input.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_anticheat_widget(ui);
+                    });
+                });
+                let rendered = collect_rendered_texts(&out.shapes);
+                for req in requirements {
+                    assert!(
+                        rendered.iter().any(|t| t.contains(req)),
+                        "Expected requirement {:?} inline without hover for {:?} at {}x{}",
+                        req,
+                        lang,
+                        w,
+                        h
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_unsupported_tweak_reason_renders_inline_without_hover() {
+        let mut app = TweakToolApp::default();
+        let unsupported_def = find_tweak("msimode").expect("msimode must exist in catalog");
+        let supported_def = find_tweak("gamemode").expect("gamemode must exist in catalog");
+        let en_reason = "Currently unavailable to protect hardware and graphics driver stability.";
+        let ar_reason = "غير متاح حالياً لحماية استقرار برامج تشغيل العتاد وبطاقة الشاشة.";
+        let shaped_ar_reason = shape_arabic(ar_reason);
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 720.0),
+            )),
+            ..Default::default()
+        };
+
+        // English: unsupported tweak shows inline reason without hover
+        app.lang = AppLang::English;
+        let out_en = ctx.run(raw_input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_tweak_card(ui, unsupported_def);
+            });
+        });
+        let rendered_en = collect_rendered_texts(&out_en.shapes);
+        assert!(
+            rendered_en.iter().any(|t| t.contains(en_reason)),
+            "Expected English unsupported tweak reason inline without hover"
+        );
+
+        // Arabic: unsupported tweak shows single-shaped Arabic reason without hover
+        app.lang = AppLang::Arabic;
+        let out_ar = ctx.run(raw_input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_tweak_card(ui, unsupported_def);
+            });
+        });
+        let rendered_ar = collect_rendered_texts(&out_ar.shapes);
+        assert!(
+            rendered_ar
+                .iter()
+                .any(|t| contains_presentation_forms(t) && t.contains(&shaped_ar_reason)),
+            "Expected single-shaped Arabic unsupported tweak reason inline without hover"
+        );
+
+        // Supported tweak must not render the unsupported reason caption
+        app.lang = AppLang::English;
+        let out_supported = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_tweak_card(ui, supported_def);
+            });
+        });
+        let rendered_supported = collect_rendered_texts(&out_supported.shapes);
+        assert!(
+            !rendered_supported.iter().any(|t| t.contains(en_reason)),
+            "Supported tweak must not render unsupported reason caption"
+        );
+    }
+
+    #[test]
+    fn test_startup_hklm_admin_notice_renders_inline_without_hover() {
+        let mut app = TweakToolApp::default();
+        app.is_admin = false;
+        app.startup_programs = Some(vec![
+            StartupProgram {
+                name: "SystemToolEnabled".to_string(),
+                command: "C:\\Program Files\\Tool\\tool.exe".to_string(),
+                command_kind: "String".to_string(),
+                location: "HKLM Run".to_string(),
+                reg_path: "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run".to_string(),
+                enabled: true,
+            },
+            StartupProgram {
+                name: "SystemToolDisabled".to_string(),
+                command: "C:\\Program Files\\Tool\\tool2.exe".to_string(),
+                command_kind: "String".to_string(),
+                location: "HKLM Run".to_string(),
+                reg_path: "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run".to_string(),
+                enabled: false,
+            },
+            StartupProgram {
+                name: "UserApp".to_string(),
+                command: "C:\\Users\\Test\\app.exe".to_string(),
+                command_kind: "String".to_string(),
+                location: "HKCU Run".to_string(),
+                reg_path: "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run".to_string(),
+                enabled: true,
+            },
+        ]);
+
+        let en_notice = "Modifying HKLM startup entries requires Administrator privileges.";
+        let ar_notice = "تعديل برامج HKLM يتطلب تشغيل الأداة كمسؤول.";
+        let shaped_ar_notice = shape_arabic(ar_notice);
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 720.0),
+            )),
+            ..Default::default()
+        };
+
+        // Both enabled (0) and disabled (1) HKLM entries show inline notice when not admin
+        for idx in [0usize, 1usize] {
+            app.startup_selected_idx = Some(idx);
+
+            app.lang = AppLang::English;
+            let out_en = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_startup_tab(ui);
+                });
+            });
+            let rendered_en = collect_rendered_texts(&out_en.shapes);
+            assert!(
+                rendered_en.iter().any(|t| t.contains(en_notice)),
+                "Expected English HKLM admin notice inline for idx {}",
+                idx
+            );
+
+            app.lang = AppLang::Arabic;
+            let out_ar = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_startup_tab(ui);
+                });
+            });
+            let rendered_ar = collect_rendered_texts(&out_ar.shapes);
+            assert!(
+                rendered_ar
+                    .iter()
+                    .any(|t| contains_presentation_forms(t) && t.contains(&shaped_ar_notice)),
+                "Expected single-shaped Arabic HKLM admin notice inline for idx {}",
+                idx
+            );
+        }
+
+        // HKCU entry (2) must not show HKLM admin notice
+        app.startup_selected_idx = Some(2);
+        app.lang = AppLang::English;
+        let out_hkcu = ctx.run(raw_input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_startup_tab(ui);
+            });
+        });
+        let rendered_hkcu = collect_rendered_texts(&out_hkcu.shapes);
+        assert!(
+            !rendered_hkcu.iter().any(|t| t.contains(en_notice)),
+            "HKCU startup entry must not render HKLM admin notice"
+        );
+
+        // Elevated admin user selecting HKLM entry must not show HKLM admin notice
+        app.is_admin = true;
+        app.startup_selected_idx = Some(0);
+        let out_admin = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_startup_tab(ui);
+            });
+        });
+        let rendered_admin = collect_rendered_texts(&out_admin.shapes);
+        assert!(
+            !rendered_admin.iter().any(|t| t.contains(en_notice)),
+            "Elevated admin user must not see HKLM admin notice"
+        );
     }
 }
