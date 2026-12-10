@@ -11,6 +11,59 @@ use unicode_bidi::{BidiInfo, Level};
 const MAX_SHAPE_CACHE_ENTRIES: usize = 2048;
 const MAX_WRAPPED_CACHE_ENTRIES: usize = 1024;
 
+/// Dual-representation text pairing visually shaped/reordered glyphs for `egui`
+/// painting with logical Unicode text for AccessKit screen readers and clipboard actions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalizedText {
+    /// Visually shaped and BiDi-reordered string for painting in `egui`.
+    pub visual: String,
+    /// Original unshaped logical Unicode string for AccessKit and clipboard copy.
+    pub logical: String,
+}
+
+impl LocalizedText {
+    /// Creates a `LocalizedText` from explicit visual and logical strings.
+    pub fn new(visual: impl Into<String>, logical: impl Into<String>) -> Self {
+        Self {
+            visual: visual.into(),
+            logical: logical.into(),
+        }
+    }
+
+    /// Creates a `LocalizedText` whose visual and logical strings are identical (e.g. English/ASCII).
+    pub fn plain(text: impl Into<String>) -> Self {
+        let logical = text.into();
+        Self {
+            visual: logical.clone(),
+            logical,
+        }
+    }
+
+    /// Shapes Arabic text for visual display using `SHAPE_CACHE` while preserving logical Unicode.
+    pub fn shaped(text: impl Into<String>) -> Self {
+        let logical = text.into();
+        let visual = shape_arabic(&logical);
+        Self { visual, logical }
+    }
+
+    /// Wraps and shapes Arabic text using `WRAPPED_SHAPE_CACHE` while preserving logical Unicode.
+    pub fn shaped_wrapped(text: impl Into<String>, max_chars_per_line: usize) -> Self {
+        let logical = text.into();
+        let visual = shape_arabic_wrapped(&logical, max_chars_per_line);
+        Self { visual, logical }
+    }
+
+    /// Returns the visually shaped string for `egui` rendering.
+    pub fn visual(&self) -> &str {
+        &self.visual
+    }
+
+    /// Returns the unshaped logical Unicode string for AccessKit and clipboard actions.
+    pub fn logical(&self) -> &str {
+        &self.logical
+    }
+}
+
 trait WrappedKeyRef {
     fn text(&self) -> &str;
     fn max_chars(&self) -> usize;
@@ -520,5 +573,42 @@ mod tests {
             wrapped_len,
             MAX_WRAPPED_CACHE_ENTRIES
         );
+    }
+
+    #[test]
+    fn test_localized_text_separates_visual_and_logical() {
+        let raw = "تطبيق التعديلات المختارة";
+        let localized = LocalizedText::shaped(raw);
+        assert_eq!(localized.logical(), raw);
+        assert_eq!(localized.visual(), shape_arabic(raw));
+        assert!(localized
+            .visual()
+            .chars()
+            .any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c)));
+        assert!(!localized
+            .logical()
+            .chars()
+            .any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c)));
+
+        // Reuses SHAPE_CACHE
+        let cache_guard = get_cache().read().unwrap();
+        assert_eq!(cache_guard.get(raw), Some(&localized.visual));
+        drop(cache_guard);
+
+        // Wrapped constructor preserves logical Unicode and reuses WRAPPED_SHAPE_CACHE
+        let long_raw =
+            "وضع الاختبار مفعّل (Testsigning). جميع برامج مكافحة الغش (EAC, Vanguard) تمنع التشغيل.";
+        let wrapped = LocalizedText::shaped_wrapped(long_raw, 40);
+        assert_eq!(wrapped.logical(), long_raw);
+        assert_eq!(wrapped.visual(), shape_arabic_wrapped(long_raw, 40));
+        assert!(!wrapped
+            .logical()
+            .chars()
+            .any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c)));
+
+        // Plain constructor leaves visual and logical identical
+        let en = LocalizedText::plain("Apply Selected");
+        assert_eq!(en.visual(), "Apply Selected");
+        assert_eq!(en.logical(), "Apply Selected");
     }
 }
