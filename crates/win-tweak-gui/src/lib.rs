@@ -65,6 +65,40 @@ pub enum ActiveTab {
 }
 
 impl ActiveTab {
+    pub const ALL: [ActiveTab; 12] = [
+        ActiveTab::Security,
+        ActiveTab::Gaming,
+        ActiveTab::CpuTune,
+        ActiveTab::Cleanup,
+        ActiveTab::Network,
+        ActiveTab::Win11Ui,
+        ActiveTab::Debloat,
+        ActiveTab::Apps,
+        ActiveTab::Startup,
+        ActiveTab::Repair,
+        ActiveTab::Hardening,
+        ActiveTab::Restore,
+    ];
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&t| t == self).unwrap_or(0)
+    }
+
+    pub fn step_index(current: usize, delta: isize) -> usize {
+        let max_idx = Self::ALL.len().saturating_sub(1) as isize;
+        (current as isize + delta).clamp(0, max_idx) as usize
+    }
+
+    pub fn navigate_index(current: usize, key: egui::Key) -> Option<usize> {
+        match key {
+            egui::Key::ArrowUp => Some(Self::step_index(current, -1)),
+            egui::Key::ArrowDown => Some(Self::step_index(current, 1)),
+            egui::Key::Home => Some(0),
+            egui::Key::End => Some(Self::ALL.len().saturating_sub(1)),
+            _ => None,
+        }
+    }
+
     pub fn keys(&self) -> &'static [&'static str] {
         match self {
             ActiveTab::Security => &[
@@ -1207,12 +1241,9 @@ impl TweakToolApp {
         }
     }
 
-    fn apply_theme(&mut self, ctx: &egui::Context) {
-        if self.applied_theme == Some(self.theme) {
-            return;
-        }
+    pub fn theme_visuals(theme: AppTheme) -> egui::Visuals {
         let mut visuals = egui::Visuals::dark();
-        match self.theme {
+        let focus_stroke = match theme {
             AppTheme::DarkObsidian => {
                 visuals.panel_fill = egui::Color32::from_rgb(13, 17, 23);
                 visuals.window_fill = egui::Color32::from_rgb(22, 27, 34);
@@ -1221,6 +1252,7 @@ impl TweakToolApp {
                 visuals.widgets.active.bg_fill = egui::Color32::from_rgb(16, 185, 129);
                 visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(33, 38, 45);
                 visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(22, 27, 34);
+                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(125, 211, 252))
             }
             AppTheme::MidnightOled => {
                 visuals.panel_fill = egui::Color32::from_rgb(0, 0, 0);
@@ -1230,6 +1262,7 @@ impl TweakToolApp {
                 visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0, 255, 136);
                 visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(20, 20, 20);
                 visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(10, 10, 10);
+                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0, 255, 136))
             }
             AppTheme::CyberNeon => {
                 visuals.panel_fill = egui::Color32::from_rgb(10, 14, 23);
@@ -1239,9 +1272,19 @@ impl TweakToolApp {
                 visuals.widgets.active.bg_fill = egui::Color32::from_rgb(168, 85, 247);
                 visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(30, 41, 59);
                 visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(18, 24, 38);
+                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0, 240, 255))
             }
+        };
+        visuals.selection.stroke = focus_stroke;
+        visuals.widgets.active.bg_stroke = focus_stroke;
+        visuals
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        if self.applied_theme == Some(self.theme) {
+            return;
         }
-        ctx.set_visuals(visuals);
+        ctx.set_visuals(Self::theme_visuals(self.theme));
         self.applied_theme = Some(self.theme);
     }
 
@@ -1551,12 +1594,16 @@ impl TweakToolApp {
                     render_header_controls(ui, self);
                 });
             } else {
-                ui.horizontal(|ui| {
-                    ui.heading(header_title);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                split_header_row(
+                    ui,
+                    "top_header_row",
+                    |ui| {
+                        ui.heading(header_title);
+                    },
+                    |ui| {
                         render_header_controls(ui, self);
-                    });
-                });
+                    },
+                );
             }
 
             ui.add_space(4.0);
@@ -1573,37 +1620,36 @@ impl TweakToolApp {
             };
             let cpu_usage = self.system.global_cpu_usage();
 
-            let render_telemetry = |ui: &mut egui::Ui, this: &Self| {
-                let ram_str = this.tr_lazy(
-                    || {
-                        format!(
-                            "🧠 الذاكرة: {:.1} / {:.1} جيجابايت ({:.0}%)",
-                            used_ram_gb, total_ram_gb, ram_percent
-                        )
-                    },
-                    || {
-                        format!(
-                            "🧠 RAM: {:.1} / {:.1} GB ({:.0}%)",
-                            used_ram_gb, total_ram_gb, ram_percent
-                        )
-                    },
-                );
-                ui.label(ram_str);
-                ui.label(" | ");
+            let ram_str = self.tr_lazy(
+                || {
+                    format!(
+                        "🧠 الذاكرة: {:.1} / {:.1} جيجابايت ({:.0}%)",
+                        used_ram_gb, total_ram_gb, ram_percent
+                    )
+                },
+                || {
+                    format!(
+                        "🧠 RAM: {:.1} / {:.1} GB ({:.0}%)",
+                        used_ram_gb, total_ram_gb, ram_percent
+                    )
+                },
+            );
+            let cpu_str = self.tr_lazy(
+                || format!("⚡ المعالج: {:.1}%", cpu_usage),
+                || format!("⚡ CPU: {:.1}%", cpu_usage),
+            );
+            let count = self.selected_keys.len();
+            let count_str = self.tr_lazy(
+                || format!("📦 المحدد: {} خيار", count),
+                || format!("📦 Selected: {} tweaks", count),
+            );
 
-                let cpu_str = this.tr_lazy(
-                    || format!("⚡ المعالج: {:.1}%", cpu_usage),
-                    || format!("⚡ CPU: {:.1}%", cpu_usage),
-                );
-                ui.label(cpu_str);
+            let render_telemetry = |ui: &mut egui::Ui| {
+                ui.label(&ram_str);
                 ui.label(" | ");
-
-                let count = this.selected_keys.len();
-                let count_str = this.tr_lazy(
-                    || format!("📦 المحدد: {} خيار", count),
-                    || format!("📦 Selected: {} tweaks", count),
-                );
-                ui.label(count_str);
+                ui.label(&cpu_str);
+                ui.label(" | ");
+                ui.label(&count_str);
             };
 
             let render_presets = |ui: &mut egui::Ui, this: &mut Self| {
@@ -1635,16 +1681,16 @@ impl TweakToolApp {
             };
 
             if ui.available_width() < 860.0 {
-                ui.horizontal_wrapped(|ui| render_telemetry(ui, self));
+                ui.horizontal_wrapped(render_telemetry);
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| render_presets(ui, self));
             } else {
-                ui.horizontal(|ui| {
-                    render_telemetry(ui, self);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        render_presets(ui, self);
-                    });
-                });
+                split_header_row(
+                    ui,
+                    "telemetry_presets_row",
+                    render_telemetry,
+                    |ui| render_presets(ui, self),
+                );
             }
 
             ui.add_space(4.0);
@@ -1823,56 +1869,90 @@ impl TweakToolApp {
 
         // ---------------- LEFT SIDEBAR: 12 Category Tabs ----------------
         egui::SidePanel::left("tabs_panel")
-            .resizable(false)
-            .exact_width(235.0)
+            .resizable(true)
+            .default_width(235.0)
+            .width_range(180.0..=360.0)
             .show(ctx, |ui| {
                 ui.add_space(8.0);
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
-                let tabs = [
-                    ActiveTab::Security,
-                    ActiveTab::Gaming,
-                    ActiveTab::CpuTune,
-                    ActiveTab::Cleanup,
-                    ActiveTab::Network,
-                    ActiveTab::Win11Ui,
-                    ActiveTab::Debloat,
-                    ActiveTab::Apps,
-                    ActiveTab::Startup,
-                    ActiveTab::Repair,
-                    ActiveTab::Hardening,
-                    ActiveTab::Restore,
-                ];
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut tab_ids = [egui::Id::NULL; ActiveTab::ALL.len()];
+                        let mut tab_rects = [egui::Rect::NOTHING; ActiveTab::ALL.len()];
+                        let mut focused_tab_idx: Option<usize> = None;
 
-                for tab in tabs {
-                    let is_active = self.active_tab == tab;
-                    let raw_title = tab.title(self.lang);
+                        for (idx, tab) in ActiveTab::ALL.iter().copied().enumerate() {
+                            let is_active = self.active_tab == tab;
+                            let raw_title = tab.title(self.lang);
 
-                    // Show selected count badge for category
-                    let tab_keys = tab.keys();
-                    let selected_in_tab = tab_keys
-                        .iter()
-                        .filter(|k| self.selected_keys.contains(**k))
-                        .count();
+                            // Show selected count badge for category
+                            let tab_keys = tab.keys();
+                            let selected_in_tab = tab_keys
+                                .iter()
+                                .filter(|k| self.selected_keys.contains(**k))
+                                .count();
 
-                    let label_text = if self.lang == AppLang::Arabic {
-                        if !tab_keys.is_empty() && selected_in_tab > 0 {
-                            shape_arabic(&format!("{} ({})", raw_title, selected_in_tab))
-                        } else {
-                            shape_arabic(raw_title)
+                            let label_text = if self.lang == AppLang::Arabic {
+                                if !tab_keys.is_empty() && selected_in_tab > 0 {
+                                    shape_arabic(&format!("{} ({})", raw_title, selected_in_tab))
+                                } else {
+                                    shape_arabic(raw_title)
+                                }
+                            } else if !tab_keys.is_empty() && selected_in_tab > 0 {
+                                format!("{} ({})", raw_title, selected_in_tab)
+                            } else {
+                                raw_title.to_string()
+                            };
+
+                            let resp = ui.selectable_label(is_active, label_text);
+                            tab_ids[idx] = resp.id;
+                            tab_rects[idx] = resp.rect;
+
+                            if resp.has_focus() {
+                                focused_tab_idx = Some(idx);
+                                ui.memory_mut(|mem| {
+                                    mem.set_focus_lock_filter(
+                                        resp.id,
+                                        egui::EventFilter {
+                                            vertical_arrows: true,
+                                            ..Default::default()
+                                        },
+                                    );
+                                });
+                            }
+
+                            if resp.clicked() {
+                                self.active_tab = tab;
+                                self.search_query.clear();
+                            }
+                            ui.add_space(2.0);
                         }
-                    } else if !tab_keys.is_empty() && selected_in_tab > 0 {
-                        format!("{} ({})", raw_title, selected_in_tab)
-                    } else {
-                        raw_title.to_string()
-                    };
 
-                    if ui.selectable_label(is_active, label_text).clicked() {
-                        self.active_tab = tab;
-                        self.search_query.clear();
-                    }
-                    ui.add_space(2.0);
-                }
+                        if let Some(focused_idx) = focused_tab_idx {
+                            let nav_key = ui.input_mut(|input| {
+                                [
+                                    egui::Key::ArrowUp,
+                                    egui::Key::ArrowDown,
+                                    egui::Key::Home,
+                                    egui::Key::End,
+                                ]
+                                .into_iter()
+                                .find(|&key| input.consume_key(egui::Modifiers::NONE, key))
+                            });
+
+                            if let Some(next_idx) = nav_key
+                                .and_then(|key| ActiveTab::navigate_index(focused_idx, key))
+                            {
+                                self.active_tab = ActiveTab::ALL[next_idx];
+                                self.search_query.clear();
+                                ui.memory_mut(|mem| mem.request_focus(tab_ids[next_idx]));
+                                ui.scroll_to_rect(tab_rects[next_idx], None);
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
             });
 
         // ---------------- CENTRAL PANEL: Search & Tweak Cards ----------------
@@ -2103,9 +2183,21 @@ impl TweakToolApp {
                         }
                     });
                 } else {
-                    ui.horizontal(|ui| {
-                        ui.strong(title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    split_header_row(
+                        ui,
+                        "anticheat_header_row",
+                        |ui| {
+                            ui.strong(title);
+                        },
+                        |ui| {
+                            ui.colored_label(
+                                score_color,
+                                egui::RichText::new(&score_label).strong(),
+                            );
+                            ui.colored_label(
+                                score_color,
+                                egui::RichText::new(&status_badge).strong(),
+                            );
                             if ui
                                 .add_enabled(
                                     can_audit,
@@ -2118,16 +2210,8 @@ impl TweakToolApp {
                             {
                                 refresh_clicked = true;
                             }
-                            ui.colored_label(
-                                score_color,
-                                egui::RichText::new(&status_badge).strong(),
-                            );
-                            ui.colored_label(
-                                score_color,
-                                egui::RichText::new(&score_label).strong(),
-                            );
-                        });
-                    });
+                        },
+                    );
                 }
 
                 ui.add_space(4.0);
@@ -2374,9 +2458,17 @@ impl TweakToolApp {
                         }
                     });
                 } else {
-                    ui.horizontal(|ui| {
-                        ui.strong(title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    split_header_row(
+                        ui,
+                        "auto_boost_header_row",
+                        |ui| {
+                            ui.strong(title);
+                        },
+                        |ui| {
+                            ui.colored_label(
+                                state_color,
+                                egui::RichText::new(&state_badge).monospace().strong(),
+                            );
                             if ui
                                 .add_enabled(
                                     !is_stopping,
@@ -2388,12 +2480,8 @@ impl TweakToolApp {
                             {
                                 toggle_clicked = true;
                             }
-                            ui.colored_label(
-                                state_color,
-                                egui::RichText::new(&state_badge).monospace().strong(),
-                            );
-                        });
-                    });
+                        },
+                    );
                 }
 
                 ui.add_space(6.0);
@@ -2557,9 +2645,13 @@ impl TweakToolApp {
                         run_clicked = true;
                     }
                 } else {
-                    ui.horizontal(|ui| {
-                        ui.strong(title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    split_header_row(
+                        ui,
+                        "dpc_latency_header_row",
+                        |ui| {
+                            ui.strong(title);
+                        },
+                        |ui| {
                             if ui
                                 .add_enabled(
                                     can_run,
@@ -2572,8 +2664,8 @@ impl TweakToolApp {
                             {
                                 run_clicked = true;
                             }
-                        });
-                    });
+                        },
+                    );
                 }
 
                 if let Some(report) = &self.dpc_report {
@@ -2671,9 +2763,13 @@ impl TweakToolApp {
                         bench_clicked = true;
                     }
                 } else {
-                    ui.horizontal(|ui| {
-                        ui.strong(title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    split_header_row(
+                        ui,
+                        "dns_bench_header_row",
+                        |ui| {
+                            ui.strong(title);
+                        },
+                        |ui| {
                             if ui
                                 .add_enabled(
                                     can_bench,
@@ -2686,8 +2782,8 @@ impl TweakToolApp {
                             {
                                 bench_clicked = true;
                             }
-                        });
-                    });
+                        },
+                    );
                 }
 
                 if let Some(bench) = &self.dns_benchmarks {
@@ -3659,6 +3755,41 @@ pub fn run_gui() -> eframe::Result<()> {
     )
 }
 
+/// Aligns left content and right-side interactive controls on a single row while
+/// submitting all widgets strictly left-to-right (WCAG 2.2 SC 2.4.3 / Technique G59).
+fn split_header_row(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    add_left: impl FnOnce(&mut egui::Ui),
+    add_right: impl FnOnce(&mut egui::Ui),
+) {
+    let width_id = ui
+        .make_persistent_id(id_salt)
+        .with("split_header_row_right_w");
+    let prev_right_width: Option<f32> = ui.ctx().data(|d| d.get_temp(width_id));
+
+    ui.horizontal(|ui| {
+        add_left(ui);
+
+        if let Some(right_w) = prev_right_width {
+            let gap = (ui.available_width() - right_w).max(0.0);
+            if gap > 0.0 {
+                ui.add_space(gap);
+            }
+        }
+
+        let right_resp = ui.horizontal(|ui| {
+            add_right(ui);
+        });
+        let measured_w = right_resp.response.rect.width();
+        let changed = prev_right_width.is_none_or(|prev| (prev - measured_w).abs() > 0.5);
+        if changed {
+            ui.ctx().data_mut(|d| d.insert_temp(width_id, measured_w));
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4521,5 +4652,301 @@ mod tests {
                 assert!(batch.success, "Tweak '{}' dry-run item failed", def.key);
             }
         }
+    }
+
+    fn srgb_channel_to_linear(channel: u8) -> f64 {
+        let c = f64::from(channel) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(color: egui::Color32) -> f64 {
+        let r = srgb_channel_to_linear(color.r());
+        let g = srgb_channel_to_linear(color.g());
+        let b = srgb_channel_to_linear(color.b());
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn wcag_contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+        let l1 = relative_luminance(a);
+        let l2 = relative_luminance(b);
+        let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn test_active_tab_index_stepping_and_navigation() {
+        assert_eq!(ActiveTab::ALL.len(), 12);
+        assert_eq!(ActiveTab::ALL[0], ActiveTab::Security);
+        assert_eq!(ActiveTab::ALL[11], ActiveTab::Restore);
+
+        for (idx, tab) in ActiveTab::ALL.iter().copied().enumerate() {
+            assert_eq!(tab.index(), idx);
+        }
+
+        // Clamped stepping at boundaries and interior
+        assert_eq!(ActiveTab::step_index(0, -1), 0);
+        assert_eq!(ActiveTab::step_index(0, 1), 1);
+        assert_eq!(ActiveTab::step_index(5, -1), 4);
+        assert_eq!(ActiveTab::step_index(5, 1), 6);
+        assert_eq!(ActiveTab::step_index(11, 1), 11);
+        assert_eq!(ActiveTab::step_index(11, -1), 10);
+
+        // Key-driven navigation
+        assert_eq!(
+            ActiveTab::navigate_index(0, egui::Key::ArrowDown),
+            Some(1)
+        );
+        assert_eq!(
+            ActiveTab::navigate_index(0, egui::Key::ArrowUp),
+            Some(0)
+        );
+        assert_eq!(
+            ActiveTab::navigate_index(6, egui::Key::Home),
+            Some(0)
+        );
+        assert_eq!(
+            ActiveTab::navigate_index(2, egui::Key::End),
+            Some(11)
+        );
+        assert_eq!(ActiveTab::navigate_index(3, egui::Key::Tab), None);
+    }
+
+    #[test]
+    fn test_theme_focus_stroke_width_and_wcag_contrast() {
+        for theme in [
+            AppTheme::DarkObsidian,
+            AppTheme::MidnightOled,
+            AppTheme::CyberNeon,
+        ] {
+            let visuals = TweakToolApp::theme_visuals(theme);
+            assert!(
+                (visuals.selection.stroke.width - 2.0).abs() < f32::EPSILON,
+                "{:?} selection.stroke must be 2.0px",
+                theme
+            );
+            assert_eq!(
+                visuals.widgets.active.bg_stroke, visuals.selection.stroke,
+                "{:?} active widget bg_stroke must match selection.stroke",
+                theme
+            );
+
+            let stroke_color = visuals.selection.stroke.color;
+            let adjacent_fills = [
+                ("panel_fill", visuals.panel_fill),
+                ("window_fill", visuals.window_fill),
+                ("extreme_bg_color", visuals.extreme_bg_color),
+                ("inactive_bg_fill", visuals.widgets.inactive.bg_fill),
+                ("hovered_bg_fill", visuals.widgets.hovered.bg_fill),
+                ("selection_bg_fill", visuals.selection.bg_fill),
+            ];
+
+            for (name, bg) in adjacent_fills {
+                let ratio = wcag_contrast_ratio(stroke_color, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "{:?} focus stroke contrast vs {} is {:.2}:1 (expected >= 3.0:1)",
+                    theme,
+                    name,
+                    ratio
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_split_header_row_preserves_ltr_focus_order_across_viewports() {
+        for width in [620.0_f32, 860.0, 920.0, 1280.0] {
+            let ctx = egui::Context::default();
+            let base_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            };
+
+            let mut ids = [egui::Id::NULL; 3];
+            let mut rects = [egui::Rect::NOTHING; 3];
+
+            // Run 2 frames so split_header_row settles its measured width
+            for _ in 0..2 {
+                let _ = ctx.run(base_input.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        split_header_row(
+                            ui,
+                            "test_header_row",
+                            |ui| {
+                                ui.heading("Left Title");
+                            },
+                            |ui| {
+                                let r0 = ui.button("First");
+                                let r1 = ui.button("Second");
+                                let r2 = ui.button("Third");
+                                ids = [r0.id, r1.id, r2.id];
+                                rects = [r0.rect, r1.rect, r2.rect];
+                            },
+                        );
+                    });
+                });
+            }
+
+            assert!(
+                rects[0].left() < rects[1].left() && rects[1].left() < rects[2].left(),
+                "Viewport {}px: controls must be laid out strictly left-to-right: {:?}",
+                width,
+                rects
+            );
+
+            // Step focus with Tab three times and verify strict LTR focus order
+            let mut focused_order = Vec::new();
+            for _ in 0..3 {
+                let mut tab_input = base_input.clone();
+                tab_input.events.push(egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                let _ = ctx.run(tab_input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        split_header_row(
+                            ui,
+                            "test_header_row",
+                            |ui| {
+                                ui.heading("Left Title");
+                            },
+                            |ui| {
+                                let _ = ui.button("First");
+                                let _ = ui.button("Second");
+                                let _ = ui.button("Third");
+                            },
+                        );
+                    });
+                });
+                focused_order.push(ctx.memory(|m| m.focused()));
+            }
+
+            assert_eq!(
+                focused_order,
+                vec![Some(ids[0]), Some(ids[1]), Some(ids[2])],
+                "Viewport {}px: Tab order must be strictly left-to-right",
+                width
+            );
+        }
+    }
+
+    #[test]
+    fn test_sidebar_arrow_home_end_navigation_moves_focus_and_clears_search() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.lang = AppLang::English;
+        app.active_tab = ActiveTab::Security;
+
+        let ctx = egui::Context::default();
+        let base_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // Initial render to discover sidebar tab widget IDs via Tab traversal
+        let _ = ctx.run(base_input.clone(), |ctx| app.render_ui(ctx));
+
+        // Tab through top controls until focus lands on a sidebar tab; Home deterministically jumps to Security
+        let mut on_sidebar = false;
+        for _ in 0..30 {
+            let mut tab_input = base_input.clone();
+            tab_input.events.push(egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(tab_input, |ctx| app.render_ui(ctx));
+            // Settle frame so set_focus_lock_filter activates if on a tab
+            let _ = ctx.run(base_input.clone(), |ctx| app.render_ui(ctx));
+
+            // Probe with End (only handled by sidebar tabs, not egui cardinal focus)
+            app.search_query = "probe".to_string();
+            let mut end_input = base_input.clone();
+            end_input.events.push(egui::Event::Key {
+                key: egui::Key::End,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(end_input, |ctx| app.render_ui(ctx));
+            if app.active_tab == ActiveTab::Restore {
+                assert!(
+                    app.search_query.is_empty(),
+                    "End on sidebar tab must clear search_query"
+                );
+                on_sidebar = true;
+                break;
+            }
+        }
+
+        assert!(
+            on_sidebar,
+            "Expected Tab traversal to reach sidebar tabs and respond to End"
+        );
+
+        // Settle frame so newly focused Restore tab activates its vertical_arrows lock filter
+        let _ = ctx.run(base_input.clone(), |ctx| app.render_ui(ctx));
+
+        // ArrowUp steps to ActiveTab::Hardening and clears search_query
+        app.search_query = "asr".to_string();
+        let mut up_input = base_input.clone();
+        up_input.events.push(egui::Event::Key {
+            key: egui::Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(up_input, |ctx| app.render_ui(ctx));
+        assert_eq!(app.active_tab, ActiveTab::Hardening);
+        assert!(app.search_query.is_empty());
+
+        let _ = ctx.run(base_input.clone(), |ctx| app.render_ui(ctx));
+
+        // Home jumps back to ActiveTab::Security and clears search_query
+        app.search_query = "telemetry".to_string();
+        let mut home_input = base_input.clone();
+        home_input.events.push(egui::Event::Key {
+            key: egui::Key::Home,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(home_input, |ctx| app.render_ui(ctx));
+        assert_eq!(app.active_tab, ActiveTab::Security);
+        assert!(app.search_query.is_empty());
+
+        let _ = ctx.run(base_input.clone(), |ctx| app.render_ui(ctx));
+
+        // ArrowDown steps from ActiveTab::Security to ActiveTab::Gaming and clears search_query
+        app.search_query = "gpu".to_string();
+        let mut down_input = base_input.clone();
+        down_input.events.push(egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(down_input, |ctx| app.render_ui(ctx));
+        assert_eq!(app.active_tab, ActiveTab::Gaming);
+        assert!(app.search_query.is_empty());
     }
 }
