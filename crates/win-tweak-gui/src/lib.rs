@@ -2,6 +2,9 @@
 //! 100% Rust implementation with Arabic typography shaping and BiDi support.
 
 pub mod bidi;
+pub mod theme;
+
+pub use theme::{AppTheme, ThemePalette};
 
 use bidi::{shape_arabic, shape_arabic_wrapped};
 use eframe::egui;
@@ -34,13 +37,6 @@ use win_tweak_core::{
     PresetRecommendation, StartupProgram, TimerResolutionInfo,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
-
-#[derive(PartialEq, Clone, Copy, Debug)]
-pub enum AppTheme {
-    DarkObsidian,
-    MidnightOled,
-    CyberNeon,
-}
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum AppLang {
@@ -1207,41 +1203,15 @@ impl TweakToolApp {
         }
     }
 
+    fn palette(&self) -> ThemePalette {
+        self.theme.palette()
+    }
+
     fn apply_theme(&mut self, ctx: &egui::Context) {
         if self.applied_theme == Some(self.theme) {
             return;
         }
-        let mut visuals = egui::Visuals::dark();
-        match self.theme {
-            AppTheme::DarkObsidian => {
-                visuals.panel_fill = egui::Color32::from_rgb(13, 17, 23);
-                visuals.window_fill = egui::Color32::from_rgb(22, 27, 34);
-                visuals.extreme_bg_color = egui::Color32::from_rgb(22, 27, 34);
-                visuals.override_text_color = Some(egui::Color32::from_rgb(240, 246, 252));
-                visuals.widgets.active.bg_fill = egui::Color32::from_rgb(16, 185, 129);
-                visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(33, 38, 45);
-                visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(22, 27, 34);
-            }
-            AppTheme::MidnightOled => {
-                visuals.panel_fill = egui::Color32::from_rgb(0, 0, 0);
-                visuals.window_fill = egui::Color32::from_rgb(8, 8, 8);
-                visuals.extreme_bg_color = egui::Color32::from_rgb(0, 0, 0);
-                visuals.override_text_color = Some(egui::Color32::from_rgb(255, 255, 255));
-                visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0, 255, 136);
-                visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(20, 20, 20);
-                visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(10, 10, 10);
-            }
-            AppTheme::CyberNeon => {
-                visuals.panel_fill = egui::Color32::from_rgb(10, 14, 23);
-                visuals.window_fill = egui::Color32::from_rgb(18, 24, 38);
-                visuals.extreme_bg_color = egui::Color32::from_rgb(15, 23, 42);
-                visuals.override_text_color = Some(egui::Color32::from_rgb(0, 240, 255));
-                visuals.widgets.active.bg_fill = egui::Color32::from_rgb(168, 85, 247);
-                visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(30, 41, 59);
-                visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(18, 24, 38);
-            }
-        }
-        ctx.set_visuals(visuals);
+        ctx.set_visuals(self.palette().to_visuals());
         self.applied_theme = Some(self.theme);
     }
 
@@ -1524,19 +1494,17 @@ impl TweakToolApp {
                     });
 
                 // Admin / Privilege Indicator
+                let palette = this.palette();
                 if this.is_admin {
                     let badge = this.tr_fmt("🛡️ كامل الصلاحيات (مسؤول)", "🛡️ Administrator");
-                    ui.colored_label(egui::Color32::from_rgb(16, 185, 129), badge);
+                    ui.colored_label(palette.success_fg, badge);
                 } else {
                     let badge = this.tr_fmt("⚠️ قراءة فقط", "⚠️ Read Only");
-                    ui.colored_label(egui::Color32::from_rgb(239, 68, 68), badge);
+                    ui.colored_label(palette.danger_fg, badge);
 
                     let elevate_btn = this.tr_fmt("🛡️ الترقية لمسؤول", "🛡️ Run as Admin");
                     if ui
-                        .button(
-                            egui::RichText::new(elevate_btn)
-                                .color(egui::Color32::from_rgb(245, 158, 11)),
-                        )
+                        .button(egui::RichText::new(elevate_btn).color(palette.warning_fg))
                         .clicked()
                     {
                         this.relaunch_as_admin();
@@ -1652,12 +1620,13 @@ impl TweakToolApp {
             ui.add_space(4.0);
 
             // Hardware Architecture & Auto-Tuning Banner
+            let palette = self.palette();
             ui.horizontal_wrapped(|ui| {
                 let hw_label = self.tr_lazy(
                     || format!("🖥️ العتاد: {}", self.cpu_banner),
                     || format!("🖥️ CPU: {}", self.cpu_banner),
                 );
-                ui.colored_label(egui::Color32::from_rgb(56, 189, 248), hw_label);
+                ui.colored_label(palette.info_fg, hw_label);
 
                 ui.label(" | ");
 
@@ -1680,7 +1649,7 @@ impl TweakToolApp {
                 if ui
                     .button(
                         egui::RichText::new(rec_btn_text)
-                            .color(egui::Color32::from_rgb(16, 185, 129))
+                            .color(palette.success_fg)
                             .strong(),
                     )
                     .clicked()
@@ -1716,16 +1685,14 @@ impl TweakToolApp {
                 }
 
                 // If not admin, show prominent Run as Admin button right next to Apply
+                let palette = self.palette();
                 if !self.is_admin {
                     let elevate_label = self.tr_fmt(
                         "🛡️ تشغيل كمسؤول لتطبيق التعديلات",
                         "🛡️ Run as Admin to Apply",
                     );
                     if ui
-                        .button(
-                            egui::RichText::new(elevate_label)
-                                .color(egui::Color32::from_rgb(245, 158, 11)),
-                        )
+                        .button(egui::RichText::new(elevate_label).color(palette.warning_fg))
                         .clicked()
                     {
                         self.relaunch_as_admin();
@@ -1803,10 +1770,11 @@ impl TweakToolApp {
             ui.add_space(4.0);
 
             // Dedicated full-width Status Message Strip — shaped ONCE here from raw unshaped `status_message`
+            let palette = self.palette();
             let color = if self.status_is_error {
-                egui::Color32::from_rgb(239, 68, 68)
+                palette.danger_fg
             } else {
-                egui::Color32::from_rgb(16, 185, 129)
+                palette.success_fg
             };
             let status_max_chars = ((ui.available_width() - 16.0) / 8.0).max(32.0) as usize;
             let shaped_status = shape_arabic_wrapped(&self.status_message, status_max_chars);
@@ -1915,7 +1883,7 @@ impl TweakToolApp {
                         || format!("({} من {} خيار)", selected_in_tab, tab_len),
                         || format!("({} of {} tweaks)", selected_in_tab, tab_len),
                     );
-                    ui.colored_label(egui::Color32::from_rgb(148, 163, 184), stats_badge);
+                    ui.colored_label(self.palette().text_muted, stats_badge);
                 }
             });
 
@@ -2019,287 +1987,248 @@ impl TweakToolApp {
             self.start_anticheat_audit(ui.ctx(), false);
         }
         let lang = self.lang;
+        let palette = self.palette();
         let can_audit = !self.is_busy && !self.anticheat_probing;
         let mut refresh_clicked = false;
 
         let Some(report) = self.anticheat_report.as_ref() else {
-            egui::Frame::group(ui.style())
-                .rounding(egui::Rounding::same(8.0))
-                .fill(egui::Color32::from_rgb(18, 24, 38))
-                .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-                .show(ui, |ui| {
-                    let title = tr_text(
-                        lang,
-                        "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
-                        "🛡️ Anti-Cheat Compliance Audit",
-                    );
-                    ui.strong(title);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        let loading = tr_text(
-                            lang,
-                            "جارٍ فحص حالة الإقلاع الآمن ومكافحة الغش في الخلفية...",
-                            "Scanning SecureBoot and Anti-Cheat compliance in background...",
-                        );
-                        ui.colored_label(egui::Color32::from_rgb(148, 163, 184), loading);
-                    });
-                });
-            ui.add_space(8.0);
-            return;
-        };
-        let timer = self.timer_info.as_ref();
-
-        egui::Frame::group(ui.style())
-            .rounding(egui::Rounding::same(8.0))
-            .fill(egui::Color32::from_rgb(18, 24, 38))
-            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-            .show(ui, |ui| {
-                let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
+            palette.card_frame(ui.style()).show(ui, |ui| {
                 let title = tr_text(
                     lang,
                     "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
                     "🛡️ Anti-Cheat Compliance Audit",
                 );
-                let score_color = if report.is_fully_compliant {
-                    egui::Color32::from_rgb(16, 185, 129)
-                } else if report.is_safe_to_play {
-                    egui::Color32::from_rgb(245, 158, 11)
-                } else {
-                    egui::Color32::from_rgb(239, 68, 68)
-                };
-                let status_badge = if report.is_fully_compliant {
-                    tr_text(lang, "[PASS - آمن للعب]", "[PASS - SAFE]")
-                } else if report.is_safe_to_play {
-                    tr_text(lang, "[WARN - آمن مع توصيات]", "[WARN - SAFE]")
-                } else {
-                    tr_text(lang, "[FAIL - تعارض حرج]", "[FAIL - CRITICAL]")
-                };
-                let score = report.compliance_score;
-                let score_label = tr_text_lazy(
-                    lang,
-                    || format!("النتيجة: {}/100", score),
-                    || format!("Score: {}/100", score),
-                );
-                let btn_text = tr_text(lang, "🔄 فحص التوافق الآن", "🔄 Run Audit");
+                ui.strong(title);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let loading = tr_text(
+                        lang,
+                        "جارٍ فحص حالة الإقلاع الآمن ومكافحة الغش في الخلفية...",
+                        "Scanning SecureBoot and Anti-Cheat compliance in background...",
+                    );
+                    ui.colored_label(palette.text_muted, loading);
+                });
+            });
+            ui.add_space(8.0);
+            return;
+        };
+        let timer = self.timer_info.as_ref();
 
-                if ui.available_width() < 640.0 {
+        palette.card_frame(ui.style()).show(ui, |ui| {
+            let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
+            let title = tr_text(
+                lang,
+                "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
+                "🛡️ Anti-Cheat Compliance Audit",
+            );
+            let score_color = if report.is_fully_compliant {
+                palette.success_fg
+            } else if report.is_safe_to_play {
+                palette.warning_fg
+            } else {
+                palette.danger_fg
+            };
+            let status_badge = if report.is_fully_compliant {
+                tr_text(lang, "[PASS - آمن للعب]", "[PASS - SAFE]")
+            } else if report.is_safe_to_play {
+                tr_text(lang, "[WARN - آمن مع توصيات]", "[WARN - SAFE]")
+            } else {
+                tr_text(lang, "[FAIL - تعارض حرج]", "[FAIL - CRITICAL]")
+            };
+            let score = report.compliance_score;
+            let score_label = tr_text_lazy(
+                lang,
+                || format!("النتيجة: {}/100", score),
+                || format!("Score: {}/100", score),
+            );
+            let btn_text = tr_text(lang, "🔄 فحص التوافق الآن", "🔄 Run Audit");
+
+            if ui.available_width() < 640.0 {
+                ui.strong(title);
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(score_color, egui::RichText::new(&score_label).strong());
+                    ui.colored_label(score_color, egui::RichText::new(&status_badge).strong());
+                    if ui
+                        .add_enabled(
+                            can_audit,
+                            egui::Button::new(
+                                egui::RichText::new(&btn_text).color(palette.info_fg),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        refresh_clicked = true;
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
                     ui.strong(title);
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(score_color, egui::RichText::new(&score_label).strong());
-                        ui.colored_label(score_color, egui::RichText::new(&status_badge).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(
                                 can_audit,
                                 egui::Button::new(
-                                    egui::RichText::new(&btn_text)
-                                        .color(egui::Color32::from_rgb(56, 189, 248)),
+                                    egui::RichText::new(&btn_text).color(palette.info_fg),
                                 ),
                             )
                             .clicked()
                         {
                             refresh_clicked = true;
                         }
+                        ui.colored_label(score_color, egui::RichText::new(&status_badge).strong());
+                        ui.colored_label(score_color, egui::RichText::new(&score_label).strong());
                     });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.strong(title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    can_audit,
-                                    egui::Button::new(
-                                        egui::RichText::new(&btn_text)
-                                            .color(egui::Color32::from_rgb(56, 189, 248)),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                refresh_clicked = true;
-                            }
-                            ui.colored_label(
-                                score_color,
-                                egui::RichText::new(&status_badge).strong(),
-                            );
-                            ui.colored_label(
-                                score_color,
-                                egui::RichText::new(&score_label).strong(),
-                            );
-                        });
-                    });
+                });
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(t) = timer {
+                    let timer_color = if t.is_high_resolution {
+                        palette.success_fg
+                    } else {
+                        palette.text_muted
+                    };
+                    let timer_str = tr_text_lazy(
+                        lang,
+                        || {
+                            format!(
+                                "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
+                                t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
+                            )
+                        },
+                        || {
+                            format!(
+                                "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
+                                t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
+                            )
+                        },
+                    );
+                    ui.colored_label(timer_color, egui::RichText::new(timer_str).small());
+                    ui.label(" | ");
                 }
 
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(t) = timer {
-                        let timer_color = if t.is_high_resolution {
-                            egui::Color32::from_rgb(16, 185, 129)
-                        } else {
-                            egui::Color32::from_rgb(148, 163, 184)
-                        };
-                        let timer_str = tr_text_lazy(
-                            lang,
-                            || {
-                                format!(
-                                    "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
-                                    t.current_resolution_ms,
-                                    t.min_resolution_ms,
-                                    t.max_resolution_ms
-                                )
-                            },
-                            || {
-                                format!(
-                                    "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
-                                    t.current_resolution_ms,
-                                    t.min_resolution_ms,
-                                    t.max_resolution_ms
-                                )
-                            },
-                        );
-                        ui.colored_label(timer_color, egui::RichText::new(timer_str).small());
-                        ui.label(" | ");
-                    }
-
-                    let engines_str = tr_text(
-                        lang,
-                        "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
-                        "Targets: Vanguard • EAC • BattlEye • Ricochet",
-                    );
-                    ui.label(
-                        egui::RichText::new(engines_str)
-                            .small()
-                            .color(egui::Color32::from_rgb(148, 163, 184)),
-                    );
-                });
-
-                ui.add_space(6.0);
-                egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(13, 17, 23))
-                    .rounding(egui::Rounding::same(6.0))
-                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                    .show(ui, |ui| {
-                        let inner_max_chars =
-                            ((ui.available_width() - 12.0) / 8.0).max(30.0) as usize;
-                        for (idx, item) in report.checks.iter().enumerate() {
-                            if idx > 0 {
-                                ui.add_space(4.0);
-                                ui.separator();
-                                ui.add_space(4.0);
-                            }
-
-                            let (badge_str, badge_color) = match item.status {
-                                ComplianceStatus::Compliant => {
-                                    ("[PASS]", egui::Color32::from_rgb(16, 185, 129))
-                                }
-                                ComplianceStatus::Warning => {
-                                    ("[WARN]", egui::Color32::from_rgb(245, 158, 11))
-                                }
-                                ComplianceStatus::NonCompliant => {
-                                    ("[FAIL]", egui::Color32::from_rgb(239, 68, 68))
-                                }
-                                ComplianceStatus::Unknown => {
-                                    ("[UNKN]", egui::Color32::from_rgb(156, 163, 175))
-                                }
-                            };
-
-                            let check_title = match item.id.as_str() {
-                                "secure_boot" => {
-                                    tr_text(lang, "الإقلاع الآمن (SecureBoot)", "UEFI SecureBoot")
-                                }
-                                "testsigning" => tr_text(
-                                    lang,
-                                    "وضع توقيع الاختبار (Testsigning)",
-                                    "Testsigning Mode",
-                                ),
-                                "dse_integrity" => tr_text(
-                                    lang,
-                                    "فرض توقيع التعريفات (DSE)",
-                                    "Driver Signature Enforcement (DSE)",
-                                ),
-                                "kernel_dma" => tr_text(
-                                    lang,
-                                    "حماية الذاكرة المباشرة (Kernel DMA)",
-                                    "Kernel DMA Protection",
-                                ),
-                                "core_isolation_hvci" => tr_text(
-                                    lang,
-                                    "عزل النواة (HVCI / VBS)",
-                                    "Hypervisor-Protected Code Integrity (HVCI)",
-                                ),
-                                _ => shape_arabic(&item.name),
-                            };
-
-                            if ui.available_width() < 580.0 {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.colored_label(
-                                        badge_color,
-                                        egui::RichText::new(badge_str).monospace().strong(),
-                                    );
-                                    ui.strong(check_title).on_hover_text(&item.requirement);
-                                });
-                                ui.colored_label(
-                                    badge_color,
-                                    egui::RichText::new(&item.current_value).small().monospace(),
-                                );
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.colored_label(
-                                        badge_color,
-                                        egui::RichText::new(badge_str).monospace().strong(),
-                                    );
-                                    ui.strong(check_title).on_hover_text(&item.requirement);
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.colored_label(
-                                                badge_color,
-                                                egui::RichText::new(&item.current_value)
-                                                    .small()
-                                                    .monospace(),
-                                            );
-                                        },
-                                    );
-                                });
-                            }
-
-                            let details = tr_text_wrapped(
-                                lang,
-                                &item.details_ar,
-                                &item.details_en,
-                                inner_max_chars,
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(details)
-                                        .small()
-                                        .color(egui::Color32::from_rgb(148, 163, 184)),
-                                )
-                                .wrap(),
-                            );
-                        }
-                    });
-
-                ui.add_space(6.0);
-                let summary_color = if report.is_fully_compliant {
-                    egui::Color32::from_rgb(16, 185, 129)
-                } else if report.is_safe_to_play {
-                    egui::Color32::from_rgb(245, 158, 11)
-                } else {
-                    egui::Color32::from_rgb(239, 68, 68)
-                };
-                let summary = tr_text_wrapped(
+                let engines_str = tr_text(
                     lang,
-                    &report.summary_ar,
-                    &report.summary_en,
-                    outer_max_chars,
+                    "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
+                    "Targets: Vanguard • EAC • BattlEye • Ricochet",
                 );
-                ui.add(
-                    egui::Label::new(egui::RichText::new(summary).small().color(summary_color))
-                        .wrap(),
+                ui.label(
+                    egui::RichText::new(engines_str)
+                        .small()
+                        .color(palette.text_muted),
                 );
             });
+
+            ui.add_space(6.0);
+            palette.inner_card_frame().show(ui, |ui| {
+                let inner_max_chars = ((ui.available_width() - 12.0) / 8.0).max(30.0) as usize;
+                for (idx, item) in report.checks.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                    }
+
+                    let (badge_str, badge_color) = match item.status {
+                        ComplianceStatus::Compliant => ("[PASS]", palette.success_fg),
+                        ComplianceStatus::Warning => ("[WARN]", palette.warning_fg),
+                        ComplianceStatus::NonCompliant => ("[FAIL]", palette.danger_fg),
+                        ComplianceStatus::Unknown => ("[UNKN]", palette.text_muted),
+                    };
+
+                    let check_title = match item.id.as_str() {
+                        "secure_boot" => {
+                            tr_text(lang, "الإقلاع الآمن (SecureBoot)", "UEFI SecureBoot")
+                        }
+                        "testsigning" => {
+                            tr_text(lang, "وضع توقيع الاختبار (Testsigning)", "Testsigning Mode")
+                        }
+                        "dse_integrity" => tr_text(
+                            lang,
+                            "فرض توقيع التعريفات (DSE)",
+                            "Driver Signature Enforcement (DSE)",
+                        ),
+                        "kernel_dma" => tr_text(
+                            lang,
+                            "حماية الذاكرة المباشرة (Kernel DMA)",
+                            "Kernel DMA Protection",
+                        ),
+                        "core_isolation_hvci" => tr_text(
+                            lang,
+                            "عزل النواة (HVCI / VBS)",
+                            "Hypervisor-Protected Code Integrity (HVCI)",
+                        ),
+                        _ => shape_arabic(&item.name),
+                    };
+
+                    if ui.available_width() < 580.0 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                badge_color,
+                                egui::RichText::new(badge_str).monospace().strong(),
+                            );
+                            ui.strong(check_title).on_hover_text(&item.requirement);
+                        });
+                        ui.colored_label(
+                            badge_color,
+                            egui::RichText::new(&item.current_value).small().monospace(),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                badge_color,
+                                egui::RichText::new(badge_str).monospace().strong(),
+                            );
+                            ui.strong(check_title).on_hover_text(&item.requirement);
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.colored_label(
+                                        badge_color,
+                                        egui::RichText::new(&item.current_value)
+                                            .small()
+                                            .monospace(),
+                                    );
+                                },
+                            );
+                        });
+                    }
+
+                    let details =
+                        tr_text_wrapped(lang, &item.details_ar, &item.details_en, inner_max_chars);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(details)
+                                .small()
+                                .color(palette.text_muted),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+
+            ui.add_space(6.0);
+            let summary_color = if report.is_fully_compliant {
+                palette.success_fg
+            } else if report.is_safe_to_play {
+                palette.warning_fg
+            } else {
+                palette.danger_fg
+            };
+            let summary = tr_text_wrapped(
+                lang,
+                &report.summary_ar,
+                &report.summary_en,
+                outer_max_chars,
+            );
+            ui.add(
+                egui::Label::new(egui::RichText::new(summary).small().color(summary_color)).wrap(),
+            );
+        });
         ui.add_space(8.0);
 
         if refresh_clicked {
@@ -2313,54 +2242,67 @@ impl TweakToolApp {
         let snap = self.daemon.snapshot();
         let (ws_mb, priv_mb) = self.process_memory_mb;
         let monitored_count = self.daemon.config.known_games.len();
+        let palette = self.palette();
         let mut toggle_clicked = false;
 
-        egui::Frame::group(ui.style())
-            .rounding(egui::Rounding::same(8.0))
-            .fill(egui::Color32::from_rgb(18, 24, 38))
-            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-            .show(ui, |ui| {
-                let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
-                let title = self.tr_fmt(
-                    "⚡ محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
-                    "⚡ Auto-Boost Background Optimizer",
-                );
-                let (btn_label, btn_color) = if is_stopping {
-                    (
-                        self.tr_fmt("⏳ جارٍ الإيقاف...", "⏳ Stopping..."),
-                        egui::Color32::from_rgb(245, 158, 11),
-                    )
-                } else if is_running {
-                    (
-                        self.tr_fmt("⏹ إيقاف واستعادة الحالة", "⏹ Stop & Restore"),
-                        egui::Color32::from_rgb(239, 68, 68),
-                    )
-                } else {
-                    (
-                        self.tr_fmt("▶ تشغيل المحسّن التلقائي", "▶ Start Auto-Boost"),
-                        egui::Color32::from_rgb(16, 185, 129),
-                    )
-                };
-                let (state_badge, state_color) = if is_running {
-                    (
-                        self.tr_fmt("[RUNNING - نشط]", "[RUNNING]"),
-                        egui::Color32::from_rgb(16, 185, 129),
-                    )
-                } else {
-                    (
-                        self.tr_fmt("[STOPPED - متوقف]", "[STOPPED]"),
-                        egui::Color32::from_rgb(148, 163, 184),
-                    )
-                };
+        palette.card_frame(ui.style()).show(ui, |ui| {
+            let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
+            let title = self.tr_fmt(
+                "⚡ محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
+                "⚡ Auto-Boost Background Optimizer",
+            );
+            let (btn_label, btn_color) = if is_stopping {
+                (
+                    self.tr_fmt("⏳ جارٍ الإيقاف...", "⏳ Stopping..."),
+                    palette.warning_fg,
+                )
+            } else if is_running {
+                (
+                    self.tr_fmt("⏹ إيقاف واستعادة الحالة", "⏹ Stop & Restore"),
+                    palette.danger_fg,
+                )
+            } else {
+                (
+                    self.tr_fmt("▶ تشغيل المحسّن التلقائي", "▶ Start Auto-Boost"),
+                    palette.success_fg,
+                )
+            };
+            let (state_badge, state_color) = if is_running {
+                (
+                    self.tr_fmt("[RUNNING - نشط]", "[RUNNING]"),
+                    palette.success_fg,
+                )
+            } else {
+                (
+                    self.tr_fmt("[STOPPED - متوقف]", "[STOPPED]"),
+                    palette.text_muted,
+                )
+            };
 
-                if ui.available_width() < 640.0 {
+            if ui.available_width() < 640.0 {
+                ui.strong(title);
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        state_color,
+                        egui::RichText::new(&state_badge).monospace().strong(),
+                    );
+                    if ui
+                        .add_enabled(
+                            !is_stopping,
+                            egui::Button::new(
+                                egui::RichText::new(&btn_label).color(btn_color).strong(),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        toggle_clicked = true;
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
                     ui.strong(title);
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(
-                            state_color,
-                            egui::RichText::new(&state_badge).monospace().strong(),
-                        );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(
                                 !is_stopping,
@@ -2372,131 +2314,114 @@ impl TweakToolApp {
                         {
                             toggle_clicked = true;
                         }
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.strong(title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !is_stopping,
-                                    egui::Button::new(
-                                        egui::RichText::new(&btn_label).color(btn_color).strong(),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                toggle_clicked = true;
-                            }
-                            ui.colored_label(
-                                state_color,
-                                egui::RichText::new(&state_badge).monospace().strong(),
-                            );
-                        });
-                    });
-                }
-
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    let ram_text = self.tr_lazy(
-                        || format!("🧠 الذاكرة: {:.1} MB WS | {:.1} MB Private", ws_mb, priv_mb),
-                        || {
-                            format!(
-                                "🧠 RAM Footprint: {:.1} MB WS | {:.1} MB Private",
-                                ws_mb, priv_mb
-                            )
-                        },
-                    );
-                    ui.label(egui::RichText::new(ram_text).small());
-                    ui.label(" | ");
-
-                    let games_text = self.tr_lazy(
-                        || format!("🎮 ألعاب مراقبة: {}", monitored_count),
-                        || format!("🎮 Monitored: {} titles", monitored_count),
-                    );
-                    ui.label(egui::RichText::new(games_text).small());
-                    ui.label(" | ");
-
-                    let timer_res_ms = self.daemon.config.timer_resolution_ms;
-                    let (timer_text, timer_color) = if snap.timer_locked {
-                        (
-                            self.tr_lazy(
-                                || format!("⏱️ المؤقت: {:.2}ms (مثبت)", timer_res_ms),
-                                || format!("⏱️ Timer: {:.2}ms (LOCKED)", timer_res_ms),
-                            ),
-                            egui::Color32::from_rgb(16, 185, 129),
-                        )
-                    } else {
-                        (
-                            self.tr_fmt("⏱️ المؤقت: افتراضي", "⏱️ Timer: Default"),
-                            egui::Color32::from_rgb(148, 163, 184),
-                        )
-                    };
-                    ui.colored_label(timer_color, egui::RichText::new(timer_text).small());
-                    ui.label(" | ");
-
-                    let cycles = snap.cycles_completed;
-                    let cycles_text = self.tr_lazy(
-                        || format!("🔄 الدورات: {}", cycles),
-                        || format!("🔄 Cycles: {}", cycles),
-                    );
-                    ui.label(
-                        egui::RichText::new(cycles_text)
-                            .small()
-                            .color(egui::Color32::from_rgb(148, 163, 184)),
-                    );
-                });
-
-                ui.add_space(4.0);
-                ui.add_enabled_ui(!is_running && !is_stopping, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let prio_label =
-                            self.tr_fmt("رفع أولوية اللعبة (High)", "Boost Game Priority (High)");
-                        ui.checkbox(&mut self.daemon.config.boost_priority, prio_label);
-
-                        let trim_label = self.tr_fmt("تحرير ذاكرة الخلفية", "Trim Background RAM");
-                        ui.checkbox(&mut self.daemon.config.trim_working_sets, trim_label);
-
-                        let timer_label = self.tr_fmt("تثبيت المؤقت (0.5ms)", "Lock 0.5ms Timer");
-                        ui.checkbox(&mut self.daemon.config.lock_timer_resolution, timer_label);
-                    });
-                });
-
-                if !snap.active_games.is_empty() {
-                    ui.add_space(4.0);
-                    let active_list = snap.active_games.join(", ");
-                    ui.horizontal_wrapped(|ui| {
-                        let prefix =
-                            self.tr_fmt("🚀 ألعاب معززة حالياً:", "🚀 Active Boosted Games:");
                         ui.colored_label(
-                            egui::Color32::from_rgb(16, 185, 129),
-                            egui::RichText::new(prefix).small().strong(),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(active_list)
-                                    .small()
-                                    .monospace()
-                                    .color(egui::Color32::from_rgb(16, 185, 129)),
-                            )
-                            .wrap(),
+                            state_color,
+                            egui::RichText::new(&state_badge).monospace().strong(),
                         );
                     });
-                }
+                });
+            }
 
-                if let (Some(ar_ev), Some(en_ev)) = (&snap.last_event_ar, &snap.last_event_en) {
-                    ui.add_space(4.0);
-                    let ev_text = self.tr_wrapped(ar_ev, en_ev, outer_max_chars);
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let ram_text = self.tr_lazy(
+                    || format!("🧠 الذاكرة: {:.1} MB WS | {:.1} MB Private", ws_mb, priv_mb),
+                    || {
+                        format!(
+                            "🧠 RAM Footprint: {:.1} MB WS | {:.1} MB Private",
+                            ws_mb, priv_mb
+                        )
+                    },
+                );
+                ui.label(egui::RichText::new(ram_text).small());
+                ui.label(" | ");
+
+                let games_text = self.tr_lazy(
+                    || format!("🎮 ألعاب مراقبة: {}", monitored_count),
+                    || format!("🎮 Monitored: {} titles", monitored_count),
+                );
+                ui.label(egui::RichText::new(games_text).small());
+                ui.label(" | ");
+
+                let timer_res_ms = self.daemon.config.timer_resolution_ms;
+                let (timer_text, timer_color) = if snap.timer_locked {
+                    (
+                        self.tr_lazy(
+                            || format!("⏱️ المؤقت: {:.2}ms (مثبت)", timer_res_ms),
+                            || format!("⏱️ Timer: {:.2}ms (LOCKED)", timer_res_ms),
+                        ),
+                        palette.success_fg,
+                    )
+                } else {
+                    (
+                        self.tr_fmt("⏱️ المؤقت: افتراضي", "⏱️ Timer: Default"),
+                        palette.text_muted,
+                    )
+                };
+                ui.colored_label(timer_color, egui::RichText::new(timer_text).small());
+                ui.label(" | ");
+
+                let cycles = snap.cycles_completed;
+                let cycles_text = self.tr_lazy(
+                    || format!("🔄 الدورات: {}", cycles),
+                    || format!("🔄 Cycles: {}", cycles),
+                );
+                ui.label(
+                    egui::RichText::new(cycles_text)
+                        .small()
+                        .color(palette.text_muted),
+                );
+            });
+
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!is_running && !is_stopping, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let prio_label =
+                        self.tr_fmt("رفع أولوية اللعبة (High)", "Boost Game Priority (High)");
+                    ui.checkbox(&mut self.daemon.config.boost_priority, prio_label);
+
+                    let trim_label = self.tr_fmt("تحرير ذاكرة الخلفية", "Trim Background RAM");
+                    ui.checkbox(&mut self.daemon.config.trim_working_sets, trim_label);
+
+                    let timer_label = self.tr_fmt("تثبيت المؤقت (0.5ms)", "Lock 0.5ms Timer");
+                    ui.checkbox(&mut self.daemon.config.lock_timer_resolution, timer_label);
+                });
+            });
+
+            if !snap.active_games.is_empty() {
+                ui.add_space(4.0);
+                let active_list = snap.active_games.join(", ");
+                ui.horizontal_wrapped(|ui| {
+                    let prefix = self.tr_fmt("🚀 ألعاب معززة حالياً:", "🚀 Active Boosted Games:");
+                    ui.colored_label(
+                        palette.success_fg,
+                        egui::RichText::new(prefix).small().strong(),
+                    );
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(ev_text)
+                            egui::RichText::new(active_list)
                                 .small()
-                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                                .monospace()
+                                .color(palette.success_fg),
                         )
                         .wrap(),
                     );
-                }
-            });
+                });
+            }
+
+            if let (Some(ar_ev), Some(en_ev)) = (&snap.last_event_ar, &snap.last_event_en) {
+                ui.add_space(4.0);
+                let ev_text = self.tr_wrapped(ar_ev, en_ev, outer_max_chars);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(ev_text)
+                            .small()
+                            .color(palette.text_muted),
+                    )
+                    .wrap(),
+                );
+            }
+        });
         ui.add_space(8.0);
 
         if toggle_clicked {
@@ -2527,110 +2452,99 @@ impl TweakToolApp {
         let mut run_clicked = false;
         let can_run = !self.is_busy;
         let lang = self.lang;
+        let palette = self.palette();
 
-        egui::Frame::group(ui.style())
-            .rounding(egui::Rounding::same(8.0))
-            .fill(egui::Color32::from_rgb(18, 24, 38))
-            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-            .show(ui, |ui| {
-                let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
-                let title = tr_text(
-                    lang,
-                    "⚡ فحص استجابة النظام وتأخير النواة (DPC Latency Monitor)",
-                    "⚡ System Responsiveness & DPC Latency Monitor",
-                );
-                let btn_text = tr_text(lang, "⚡ بدء القياس الآن", "⚡ Run Test Now");
+        palette.card_frame(ui.style()).show(ui, |ui| {
+            let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
+            let title = tr_text(
+                lang,
+                "⚡ فحص استجابة النظام وتأخير النواة (DPC Latency Monitor)",
+                "⚡ System Responsiveness & DPC Latency Monitor",
+            );
+            let btn_text = tr_text(lang, "⚡ بدء القياس الآن", "⚡ Run Test Now");
 
-                if ui.available_width() < 600.0 {
+            if ui.available_width() < 600.0 {
+                ui.strong(title);
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(
+                        can_run,
+                        egui::Button::new(egui::RichText::new(btn_text).color(palette.info_fg)),
+                    )
+                    .clicked()
+                {
+                    run_clicked = true;
+                }
+            } else {
+                ui.horizontal(|ui| {
                     ui.strong(title);
-                    ui.add_space(4.0);
-                    if ui
-                        .add_enabled(
-                            can_run,
-                            egui::Button::new(
-                                egui::RichText::new(btn_text)
-                                    .color(egui::Color32::from_rgb(56, 189, 248)),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        run_clicked = true;
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.strong(title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    can_run,
-                                    egui::Button::new(
-                                        egui::RichText::new(btn_text)
-                                            .color(egui::Color32::from_rgb(56, 189, 248)),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                run_clicked = true;
-                            }
-                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                can_run,
+                                egui::Button::new(
+                                    egui::RichText::new(btn_text).color(palette.info_fg),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            run_clicked = true;
+                        }
                     });
-                }
+                });
+            }
 
-                if let Some(report) = &self.dpc_report {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let score_color = if report.responsiveness_score >= 85 {
-                            egui::Color32::from_rgb(16, 185, 129)
-                        } else if report.responsiveness_score >= 65 {
-                            egui::Color32::from_rgb(245, 158, 11)
-                        } else {
-                            egui::Color32::from_rgb(239, 68, 68)
-                        };
+            if let Some(report) = &self.dpc_report {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let score_color = if report.responsiveness_score >= 85 {
+                        palette.success_fg
+                    } else if report.responsiveness_score >= 65 {
+                        palette.warning_fg
+                    } else {
+                        palette.danger_fg
+                    };
 
-                        let score_text = tr_text_lazy(
-                            lang,
-                            || {
-                                format!(
-                                    "التقييم: {}/100 ({:?})",
-                                    report.responsiveness_score, report.rating
-                                )
-                            },
-                            || {
-                                format!(
-                                    "Score: {}/100 ({:?})",
-                                    report.responsiveness_score, report.rating
-                                )
-                            },
-                        );
-                        ui.colored_label(score_color, score_text);
-
-                        ui.label(" | ");
-
-                        let max_text = format!("Max Spike: {:.1} µs", report.max_latency_us);
-                        ui.label(max_text);
-
-                        ui.label(" | ");
-
-                        let avg_text = format!("Avg: {:.1} µs", report.avg_latency_us);
-                        ui.label(avg_text);
-                    });
-
-                    let msg = tr_text_wrapped(
+                    let score_text = tr_text_lazy(
                         lang,
-                        &report.message_ar,
-                        &report.message_en,
-                        outer_max_chars,
+                        || {
+                            format!(
+                                "التقييم: {}/100 ({:?})",
+                                report.responsiveness_score, report.rating
+                            )
+                        },
+                        || {
+                            format!(
+                                "Score: {}/100 ({:?})",
+                                report.responsiveness_score, report.rating
+                            )
+                        },
                     );
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(msg)
-                                .small()
-                                .color(egui::Color32::from_rgb(148, 163, 184)),
-                        )
+                    ui.colored_label(score_color, score_text);
+
+                    ui.label(" | ");
+
+                    let max_text = format!("Max Spike: {:.1} µs", report.max_latency_us);
+                    ui.label(max_text);
+
+                    ui.label(" | ");
+
+                    let avg_text = format!("Avg: {:.1} µs", report.avg_latency_us);
+                    ui.label(avg_text);
+                });
+
+                let msg = tr_text_wrapped(
+                    lang,
+                    &report.message_ar,
+                    &report.message_en,
+                    outer_max_chars,
+                );
+                ui.add(
+                    egui::Label::new(egui::RichText::new(msg).small().color(palette.text_muted))
                         .wrap(),
-                    );
-                }
-            });
+                );
+            }
+        });
         ui.add_space(8.0);
 
         if run_clicked {
@@ -2642,78 +2556,71 @@ impl TweakToolApp {
         let mut bench_clicked = false;
         let can_bench = !self.is_busy;
         let lang = self.lang;
+        let palette = self.palette();
 
-        egui::Frame::group(ui.style())
-            .rounding(egui::Rounding::same(8.0))
-            .fill(egui::Color32::from_rgb(18, 24, 38))
-            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-            .show(ui, |ui| {
-                let title = tr_text(
-                    lang,
-                    "🌐 اختبار سرعة استجابة سيرفرات DNS (DNS Latency Benchmark)",
-                    "🌐 DNS Latency & Ping Benchmark",
-                );
-                let btn_text = tr_text(lang, "🌐 فحص واختيار الأسرع", "🌐 Benchmark All DNS");
+        palette.card_frame(ui.style()).show(ui, |ui| {
+            let title = tr_text(
+                lang,
+                "🌐 اختبار سرعة استجابة سيرفرات DNS (DNS Latency Benchmark)",
+                "🌐 DNS Latency & Ping Benchmark",
+            );
+            let btn_text = tr_text(lang, "🌐 فحص واختيار الأسرع", "🌐 Benchmark All DNS");
 
-                if ui.available_width() < 620.0 {
-                    ui.strong(title);
-                    ui.add_space(4.0);
-                    if ui
-                        .add_enabled(
-                            can_bench,
-                            egui::Button::new(
-                                egui::RichText::new(btn_text)
-                                    .color(egui::Color32::from_rgb(56, 189, 248)),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        bench_clicked = true;
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.strong(title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    can_bench,
-                                    egui::Button::new(
-                                        egui::RichText::new(btn_text)
-                                            .color(egui::Color32::from_rgb(56, 189, 248)),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                bench_clicked = true;
-                            }
-                        });
-                    });
+            if ui.available_width() < 620.0 {
+                ui.strong(title);
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(
+                        can_bench,
+                        egui::Button::new(egui::RichText::new(btn_text).color(palette.info_fg)),
+                    )
+                    .clicked()
+                {
+                    bench_clicked = true;
                 }
-
-                if let Some(bench) = &self.dns_benchmarks {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (i, r) in bench.iter().enumerate() {
-                            let is_fastest = i == 0 && r.reachable;
-                            let ping_str = match r.ping_ms {
-                                Some(ms) => format!("{:.1} ms", ms),
-                                None => "Offline".to_string(),
-                            };
-                            let badge_color = if is_fastest {
-                                egui::Color32::from_rgb(16, 185, 129)
-                            } else if r.reachable {
-                                egui::Color32::from_rgb(56, 189, 248)
-                            } else {
-                                egui::Color32::from_rgb(239, 68, 68)
-                            };
-
-                            let label = format!("{}: {}", r.name, ping_str);
-                            ui.colored_label(badge_color, label);
-                            ui.label("  ");
+            } else {
+                ui.horizontal(|ui| {
+                    ui.strong(title);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                can_bench,
+                                egui::Button::new(
+                                    egui::RichText::new(btn_text).color(palette.info_fg),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            bench_clicked = true;
                         }
                     });
-                }
-            });
+                });
+            }
+
+            if let Some(bench) = &self.dns_benchmarks {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (i, r) in bench.iter().enumerate() {
+                        let is_fastest = i == 0 && r.reachable;
+                        let ping_str = match r.ping_ms {
+                            Some(ms) => format!("{:.1} ms", ms),
+                            None => "Offline".to_string(),
+                        };
+                        let badge_color = if is_fastest {
+                            palette.success_fg
+                        } else if r.reachable {
+                            palette.info_fg
+                        } else {
+                            palette.danger_fg
+                        };
+
+                        let label = format!("{}: {}", r.name, ping_str);
+                        ui.colored_label(badge_color, label);
+                        ui.label("  ");
+                    }
+                });
+            }
+        });
         ui.add_space(8.0);
 
         if bench_clicked {
@@ -2764,23 +2671,24 @@ impl TweakToolApp {
                     }
 
                     // Metadata Badges on the right
+                    let palette = self.palette();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if is_unsupported {
                             let unsupp_label = self.tr_fmt("[غير متاح]", "[Unsupported]");
-                            ui.colored_label(egui::Color32::from_rgb(239, 68, 68), unsupp_label);
+                            ui.colored_label(palette.danger_fg, unsupp_label);
                         }
 
                         if !def.reversible {
                             let rev_label = self.tr_fmt("[غير قابل للتراجع]", "[Irreversible]");
-                            ui.colored_label(egui::Color32::from_rgb(245, 158, 11), rev_label);
+                            ui.colored_label(palette.warning_fg, rev_label);
                         } else {
                             let rev_label = self.tr_fmt("[قابل للتراجع]", "[Reversible]");
-                            ui.colored_label(egui::Color32::from_rgb(16, 185, 129), rev_label);
+                            ui.colored_label(palette.success_fg, rev_label);
                         }
 
                         if def.gui_only {
                             let gui_label = self.tr_fmt("[واجهة فقط]", "[GUI Only]");
-                            ui.colored_label(egui::Color32::from_rgb(56, 189, 248), gui_label);
+                            ui.colored_label(palette.info_fg, gui_label);
                         }
                     });
                 });
@@ -2807,6 +2715,7 @@ impl TweakToolApp {
 
         ui.add_space(12.0);
 
+        let palette = self.palette();
         if let Some(snap) = self.last_snapshot.as_deref() {
             let prefix = tr_text(
                 self.lang,
@@ -2814,14 +2723,10 @@ impl TweakToolApp {
                 "📁 Last Saved Snapshot:",
             );
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(egui::Color32::from_rgb(56, 189, 248), prefix);
+                ui.colored_label(palette.info_fg, prefix);
                 ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(snap)
-                            .monospace()
-                            .color(egui::Color32::from_rgb(56, 189, 248)),
-                    )
-                    .wrap(),
+                    egui::Label::new(egui::RichText::new(snap).monospace().color(palette.info_fg))
+                        .wrap(),
                 );
             });
         } else {
@@ -2831,10 +2736,7 @@ impl TweakToolApp {
                 max_chars,
             );
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new(ready_label).color(egui::Color32::from_rgb(148, 163, 184)),
-                )
-                .wrap(),
+                egui::Label::new(egui::RichText::new(ready_label).color(palette.text_muted)).wrap(),
             );
         }
 
@@ -2899,153 +2801,142 @@ impl TweakToolApp {
         let mut reload = false;
         let mut toggle_target: Option<(StartupProgram, bool)> = None;
 
+        let palette = self.palette();
         {
             let progs = self.startup_programs.as_deref().unwrap_or(&[]);
             let total = progs.len();
             let enabled_count = progs.iter().filter(|p| p.enabled).count();
             let disabled_count = total.saturating_sub(enabled_count);
 
-            egui::Frame::group(ui.style())
-                .rounding(egui::Rounding::same(8.0))
-                .fill(egui::Color32::from_rgb(18, 24, 38))
-                .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-                .show(ui, |ui| {
-                    let title = tr_text(
-                        lang,
-                        "🚀 إدارة برامج بدء التشغيل (Startup Programs)",
-                        "🚀 Startup Programs & Auto-Run Management",
-                    );
-                    ui.strong(egui::RichText::new(title).size(16.0));
-                    ui.add_space(4.0);
+            palette.card_frame(ui.style()).show(ui, |ui| {
+                let title = tr_text(
+                    lang,
+                    "🚀 إدارة برامج بدء التشغيل (Startup Programs)",
+                    "🚀 Startup Programs & Auto-Run Management",
+                );
+                ui.strong(egui::RichText::new(title).size(16.0));
+                ui.add_space(4.0);
 
-                    let summary = tr_text_lazy(
-                        lang,
-                        || {
-                            format!(
-                                "الإجمالي: {} | مفعّل: {} | معطّل: {}",
-                                total, enabled_count, disabled_count
-                            )
-                        },
-                        || {
-                            format!(
-                                "Total: {} | Enabled: {} | Disabled: {}",
-                                total, enabled_count, disabled_count
-                            )
-                        },
-                    );
-                    ui.colored_label(egui::Color32::from_rgb(148, 163, 184), summary);
-                    ui.add_space(6.0);
+                let summary = tr_text_lazy(
+                    lang,
+                    || {
+                        format!(
+                            "الإجمالي: {} | مفعّل: {} | معطّل: {}",
+                            total, enabled_count, disabled_count
+                        )
+                    },
+                    || {
+                        format!(
+                            "Total: {} | Enabled: {} | Disabled: {}",
+                            total, enabled_count, disabled_count
+                        )
+                    },
+                );
+                ui.colored_label(palette.text_muted, summary);
+                ui.add_space(6.0);
 
-                    ui.horizontal_wrapped(|ui| {
-                        let refresh_btn = tr_text(lang, "🔄 تحديث القائمة", "🔄 Refresh List");
-                        if ui
-                            .add_enabled(
-                                !is_busy,
-                                egui::Button::new(
-                                    egui::RichText::new(refresh_btn)
-                                        .color(egui::Color32::from_rgb(56, 189, 248)),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            reload = true;
-                        }
+                ui.horizontal_wrapped(|ui| {
+                    let refresh_btn = tr_text(lang, "🔄 تحديث القائمة", "🔄 Refresh List");
+                    if ui
+                        .add_enabled(
+                            !is_busy,
+                            egui::Button::new(
+                                egui::RichText::new(refresh_btn).color(palette.info_fg),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        reload = true;
+                    }
 
-                        if let Some(idx) = selected_idx {
-                            if let Some(selected) = progs.get(idx) {
-                                let requires_admin = is_hklm_startup(selected);
-                                let can_toggle = !is_busy && (!requires_admin || is_admin);
-                                let disabled_tip = tr_text(
-                                    lang,
-                                    "تعديل برامج HKLM يتطلب تشغيل الأداة كمسؤول.",
-                                    "Modifying HKLM startup entries requires Administrator privileges.",
+                    if let Some(idx) = selected_idx {
+                        if let Some(selected) = progs.get(idx) {
+                            let requires_admin = is_hklm_startup(selected);
+                            let can_toggle = !is_busy && (!requires_admin || is_admin);
+                            let disabled_tip = tr_text(
+                                lang,
+                                "تعديل برامج HKLM يتطلب تشغيل الأداة كمسؤول.",
+                                "Modifying HKLM startup entries requires Administrator privileges.",
+                            );
+                            if selected.enabled {
+                                let disable_btn =
+                                    tr_text(lang, "🛑 تعطيل المحدد", "🛑 Disable Selected");
+                                let resp = ui.add_enabled(
+                                    can_toggle,
+                                    egui::Button::new(
+                                        egui::RichText::new(disable_btn).color(palette.danger_fg),
+                                    ),
                                 );
-                                if selected.enabled {
-                                    let disable_btn =
-                                        tr_text(lang, "🛑 تعطيل المحدد", "🛑 Disable Selected");
-                                    let resp = ui.add_enabled(
-                                        can_toggle,
-                                        egui::Button::new(
-                                            egui::RichText::new(disable_btn)
-                                                .color(egui::Color32::from_rgb(239, 68, 68)),
-                                        ),
-                                    );
-                                    if resp.clicked() {
-                                        toggle_target = Some((selected.clone(), false));
-                                    } else if requires_admin && !is_admin {
-                                        resp.on_disabled_hover_text(disabled_tip);
-                                    }
-                                } else {
-                                    let enable_btn =
-                                        tr_text(lang, "✅ تفعيل المحدد", "✅ Enable Selected");
-                                    let resp = ui.add_enabled(
-                                        can_toggle,
-                                        egui::Button::new(
-                                            egui::RichText::new(enable_btn)
-                                                .color(egui::Color32::from_rgb(16, 185, 129)),
-                                        ),
-                                    );
-                                    if resp.clicked() {
-                                        toggle_target = Some((selected.clone(), true));
-                                    } else if requires_admin && !is_admin {
-                                        resp.on_disabled_hover_text(disabled_tip);
-                                    }
+                                if resp.clicked() {
+                                    toggle_target = Some((selected.clone(), false));
+                                } else if requires_admin && !is_admin {
+                                    resp.on_disabled_hover_text(disabled_tip);
+                                }
+                            } else {
+                                let enable_btn =
+                                    tr_text(lang, "✅ تفعيل المحدد", "✅ Enable Selected");
+                                let resp = ui.add_enabled(
+                                    can_toggle,
+                                    egui::Button::new(
+                                        egui::RichText::new(enable_btn).color(palette.success_fg),
+                                    ),
+                                );
+                                if resp.clicked() {
+                                    toggle_target = Some((selected.clone(), true));
+                                } else if requires_admin && !is_admin {
+                                    resp.on_disabled_hover_text(disabled_tip);
                                 }
                             }
                         }
-                    });
-
-                    ui.add_space(8.0);
-
-                    if progs.is_empty() {
-                        let empty_text = tr_text(
-                            lang,
-                            "لا توجد برامج مسجلة في بدء التشغيل.",
-                            "No startup programs found.",
-                        );
-                        ui.label(empty_text);
-                    } else {
-                        egui::ScrollArea::vertical()
-                            .max_height(250.0)
-                            .show(ui, |ui| {
-                                for (idx, prog) in progs.iter().enumerate() {
-                                    let is_selected = selected_idx == Some(idx);
-                                    let status_badge = match (lang, prog.enabled) {
-                                        (AppLang::Arabic, true) => "[مفعّل]",
-                                        (AppLang::Arabic, false) => "[معطّل]",
-                                        (AppLang::English, true) => "[Enabled]",
-                                        (AppLang::English, false) => "[Disabled]",
-                                    };
-                                    let row_text = format!(
-                                        "{}  {} ({})",
-                                        status_badge, prog.name, prog.location
-                                    );
-                                    let shaped_row = if lang == AppLang::Arabic {
-                                        shape_arabic(&row_text)
-                                    } else {
-                                        row_text
-                                    };
-
-                                    if ui.selectable_label(is_selected, shaped_row).clicked() {
-                                        selected_idx = if is_selected { None } else { Some(idx) };
-                                    }
-                                    if is_selected {
-                                        ui.indent("details", |ui| {
-                                            let cmd_label = tr_text_lazy(
-                                                lang,
-                                                || format!("المسار: {}", prog.command),
-                                                || format!("Command: {}", prog.command),
-                                            );
-                                            ui.colored_label(
-                                                egui::Color32::from_rgb(148, 163, 184),
-                                                cmd_label,
-                                            );
-                                        });
-                                    }
-                                }
-                            });
                     }
                 });
+
+                ui.add_space(8.0);
+
+                if progs.is_empty() {
+                    let empty_text = tr_text(
+                        lang,
+                        "لا توجد برامج مسجلة في بدء التشغيل.",
+                        "No startup programs found.",
+                    );
+                    ui.label(empty_text);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(250.0)
+                        .show(ui, |ui| {
+                            for (idx, prog) in progs.iter().enumerate() {
+                                let is_selected = selected_idx == Some(idx);
+                                let status_badge = match (lang, prog.enabled) {
+                                    (AppLang::Arabic, true) => "[مفعّل]",
+                                    (AppLang::Arabic, false) => "[معطّل]",
+                                    (AppLang::English, true) => "[Enabled]",
+                                    (AppLang::English, false) => "[Disabled]",
+                                };
+                                let row_text =
+                                    format!("{}  {} ({})", status_badge, prog.name, prog.location);
+                                let shaped_row = if lang == AppLang::Arabic {
+                                    shape_arabic(&row_text)
+                                } else {
+                                    row_text
+                                };
+
+                                if ui.selectable_label(is_selected, shaped_row).clicked() {
+                                    selected_idx = if is_selected { None } else { Some(idx) };
+                                }
+                                if is_selected {
+                                    ui.indent("details", |ui| {
+                                        let cmd_label = tr_text_lazy(
+                                            lang,
+                                            || format!("المسار: {}", prog.command),
+                                            || format!("Command: {}", prog.command),
+                                        );
+                                        ui.colored_label(palette.text_muted, cmd_label);
+                                    });
+                                }
+                            }
+                        });
+                }
+            });
         }
 
         self.startup_selected_idx = selected_idx;
@@ -3125,177 +3016,173 @@ impl TweakToolApp {
             UpgradeAll,
         }
         let mut pending_action: Option<AppAction> = None;
+        let palette = self.palette();
 
-        egui::Frame::group(ui.style())
-            .rounding(egui::Rounding::same(8.0))
-            .fill(egui::Color32::from_rgb(18, 24, 38))
-            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-            .show(ui, |ui| {
-                let title = self.tr_fmt(
-                    "📦 إدارة وتثبيت حزم التطبيقات والمكتبات البرمجية",
-                    "📦 Application & Runtime Management",
+        palette.card_frame(ui.style()).show(ui, |ui| {
+            let title = self.tr_fmt(
+                "📦 إدارة وتثبيت حزم التطبيقات والمكتبات البرمجية",
+                "📦 Application & Runtime Management",
+            );
+            ui.strong(egui::RichText::new(title).size(16.0));
+            ui.add_space(4.0);
+
+            let (winget_status, winget_color) = match self.winget_available {
+                Some(true) => (
+                    self.tr_fmt(
+                        "حالة WinGet: متوفر وجاهز للاستخدام",
+                        "WinGet Status: Available & Ready",
+                    ),
+                    palette.success_fg,
+                ),
+                Some(false) => (
+                    self.tr_fmt(
+                        "حالة WinGet: غير متوفر في المسار الافتراضي",
+                        "WinGet Status: Not Found",
+                    ),
+                    palette.danger_fg,
+                ),
+                None => (
+                    self.tr_fmt(
+                        "حالة WinGet: جارٍ التحقق في الخلفية...",
+                        "WinGet Status: Checking in background...",
+                    ),
+                    palette.text_muted,
+                ),
+            };
+            ui.colored_label(winget_color, egui::RichText::new(winget_status).small());
+            ui.add_space(8.0);
+
+            // Section 1: Runtimes
+            let runtimes_header = self.tr_fmt(
+                "🧱 حزم التشغيل الأساسية (Essential Runtimes):",
+                "🧱 Essential Runtimes:",
+            );
+            ui.heading(egui::RichText::new(runtimes_header).size(14.0));
+            ui.add_space(4.0);
+
+            ui.horizontal_wrapped(|ui| {
+                let vcredist_btn = self.tr_fmt(
+                    "📦 تثبيت حزم Visual C++ All-in-One",
+                    "📦 Install Visual C++ All-in-One",
                 );
-                ui.strong(egui::RichText::new(title).size(16.0));
-                ui.add_space(4.0);
-
-                let (winget_status, winget_color) = match self.winget_available {
-                    Some(true) => (
-                        self.tr_fmt(
-                            "حالة WinGet: متوفر وجاهز للاستخدام",
-                            "WinGet Status: Available & Ready",
-                        ),
-                        egui::Color32::from_rgb(16, 185, 129),
-                    ),
-                    Some(false) => (
-                        self.tr_fmt(
-                            "حالة WinGet: غير متوفر في المسار الافتراضي",
-                            "WinGet Status: Not Found",
-                        ),
-                        egui::Color32::from_rgb(239, 68, 68),
-                    ),
-                    None => (
-                        self.tr_fmt(
-                            "حالة WinGet: جارٍ التحقق في الخلفية...",
-                            "WinGet Status: Checking in background...",
-                        ),
-                        egui::Color32::from_rgb(148, 163, 184),
-                    ),
-                };
-                ui.colored_label(winget_color, egui::RichText::new(winget_status).small());
-                ui.add_space(8.0);
-
-                // Section 1: Runtimes
-                let runtimes_header = self.tr_fmt(
-                    "🧱 حزم التشغيل الأساسية (Essential Runtimes):",
-                    "🧱 Essential Runtimes:",
-                );
-                ui.heading(egui::RichText::new(runtimes_header).size(14.0));
-                ui.add_space(4.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    let vcredist_btn = self.tr_fmt(
-                        "📦 تثبيت حزم Visual C++ All-in-One",
-                        "📦 Install Visual C++ All-in-One",
-                    );
-                    if ui
-                        .add_enabled(can_admin_action, egui::Button::new(vcredist_btn))
-                        .clicked()
-                    {
-                        pending_action = Some(AppAction::InstallVcRedist);
-                    }
-
-                    let directx_btn = self.tr_fmt(
-                        "🎮 تثبيت حزم DirectX End-User Runtime",
-                        "🎮 Install DirectX End-User Runtimes",
-                    );
-                    if ui
-                        .add_enabled(can_admin_action, egui::Button::new(directx_btn))
-                        .clicked()
-                    {
-                        pending_action = Some(AppAction::InstallDirectX);
-                    }
-                });
-
-                ui.add_space(12.0);
-
-                // Section 2: Popular WinGet Apps Checklist
-                let apps_header = self.tr_fmt(
-                    "📥 حزم وتطبيقات ويندوز الشائعة (WinGet):",
-                    "📥 Popular Applications (WinGet):",
-                );
-                ui.heading(egui::RichText::new(apps_header).size(14.0));
-                ui.add_space(4.0);
-
-                let available_apps = [
-                    (
-                        "7zip.7zip",
-                        "7-Zip (أداة ضغط وأرشفة قوية)",
-                        "7-Zip (Archiver)",
-                    ),
-                    (
-                        "Notepad++.Notepad++",
-                        "Notepad++ (محرر نصوص برمجية خفيف)",
-                        "Notepad++ (Text Editor)",
-                    ),
-                    (
-                        "VideoLAN.VLC",
-                        "VLC Media Player (مشغل وسائط شامل)",
-                        "VLC Media Player",
-                    ),
-                    (
-                        "Discord.Discord",
-                        "Discord (منصة تواصل ومجتمعات)",
-                        "Discord",
-                    ),
-                    (
-                        "Google.Chrome",
-                        "Google Chrome (متصفح الويب)",
-                        "Google Chrome",
-                    ),
-                    (
-                        "Mozilla.Firefox",
-                        "Mozilla Firefox (متصفح سريع ومفتوح المصدر)",
-                        "Mozilla Firefox",
-                    ),
-                    (
-                        "Microsoft.VisualStudioCode",
-                        "VS Code (بيئة تطوير متكاملة وخفيفة)",
-                        "VS Code",
-                    ),
-                    (
-                        "Git.Git",
-                        "Git for Windows (نظام إدارة النسخ البرمجية)",
-                        "Git for Windows",
-                    ),
-                ];
-
-                for (app_id, desc_ar, desc_en) in &available_apps {
-                    let mut selected = self.apps_selected.contains(*app_id);
-                    let label = self.tr_lazy(
-                        || format!("{} - {}", app_id, desc_ar),
-                        || format!("{} - {}", app_id, desc_en),
-                    );
-                    if ui.checkbox(&mut selected, label).changed() {
-                        if selected {
-                            self.apps_selected.insert((*app_id).to_string());
-                        } else {
-                            self.apps_selected.remove(*app_id);
-                        }
-                    }
+                if ui
+                    .add_enabled(can_admin_action, egui::Button::new(vcredist_btn))
+                    .clicked()
+                {
+                    pending_action = Some(AppAction::InstallVcRedist);
                 }
 
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    let sel_count = self.apps_selected.len();
-                    let install_sel_text = self.tr_lazy(
-                        || format!("📥 تثبيت التطبيقات المحددة ({})", sel_count),
-                        || format!("📥 Install Selected ({})", sel_count),
-                    );
-                    let can_install =
-                        can_admin_action && winget_ok && !self.apps_selected.is_empty();
-                    if ui
-                        .add_enabled(can_install, egui::Button::new(install_sel_text))
-                        .clicked()
-                    {
-                        let ids: Vec<String> = self.apps_selected.iter().cloned().collect();
-                        pending_action = Some(AppAction::InstallSelected(ids));
-                    }
-
-                    let upgrade_all_text = self.tr_fmt(
-                        "🔄 ترقية جميع البرامج المثبتة (Upgrade All)",
-                        "🔄 Upgrade All Installed Apps",
-                    );
-                    if ui
-                        .add_enabled(
-                            can_admin_action && winget_ok,
-                            egui::Button::new(upgrade_all_text),
-                        )
-                        .clicked()
-                    {
-                        pending_action = Some(AppAction::UpgradeAll);
-                    }
-                });
+                let directx_btn = self.tr_fmt(
+                    "🎮 تثبيت حزم DirectX End-User Runtime",
+                    "🎮 Install DirectX End-User Runtimes",
+                );
+                if ui
+                    .add_enabled(can_admin_action, egui::Button::new(directx_btn))
+                    .clicked()
+                {
+                    pending_action = Some(AppAction::InstallDirectX);
+                }
             });
+
+            ui.add_space(12.0);
+
+            // Section 2: Popular WinGet Apps Checklist
+            let apps_header = self.tr_fmt(
+                "📥 حزم وتطبيقات ويندوز الشائعة (WinGet):",
+                "📥 Popular Applications (WinGet):",
+            );
+            ui.heading(egui::RichText::new(apps_header).size(14.0));
+            ui.add_space(4.0);
+
+            let available_apps = [
+                (
+                    "7zip.7zip",
+                    "7-Zip (أداة ضغط وأرشفة قوية)",
+                    "7-Zip (Archiver)",
+                ),
+                (
+                    "Notepad++.Notepad++",
+                    "Notepad++ (محرر نصوص برمجية خفيف)",
+                    "Notepad++ (Text Editor)",
+                ),
+                (
+                    "VideoLAN.VLC",
+                    "VLC Media Player (مشغل وسائط شامل)",
+                    "VLC Media Player",
+                ),
+                (
+                    "Discord.Discord",
+                    "Discord (منصة تواصل ومجتمعات)",
+                    "Discord",
+                ),
+                (
+                    "Google.Chrome",
+                    "Google Chrome (متصفح الويب)",
+                    "Google Chrome",
+                ),
+                (
+                    "Mozilla.Firefox",
+                    "Mozilla Firefox (متصفح سريع ومفتوح المصدر)",
+                    "Mozilla Firefox",
+                ),
+                (
+                    "Microsoft.VisualStudioCode",
+                    "VS Code (بيئة تطوير متكاملة وخفيفة)",
+                    "VS Code",
+                ),
+                (
+                    "Git.Git",
+                    "Git for Windows (نظام إدارة النسخ البرمجية)",
+                    "Git for Windows",
+                ),
+            ];
+
+            for (app_id, desc_ar, desc_en) in &available_apps {
+                let mut selected = self.apps_selected.contains(*app_id);
+                let label = self.tr_lazy(
+                    || format!("{} - {}", app_id, desc_ar),
+                    || format!("{} - {}", app_id, desc_en),
+                );
+                if ui.checkbox(&mut selected, label).changed() {
+                    if selected {
+                        self.apps_selected.insert((*app_id).to_string());
+                    } else {
+                        self.apps_selected.remove(*app_id);
+                    }
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let sel_count = self.apps_selected.len();
+                let install_sel_text = self.tr_lazy(
+                    || format!("📥 تثبيت التطبيقات المحددة ({})", sel_count),
+                    || format!("📥 Install Selected ({})", sel_count),
+                );
+                let can_install = can_admin_action && winget_ok && !self.apps_selected.is_empty();
+                if ui
+                    .add_enabled(can_install, egui::Button::new(install_sel_text))
+                    .clicked()
+                {
+                    let ids: Vec<String> = self.apps_selected.iter().cloned().collect();
+                    pending_action = Some(AppAction::InstallSelected(ids));
+                }
+
+                let upgrade_all_text = self.tr_fmt(
+                    "🔄 ترقية جميع البرامج المثبتة (Upgrade All)",
+                    "🔄 Upgrade All Installed Apps",
+                );
+                if ui
+                    .add_enabled(
+                        can_admin_action && winget_ok,
+                        egui::Button::new(upgrade_all_text),
+                    )
+                    .clicked()
+                {
+                    pending_action = Some(AppAction::UpgradeAll);
+                }
+            });
+        });
         ui.add_space(10.0);
 
         if let Some(action) = pending_action {
@@ -3369,31 +3256,25 @@ impl TweakToolApp {
     fn render_repair_tab(&mut self, ui: &mut egui::Ui) {
         let can_repair = self.is_admin && !self.is_busy;
         let mut clicked_action: Option<u8> = None;
+        let palette = self.palette();
 
-        egui::Frame::group(ui.style())
-            .rounding(egui::Rounding::same(8.0))
-            .fill(egui::Color32::from_rgb(18, 24, 38))
-            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-            .show(ui, |ui| {
-                let title = self.tr_fmt(
-                    "🔧 أدوات الصيانة وإصلاح مشاكل النظام (System Repair)",
-                    "🔧 System Repair & Maintenance Tools",
-                );
-                ui.strong(egui::RichText::new(title).size(16.0));
-                ui.add_space(4.0);
+        palette.card_frame(ui.style()).show(ui, |ui| {
+            let title = self.tr_fmt(
+                "🔧 أدوات الصيانة وإصلاح مشاكل النظام (System Repair)",
+                "🔧 System Repair & Maintenance Tools",
+            );
+            ui.strong(egui::RichText::new(title).size(16.0));
+            ui.add_space(4.0);
 
-                let outer_max_chars = ((ui.available_width() - 16.0) / 8.5).max(30.0) as usize;
-                let desc = self.tr_wrapped(
-                    "أدوات إصلاح سريعة وشاملة للمكونات الحيوية في ويندوز مع التحقق الدقيق واستعادة الخدمات عند أي تعثر.",
-                    "Quick and safe repair operations for vital Windows subsystems with service state preservation.",
-                    outer_max_chars,
-                );
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(desc).color(egui::Color32::from_rgb(148, 163, 184)),
-                    )
-                    .wrap(),
-                );
+            let outer_max_chars = ((ui.available_width() - 16.0) / 8.5).max(30.0) as usize;
+            let desc = self.tr_wrapped(
+                "أدوات إصلاح سريعة وشاملة للمكونات الحيوية في ويندوز مع التحقق الدقيق واستعادة الخدمات عند أي تعثر.",
+                "Quick and safe repair operations for vital Windows subsystems with service state preservation.",
+                outer_max_chars,
+            );
+            ui.add(
+                egui::Label::new(egui::RichText::new(desc).color(palette.text_muted)).wrap(),
+            );
                 ui.add_space(10.0);
 
                 let repair_actions = [
@@ -3435,36 +3316,31 @@ impl TweakToolApp {
                 ];
 
                 for (btn_ar, btn_en, desc_ar, desc_en, action_id) in repair_actions {
-                    egui::Frame::none()
-                        .fill(egui::Color32::from_rgb(13, 17, 23))
-                        .rounding(egui::Rounding::same(6.0))
-                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                        .show(ui, |ui| {
-                            let btn_label = self.tr_fmt(btn_ar, btn_en);
-                            if ui
-                                .add_enabled(
-                                    can_repair,
-                                    egui::Button::new(
-                                        egui::RichText::new(btn_label)
-                                            .color(egui::Color32::from_rgb(56, 189, 248)),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                clicked_action = Some(action_id);
-                            }
-                            ui.add_space(2.0);
-                            let inner_max_chars =
-                                ((ui.available_width() - 12.0) / 8.5).max(28.0) as usize;
-                            let desc_text = self.tr_wrapped(desc_ar, desc_en, inner_max_chars);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(desc_text)
-                                        .small()
-                                        .color(egui::Color32::from_rgb(148, 163, 184)),
-                                )
-                                .wrap(),
-                            );
+                    palette.inner_card_frame().show(ui, |ui| {
+                        let btn_label = self.tr_fmt(btn_ar, btn_en);
+                        if ui
+                            .add_enabled(
+                                can_repair,
+                                egui::Button::new(
+                                    egui::RichText::new(btn_label).color(palette.info_fg),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            clicked_action = Some(action_id);
+                        }
+                        ui.add_space(2.0);
+                        let inner_max_chars =
+                            ((ui.available_width() - 12.0) / 8.5).max(28.0) as usize;
+                        let desc_text = self.tr_wrapped(desc_ar, desc_en, inner_max_chars);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(desc_text)
+                                    .small()
+                                    .color(palette.text_muted),
+                            )
+                            .wrap(),
+                        );
                         });
                     ui.add_space(4.0);
                 }
@@ -4314,6 +4190,188 @@ mod tests {
         }
         assert!(app.winget_available.is_some());
         assert!(!app.winget_probing);
+    }
+
+    #[test]
+    fn test_theme_palettes_meet_wcag_aa_contrast() {
+        const MIN_TEXT_CONTRAST: f64 = 4.5;
+        const MIN_UI_BOUNDARY_CONTRAST: f64 = 3.0;
+        const MIN_HOVERED_DANGER_CONTRAST: f64 = 5.5;
+
+        for theme in AppTheme::ALL {
+            let p = theme.palette();
+
+            let text_pairs: &[(&str, egui::Color32, egui::Color32)] = &[
+                ("text_primary on panel_fill", p.text_primary, p.panel_fill),
+                ("text_primary on window_fill", p.text_primary, p.window_fill),
+                ("text_primary on card_fill", p.text_primary, p.card_fill),
+                (
+                    "text_primary on inner_card_fill",
+                    p.text_primary,
+                    p.inner_card_fill,
+                ),
+                ("text_primary on inactive_bg", p.text_primary, p.inactive_bg),
+                ("text_primary on hovered_bg", p.text_primary, p.hovered_bg),
+                ("text_muted on panel_fill", p.text_muted, p.panel_fill),
+                ("text_muted on window_fill", p.text_muted, p.window_fill),
+                ("text_muted on card_fill", p.text_muted, p.card_fill),
+                (
+                    "text_muted on inner_card_fill",
+                    p.text_muted,
+                    p.inner_card_fill,
+                ),
+                ("active_fg on active_bg", p.active_fg, p.active_bg),
+                ("danger_fg on panel_fill", p.danger_fg, p.panel_fill),
+                ("danger_fg on card_fill", p.danger_fg, p.card_fill),
+                (
+                    "danger_fg on inner_card_fill",
+                    p.danger_fg,
+                    p.inner_card_fill,
+                ),
+                ("danger_fg on inactive_bg", p.danger_fg, p.inactive_bg),
+                ("danger_fg on hovered_bg", p.danger_fg, p.hovered_bg),
+                ("success_fg on panel_fill", p.success_fg, p.panel_fill),
+                ("success_fg on card_fill", p.success_fg, p.card_fill),
+                (
+                    "success_fg on inner_card_fill",
+                    p.success_fg,
+                    p.inner_card_fill,
+                ),
+                ("success_fg on inactive_bg", p.success_fg, p.inactive_bg),
+                ("success_fg on hovered_bg", p.success_fg, p.hovered_bg),
+                ("warning_fg on panel_fill", p.warning_fg, p.panel_fill),
+                ("warning_fg on card_fill", p.warning_fg, p.card_fill),
+                (
+                    "warning_fg on inner_card_fill",
+                    p.warning_fg,
+                    p.inner_card_fill,
+                ),
+                ("warning_fg on inactive_bg", p.warning_fg, p.inactive_bg),
+                ("warning_fg on hovered_bg", p.warning_fg, p.hovered_bg),
+                ("info_fg on panel_fill", p.info_fg, p.panel_fill),
+                ("info_fg on card_fill", p.info_fg, p.card_fill),
+                ("info_fg on inner_card_fill", p.info_fg, p.inner_card_fill),
+                ("info_fg on inactive_bg", p.info_fg, p.inactive_bg),
+                ("info_fg on hovered_bg", p.info_fg, p.hovered_bg),
+            ];
+
+            for &(label, fg, bg) in text_pairs {
+                let ratio = theme::contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= MIN_TEXT_CONTRAST,
+                    "{:?}: {} contrast ratio {:.2}:1 is below WCAG 2.2 AA {:.1}:1",
+                    theme,
+                    label,
+                    ratio,
+                    MIN_TEXT_CONTRAST
+                );
+            }
+
+            let hovered_danger = theme::contrast_ratio(p.danger_fg, p.hovered_bg);
+            assert!(
+                hovered_danger >= MIN_HOVERED_DANGER_CONTRAST,
+                "{:?}: danger_fg on hovered_bg contrast ratio {:.2}:1 is below {:.2}:1",
+                theme,
+                hovered_danger,
+                MIN_HOVERED_DANGER_CONTRAST
+            );
+
+            let boundary_pairs: &[(&str, egui::Color32, egui::Color32)] = &[
+                (
+                    "inactive_border vs panel_fill",
+                    p.inactive_border,
+                    p.panel_fill,
+                ),
+                (
+                    "inactive_border vs card_fill",
+                    p.inactive_border,
+                    p.card_fill,
+                ),
+                (
+                    "inactive_border vs inactive_bg",
+                    p.inactive_border,
+                    p.inactive_bg,
+                ),
+                (
+                    "hovered_border vs panel_fill",
+                    p.hovered_border,
+                    p.panel_fill,
+                ),
+                ("hovered_border vs card_fill", p.hovered_border, p.card_fill),
+                (
+                    "hovered_border vs hovered_bg",
+                    p.hovered_border,
+                    p.hovered_bg,
+                ),
+                ("focus_stroke vs panel_fill", p.focus_stroke, p.panel_fill),
+                ("focus_stroke vs window_fill", p.focus_stroke, p.window_fill),
+                ("focus_stroke vs card_fill", p.focus_stroke, p.card_fill),
+                ("focus_stroke vs inactive_bg", p.focus_stroke, p.inactive_bg),
+                ("focus_stroke vs hovered_bg", p.focus_stroke, p.hovered_bg),
+            ];
+
+            for &(label, stroke, surface) in boundary_pairs {
+                let ratio = theme::contrast_ratio(stroke, surface);
+                assert!(
+                    ratio >= MIN_UI_BOUNDARY_CONTRAST,
+                    "{:?}: {} contrast ratio {:.2}:1 is below WCAG 2.2 AA {:.1}:1",
+                    theme,
+                    label,
+                    ratio,
+                    MIN_UI_BOUNDARY_CONTRAST
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_apply_theme_visuals_contract() {
+        let mut app = TweakToolApp::default();
+        let ctx = egui::Context::default();
+
+        for theme in AppTheme::ALL {
+            app.theme = theme;
+            app.apply_theme(&ctx);
+            assert_eq!(app.applied_theme, Some(theme));
+
+            let palette = theme.palette();
+            let visuals = ctx.style().visuals.clone();
+
+            assert_eq!(
+                visuals.override_text_color, None,
+                "{:?}: override_text_color must be None so per-state fg_stroke applies",
+                theme
+            );
+            assert_eq!(visuals.panel_fill, palette.panel_fill);
+            assert_eq!(visuals.window_fill, palette.window_fill);
+            assert_eq!(visuals.widgets.active.bg_fill, palette.active_bg);
+            assert_eq!(visuals.widgets.active.fg_stroke.color, palette.active_fg);
+            assert_eq!(visuals.widgets.inactive.bg_fill, palette.inactive_bg);
+            assert_eq!(
+                visuals.widgets.inactive.bg_stroke.color,
+                palette.inactive_border
+            );
+            assert!(visuals.widgets.inactive.bg_stroke.width >= 1.0);
+            assert_eq!(
+                visuals.widgets.inactive.fg_stroke.color,
+                palette.text_primary
+            );
+            assert_eq!(visuals.widgets.hovered.bg_fill, palette.hovered_bg);
+            assert_eq!(
+                visuals.widgets.hovered.bg_stroke.color,
+                palette.hovered_border
+            );
+            assert_eq!(
+                visuals.widgets.hovered.fg_stroke.color,
+                palette.text_primary
+            );
+            assert_eq!(
+                visuals.widgets.noninteractive.fg_stroke.color,
+                palette.text_primary
+            );
+            assert_eq!(visuals.widgets.open.fg_stroke.color, palette.text_primary);
+            assert_eq!(visuals.selection.stroke.color, palette.focus_stroke);
+        }
     }
 
     #[test]
