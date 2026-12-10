@@ -651,12 +651,24 @@ fn test_startup_toggle_auto_snapshot_and_rollback() {
 
     // Dry-run must not move file
     let dry = Journal::new_dry_run();
-    set_startup_program_state(&folder_item, false, &dry).unwrap();
+    win_tweak_core::startup::set_startup_program_state_with_dir(
+        &folder_item,
+        false,
+        &dry,
+        &startup_dir,
+    )
+    .unwrap();
     assert!(shortcut.exists());
     assert!(!shortcut_disabled.exists());
 
     // Live disable moves shortcut -> shortcut.disabled in auto-created snapshot
-    set_startup_program_state(&folder_item, false, &folder_journal).unwrap();
+    win_tweak_core::startup::set_startup_program_state_with_dir(
+        &folder_item,
+        false,
+        &folder_journal,
+        &startup_dir,
+    )
+    .unwrap();
     assert!(!shortcut.exists());
     assert!(shortcut_disabled.exists());
 
@@ -667,12 +679,20 @@ fn test_startup_toggle_auto_snapshot_and_rollback() {
         command: shortcut_disabled.to_string_lossy().to_string(),
         ..folder_item
     };
-    set_startup_program_state(&folder_item_disabled, true, &folder_journal).unwrap();
+    win_tweak_core::startup::set_startup_program_state_with_dir(
+        &folder_item_disabled,
+        true,
+        &folder_journal,
+        &startup_dir,
+    )
+    .unwrap();
     assert!(shortcut.exists());
     assert!(!shortcut_disabled.exists());
 
     // Revert snapshots cleanly restores original state
-    let folder_reverted = folder_journal.revert(&[]).unwrap();
+    let folder_reverted = folder_journal
+        .revert_with_startup_dir(&[], &startup_dir)
+        .unwrap();
     assert_eq!(folder_reverted, 2);
     assert!(shortcut.exists());
     assert!(!shortcut_disabled.exists());

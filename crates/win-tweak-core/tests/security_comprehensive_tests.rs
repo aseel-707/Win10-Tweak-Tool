@@ -8,7 +8,7 @@ use tempfile::tempdir;
 use win_tweak_core::catalog::get_catalog;
 use win_tweak_core::cleaner::{
     clear_safe_directory, clear_safe_directory_with_stats, is_scoped_temp_path,
-    validate_safe_cleanup_path, validate_spool_cleanup_path_with_root,
+    open_verified_dir_handle, validate_safe_cleanup_path, validate_spool_cleanup_path_with_root,
     verify_ancestor_chain_handles,
 };
 use win_tweak_core::debloat::{
@@ -27,7 +27,9 @@ use win_tweak_core::registry::{
     parse_registry_path, reg_get_raw, reg_key_exists, reg_remove_key_if_empty, reg_remove_value,
     reg_set_raw,
 };
-use win_tweak_core::startup::{set_startup_program_state, StartupProgram};
+use win_tweak_core::startup::{
+    set_startup_program_state, set_startup_program_state_with_dir, StartupProgram,
+};
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -597,7 +599,8 @@ fn test_startup_folder_sandbox_and_collision_guards() {
         reg_path: outside_file.to_string_lossy().to_string(),
         enabled: true,
     };
-    let res_escape = set_startup_program_state(&escape_item, false, &journal);
+    let res_escape =
+        set_startup_program_state_with_dir(&escape_item, false, &journal, &startup_dir);
     assert!(matches!(res_escape, Err(TweakError::Safety(_))));
     assert!(outside_file.exists());
 
@@ -614,7 +617,8 @@ fn test_startup_folder_sandbox_and_collision_guards() {
         reg_path: inside_file.to_string_lossy().to_string(),
         enabled: true,
     };
-    let res_collision = set_startup_program_state(&collision_item, false, &journal);
+    let res_collision =
+        set_startup_program_state_with_dir(&collision_item, false, &journal, &startup_dir);
     assert!(matches!(res_collision, Err(TweakError::Safety(_))));
     assert_eq!(
         fs::read(&existing_disabled).unwrap(),
@@ -630,7 +634,8 @@ fn test_startup_folder_sandbox_and_collision_guards() {
         reg_path: inside_file.to_string_lossy().to_string(),
         enabled: false,
     };
-    let res_bad_enable = set_startup_program_state(&bad_enable_item, true, &journal);
+    let res_bad_enable =
+        set_startup_program_state_with_dir(&bad_enable_item, true, &journal, &startup_dir);
     assert!(matches!(res_bad_enable, Err(TweakError::Safety(_))));
 
     // 4. Unknown location must fail
@@ -642,7 +647,8 @@ fn test_startup_folder_sandbox_and_collision_guards() {
         reg_path: "HKLM:\\SYSTEM".to_string(),
         enabled: true,
     };
-    let res_unknown = set_startup_program_state(&unknown_loc, false, &journal);
+    let res_unknown =
+        set_startup_program_state_with_dir(&unknown_loc, false, &journal, &startup_dir);
     assert!(matches!(res_unknown, Err(TweakError::Safety(_))));
 }
 
@@ -1350,7 +1356,7 @@ fn test_startup_rejects_arbitrary_run_key_self_rename_and_junctions() {
         enabled: true,
     };
     assert!(matches!(
-        set_startup_program_state(&self_dir_item, false, &journal),
+        set_startup_program_state_with_dir(&self_dir_item, false, &journal, &startup_dir),
         Err(TweakError::Safety(_))
     ));
 
@@ -1365,9 +1371,163 @@ fn test_startup_rejects_arbitrary_run_key_self_rename_and_junctions() {
         reg_path: junction_inside.to_string_lossy().to_string(),
         enabled: true,
     };
-    let res_j = set_startup_program_state(&junction_item, false, &journal);
+    let res_j = set_startup_program_state_with_dir(&junction_item, false, &journal, &startup_dir);
     let _ = fs::remove_dir(&junction_inside);
     assert!(matches!(res_j, Err(TweakError::Safety(_))));
+}
+
+#[test]
+fn test_startup_toggle_and_rollback_reject_ancestor_junctions() {
+    let tmp = tempdir().unwrap();
+    let start_menu = tmp
+        .path()
+        .join("FakeAppData\\Microsoft\\Windows\\Start Menu");
+    fs::create_dir_all(&start_menu).unwrap();
+
+    let outside_programs = tmp.path().join("OutsidePrograms");
+    let outside_startup = outside_programs.join("Startup");
+    fs::create_dir_all(&outside_startup).unwrap();
+
+    let real_file = outside_startup.join("victim.lnk");
+    let disabled_file = outside_startup.join("victim.lnk.disabled");
+    fs::write(&real_file, b"original_lnk").unwrap();
+    fs::write(&disabled_file, b"disabled_lnk").unwrap();
+
+    // Replace ancestor `Programs` with a junction pointing outside the profile tree
+    let programs_junction = start_menu.join("Programs");
+    assert!(create_junction(&programs_junction, &outside_programs));
+
+    let startup_via_junction = programs_junction.join("Startup");
+    let item_via_junction = startup_via_junction.join("victim.lnk");
+    let disabled_via_junction = startup_via_junction.join("victim.lnk.disabled");
+
+    let journal_dir = tmp.path().join("journal");
+    let journal = Journal::new(Some(journal_dir.clone())).unwrap();
+
+    // 1. Toggling a startup item through an ancestor junction must fail with Safety
+    let toggle_item = StartupProgram {
+        name: "victim.lnk".to_string(),
+        command: item_via_junction.to_string_lossy().to_string(),
+        command_kind: "File".to_string(),
+        location: "Startup Folder".to_string(),
+        reg_path: item_via_junction.to_string_lossy().to_string(),
+        enabled: true,
+    };
+    let res_toggle =
+        set_startup_program_state_with_dir(&toggle_item, false, &journal, &startup_via_junction);
+    assert!(
+        matches!(res_toggle, Err(TweakError::Safety(_))),
+        "Ancestor junction above Startup must be rejected during toggle, got {:?}",
+        res_toggle
+    );
+    assert!(real_file.exists());
+
+    // 2. Snapshot FileMove rollback through an ancestor junction must fail without modifying files
+    let mut snap = Snapshot {
+        version: 3,
+        created_at: "2026-12-10T00:00:00Z".to_string(),
+        status: "Completed".to_string(),
+        options: vec!["startup_item:victim.lnk".to_string()],
+        ..Snapshot::default()
+    };
+    snap.file_moves.insert(
+        item_via_junction.to_string_lossy().to_string(),
+        FileMoveSnapshotEntry {
+            source: item_via_junction.to_string_lossy().to_string(),
+            destination: disabled_via_junction.to_string_lossy().to_string(),
+            owners: vec!["startup_item:victim.lnk".to_string()],
+        },
+    );
+    let snap_path = journal_dir.join("snapshot_20261210_120000_000_anc_junction.json");
+    fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+
+    let res_rollback =
+        journal.restore_snapshot_with_startup_dir(&snap_path, &[], &startup_via_junction);
+    assert!(
+        res_rollback.is_err(),
+        "Ancestor junction above Startup must be rejected during rollback"
+    );
+    assert_eq!(fs::read(&real_file).unwrap(), b"original_lnk");
+    assert_eq!(fs::read(&disabled_file).unwrap(), b"disabled_lnk");
+
+    let _ = fs::remove_dir(&programs_junction);
+}
+
+#[test]
+fn test_startup_directory_handle_lock_blocks_renaming_startup() {
+    let tmp = tempdir().unwrap();
+    let programs_dir = tmp
+        .path()
+        .join("FakeAppData\\Microsoft\\Windows\\Start Menu\\Programs");
+    let startup_dir = programs_dir.join("Startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+
+    // Hold verified non-FILE_SHARE_DELETE handles on Startup and its ancestor Programs
+    let startup_handle = open_verified_dir_handle(&startup_dir).unwrap();
+    let programs_handle = open_verified_dir_handle(&programs_dir).unwrap();
+
+    let swapped_startup = programs_dir.join("Startup_Swapped");
+    assert!(
+        fs::rename(&startup_dir, &swapped_startup).is_err(),
+        "Renaming Startup must be blocked while the verified directory handle lock is held"
+    );
+
+    let swapped_programs = tmp
+        .path()
+        .join("FakeAppData\\Microsoft\\Windows\\Start Menu\\Programs_Swapped");
+    assert!(
+        fs::rename(&programs_dir, &swapped_programs).is_err(),
+        "Renaming ancestor directory must be blocked while the verified directory handle lock is held"
+    );
+
+    drop(startup_handle);
+    drop(programs_handle);
+
+    fs::rename(&startup_dir, &swapped_startup).unwrap();
+    assert!(swapped_startup.exists());
+}
+
+#[test]
+fn test_startup_rollback_refuses_to_overwrite_existing_src_path() {
+    let tmp = tempdir().unwrap();
+    let startup_dir = tmp
+        .path()
+        .join("FakeAppData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+
+    let src_path = startup_dir.join("guarded.lnk");
+    let dst_path = startup_dir.join("guarded.lnk.disabled");
+    fs::write(&src_path, b"existing_active_file").unwrap();
+    fs::write(&dst_path, b"disabled_backup_file").unwrap();
+
+    let journal_dir = tmp.path().join("journal");
+    let journal = Journal::new(Some(journal_dir.clone())).unwrap();
+
+    let mut snap = Snapshot {
+        version: 3,
+        created_at: "2026-12-10T00:00:00Z".to_string(),
+        status: "Completed".to_string(),
+        options: vec!["startup_item:guarded.lnk".to_string()],
+        ..Snapshot::default()
+    };
+    snap.file_moves.insert(
+        src_path.to_string_lossy().to_string(),
+        FileMoveSnapshotEntry {
+            source: src_path.to_string_lossy().to_string(),
+            destination: dst_path.to_string_lossy().to_string(),
+            owners: vec!["startup_item:guarded.lnk".to_string()],
+        },
+    );
+    let snap_path = journal_dir.join("snapshot_20261210_120000_000_no_overwrite.json");
+    fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+
+    let res = journal.restore_snapshot_with_startup_dir(&snap_path, &[], &startup_dir);
+    assert!(
+        res.is_err(),
+        "Rollback must fail instead of overwriting an existing file at src_path"
+    );
+    assert_eq!(fs::read(&src_path).unwrap(), b"existing_active_file");
+    assert_eq!(fs::read(&dst_path).unwrap(), b"disabled_backup_file");
 }
 
 // =========================================================================

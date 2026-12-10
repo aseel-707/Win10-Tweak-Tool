@@ -1105,6 +1105,14 @@ impl Journal {
     }
 
     pub fn validate_snapshot_for_restore(snapshot: &Snapshot, keys: &[String]) -> Result<()> {
+        Self::validate_snapshot_for_restore_with_startup_dir(snapshot, keys, None)
+    }
+
+    pub fn validate_snapshot_for_restore_with_startup_dir(
+        snapshot: &Snapshot,
+        keys: &[String],
+        startup_dir_override: Option<&Path>,
+    ) -> Result<()> {
         if snapshot.version < 2 || snapshot.version > 3 {
             return Err(TweakError::Journal(
                 "Invalid configuration snapshot version.".to_string(),
@@ -1261,21 +1269,43 @@ impl Journal {
 
         // 8. Validate FileMove entries (strictly inside user Startup folder, .disabled pairing, no reparse points)
         if !snapshot.file_moves.is_empty() {
-            let startup_dir = crate::startup::get_user_startup_dir().ok_or_else(|| {
-                TweakError::Journal(
-                    "Invalid file move: unable to resolve user Startup directory.".to_string(),
-                )
-            })?;
-            if crate::cleaner::is_reparse_point(&startup_dir) {
-                return Err(TweakError::Journal(
-                    "Invalid file move: user Startup directory is a reparse point.".to_string(),
-                ));
+            let startup_dir = match startup_dir_override {
+                Some(dir) => dir.to_path_buf(),
+                None => crate::startup::resolve_user_startup_dir().map_err(|_| {
+                    TweakError::Journal(
+                        "Invalid file move: unable to resolve user Startup directory.".to_string(),
+                    )
+                })?,
+            };
+            if !startup_dir.is_absolute()
+                || startup_dir
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(TweakError::Journal(format!(
+                    "Invalid file move: invalid user Startup directory {:?}.",
+                    startup_dir
+                )));
             }
+            // Pin and verify the entire ancestor chain before canonicalizing so junctions cannot be resolved away.
+            let _startup_guard =
+                crate::cleaner::lock_local_directory(&startup_dir).map_err(|e| {
+                    TweakError::Journal(format!(
+                        "Invalid file move: user Startup directory failed safety lock ({}).",
+                        e
+                    ))
+                })?;
             let startup_norm = dunce::canonicalize(&startup_dir)
-                .unwrap_or(startup_dir)
+                .map_err(|e| {
+                    TweakError::Journal(format!(
+                        "Invalid file move: unable to canonicalize user Startup directory ({}).",
+                        e
+                    ))
+                })?
                 .to_string_lossy()
+                .replace('/', "\\")
                 .to_ascii_lowercase();
-            let startup_norm_trimmed = startup_norm.trim_end_matches(['\\', '/']);
+            let startup_norm_trimmed = startup_norm.trim_end_matches('\\');
 
             for file_entry in snapshot.file_moves.values() {
                 let src = Path::new(&file_entry.source);
@@ -1355,6 +1385,24 @@ impl Journal {
     }
 
     pub fn restore_snapshot(&self, snapshot_path: &Path, keys: &[String]) -> Result<()> {
+        self.restore_snapshot_inner(snapshot_path, keys, None)
+    }
+
+    pub fn restore_snapshot_with_startup_dir(
+        &self,
+        snapshot_path: &Path,
+        keys: &[String],
+        startup_dir: &Path,
+    ) -> Result<()> {
+        self.restore_snapshot_inner(snapshot_path, keys, Some(startup_dir))
+    }
+
+    fn restore_snapshot_inner(
+        &self,
+        snapshot_path: &Path,
+        keys: &[String],
+        startup_dir_override: Option<&Path>,
+    ) -> Result<()> {
         if self.is_active() {
             return Err(TweakError::Journal(
                 "Finish the active transaction before restoring.".to_string(),
@@ -1365,7 +1413,7 @@ impl Journal {
         } else {
             None
         };
-        self.restore_snapshot_unlocked(snapshot_path, None, keys)
+        self.restore_snapshot_unlocked(snapshot_path, None, keys, startup_dir_override)
     }
 
     fn restore_snapshot_unlocked(
@@ -1373,6 +1421,7 @@ impl Journal {
         snapshot_path: &Path,
         preloaded: Option<Snapshot>,
         keys: &[String],
+        startup_dir_override: Option<&Path>,
     ) -> Result<()> {
         if self.is_active() {
             return Err(TweakError::Journal(
@@ -1384,7 +1433,11 @@ impl Journal {
             Some(s) => s,
             None => Self::read_json_snapshot(snapshot_path)?,
         };
-        Self::validate_snapshot_for_restore(&snapshot, keys)?;
+        Self::validate_snapshot_for_restore_with_startup_dir(
+            &snapshot,
+            keys,
+            startup_dir_override,
+        )?;
 
         let filename = snapshot_path
             .file_name()
@@ -1818,46 +1871,127 @@ impl Journal {
         }
 
         // Restore FileMove entries (destination -> source)
-        let mut file_moves: Vec<crate::models::FileMoveSnapshotEntry> =
-            snapshot.file_moves.values().cloned().collect();
+        let mut file_moves: Vec<crate::models::FileMoveSnapshotEntry> = snapshot
+            .file_moves
+            .values()
+            .filter(|entry| should_restore(&entry.owners))
+            .cloned()
+            .collect();
         file_moves.reverse();
 
-        for entry in file_moves {
-            if !should_restore(&entry.owners) {
-                continue;
-            }
-
-            let dest_path = Path::new(&entry.destination);
-            let src_path = Path::new(&entry.source);
-            if crate::cleaner::is_reparse_point(dest_path)
-                || crate::cleaner::is_reparse_point(src_path)
-            {
-                for o in &entry.owners {
-                    failed_keys.insert(o.clone());
+        if !file_moves.is_empty() {
+            let resolve_direct_child = |raw: &Path, locked_canon: &Path| -> Option<PathBuf> {
+                if !raw.is_absolute()
+                    || raw
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return None;
                 }
-                errors.push(format!(
-                    "Refusing file move rollback involving reparse point ({} -> {})",
-                    entry.destination, entry.source
-                ));
-                continue;
-            }
-            if dest_path.exists() {
-                if src_path.exists() {
-                    for o in &entry.owners {
-                        failed_keys.insert(o.clone());
+                let parent = raw.parent()?;
+                let file_name = raw.file_name()?;
+                let parent_canon = dunce::canonicalize(parent).ok()?;
+                let norm = |p: &Path| {
+                    p.to_string_lossy()
+                        .replace('/', "\\")
+                        .trim_end_matches('\\')
+                        .to_ascii_lowercase()
+                };
+                if norm(&parent_canon) != norm(locked_canon) {
+                    return None;
+                }
+                Some(locked_canon.join(file_name))
+            };
+
+            let startup_dir_res = match startup_dir_override {
+                Some(dir) => Ok(dir.to_path_buf()),
+                None => crate::startup::resolve_user_startup_dir(),
+            };
+
+            let locked_startup = startup_dir_res.and_then(|dir| {
+                if !dir.is_absolute()
+                    || dir
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(TweakError::Safety(format!(
+                        "Invalid user Startup directory path: {:?}",
+                        dir
+                    )));
+                }
+                let guard = crate::cleaner::lock_local_directory(&dir)?;
+                let canon = dunce::canonicalize(&dir).map_err(|e| {
+                    TweakError::Safety(format!("Cannot canonicalize Startup directory: {}", e))
+                })?;
+                Ok((guard, canon))
+            });
+
+            match locked_startup {
+                Err(e) => {
+                    for entry in &file_moves {
+                        for o in &entry.owners {
+                            failed_keys.insert(o.clone());
+                        }
                     }
                     errors.push(format!(
-                        "Cannot restore startup file {} because its original path {} is already occupied.",
-                        entry.destination, entry.source
+                        "Refusing file move rollback because Startup directory could not be locked safely: {}",
+                        e
                     ));
-                } else if let Err(e) = fs::rename(dest_path, src_path) {
-                    for o in &entry.owners {
-                        failed_keys.insert(o.clone());
+                }
+                Ok((_startup_guard, startup_canon)) => {
+                    for entry in file_moves {
+                        let dest_path = Path::new(&entry.destination);
+                        let src_path = Path::new(&entry.source);
+
+                        let (Some(safe_dest), Some(safe_src)) = (
+                            resolve_direct_child(dest_path, &startup_canon),
+                            resolve_direct_child(src_path, &startup_canon),
+                        ) else {
+                            for o in &entry.owners {
+                                failed_keys.insert(o.clone());
+                            }
+                            errors.push(format!(
+                                "Refusing file move rollback outside locked Startup directory ({} -> {})",
+                                entry.destination, entry.source
+                            ));
+                            continue;
+                        };
+
+                        if crate::cleaner::is_reparse_point(&safe_dest)
+                            || crate::cleaner::is_reparse_point(&safe_src)
+                        {
+                            for o in &entry.owners {
+                                failed_keys.insert(o.clone());
+                            }
+                            errors.push(format!(
+                                "Refusing file move rollback involving reparse point ({} -> {})",
+                                entry.destination, entry.source
+                            ));
+                            continue;
+                        }
+
+                        if fs::symlink_metadata(&safe_dest).is_ok() {
+                            if fs::symlink_metadata(&safe_src).is_ok() {
+                                for o in &entry.owners {
+                                    failed_keys.insert(o.clone());
+                                }
+                                errors.push(format!(
+                                    "Cannot restore startup file {} because its original path {} is already occupied.",
+                                    entry.destination, entry.source
+                                ));
+                            } else if let Err(e) =
+                                crate::startup::move_file_no_overwrite(&safe_dest, &safe_src)
+                            {
+                                for o in &entry.owners {
+                                    failed_keys.insert(o.clone());
+                                }
+                                errors.push(format!(
+                                    "File move rollback error ({} -> {}): {}",
+                                    entry.destination, entry.source, e
+                                ));
+                            }
+                        }
                     }
-                    errors.push(format!(
-                        "File move rollback error ({} -> {}): {}",
-                        entry.destination, entry.source, e
-                    ));
                 }
             }
         }
@@ -1963,6 +2097,14 @@ impl Journal {
     }
 
     pub fn revert(&self, keys: &[String]) -> Result<usize> {
+        self.revert_inner(keys, None)
+    }
+
+    pub fn revert_with_startup_dir(&self, keys: &[String], startup_dir: &Path) -> Result<usize> {
+        self.revert_inner(keys, Some(startup_dir))
+    }
+
+    fn revert_inner(&self, keys: &[String], startup_dir_override: Option<&Path>) -> Result<usize> {
         let _lock = if !self.is_dry_run() {
             Some(JournalLock::acquire(&self.snapshot_dir)?)
         } else {
@@ -2022,7 +2164,7 @@ impl Journal {
 
             let restore_keys: &[String] = if keys.is_empty() { &[] } else { &selected };
 
-            self.restore_snapshot_unlocked(&path, Some(snap), restore_keys)?;
+            self.restore_snapshot_unlocked(&path, Some(snap), restore_keys, startup_dir_override)?;
             restored_count += selected.len();
 
             remaining.retain(|k| !selected.contains(k));
