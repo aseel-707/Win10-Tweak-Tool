@@ -219,7 +219,25 @@ fn utf16_nul_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
-/// Discovers active network interface aliases (e.g. Ethernet, Wi-Fi)
+pub(crate) fn ipv4_interface_reg_path(guid: uuid::Uuid) -> String {
+    format!(r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{{{guid}}}")
+}
+
+fn has_ipv4_interface_config(guid: uuid::Uuid) -> bool {
+    crate::registry::reg_key_exists(&ipv4_interface_reg_path(guid))
+}
+
+fn filter_ipv4_interfaces(
+    interfaces: Vec<ActiveInterface>,
+    has_ipv4: impl Fn(uuid::Uuid) -> bool,
+) -> Vec<ActiveInterface> {
+    interfaces
+        .into_iter()
+        .filter(|iface| has_ipv4(iface.guid))
+        .collect()
+}
+
+/// Discovers active IPv4-configured network interface aliases (e.g. Ethernet, Wi-Fi)
 pub fn get_active_network_interfaces() -> Vec<String> {
     active_interfaces()
         .map(|ifaces| ifaces.into_iter().map(|i| i.alias).collect())
@@ -288,7 +306,7 @@ fn active_interfaces() -> Result<Vec<ActiveInterface>> {
             });
         }
     }
-    Ok(result)
+    Ok(filter_ipv4_interfaces(result, has_ipv4_interface_config))
 }
 
 pub(crate) fn adapter_guid(alias: &str) -> Result<uuid::Uuid> {
@@ -1182,6 +1200,35 @@ mod dns_baseline_tests {
 
         let raw = ['E' as u16, 't' as u16, 'h' as u16, 0, 'X' as u16];
         assert_eq!(utf16_nul_to_string(&raw), "Eth");
+    }
+
+    #[test]
+    fn filter_ipv4_interfaces_skips_adapters_without_ipv4_configuration() {
+        let ipv4_guid = uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+        let no_ipv4_guid = uuid::Uuid::parse_str("9a6575c5-6b15-4cea-803a-01c9c6fe708b").unwrap();
+
+        assert_eq!(
+            ipv4_interface_reg_path(no_ipv4_guid),
+            r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{9a6575c5-6b15-4cea-803a-01c9c6fe708b}"
+        );
+
+        let interfaces = vec![
+            ActiveInterface {
+                alias: "vSwitch Uplink".into(),
+                guid: no_ipv4_guid,
+                index: 5,
+            },
+            ActiveInterface {
+                alias: "Ethernet".into(),
+                guid: ipv4_guid,
+                index: 12,
+            },
+        ];
+
+        let filtered = filter_ipv4_interfaces(interfaces, |guid| guid == ipv4_guid);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].alias, "Ethernet");
+        assert_eq!(filtered[0].guid, ipv4_guid);
     }
 
     #[test]

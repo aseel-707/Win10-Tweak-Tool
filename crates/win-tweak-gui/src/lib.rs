@@ -5457,6 +5457,11 @@ mod tests {
             ..Default::default()
         };
 
+        // First frame measures TopBottomPanel::bottom height into PanelState;
+        // second frame renders the full unclipped status strip.
+        let _ = ctx.run(base_input.clone(), |ctx| {
+            app.render_ui(ctx);
+        });
         let out = ctx.run(base_input, |ctx| {
             app.render_ui(ctx);
         });

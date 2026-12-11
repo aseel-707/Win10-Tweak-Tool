@@ -901,9 +901,7 @@ impl Journal {
                 }
                 add_owner(&mut entry.owners, current_key)
             } else {
-                let reg_path = format!(
-                    r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{{{guid}}}"
-                );
+                let reg_path = crate::network::ipv4_interface_reg_path(guid);
                 let (exists, configured) = reg_get_raw_with_key_status(&reg_path, "NameServer")?;
                 if !exists {
                     return Err(TweakError::Network(format!(
