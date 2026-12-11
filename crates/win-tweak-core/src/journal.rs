@@ -227,8 +227,6 @@ impl<'a> Drop for RestoreFlagGuard<'a> {
 pub struct JournalLock {
     #[allow(dead_code)]
     file: Option<fs::File>,
-    #[allow(dead_code)]
-    path: PathBuf,
 }
 
 impl JournalLock {
@@ -256,17 +254,11 @@ impl JournalLock {
                         e
                     ))
                 })?;
-            Ok(Self {
-                file: Some(file),
-                path: lock_path,
-            })
+            Ok(Self { file: Some(file) })
         }
         #[cfg(not(windows))]
         {
-            Ok(Self {
-                file: None,
-                path: lock_path,
-            })
+            Ok(Self { file: None })
         }
     }
 }
@@ -899,14 +891,6 @@ impl Journal {
         }
         self.save_service_original_state(name)?;
         crate::services::ServiceManager::set_service_startup(name, startup_type)
-    }
-
-    pub fn save_power_setting(&self, subgroup: &str, setting: &str) -> Result<()> {
-        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
-            return Ok(());
-        }
-
-        self.capture_power_setting(subgroup, setting).map(|_| ())
     }
 
     fn capture_power_setting(&self, subgroup: &str, setting: &str) -> Result<String> {
@@ -2313,17 +2297,15 @@ impl Journal {
                         errors.push(format!("BCD restore error for {}: {}", entry.name, e));
                     }
                 }
-            } else {
-                if let Err(e) = crate::bcd::delete_bcd_value(&entry.name) {
-                    let err_str = e.to_string();
-                    if !err_str.contains("not found")
-                        && !err_str.contains("The specified entry type is invalid")
-                    {
-                        for o in &entry.owners {
-                            failed_keys.insert(o.clone());
-                        }
-                        errors.push(format!("BCD delete error for {}: {}", entry.name, e));
+            } else if let Err(e) = crate::bcd::delete_bcd_value(&entry.name) {
+                let err_str = e.to_string();
+                if !err_str.contains("not found")
+                    && !err_str.contains("The specified entry type is invalid")
+                {
+                    for o in &entry.owners {
+                        failed_keys.insert(o.clone());
                     }
+                    errors.push(format!("BCD delete error for {}: {}", entry.name, e));
                 }
             }
         }
