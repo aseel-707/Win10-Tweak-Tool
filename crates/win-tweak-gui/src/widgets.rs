@@ -187,6 +187,8 @@ pub fn localized_label_styled(
     let mut label = egui::Label::new(rich).selectable(false);
     if wrap {
         label = label.wrap();
+    } else {
+        label = label.extend();
     }
     let response = ui.add(label);
     apply_logical_accessibility_and_copy(
