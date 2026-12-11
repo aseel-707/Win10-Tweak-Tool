@@ -8,7 +8,7 @@ use crate::registry::{
 };
 use indexmap::IndexMap;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -261,6 +261,7 @@ pub struct Journal {
     is_restoring: Mutex<bool>,
     dry_run: Mutex<bool>,
     recorded_diffs: Mutex<IndexMap<String, crate::models::RegistryDiffItem>>,
+    applied_tcp_params: Mutex<HashMap<String, String>>,
 }
 
 impl Default for Journal {
@@ -297,6 +298,7 @@ impl Journal {
             is_restoring: Mutex::new(false),
             dry_run: Mutex::new(dry_run),
             recorded_diffs: Mutex::new(IndexMap::new()),
+            applied_tcp_params: Mutex::new(HashMap::new()),
         }
     }
 
@@ -386,6 +388,10 @@ impl Journal {
         // Write initially to disk atomically
         self.write_snapshot_to_disk(&path, &snapshot)?;
 
+        self.applied_tcp_params
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         *self.active_lock.lock().unwrap_or_else(|p| p.into_inner()) = Some(lock);
         *active = Some((path.clone(), snapshot));
         Ok(path)
@@ -405,6 +411,10 @@ impl Journal {
             completed.notes.extend_from_slice(notes);
             self.write_snapshot_to_disk(path, &completed)?;
             active.take();
+            self.applied_tcp_params
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
             self.active_lock
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -912,6 +922,33 @@ impl Journal {
 
             Ok((changed, ()))
         })
+    }
+
+    /// Returns only the `(param, value)` pairs not yet applied with the same value in the active transaction.
+    pub(crate) fn filter_pending_tcp_params<'a>(
+        &self,
+        params: &[(&'a str, &'a str)],
+    ) -> Vec<(&'a str, &'a str)> {
+        let applied = self
+            .applied_tcp_params
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        params
+            .iter()
+            .copied()
+            .filter(|(k, v)| applied.get(*k).map(String::as_str) != Some(*v))
+            .collect()
+    }
+
+    /// Records TCP parameters as applied within the active transaction.
+    pub(crate) fn record_applied_tcp_params(&self, params: &[(&str, &str)]) {
+        let mut applied = self
+            .applied_tcp_params
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for (k, v) in params {
+            applied.insert((*k).to_string(), (*v).to_string());
+        }
     }
 
     pub fn save_dns_original_state(&self, interface_alias: &str) -> Result<()> {
@@ -1681,24 +1718,49 @@ impl Journal {
             }
         }
 
-        // Restore DNS entries
+        // Restore DNS entries in a single batched netsh invocation
         let mut dns_entries: Vec<crate::models::DnsSnapshotEntry> =
             snapshot.dns.values().cloned().collect();
         dns_entries.reverse();
 
+        let mut pending_dns_restore: Vec<(
+            crate::models::DnsSnapshotEntry,
+            crate::network::DnsBatchTarget,
+        )> = Vec::new();
         for entry in dns_entries {
             if !should_restore(&entry.owners) {
                 continue;
             }
 
-            if let Err(e) = crate::network::restore_dns_entry(&entry) {
-                for o in &entry.owners {
-                    failed_keys.insert(o.clone());
+            match crate::network::resolve_dns_entry_target(&entry) {
+                Ok(target) => pending_dns_restore.push((entry, target)),
+                Err(e) => {
+                    for o in &entry.owners {
+                        failed_keys.insert(o.clone());
+                    }
+                    errors.push(format!(
+                        "DNS restore error for {}: {}",
+                        entry.interface_alias, e
+                    ));
                 }
-                errors.push(format!(
-                    "DNS restore error for {}: {}",
-                    entry.interface_alias, e
-                ));
+            }
+        }
+
+        if !pending_dns_restore.is_empty() {
+            let targets: Vec<crate::network::DnsBatchTarget> = pending_dns_restore
+                .iter()
+                .map(|(_, target)| target.clone())
+                .collect();
+            if let Err(e) = crate::network::apply_ipv4_dns_batch(&targets) {
+                for (entry, _) in &pending_dns_restore {
+                    for o in &entry.owners {
+                        failed_keys.insert(o.clone());
+                    }
+                    errors.push(format!(
+                        "DNS restore error for {}: {}",
+                        entry.interface_alias, e
+                    ));
+                }
             }
         }
 
