@@ -6,7 +6,6 @@ rust-version = "1.89"
 description = "Core engine for Windows 10 & 11 Tweak Tool"
 
 [dependencies]
-winreg = "0.52"
 windows = { version = "0.58", features = [
     "ApplicationModel",
     "Foundation_Collections",

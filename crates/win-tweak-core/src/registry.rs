@@ -3,11 +3,191 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use winreg::enums::*;
-use winreg::{RegKey, RegValue};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, WIN32_ERROR,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_READ, KEY_WRITE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ,
+    REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+};
 
 /// Alias for registry value type names (`"String"`, `"DWord"`, `"QWord"`, `"ExpandString"`, `"MultiString"`, `"Binary"`).
 pub type RegValueKind = String;
+
+const MAX_RESIZE_RETRIES: usize = 16;
+const MAX_ENUM_VALUE_NAME_CHARS: usize = 32_768;
+
+#[inline]
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+#[inline]
+fn win32_to_io_error(err: WIN32_ERROR) -> std::io::Error {
+    std::io::Error::from_raw_os_error(err.0 as i32)
+}
+
+/// Private RAII guard for opened/created Win32 `HKEY` handles.
+struct OwnedRegKey(HKEY);
+
+impl OwnedRegKey {
+    fn open(
+        root: HKEY,
+        subpath: &str,
+        access: REG_SAM_FLAGS,
+    ) -> std::result::Result<Self, WIN32_ERROR> {
+        let wide = to_wide_nul(subpath);
+        let mut handle = HKEY::default();
+        let err = unsafe { RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, access, &mut handle) };
+        if err == ERROR_SUCCESS {
+            Ok(Self(handle))
+        } else {
+            Err(err)
+        }
+    }
+
+    fn create(
+        root: HKEY,
+        subpath: &str,
+        access: REG_SAM_FLAGS,
+    ) -> std::result::Result<Self, WIN32_ERROR> {
+        let wide = to_wide_nul(subpath);
+        let mut handle = HKEY::default();
+        let err = unsafe {
+            RegCreateKeyExW(
+                root,
+                PCWSTR(wide.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                access,
+                None,
+                &mut handle,
+                None,
+            )
+        };
+        if err == ERROR_SUCCESS {
+            Ok(Self(handle))
+        } else {
+            Err(err)
+        }
+    }
+
+    #[inline]
+    fn raw(&self) -> HKEY {
+        self.0
+    }
+}
+
+impl Drop for OwnedRegKey {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn query_raw_value(
+    hkey: HKEY,
+    name: &str,
+) -> std::result::Result<(REG_VALUE_TYPE, Vec<u8>), WIN32_ERROR> {
+    let name_wide = to_wide_nul(name);
+    let mut vtype = REG_VALUE_TYPE::default();
+    let mut data_len: u32 = 0;
+
+    let err = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(name_wide.as_ptr()),
+            None,
+            Some(&mut vtype),
+            None,
+            Some(&mut data_len),
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(err);
+    }
+    if data_len == 0 {
+        return Ok((vtype, Vec::new()));
+    }
+
+    let mut buf = vec![0u8; data_len as usize];
+    for _ in 0..MAX_RESIZE_RETRIES {
+        let mut len = buf.len() as u32;
+        let err = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(name_wide.as_ptr()),
+                None,
+                Some(&mut vtype),
+                Some(buf.as_mut_ptr()),
+                Some(&mut len),
+            )
+        };
+        if err == ERROR_SUCCESS {
+            buf.truncate(len as usize);
+            return Ok((vtype, buf));
+        }
+        if err == ERROR_MORE_DATA {
+            let new_len = (len as usize).max(buf.len().saturating_mul(2).max(1));
+            buf.resize(new_len, 0);
+            continue;
+        }
+        return Err(err);
+    }
+
+    Err(ERROR_MORE_DATA)
+}
+
+fn has_any_value(hkey: HKEY) -> Result<bool> {
+    let mut name_buf = [0u16; 256];
+    let mut name_len = name_buf.len() as u32;
+    let err = unsafe {
+        RegEnumValueW(
+            hkey,
+            0,
+            PWSTR(name_buf.as_mut_ptr()),
+            &mut name_len,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    match err {
+        ERROR_NO_MORE_ITEMS => Ok(false),
+        ERROR_SUCCESS | ERROR_MORE_DATA => Ok(true),
+        other => Err(win32_to_io_error(other).into()),
+    }
+}
+
+fn has_any_subkey(hkey: HKEY) -> Result<bool> {
+    let mut name_buf = [0u16; 256];
+    let mut name_len = name_buf.len() as u32;
+    let err = unsafe {
+        RegEnumKeyExW(
+            hkey,
+            0,
+            PWSTR(name_buf.as_mut_ptr()),
+            &mut name_len,
+            None,
+            PWSTR::null(),
+            None,
+            None,
+        )
+    };
+    match err {
+        ERROR_NO_MORE_ITEMS => Ok(false),
+        ERROR_SUCCESS | ERROR_MORE_DATA => Ok(true),
+        other => Err(win32_to_io_error(other).into()),
+    }
+}
 
 #[inline]
 fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -21,7 +201,7 @@ fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-pub fn parse_registry_path(path: &str) -> Result<(RegKey, String)> {
+pub fn parse_registry_path(path: &str) -> Result<(HKEY, String)> {
     if path.contains('\0') {
         return Err(TweakError::Safety(
             "Registry path must not contain NUL bytes".to_string(),
@@ -42,22 +222,22 @@ pub fn parse_registry_path(path: &str) -> Result<(RegKey, String)> {
         .or_else(|| strip_ascii_prefix_ci(rest, "hkcu\\"))
         .or_else(|| strip_ascii_prefix_ci(rest, "hkey_current_user\\"))
     {
-        (RegKey::predef(HKEY_CURRENT_USER), s)
+        (HKEY_CURRENT_USER, s)
     } else if let Some(s) = strip_ascii_prefix_ci(rest, "hklm:\\")
         .or_else(|| strip_ascii_prefix_ci(rest, "hklm\\"))
         .or_else(|| strip_ascii_prefix_ci(rest, "hkey_local_machine\\"))
     {
-        (RegKey::predef(HKEY_LOCAL_MACHINE), s)
+        (HKEY_LOCAL_MACHINE, s)
     } else if rest.eq_ignore_ascii_case("hkcu:")
         || rest.eq_ignore_ascii_case("hkcu")
         || rest.eq_ignore_ascii_case("hkey_current_user")
     {
-        (RegKey::predef(HKEY_CURRENT_USER), "")
+        (HKEY_CURRENT_USER, "")
     } else if rest.eq_ignore_ascii_case("hklm:")
         || rest.eq_ignore_ascii_case("hklm")
         || rest.eq_ignore_ascii_case("hkey_local_machine")
     {
-        (RegKey::predef(HKEY_LOCAL_MACHINE), "")
+        (HKEY_LOCAL_MACHINE, "")
     } else {
         return Err(TweakError::Registry(format!(
             "Not an allowed or recognized registry path: {}",
@@ -71,7 +251,7 @@ pub fn parse_registry_path(path: &str) -> Result<(RegKey, String)> {
 
 pub fn reg_key_exists(path: &str) -> bool {
     if let Ok((root, subpath)) = parse_registry_path(path) {
-        root.open_subkey_with_flags(&subpath, KEY_READ).is_ok()
+        OwnedRegKey::open(root, &subpath, KEY_READ).is_ok()
     } else {
         false
     }
@@ -83,33 +263,32 @@ pub fn reg_get_raw_with_key_status(
     name: &str,
 ) -> Result<(bool, Option<(RegValueKind, Value)>)> {
     let (root, subpath) = parse_registry_path(path)?;
-    let key = match root.open_subkey_with_flags(&subpath, KEY_READ) {
+    let key = match OwnedRegKey::open(root, &subpath, KEY_READ) {
         Ok(k) => k,
+        Err(ERROR_FILE_NOT_FOUND) => return Ok((false, None)),
         Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Ok((false, None));
-            }
             return Err(TweakError::Registry(format!(
                 "Failed to open registry key {}: {}",
-                path, e
+                path,
+                win32_to_io_error(e)
             )));
         }
     };
 
-    let raw_val = match key.get_raw_value(name) {
+    let (vtype, bytes) = match query_raw_value(key.raw(), name) {
         Ok(v) => v,
+        Err(ERROR_FILE_NOT_FOUND) => return Ok((true, None)),
         Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Ok((true, None));
-            }
             return Err(TweakError::Registry(format!(
                 "Failed to read registry value {}\\{}: {}",
-                path, name, e
+                path,
+                name,
+                win32_to_io_error(e)
             )));
         }
     };
 
-    let (kind_str, json_val) = reg_value_to_kind_and_value(&raw_val);
+    let (kind_str, json_val) = reg_value_to_kind_and_value(vtype, &bytes);
     Ok((true, Some((kind_str, json_val))))
 }
 
@@ -117,8 +296,8 @@ pub fn reg_get_raw(path: &str, name: &str) -> Result<Option<(String, Value)>> {
     Ok(reg_get_raw_with_key_status(path, name)?.1)
 }
 
-pub fn reg_value_to_kind_and_value(raw_val: &RegValue) -> (String, Value) {
-    let kind_str = match raw_val.vtype {
+pub fn reg_value_to_kind_and_value(vtype: REG_VALUE_TYPE, bytes: &[u8]) -> (String, Value) {
+    let kind_str = match vtype {
         REG_SZ => "String",
         REG_EXPAND_SZ => "ExpandString",
         REG_DWORD => "DWord",
@@ -128,28 +307,27 @@ pub fn reg_value_to_kind_and_value(raw_val: &RegValue) -> (String, Value) {
         _ => "Unknown",
     };
 
-    let json_val = match raw_val.vtype {
+    let json_val = match vtype {
         REG_DWORD => {
-            if raw_val.bytes.len() >= 4 {
-                let bytes: [u8; 4] = raw_val.bytes[0..4].try_into().unwrap_or([0; 4]);
-                let num = u32::from_ne_bytes(bytes);
+            if bytes.len() >= 4 {
+                let raw: [u8; 4] = bytes[0..4].try_into().unwrap_or([0; 4]);
+                let num = u32::from_ne_bytes(raw);
                 Value::from(num)
             } else {
                 Value::from(0)
             }
         }
         REG_QWORD => {
-            if raw_val.bytes.len() >= 8 {
-                let bytes: [u8; 8] = raw_val.bytes[0..8].try_into().unwrap_or([0; 8]);
-                let num = u64::from_ne_bytes(bytes);
+            if bytes.len() >= 8 {
+                let raw: [u8; 8] = bytes[0..8].try_into().unwrap_or([0; 8]);
+                let num = u64::from_ne_bytes(raw);
                 Value::from(num)
             } else {
                 Value::from(0)
             }
         }
         REG_SZ | REG_EXPAND_SZ => {
-            let u16_slice: Vec<u16> = raw_val
-                .bytes
+            let u16_slice: Vec<u16> = bytes
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -162,8 +340,7 @@ pub fn reg_value_to_kind_and_value(raw_val: &RegValue) -> (String, Value) {
             Value::from(s)
         }
         REG_MULTI_SZ => {
-            let u16_slice: Vec<u16> = raw_val
-                .bytes
+            let u16_slice: Vec<u16> = bytes
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -178,7 +355,7 @@ pub fn reg_value_to_kind_and_value(raw_val: &RegValue) -> (String, Value) {
             Value::from(strings)
         }
         REG_BINARY => {
-            let array: Vec<Value> = raw_val.bytes.iter().copied().map(Value::from).collect();
+            let array: Vec<Value> = bytes.iter().copied().map(Value::from).collect();
             Value::Array(array)
         }
         _ => Value::Null,
@@ -189,25 +366,78 @@ pub fn reg_value_to_kind_and_value(raw_val: &RegValue) -> (String, Value) {
 
 pub fn reg_enum_values(path: &str) -> Result<Vec<(String, String, Value)>> {
     let (root, subpath) = parse_registry_path(path)?;
-    let key = match root.open_subkey_with_flags(&subpath, KEY_READ) {
+    let key = match OwnedRegKey::open(root, &subpath, KEY_READ) {
         Ok(k) => k,
+        Err(ERROR_FILE_NOT_FOUND) => return Ok(Vec::new()),
         Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Ok(Vec::new());
-            }
             return Err(TweakError::Registry(format!(
                 "Failed to open registry key for enumeration '{}': {}",
-                path, e
+                path,
+                win32_to_io_error(e)
             )));
         }
     };
 
     let mut result = Vec::new();
-    for (name, reg_val) in key.enum_values().flatten() {
-        let (kind, val) = reg_value_to_kind_and_value(&reg_val);
-        result.push((name, kind, val));
+    let mut name_buf = vec![0u16; 256];
+    let mut data_buf = vec![0u8; 256];
+    let mut index: u32 = 0;
+
+    loop {
+        let mut retries = 0usize;
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let mut data_len = data_buf.len() as u32;
+            let mut raw_type: u32 = 0;
+
+            let err = unsafe {
+                RegEnumValueW(
+                    key.raw(),
+                    index,
+                    PWSTR(name_buf.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    Some(&mut raw_type),
+                    Some(data_buf.as_mut_ptr()),
+                    Some(&mut data_len),
+                )
+            };
+
+            if err == ERROR_SUCCESS {
+                let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let (kind, val) = reg_value_to_kind_and_value(
+                    REG_VALUE_TYPE(raw_type),
+                    &data_buf[..data_len as usize],
+                );
+                result.push((name, kind, val));
+                index = index.saturating_add(1);
+                break;
+            }
+            if err == ERROR_NO_MORE_ITEMS {
+                return Ok(result);
+            }
+            if err == ERROR_MORE_DATA && retries < MAX_RESIZE_RETRIES {
+                retries += 1;
+                let mut grew = false;
+                if (data_len as usize) > data_buf.len() {
+                    data_buf.resize(data_len as usize, 0);
+                    grew = true;
+                }
+                if !grew && name_buf.len() < MAX_ENUM_VALUE_NAME_CHARS {
+                    let new_len = (name_buf.len().saturating_mul(2)).min(MAX_ENUM_VALUE_NAME_CHARS);
+                    name_buf.resize(new_len, 0);
+                    grew = true;
+                }
+                if grew {
+                    continue;
+                }
+            }
+
+            // Skip individual unreadable entry (matching previous enum_values().flatten() behavior)
+            index = index.saturating_add(1);
+            break;
+        }
     }
-    Ok(result)
 }
 
 pub fn validate_mutable_registry_subpath(path: &str, subpath: &str) -> Result<()> {
@@ -271,17 +501,33 @@ pub fn reg_set_raw(path: &str, name: &str, value: &Value, kind: &str) -> Result<
     }
     let (root, subpath) = parse_registry_path(path)?;
     validate_mutable_registry_subpath(path, &subpath)?;
-    let reg_val = encode_reg_value(path, name, value, kind)?;
-    let (key, _) = root
-        .create_subkey_with_flags(&subpath, KEY_WRITE | KEY_READ)
-        .map_err(|e| TweakError::Registry(format!("Failed to create/open key {}: {}", path, e)))?;
-
-    key.set_raw_value(name, &reg_val).map_err(|e| {
+    let (vtype, bytes) = encode_reg_value(path, name, value, kind)?;
+    let key = OwnedRegKey::create(root, &subpath, KEY_WRITE | KEY_READ).map_err(|e| {
         TweakError::Registry(format!(
-            "Failed to set registry value {}\\{}: {}",
-            path, name, e
+            "Failed to create/open key {}: {}",
+            path,
+            win32_to_io_error(e)
         ))
     })?;
+
+    let name_wide = to_wide_nul(name);
+    let err = unsafe {
+        RegSetValueExW(
+            key.raw(),
+            PCWSTR(name_wide.as_ptr()),
+            0,
+            vtype,
+            Some(&bytes),
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(TweakError::Registry(format!(
+            "Failed to set registry value {}\\{}: {}",
+            path,
+            name,
+            win32_to_io_error(err)
+        )));
+    }
 
     Ok(())
 }
@@ -291,8 +537,8 @@ pub(crate) fn encode_reg_value(
     name: &str,
     value: &Value,
     kind: &str,
-) -> Result<RegValue> {
-    let reg_val = match kind {
+) -> Result<(REG_VALUE_TYPE, Vec<u8>)> {
+    let encoded = match kind {
         "DWord" => {
             let checked = |n: i64| {
                 if (i32::MIN as i64..=u32::MAX as i64).contains(&n) {
@@ -336,10 +582,7 @@ pub(crate) fn encode_reg_value(
                     value, path, name
                 )));
             };
-            RegValue {
-                vtype: REG_DWORD,
-                bytes: num.to_ne_bytes().to_vec(),
-            }
+            (REG_DWORD, num.to_ne_bytes().to_vec())
         }
         "QWord" => {
             let num = if let Some(b) = value.as_bool() {
@@ -373,24 +616,15 @@ pub(crate) fn encode_reg_value(
                     value, path, name
                 )));
             };
-            RegValue {
-                vtype: REG_QWORD,
-                bytes: num.to_ne_bytes().to_vec(),
-            }
+            (REG_QWORD, num.to_ne_bytes().to_vec())
         }
         "String" => {
             let s_str = value_to_string_for_reg(value);
-            RegValue {
-                vtype: REG_SZ,
-                bytes: encode_wide_nul_bytes(&s_str),
-            }
+            (REG_SZ, encode_wide_nul_bytes(&s_str))
         }
         "ExpandString" => {
             let s_str = value_to_string_for_reg(value);
-            RegValue {
-                vtype: REG_EXPAND_SZ,
-                bytes: encode_wide_nul_bytes(&s_str),
-            }
+            (REG_EXPAND_SZ, encode_wide_nul_bytes(&s_str))
         }
         "MultiString" => {
             let arr = value.as_array().ok_or_else(|| {
@@ -408,10 +642,7 @@ pub(crate) fn encode_reg_value(
                 bytes.extend_from_slice(&[0, 0]);
             }
             bytes.extend_from_slice(&[0, 0]);
-            RegValue {
-                vtype: REG_MULTI_SZ,
-                bytes,
-            }
+            (REG_MULTI_SZ, bytes)
         }
         "Binary" => {
             let arr = value
@@ -425,10 +656,7 @@ pub(crate) fn encode_reg_value(
                         .ok_or_else(|| TweakError::Registry("Invalid binary registry byte".into()))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            RegValue {
-                vtype: REG_BINARY,
-                bytes,
-            }
+            (REG_BINARY, bytes)
         }
         _ => {
             return Err(TweakError::Registry(format!(
@@ -438,7 +666,7 @@ pub(crate) fn encode_reg_value(
         }
     };
 
-    Ok(reg_val)
+    Ok(encoded)
 }
 
 pub fn reg_remove_value(path: &str, name: &str) -> Result<()> {
@@ -449,30 +677,27 @@ pub fn reg_remove_value(path: &str, name: &str) -> Result<()> {
     }
     let (root, subpath) = parse_registry_path(path)?;
     validate_mutable_registry_subpath(path, &subpath)?;
-    let key = match root.open_subkey_with_flags(&subpath, KEY_WRITE) {
+    let key = match OwnedRegKey::open(root, &subpath, KEY_WRITE) {
         Ok(k) => k,
+        Err(ERROR_FILE_NOT_FOUND) => return Ok(()),
         Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Ok(());
-            }
             return Err(TweakError::Registry(format!(
                 "Failed to open registry key for value deletion {}: {}",
-                path, e
+                path,
+                win32_to_io_error(e)
             )));
         }
     };
-    match key.delete_value(name) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Ok(())
-            } else {
-                Err(TweakError::Registry(format!(
-                    "Failed to delete registry value {}\\{}: {}",
-                    path, name, e
-                )))
-            }
-        }
+    let name_wide = to_wide_nul(name);
+    let err = unsafe { RegDeleteValueW(key.raw(), PCWSTR(name_wide.as_ptr())) };
+    match err {
+        ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
+        other => Err(TweakError::Registry(format!(
+            "Failed to delete registry value {}\\{}: {}",
+            path,
+            name,
+            win32_to_io_error(other)
+        ))),
     }
 }
 
@@ -494,20 +719,85 @@ pub fn reg_remove_key_if_empty(path: &str) -> Result<()> {
     }
     // Reject protected kernel/security branches (e.g. SAM\..., SECURITY\..., HARDWARE\...)
     validate_mutable_registry_subpath(path, trimmed)?;
-    let key = match root.open_subkey_with_flags(trimmed, KEY_READ) {
+    let key = match OwnedRegKey::open(root, trimmed, KEY_READ) {
         Ok(key) => key,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+        Err(ERROR_FILE_NOT_FOUND) => return Ok(()),
+        Err(e) => return Err(win32_to_io_error(e).into()),
     };
-    if key.enum_values().next().transpose()?.is_none()
-        && key.enum_keys().next().transpose()?.is_none()
-    {
+    if !has_any_value(key.raw())? && !has_any_subkey(key.raw())? {
         drop(key);
-        match root.delete_subkey(trimmed) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+        let trimmed_wide = to_wide_nul(trimmed);
+        let err = unsafe { RegDeleteKeyW(root, PCWSTR(trimmed_wide.as_ptr())) };
+        match err {
+            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => (),
+            other => return Err(win32_to_io_error(other).into()),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_parse_registry_path_hives_and_nul() {
+        let (root, sub) = parse_registry_path("HKCU:\\Software\\Test").unwrap();
+        assert_eq!(root, HKEY_CURRENT_USER);
+        assert_eq!(sub, "Software\\Test");
+
+        let (root, sub) = parse_registry_path(
+            "Microsoft.PowerShell.Core\\Registry::HKLM/System/CurrentControlSet",
+        )
+        .unwrap();
+        assert_eq!(root, HKEY_LOCAL_MACHINE);
+        assert_eq!(sub, "System\\CurrentControlSet");
+
+        let (root, sub) = parse_registry_path("HKCU:").unwrap();
+        assert_eq!(root, HKEY_CURRENT_USER);
+        assert_eq!(sub, "");
+
+        assert!(matches!(
+            parse_registry_path("HKCU:\\Software\\Bad\0Key"),
+            Err(TweakError::Safety(_))
+        ));
+    }
+
+    #[test]
+    fn test_encode_decode_roundtrip_all_types() {
+        let cases = [
+            ("DWord", json!(42), REG_DWORD, json!(42u32)),
+            (
+                "QWord",
+                json!(9_876_543_210u64),
+                REG_QWORD,
+                json!(9_876_543_210u64),
+            ),
+            ("String", json!("Hello"), REG_SZ, json!("Hello")),
+            (
+                "ExpandString",
+                json!("%SystemRoot%\\System32"),
+                REG_EXPAND_SZ,
+                json!("%SystemRoot%\\System32"),
+            ),
+            (
+                "MultiString",
+                json!(["one", "two"]),
+                REG_MULTI_SZ,
+                json!(["one", "two"]),
+            ),
+            ("MultiString", json!([]), REG_MULTI_SZ, json!([])),
+            ("Binary", json!([1, 2, 255]), REG_BINARY, json!([1, 2, 255])),
+        ];
+
+        for (kind, input, expected_type, expected_decoded) in cases {
+            let (vtype, bytes) =
+                encode_reg_value("HKCU:\\Software\\Test", "Val", &input, kind).unwrap();
+            assert_eq!(vtype, expected_type);
+            let (decoded_kind, decoded_val) = reg_value_to_kind_and_value(vtype, &bytes);
+            assert_eq!(decoded_kind, kind);
+            assert_eq!(decoded_val, expected_decoded);
+        }
+    }
 }
