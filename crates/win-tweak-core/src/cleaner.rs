@@ -10,8 +10,8 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
 pub const FILE_ATTRIBUTE_REPARSE_POINT_MASK: u32 = 0x00000400;
@@ -120,19 +120,23 @@ fn path_to_wide_checked(path: &Path) -> Result<Vec<u16>> {
     Ok(wide)
 }
 
-/// Internal helper: deletes a file safely via open kernel handle without following reparse points,
-/// returning `Ok(Some(file_size))` if removed, `Ok(None)` if skipped (reparse point or directory).
-fn safe_delete_file_via_handle_with_size(path: &Path) -> Result<Option<u64>> {
+fn open_handle_with_info(
+    path: &Path,
+    desired_access: u32,
+    share_mode: FILE_SHARE_MODE,
+    extra_flags: FILE_FLAGS_AND_ATTRIBUTES,
+    context: &str,
+) -> Result<(SafeHandle, BY_HANDLE_FILE_INFORMATION)> {
     let wide = path_to_wide_checked(path)?;
 
     let handle_raw = unsafe {
         CreateFileW(
             PCWSTR::from_raw(wide.as_ptr()),
-            0x00010000 | 0x0080, // DELETE | FILE_READ_ATTRIBUTES
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            desired_access,
+            share_mode,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT, // DO NOT FOLLOW REPARSE POINTS!
+            extra_flags | FILE_FLAG_OPEN_REPARSE_POINT, // DO NOT FOLLOW REPARSE POINTS!
             None,
         )
     };
@@ -141,14 +145,14 @@ fn safe_delete_file_via_handle_with_size(path: &Path) -> Result<Option<u64>> {
         Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => SafeHandle(h),
         Err(e) => {
             return Err(TweakError::Safety(format!(
-                "Failed to open handle for file deletion {:?}: {}",
-                path, e
+                "Failed to open handle for {} {:?}: {}",
+                context, path, e
             )));
         }
         _ => {
             return Err(TweakError::Safety(format!(
-                "Invalid handle returned for file deletion {:?}",
-                path
+                "Invalid handle returned for {} {:?}",
+                context, path
             )));
         }
     };
@@ -158,10 +162,24 @@ fn safe_delete_file_via_handle_with_size(path: &Path) -> Result<Option<u64>> {
     let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
     if let Err(e) = ok {
         return Err(TweakError::Safety(format!(
-            "Failed to query file information by handle for {:?}: {}",
-            path, e
+            "Failed to query information by handle for {} {:?}: {}",
+            context, path, e
         )));
     }
+
+    Ok((handle, info))
+}
+
+/// Internal helper: deletes a file safely via open kernel handle without following reparse points,
+/// returning `Ok(Some(file_size))` if removed, `Ok(None)` if skipped (reparse point or directory).
+fn safe_delete_file_via_handle_with_size(path: &Path) -> Result<Option<u64>> {
+    let (handle, info) = open_handle_with_info(
+        path,
+        0x00010000 | 0x0080, // DELETE | FILE_READ_ATTRIBUTES
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_FLAGS_AND_ATTRIBUTES(0),
+        "file deletion",
+    )?;
 
     // Reparse point check: MUST NOT be a reparse point
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
@@ -212,44 +230,13 @@ pub fn safe_delete_file_via_handle(path: &Path) -> Result<bool> {
 /// Returns Ok(true) if removed, Ok(false) if skipped (e.g. reparse point or non-directory detected on handle),
 /// or Err on I/O failure.
 pub fn safe_delete_dir_via_handle(path: &Path) -> Result<bool> {
-    let wide = path_to_wide_checked(path)?;
-
-    let handle_raw = unsafe {
-        CreateFileW(
-            PCWSTR::from_raw(wide.as_ptr()),
-            0x00010000 | 0x0080, // DELETE | FILE_READ_ATTRIBUTES
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, // Directory semantics + do not follow reparse points!
-            None,
-        )
-    };
-
-    let handle = match handle_raw {
-        Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => SafeHandle(h),
-        Err(e) => {
-            return Err(TweakError::Safety(format!(
-                "Failed to open handle for directory deletion {:?}: {}",
-                path, e
-            )));
-        }
-        _ => {
-            return Err(TweakError::Safety(format!(
-                "Invalid handle returned for directory deletion {:?}",
-                path
-            )));
-        }
-    };
-
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
-    if let Err(e) = ok {
-        return Err(TweakError::Safety(format!(
-            "Failed to query directory information by handle for {:?}: {}",
-            path, e
-        )));
-    }
+    let (handle, info) = open_handle_with_info(
+        path,
+        0x00010000 | 0x0080, // DELETE | FILE_READ_ATTRIBUTES
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        "directory deletion",
+    )?;
 
     // Reparse point check on the open handle: MUST NOT be a reparse point
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
@@ -718,43 +705,13 @@ pub fn verify_ancestor_chain_handles(path: &Path, canonical_root: &Path) -> Resu
     };
 
     while let Some(anc) = curr {
-        let wide = path_to_wide_checked(anc)?;
-        let handle_raw = unsafe {
-            CreateFileW(
-                PCWSTR::from_raw(wide.as_ptr()),
-                0x0080, // FILE_READ_ATTRIBUTES
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                None,
-            )
-        };
-
-        let handle = match handle_raw {
-            Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => SafeHandle(h),
-            Err(e) => {
-                return Err(TweakError::Safety(format!(
-                    "Failed to open ancestor directory handle for {:?}: {}",
-                    anc, e
-                )));
-            }
-            _ => {
-                return Err(TweakError::Safety(format!(
-                    "Invalid handle for ancestor directory {:?}",
-                    anc
-                )));
-            }
-        };
-
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
-        if let Err(e) = ok {
-            return Err(TweakError::Safety(format!(
-                "Failed to query ancestor directory information for {:?}: {}",
-                anc, e
-            )));
-        }
+        let (_handle, info) = open_handle_with_info(
+            anc,
+            0x0080, // FILE_READ_ATTRIBUTES
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            "ancestor directory",
+        )?;
 
         if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
             return Err(TweakError::Safety(format!(
@@ -781,43 +738,13 @@ pub fn verify_ancestor_chain_handles(path: &Path, canonical_root: &Path) -> Resu
 
 /// Opens an existing directory verifying on the kernel handle that it is not a reparse point.
 pub fn open_verified_dir_handle(path: &Path) -> Result<SafeHandle> {
-    let wide = path_to_wide_checked(path)?;
-    let handle_raw = unsafe {
-        CreateFileW(
-            PCWSTR::from_raw(wide.as_ptr()),
-            0x0001 | 0x0080, // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
-        )
-    };
-
-    let handle = match handle_raw {
-        Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => SafeHandle(h),
-        Err(e) => {
-            return Err(TweakError::Safety(format!(
-                "Failed to open directory handle for {:?}: {}",
-                path, e
-            )));
-        }
-        _ => {
-            return Err(TweakError::Safety(format!(
-                "Invalid handle returned for directory {:?}",
-                path
-            )));
-        }
-    };
-
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
-    if let Err(e) = ok {
-        return Err(TweakError::Safety(format!(
-            "Failed to query directory information for {:?}: {}",
-            path, e
-        )));
-    }
+    let (handle, info) = open_handle_with_info(
+        path,
+        0x0001 | 0x0080, // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        "directory",
+    )?;
 
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
         return Err(TweakError::Safety(format!(
