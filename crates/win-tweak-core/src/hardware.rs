@@ -1,54 +1,11 @@
 use serde::{Deserialize, Serialize};
-
-#[repr(C)]
-struct MemoryStatusEx {
-    dw_length: u32,
-    dw_memory_load: u32,
-    ull_total_phys: u64,
-    ull_avail_phys: u64,
-    ull_total_page_file: u64,
-    ull_avail_page_file: u64,
-    ull_total_virtual: u64,
-    ull_avail_virtual: u64,
-    ull_avail_extended_virtual: u64,
-}
-
-#[repr(C)]
-struct SystemPowerStatus {
-    ac_line_status: u8,
-    battery_flag: u8,
-    battery_life_percent: u8,
-    system_status_flag: u8,
-    battery_life_time: u32,
-    battery_full_life_time: u32,
-}
-
-extern "system" {
-    fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
-    fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
-    fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
-    fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
-    fn GetLogicalProcessorInformationEx(
-        relationship_type: u32,
-        buffer: *mut u8,
-        returned_length: *mut u32,
-    ) -> i32;
-    fn GetSystemFirmwareTable(
-        firmware_table_provider_signature: u32,
-        firmware_table_id: u32,
-        p_firmware_table_buffer: *mut u8,
-        buffer_size: u32,
-    ) -> u32;
-}
-
-#[link(name = "winmm")]
-extern "system" {
-    fn timeBeginPeriod(u_period: u32) -> u32;
-    fn timeEndPeriod(u_period: u32) -> u32;
-}
-
-const RELATION_PROCESSOR_CORE: u32 = 0;
-const RELATION_CACHE: u32 = 2;
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::SystemInformation::{
+    GetLogicalProcessorInformationEx, GetSystemFirmwareTable, GlobalMemoryStatusEx, RelationCache,
+    RelationProcessorCore, MEMORYSTATUSEX, RSMB, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum CpuVendor {
@@ -215,50 +172,55 @@ pub fn detect_cpu_architecture() -> CpuArchitectureInfo {
 /// Helper to query core count and efficiency classes via GetLogicalProcessorInformationEx
 fn query_core_efficiency_classes(fallback_cores: u32) -> (u32, u32, u32, bool) {
     let mut returned_len: u32 = 0;
-    unsafe {
-        let _ = GetLogicalProcessorInformationEx(
-            RELATION_PROCESSOR_CORE,
-            std::ptr::null_mut(),
-            &mut returned_len,
-        );
-    }
+    let _ =
+        unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut returned_len) };
 
     if returned_len == 0 {
         return (fallback_cores, fallback_cores, 0, false);
     }
 
-    let mut buffer = vec![0u8; returned_len as usize];
-    let ok = unsafe {
+    const {
+        assert!(
+            std::mem::align_of::<u64>()
+                >= std::mem::align_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()
+        );
+    }
+    let mut buffer = vec![0u64; (returned_len as usize).div_ceil(std::mem::size_of::<u64>())];
+    let res = unsafe {
         GetLogicalProcessorInformationEx(
-            RELATION_PROCESSOR_CORE,
-            buffer.as_mut_ptr(),
+            RelationProcessorCore,
+            Some(
+                buffer
+                    .as_mut_ptr()
+                    .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+            ),
             &mut returned_len,
         )
     };
 
-    if ok == 0 {
+    if res.is_err() {
         return (fallback_cores, fallback_cores, 0, false);
     }
+
+    let byte_len = (returned_len as usize).min(buffer.len() * std::mem::size_of::<u64>());
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), byte_len) };
 
     let mut physical_cores = 0u32;
     let mut classes = std::collections::BTreeMap::<u8, u32>::new();
 
     let mut offset = 0usize;
-    while offset + 8 <= buffer.len() {
-        let rel = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap_or_default());
-        let size = u32::from_ne_bytes(
-            buffer[offset + 4..offset + 8]
-                .try_into()
-                .unwrap_or_default(),
-        ) as usize;
+    while offset + 8 <= bytes.len() {
+        let rel = u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap_or_default());
+        let size = u32::from_ne_bytes(bytes[offset + 4..offset + 8].try_into().unwrap_or_default())
+            as usize;
 
-        if size == 0 || offset + size > buffer.len() {
+        if size == 0 || offset + size > bytes.len() {
             break;
         }
 
-        if rel == RELATION_PROCESSOR_CORE && size >= 10 {
+        if rel == RelationProcessorCore.0 as u32 && size >= 10 {
             physical_cores += 1;
-            let efficiency_class = buffer[offset + 9];
+            let efficiency_class = bytes[offset + 9];
             *classes.entry(efficiency_class).or_insert(0) += 1;
         }
 
@@ -293,48 +255,56 @@ fn query_core_efficiency_classes(fallback_cores: u32) -> (u32, u32, u32, bool) {
 /// Helper to query L3 cache size in kilobytes via GetLogicalProcessorInformationEx
 fn query_l3_cache_kb() -> u64 {
     let mut returned_len: u32 = 0;
-    unsafe {
-        let _ = GetLogicalProcessorInformationEx(
-            RELATION_CACHE,
-            std::ptr::null_mut(),
-            &mut returned_len,
-        );
-    }
+    let _ = unsafe { GetLogicalProcessorInformationEx(RelationCache, None, &mut returned_len) };
 
     if returned_len == 0 {
         return 0;
     }
 
-    let mut buffer = vec![0u8; returned_len as usize];
-    let ok = unsafe {
-        GetLogicalProcessorInformationEx(RELATION_CACHE, buffer.as_mut_ptr(), &mut returned_len)
+    const {
+        assert!(
+            std::mem::align_of::<u64>()
+                >= std::mem::align_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()
+        );
+    }
+    let mut buffer = vec![0u64; (returned_len as usize).div_ceil(std::mem::size_of::<u64>())];
+    let res = unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationCache,
+            Some(
+                buffer
+                    .as_mut_ptr()
+                    .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+            ),
+            &mut returned_len,
+        )
     };
 
-    if ok == 0 {
+    if res.is_err() {
         return 0;
     }
+
+    let byte_len = (returned_len as usize).min(buffer.len() * std::mem::size_of::<u64>());
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), byte_len) };
 
     let mut total_l3_bytes = 0u64;
     let mut offset = 0usize;
 
-    while offset + 8 <= buffer.len() {
-        let rel = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap_or_default());
-        let size = u32::from_ne_bytes(
-            buffer[offset + 4..offset + 8]
-                .try_into()
-                .unwrap_or_default(),
-        ) as usize;
+    while offset + 8 <= bytes.len() {
+        let rel = u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap_or_default());
+        let size = u32::from_ne_bytes(bytes[offset + 4..offset + 8].try_into().unwrap_or_default())
+            as usize;
 
-        if size == 0 || offset + size > buffer.len() {
+        if size == 0 || offset + size > bytes.len() {
             break;
         }
 
-        if rel == RELATION_CACHE && size >= 16 {
+        if rel == RelationCache.0 as u32 && size >= 16 {
             // CACHE_DESCRIPTOR: Level is at offset 8, CacheSize is at offset 12 (u32)
-            let level = buffer[offset + 8];
+            let level = bytes[offset + 8];
             if level == 3 {
                 let cache_size = u32::from_ne_bytes(
-                    buffer[offset + 12..offset + 16]
+                    bytes[offset + 12..offset + 16]
                         .try_into()
                         .unwrap_or_default(),
                 );
@@ -350,26 +320,26 @@ fn query_l3_cache_kb() -> u64 {
 
 /// Detects total RAM, laptop/battery status, and Windows build number
 pub fn detect_system_capabilities() -> SystemCapabilities {
-    let mut mem: MemoryStatusEx = unsafe { std::mem::zeroed() };
-    mem.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..MEMORYSTATUSEX::default()
+    };
 
-    let total_ram_bytes = unsafe {
-        if GlobalMemoryStatusEx(&mut mem) != 0 {
-            mem.ull_total_phys
-        } else {
-            8 * 1024 * 1024 * 1024
-        }
+    let total_ram_bytes = if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
+        mem.ullTotalPhys
+    } else {
+        8 * 1024 * 1024 * 1024
     };
 
     let total_ram_mb = total_ram_bytes / (1024 * 1024);
     let total_ram_gb = (total_ram_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
 
-    let mut power: SystemPowerStatus = unsafe { std::mem::zeroed() };
-    let has_power = unsafe { GetSystemPowerStatus(&mut power) != 0 };
+    let mut power = SYSTEM_POWER_STATUS::default();
+    let has_power = unsafe { GetSystemPowerStatus(&mut power) }.is_ok();
 
     // BatteryFlag: 128 means no system battery (Desktop), 255 means unknown
-    let is_laptop = has_power && power.battery_flag != 128 && power.battery_flag != 255;
-    let is_on_battery = has_power && power.ac_line_status == 0;
+    let is_laptop = has_power && power.BatteryFlag != 128 && power.BatteryFlag != 255;
+    let is_on_battery = has_power && power.ACLineStatus == 0;
 
     let mut windows_build = 19045u32;
     if let Ok(Some((_, val))) = crate::registry::reg_get_raw(
@@ -494,19 +464,17 @@ impl Drop for TimePeriodGuard {
 /// Measures system responsiveness via thread dispatch sleep wake-up jitter
 pub fn measure_system_responsiveness(sample_count: usize) -> DpcLatencyReport {
     let mut freq = 0i64;
-    unsafe {
-        if QueryPerformanceFrequency(&mut freq) == 0 || freq <= 0 {
-            return DpcLatencyReport {
-                samples_count: 0,
-                elapsed_ms: 0,
-                max_latency_us: 0.0,
-                avg_latency_us: 0.0,
-                rating: LatencyRating::Acceptable,
-                responsiveness_score: 80,
-                message_ar: "تعذر قراءة مؤقت الأداء عالي الدقة.".to_string(),
-                message_en: "High-resolution performance counter unavailable.".to_string(),
-            };
-        }
+    if unsafe { QueryPerformanceFrequency(&mut freq) }.is_err() || freq <= 0 {
+        return DpcLatencyReport {
+            samples_count: 0,
+            elapsed_ms: 0,
+            max_latency_us: 0.0,
+            avg_latency_us: 0.0,
+            rating: LatencyRating::Acceptable,
+            responsiveness_score: 80,
+            message_ar: "تعذر قراءة مؤقت الأداء عالي الدقة.".to_string(),
+            message_en: "High-resolution performance counter unavailable.".to_string(),
+        };
     }
 
     let freq_f64 = freq as f64;
@@ -515,7 +483,7 @@ pub fn measure_system_responsiveness(sample_count: usize) -> DpcLatencyReport {
     let _timer_guard = TimePeriodGuard::acquire(1);
 
     let mut start_time = 0i64;
-    unsafe { QueryPerformanceCounter(&mut start_time) };
+    let _ = unsafe { QueryPerformanceCounter(&mut start_time) };
 
     let mut max_spike_us = 0.0f64;
     let mut total_spike_us = 0.0f64;
@@ -523,12 +491,12 @@ pub fn measure_system_responsiveness(sample_count: usize) -> DpcLatencyReport {
 
     for _ in 0..actual_samples {
         let mut t1 = 0i64;
-        unsafe { QueryPerformanceCounter(&mut t1) };
+        let _ = unsafe { QueryPerformanceCounter(&mut t1) };
 
         std::thread::sleep(std::time::Duration::from_millis(1));
 
         let mut t2 = 0i64;
-        unsafe { QueryPerformanceCounter(&mut t2) };
+        let _ = unsafe { QueryPerformanceCounter(&mut t2) };
 
         let elapsed_sample_us = ((t2 - t1).max(0) as f64 / freq_f64) * 1_000_000.0;
         let spike = (elapsed_sample_us - target_interval_us).max(0.0);
@@ -540,7 +508,7 @@ pub fn measure_system_responsiveness(sample_count: usize) -> DpcLatencyReport {
     }
 
     let mut end_time = 0i64;
-    unsafe { QueryPerformanceCounter(&mut end_time) };
+    let _ = unsafe { QueryPerformanceCounter(&mut end_time) };
     drop(_timer_guard);
 
     let elapsed_ms = ((end_time - start_time).max(0) as f64 / freq_f64 * 1000.0) as u64;
@@ -744,13 +712,12 @@ static SMBIOS_MEMORY_CACHE: std::sync::OnceLock<SmbiosMemorySummary> = std::sync
 
 fn query_smbios_memory_summary() -> SmbiosMemorySummary {
     *SMBIOS_MEMORY_CACHE.get_or_init(|| {
-        const RSMB_SIG: u32 = u32::from_be_bytes(*b"RSMB");
-        let required = unsafe { GetSystemFirmwareTable(RSMB_SIG, 0, std::ptr::null_mut(), 0) };
+        let required = unsafe { GetSystemFirmwareTable(RSMB, 0, None) };
         if !(8..=MAX_SMBIOS_BUFFER_BYTES).contains(&required) {
             return SmbiosMemorySummary::default();
         }
         let mut buf = vec![0u8; required as usize];
-        let written = unsafe { GetSystemFirmwareTable(RSMB_SIG, 0, buf.as_mut_ptr(), required) };
+        let written = unsafe { GetSystemFirmwareTable(RSMB, 0, Some(&mut buf)) };
         if written < 8 || written > required {
             return SmbiosMemorySummary::default();
         }
