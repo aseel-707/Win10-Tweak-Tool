@@ -1,0 +1,194 @@
+//! Centralized WCAG 2.2 AA semantic color token system for `win-tweak-gui`.
+//!
+//! All GUI surfaces, text states, interactive widget states, focus strokes, and
+//! semantic status indicators derive from [`ThemePalette`] via [`AppTheme::palette`].
+
+use eframe::egui;
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum AppTheme {
+    DarkObsidian,
+    MidnightOled,
+    CyberNeon,
+}
+
+impl AppTheme {
+    /// All supported GUI themes for exhaustive testing and iteration.
+    pub const ALL: [AppTheme; 3] = [
+        AppTheme::DarkObsidian,
+        AppTheme::MidnightOled,
+        AppTheme::CyberNeon,
+    ];
+
+    /// Returns the verified WCAG 2.2 AA semantic token palette for this theme.
+    pub const fn palette(&self) -> ThemePalette {
+        match self {
+            AppTheme::DarkObsidian => ThemePalette {
+                panel_fill: egui::Color32::from_rgb(13, 17, 23),
+                window_fill: egui::Color32::from_rgb(22, 27, 34),
+                card_fill: egui::Color32::from_rgb(18, 24, 38),
+                inner_card_fill: egui::Color32::from_rgb(13, 17, 23),
+                text_primary: egui::Color32::from_rgb(240, 246, 252),
+                text_muted: egui::Color32::from_rgb(148, 163, 184),
+                active_bg: egui::Color32::from_rgb(16, 185, 129),
+                active_fg: egui::Color32::from_rgb(9, 13, 18),
+                hovered_bg: egui::Color32::from_rgb(33, 38, 45),
+                inactive_bg: egui::Color32::from_rgb(22, 27, 34),
+                inactive_border: egui::Color32::from_rgb(110, 122, 138),
+                hovered_border: egui::Color32::from_rgb(148, 163, 184),
+                focus_stroke: egui::Color32::from_rgb(56, 189, 248),
+                danger_fg: egui::Color32::from_rgb(248, 113, 113),
+                success_fg: egui::Color32::from_rgb(52, 211, 153),
+                warning_fg: egui::Color32::from_rgb(251, 191, 36),
+                info_fg: egui::Color32::from_rgb(56, 189, 248),
+            },
+            AppTheme::MidnightOled => ThemePalette {
+                panel_fill: egui::Color32::from_rgb(0, 0, 0),
+                window_fill: egui::Color32::from_rgb(8, 8, 8),
+                card_fill: egui::Color32::from_rgb(10, 10, 10),
+                inner_card_fill: egui::Color32::from_rgb(0, 0, 0),
+                text_primary: egui::Color32::from_rgb(255, 255, 255),
+                text_muted: egui::Color32::from_rgb(163, 163, 163),
+                active_bg: egui::Color32::from_rgb(0, 255, 136),
+                active_fg: egui::Color32::from_rgb(0, 0, 0),
+                hovered_bg: egui::Color32::from_rgb(20, 20, 20),
+                inactive_bg: egui::Color32::from_rgb(10, 10, 10),
+                inactive_border: egui::Color32::from_rgb(118, 118, 118),
+                hovered_border: egui::Color32::from_rgb(163, 163, 163),
+                focus_stroke: egui::Color32::from_rgb(0, 255, 136),
+                danger_fg: egui::Color32::from_rgb(248, 113, 113),
+                success_fg: egui::Color32::from_rgb(52, 211, 153),
+                warning_fg: egui::Color32::from_rgb(251, 191, 36),
+                info_fg: egui::Color32::from_rgb(56, 189, 248),
+            },
+            AppTheme::CyberNeon => ThemePalette {
+                panel_fill: egui::Color32::from_rgb(10, 14, 23),
+                window_fill: egui::Color32::from_rgb(18, 24, 38),
+                card_fill: egui::Color32::from_rgb(15, 23, 42),
+                inner_card_fill: egui::Color32::from_rgb(10, 14, 23),
+                text_primary: egui::Color32::from_rgb(0, 240, 255),
+                text_muted: egui::Color32::from_rgb(148, 163, 184),
+                active_bg: egui::Color32::from_rgb(168, 85, 247),
+                active_fg: egui::Color32::from_rgb(10, 14, 23),
+                hovered_bg: egui::Color32::from_rgb(30, 41, 59),
+                inactive_bg: egui::Color32::from_rgb(18, 24, 38),
+                inactive_border: egui::Color32::from_rgb(110, 125, 150),
+                hovered_border: egui::Color32::from_rgb(0, 240, 255),
+                focus_stroke: egui::Color32::from_rgb(0, 240, 255),
+                danger_fg: egui::Color32::from_rgb(252, 129, 129),
+                success_fg: egui::Color32::from_rgb(52, 211, 153),
+                warning_fg: egui::Color32::from_rgb(251, 191, 36),
+                info_fg: egui::Color32::from_rgb(56, 189, 248),
+            },
+        }
+    }
+}
+
+/// Semantic color tokens for a GUI theme.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct ThemePalette {
+    pub panel_fill: egui::Color32,
+    pub window_fill: egui::Color32,
+    pub card_fill: egui::Color32,
+    pub inner_card_fill: egui::Color32,
+    pub text_primary: egui::Color32,
+    pub text_muted: egui::Color32,
+    pub active_bg: egui::Color32,
+    pub active_fg: egui::Color32,
+    pub hovered_bg: egui::Color32,
+    pub inactive_bg: egui::Color32,
+    pub inactive_border: egui::Color32,
+    pub hovered_border: egui::Color32,
+    pub focus_stroke: egui::Color32,
+    pub danger_fg: egui::Color32,
+    pub success_fg: egui::Color32,
+    pub warning_fg: egui::Color32,
+    pub info_fg: egui::Color32,
+}
+
+impl ThemePalette {
+    /// Builds `egui::Visuals` from this semantic palette.
+    ///
+    /// Explicitly clears `override_text_color` so per-state `fg_stroke` colors
+    /// (including dark `active_fg` on bright `active_bg`) are honored by `egui`,
+    /// and applies 2.0px high-contrast focus strokes for WCAG 2.2 SC 2.4.11 / 2.4.13.
+    pub fn to_visuals(&self) -> egui::Visuals {
+        let mut visuals = egui::Visuals::dark();
+        let focus_stroke = egui::Stroke::new(2.0_f32, self.focus_stroke);
+
+        visuals.panel_fill = self.panel_fill;
+        visuals.window_fill = self.window_fill;
+        visuals.extreme_bg_color = self.inner_card_fill;
+        visuals.override_text_color = None;
+        visuals.window_stroke = egui::Stroke::new(1.0_f32, self.inactive_border);
+
+        visuals.widgets.noninteractive.bg_fill = self.panel_fill;
+        visuals.widgets.noninteractive.weak_bg_fill = self.panel_fill;
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, self.inactive_border);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, self.text_primary);
+
+        visuals.widgets.inactive.bg_fill = self.inactive_bg;
+        visuals.widgets.inactive.weak_bg_fill = self.inactive_bg;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, self.inactive_border);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, self.text_primary);
+
+        visuals.widgets.hovered.bg_fill = self.hovered_bg;
+        visuals.widgets.hovered.weak_bg_fill = self.hovered_bg;
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, self.hovered_border);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, self.text_primary);
+
+        visuals.widgets.active.bg_fill = self.active_bg;
+        visuals.widgets.active.weak_bg_fill = self.active_bg;
+        visuals.widgets.active.bg_stroke = focus_stroke;
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, self.active_fg);
+
+        visuals.widgets.open.bg_fill = self.hovered_bg;
+        visuals.widgets.open.weak_bg_fill = self.hovered_bg;
+        visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, self.focus_stroke);
+        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, self.text_primary);
+
+        visuals.selection.bg_fill = self.active_bg;
+        visuals.selection.stroke = focus_stroke;
+
+        visuals
+    }
+
+    /// Standard themed card container frame.
+    pub fn card_frame(&self, style: &egui::Style) -> egui::Frame {
+        egui::Frame::group(style)
+            .rounding(egui::Rounding::same(8.0))
+            .fill(self.card_fill)
+            .stroke(egui::Stroke::new(1.0_f32, self.inactive_border))
+            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+    }
+
+    /// Nested themed inner card frame.
+    pub fn inner_card_frame(&self) -> egui::Frame {
+        egui::Frame::none()
+            .fill(self.inner_card_fill)
+            .stroke(egui::Stroke::new(1.0_f32, self.inactive_border))
+            .rounding(egui::Rounding::same(6.0))
+            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+    }
+}
+
+/// Computes the WCAG 2.2 relative luminance of an sRGB color in `[0.0, 1.0]`.
+pub fn relative_luminance(color: egui::Color32) -> f64 {
+    fn channel(c: u8) -> f64 {
+        let srgb = f64::from(c) / 255.0;
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+}
+
+/// Computes the WCAG 2.2 contrast ratio between two sRGB colors in `[1.0, 21.0]`.
+pub fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+    let l1 = relative_luminance(a);
+    let l2 = relative_luminance(b);
+    let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (lighter + 0.05) / (darker + 0.05)
+}
