@@ -187,6 +187,8 @@ pub fn localized_label_styled(
     let mut label = egui::Label::new(rich).selectable(false);
     if wrap {
         label = label.wrap();
+    } else {
+        label = label.extend();
     }
     let response = ui.add(label);
     apply_logical_accessibility_and_copy(
@@ -550,5 +552,69 @@ mod tests {
         assert!(!contains_presentation_forms(
             &copy_out.platform_output.copied_text
         ));
+    }
+
+    #[test]
+    fn test_non_wrapping_localized_label_wraps_atomically_in_horizontal_wrapped() {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(260.0, 120.0),
+            )),
+            ..Default::default()
+        };
+
+        let first = LocalizedText::plain("Search:");
+        let badge = LocalizedText::plain("(13 of 13 tweaks)");
+        let mut query = String::new();
+        let hint = LocalizedText::plain("Search tweaks...");
+
+        let out = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    localized_labeled_text_edit_singleline(ui, &mut query, &first, &hint, 160.0);
+                    localized_colored_label(ui, egui::Color32::LIGHT_GRAY, &badge);
+                });
+            });
+        });
+
+        let mut text_shapes = Vec::new();
+        fn collect<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::TextShape>) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut text_shapes);
+        }
+
+        let first_shape = text_shapes
+            .iter()
+            .find(|ts| ts.galley.text() == "Search:")
+            .expect("Search: label must be rendered");
+        let badge_shape = text_shapes
+            .iter()
+            .find(|ts| ts.galley.text() == "(13 of 13 tweaks)")
+            .expect("Badge label must be rendered");
+
+        assert_eq!(
+            badge_shape.galley.rows.len(),
+            1,
+            "Non-wrapping localized label must stay single-row inside horizontal_wrapped"
+        );
+        assert!(
+            !first_shape
+                .visual_bounding_rect()
+                .shrink(1.0)
+                .intersects(badge_shape.visual_bounding_rect().shrink(1.0)),
+            "Wrapped badge must not overlap controls on the preceding row"
+        );
     }
 }
