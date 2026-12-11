@@ -1175,3 +1175,181 @@ fn test_repair_spooler_simulated_partial_and_complete_failures_and_service_resto
     assert_eq!(stopped_ctrl.start_calls, 0, "No start needed if stopped");
     assert!(!stopped_ctrl.is_running, "Must remain stopped");
 }
+
+#[test]
+fn open_verified_dir_handle_rejects_dir_with_write_data_handle() {
+    use std::os::windows::ffi::OsStrExt;
+    use win_tweak_core::cleaner::clear_safe_directory_with_stats;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let tmp = tempdir().unwrap();
+    let sandbox = tmp.path().join("sandbox");
+    let writer_dir = sandbox.join("held_for_write");
+    let clean_dir = sandbox.join("removable_empty");
+    let sibling_file = sandbox.join("removable.tmp");
+    fs::create_dir_all(&writer_dir).unwrap();
+    fs::create_dir_all(&clean_dir).unwrap();
+    fs::write(&sibling_file, b"cache_bytes").unwrap();
+
+    // Hold a FILE_WRITE_DATA (0x0002) handle on the empty subdirectory, as required for FSCTL_SET_REPARSE_POINT.
+    let wide: Vec<u16> = writer_dir
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let write_handle = unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            0x0002, // FILE_WRITE_DATA
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .expect("Failed to open FILE_WRITE_DATA handle on test directory")
+    };
+
+    // open_verified_dir_handle (FILE_SHARE_READ only) must reject the directory with a sharing violation.
+    let res = win_tweak_core::open_verified_dir_handle(&writer_dir);
+    assert!(
+        res.is_err(),
+        "open_verified_dir_handle must reject directory held with FILE_WRITE_DATA"
+    );
+
+    // clear_safe_directory_with_stats must gracefully record dirs_failed and continue cleaning other entries.
+    let stats = clear_safe_directory_with_stats(&sandbox)
+        .expect("Cleanup must handle sharing violation on a subdirectory gracefully");
+    assert!(
+        stats.dirs_failed >= 1,
+        "Expected dirs_failed >= 1 for write-locked subdirectory, got {:?}",
+        stats
+    );
+    assert_eq!(stats.files_removed, 1);
+    assert_eq!(stats.dirs_removed, 1);
+    assert!(!sibling_file.exists());
+    assert!(!clean_dir.exists());
+    assert!(writer_dir.exists());
+
+    unsafe {
+        let _ = CloseHandle(write_handle);
+    }
+
+    // Once the writer closes its handle, open_verified_dir_handle succeeds.
+    let guard = win_tweak_core::open_verified_dir_handle(&writer_dir)
+        .expect("open_verified_dir_handle should succeed after FILE_WRITE_DATA handle is closed");
+    drop(guard);
+}
+
+#[test]
+fn locked_directory_blocks_fsctl_set_reparse_point() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let tmp = tempdir().unwrap();
+    let locked_dir = tmp.path().join("locked_empty");
+    let target_dir = tmp.path().join("junction_target");
+    fs::create_dir(&locked_dir).unwrap();
+    fs::create_dir(&target_dir).unwrap();
+
+    let guard = win_tweak_core::open_verified_dir_handle(&locked_dir).unwrap();
+
+    // Attempting to open the locked directory with FILE_WRITE_DATA (needed to issue FSCTL_SET_REPARSE_POINT)
+    // must fail with ERROR_SHARING_VIOLATION.
+    let wide: Vec<u16> = locked_dir
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let write_open = unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            0x0002, // FILE_WRITE_DATA (required for FSCTL_SET_REPARSE_POINT)
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    };
+    match write_open {
+        Err(e) => assert_eq!(
+            e.code(),
+            ERROR_SHARING_VIOLATION.to_hresult(),
+            "Expected ERROR_SHARING_VIOLATION when opening locked dir for FSCTL_SET_REPARSE_POINT, got: {e}"
+        ),
+        Ok(h) => {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
+            panic!("Opening a locked directory with FILE_WRITE_DATA must fail");
+        }
+    }
+
+    // Attempting to attach a junction via mklink /J while locked must also fail.
+    assert!(
+        !create_junction(&locked_dir, &target_dir),
+        "Junction attachment must fail while directory is locked"
+    );
+    assert!(!is_reparse_point(&locked_dir));
+
+    drop(guard);
+}
+
+#[test]
+fn handle_relative_cleanup_preserves_junction_target_and_removes_regular_entries() {
+    use win_tweak_core::cleaner::clear_safe_directory_with_stats;
+
+    let tmp = tempdir().unwrap();
+    let outside_target = tmp.path().join("outside_target");
+    let canary = outside_target.join("protected.txt");
+    fs::create_dir_all(&outside_target).unwrap();
+    fs::write(&canary, "DO_NOT_DELETE").unwrap();
+
+    let sandbox = tmp.path().join("cache_root");
+    let nested = sandbox.join("nested");
+    let empty_sub = sandbox.join("empty_sub");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&empty_sub).unwrap();
+
+    let top_file = sandbox.join("top.tmp");
+    let nested_file = nested.join("inner.tmp");
+    fs::write(&top_file, b"12345").unwrap();
+    fs::write(&nested_file, b"67890").unwrap();
+
+    let junction = sandbox.join("redir_junction");
+    assert!(
+        create_junction(&junction, &outside_target),
+        "Failed to create junction for handle-relative cleanup test"
+    );
+
+    let stats = clear_safe_directory_with_stats(&sandbox)
+        .expect("Handle-relative cleanup must complete without aborting on skipped junction");
+    assert_eq!(stats.files_removed, 2);
+    assert_eq!(stats.dirs_removed, 2);
+    assert_eq!(stats.bytes_freed, 10);
+    assert!(stats.files_failed >= 1, "Junction entry should be skipped");
+
+    assert!(!top_file.exists());
+    assert!(!nested_file.exists());
+    assert!(!nested.exists());
+    assert!(!empty_sub.exists());
+    assert!(sandbox.exists(), "Sandbox root itself must remain");
+    assert!(
+        canary.exists(),
+        "File inside junction target must NEVER be deleted"
+    );
+    assert_eq!(fs::read_to_string(&canary).unwrap(), "DO_NOT_DELETE");
+
+    let _ = fs::remove_dir(&junction);
+}
