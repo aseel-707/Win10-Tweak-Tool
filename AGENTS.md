@@ -9,20 +9,43 @@
 - `crates/win-tweak-gui`: GPU-accelerated `eframe` / `egui` GUI.
 - `crates/win-tweak-tool`: Unified release executable bundling GUI and CLI with embedded Windows manifest and icon (`app.rc`).
 
-## Prerequisites
+## Prerequisites & Toolchain Configuration
 
-- Windows 10/11 (`x86_64-pc-windows-msvc` target)
-- Rust `1.89` (or newer matching `rust-version = "1.89"` in the crate manifests) with `rustfmt` and `clippy` components
-- Windows SDK `rc.exe` available on `PATH` for release MSVC builds so `crates/win-tweak-tool/build.rs` embeds `app.rc`
+- **Target platform**: Windows 10/11 (`x86_64-pc-windows-msvc` target).
+- **Pinned Rust toolchain**: `rust-toolchain.toml` pins `1.89.0` with the `rustfmt` and `clippy` components (matching `rust-version = "1.89"` across all workspace crates). `rustup` automatically selects this toolchain when running Cargo commands in this repository.
+- **Windows SDK `rc.exe`**: Must be available on `PATH` for release MSVC builds so `crates/win-tweak-tool/build.rs` embeds `app.rc`.
+- **Formatting**: `rustfmt.toml` enforces `edition = "2021"` and `max_width = 100`.
+- **Workspace lints**: `[workspace.lints.rust]` and `[workspace.lints.clippy]` in the root `Cargo.toml` are inherited by all four workspace crates (`win-tweak-core`, `win-tweak-cli`, `win-tweak-gui`, and `win-tweak-tool`).
 
-## Local CI Verification Commands
+## Git Hooks Setup
 
-Every pull request targeting `main` and every push to `main` runs four parallel GitHub Actions jobs in `.github/workflows/ci.yml` (`fmt`, `clippy`, `test`, and `build-and-smoke`). Run the exact same checks locally before opening or updating a pull request:
+Enable the versioned pre-commit hook (`.githooks/pre-commit`) once per clone:
+
+- **Windows (PowerShell 5.1+)**:
+  ```powershell
+  .\scripts\setup-hooks.ps1
+  ```
+- **Unix / Git Bash**:
+  ```sh
+  ./scripts/setup-hooks.sh
+  ```
+
+Both scripts configure `git config core.hooksPath .githooks`. On every commit, `.githooks/pre-commit` runs the formatting and clippy checks in strict mode and aborts the commit if either fails.
+
+## Local CI & Quality Verification Commands
+
+Every pull request targeting `main` and every push to `main` runs four parallel GitHub Actions jobs in `.github/workflows/ci.yml` (`fmt`, `clippy`, `test`, and `build-and-smoke`). Run the exact same checks locally (matching `scripts/release.ps1`) before committing or opening/updating a pull request:
 
 ### 1. Formatting (`fmt`)
 
 ```powershell
 cargo fmt --all -- --check
+```
+
+To auto-format Rust code before re-running checks:
+
+```powershell
+cargo fmt --all
 ```
 
 ### 2. Linting (`clippy`)
@@ -67,5 +90,6 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1
 
 - **Never run mutating tweaks or elevated commands in CI or automated verification.** Only read-only CLI checks (`--help`, `--version`, `--check`, `--hardware-diag`, `--plan`) are permitted.
 - **Do not set `WIN_TWEAK_ALLOW_MISSING_MANIFEST=1` in CI.** Release MSVC builds must fail if `rc.exe` is missing or fails to compile `app.rc`.
+- **Do not disable clippy rules or add crate-wide `#![allow(...)]` attributes.** Workspace lints in the root `Cargo.toml` apply to all crates.
 - **Keep `Cargo.lock` up to date.** All CI commands pass `--locked`.
 - **Do not add `paths` or `paths-ignore` filters to `.github/workflows/ci.yml`** so branch-protection status checks always report on every pull request.
