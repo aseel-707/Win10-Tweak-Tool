@@ -403,8 +403,9 @@ fn test_registry_negative_dword_and_expand_string_roundtrip() {
 #[test]
 fn test_journal_lock_blocks_concurrent_transactions_and_restores() {
     let tmp = tempdir().unwrap();
-    let j1 = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
-    let j2 = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let j1 = Journal::new(Some(snap_dir.clone())).unwrap();
+    let j2 = Journal::new(Some(snap_dir)).unwrap();
 
     let snap_path = j1.start_snapshot(&["safe".to_string()]).unwrap();
 
@@ -432,7 +433,9 @@ fn test_journal_lock_blocks_concurrent_transactions_and_restores() {
 #[test]
 fn test_journal_reads_utf8_bom_snapshot() {
     let tmp = tempdir().unwrap();
-    let snap_path = tmp.path().join("snapshot_bom.json");
+    let snap_dir = tmp.path().join("snapshots");
+    let _journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let snap_path = snap_dir.join("snapshot_bom.json");
     let snap = Snapshot {
         options: vec!["safe".to_string()],
         ..Snapshot::default()
@@ -529,10 +532,11 @@ fn test_malicious_mixed_snapshot_aborts_before_any_registry_mutation() {
         },
     );
 
-    let snap_path = tmp.path().join("snapshot_20260101_000001.json");
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let snap_path = snap_dir.join("snapshot_20260101_000001.json");
     fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
 
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
     let res = journal.restore_snapshot(&snap_path, &[]);
     assert!(
         res.is_err(),
@@ -547,8 +551,10 @@ fn test_malicious_mixed_snapshot_aborts_before_any_registry_mutation() {
 #[test]
 fn test_corrupt_newer_snapshot_blocks_selective_restore_of_older_snapshot() {
     let tmp = tempdir().unwrap();
-    let older_path = tmp.path().join("snapshot_20260101_000001.json");
-    let newer_corrupt_path = tmp.path().join("snapshot_20260102_000001.json");
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let older_path = snap_dir.join("snapshot_20260101_000001.json");
+    let newer_corrupt_path = snap_dir.join("snapshot_20260102_000001.json");
 
     let older = Snapshot {
         status: "Completed".to_string(),
@@ -558,7 +564,6 @@ fn test_corrupt_newer_snapshot_blocks_selective_restore_of_older_snapshot() {
     fs::write(&older_path, serde_json::to_string_pretty(&older).unwrap()).unwrap();
     fs::write(&newer_corrupt_path, "{ not valid json !!!").unwrap();
 
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
     let res = journal.restore_snapshot(&older_path, &["safe".to_string()]);
     assert!(
         res.is_err(),
@@ -1276,7 +1281,7 @@ fn test_bcd_and_power_reject_argument_injection_and_security_bypass() {
     }
 
     let tmp_bcd = tempdir().unwrap();
-    let bcd_journal = Journal::new(Some(tmp_bcd.path().to_path_buf())).unwrap();
+    let bcd_journal = Journal::new(Some(tmp_bcd.path().join("snapshots"))).unwrap();
     for bad_elem in [
         "0x16000049",
         "0x16000048",
@@ -1509,7 +1514,9 @@ fn test_journal_rollback_rejects_escape_moves_bad_services_protected_reg_and_ove
 
     // 5. Oversized snapshot (> 16 MB) rejected cleanly without unbounded parsing
     let tmp = tempdir().unwrap();
-    let huge_snap = tmp.path().join("snapshot_oversized.json");
+    let snap_dir = tmp.path().join("snapshots");
+    let _journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let huge_snap = snap_dir.join("snapshot_oversized.json");
     fs::write(&huge_snap, vec![b' '; 16 * 1024 * 1024 + 64]).unwrap();
     let res = Journal::read_json_snapshot(&huge_snap);
     assert!(

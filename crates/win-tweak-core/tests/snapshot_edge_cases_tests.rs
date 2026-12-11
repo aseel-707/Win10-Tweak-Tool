@@ -8,10 +8,11 @@ use win_tweak_core::models::Snapshot;
 #[test]
 fn test_corrupted_snapshot_binary_garbage() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
     // 1. Non-UTF8 binary garbage triggers IO InvalidData
-    let bad_file = tmp.path().join("snapshot_corrupted_binary.json");
+    let bad_file = snap_dir.join("snapshot_corrupted_binary.json");
     fs::write(&bad_file, [0xFF, 0xFE, 0x00, 0xAA, 0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
 
     let res = journal.restore_snapshot(&bad_file, &[]);
@@ -25,7 +26,7 @@ fn test_corrupted_snapshot_binary_garbage() {
     }
 
     // 2. Valid UTF-8 text that is not JSON triggers Json error
-    let text_garbage_file = tmp.path().join("snapshot_corrupted_text.json");
+    let text_garbage_file = snap_dir.join("snapshot_corrupted_text.json");
     fs::write(&text_garbage_file, "NOT_JSON_DATA_AT_ALL").unwrap();
     let res_text = journal.restore_snapshot(&text_garbage_file, &[]);
     assert!(res_text.is_err(), "Restoring non-JSON text must fail");
@@ -38,9 +39,10 @@ fn test_corrupted_snapshot_binary_garbage() {
 #[test]
 fn test_corrupted_snapshot_empty_file() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
-    let empty_file = tmp.path().join("snapshot_empty.json");
+    let empty_file = snap_dir.join("snapshot_empty.json");
     fs::write(&empty_file, b"").unwrap();
 
     let res = journal.restore_snapshot(&empty_file, &[]);
@@ -54,9 +56,10 @@ fn test_corrupted_snapshot_empty_file() {
 #[test]
 fn test_malformed_truncated_json() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
-    let truncated_file = tmp.path().join("snapshot_truncated.json");
+    let truncated_file = snap_dir.join("snapshot_truncated.json");
     fs::write(
         &truncated_file,
         r#"{"Version": 3, "Status": "Completed", "Options": ["safe""#,
@@ -74,10 +77,11 @@ fn test_malformed_truncated_json() {
 #[test]
 fn test_snapshot_missing_mandatory_fields() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
     // Missing 'Status' and 'Options'
-    let missing_fields_file = tmp.path().join("snapshot_missing_fields.json");
+    let missing_fields_file = snap_dir.join("snapshot_missing_fields.json");
     fs::write(
         &missing_fields_file,
         r#"{"Version": 3, "CreatedAt": "2026-11-06T00:00:00Z"}"#,
@@ -98,10 +102,11 @@ fn test_snapshot_missing_mandatory_fields() {
 #[test]
 fn test_snapshot_invalid_version_boundaries() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
     // Version 0
-    let v0_file = tmp.path().join("snapshot_v0.json");
+    let v0_file = snap_dir.join("snapshot_v0.json");
     let v0_json = json!({
         "Version": 0,
         "CreatedAt": "2026-11-06T00:00:00Z",
@@ -117,7 +122,7 @@ fn test_snapshot_invalid_version_boundaries() {
     }
 
     // Version 1
-    let v1_file = tmp.path().join("snapshot_v1.json");
+    let v1_file = snap_dir.join("snapshot_v1.json");
     let v1_json = json!({
         "Version": 1,
         "CreatedAt": "2026-11-06T00:00:00Z",
@@ -133,7 +138,7 @@ fn test_snapshot_invalid_version_boundaries() {
     }
 
     // Version 4 (unsupported future version)
-    let v4_file = tmp.path().join("snapshot_v4.json");
+    let v4_file = snap_dir.join("snapshot_v4.json");
     let v4_json = json!({
         "Version": 4,
         "CreatedAt": "2026-11-06T00:00:00Z",
@@ -152,9 +157,10 @@ fn test_snapshot_invalid_version_boundaries() {
 #[test]
 fn test_legacy_snapshot_v2_selective_restore_rejected() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
-    let v2_file = tmp.path().join("snapshot_v2.json");
+    let v2_file = snap_dir.join("snapshot_v2.json");
     let v2_json = json!({
         "Version": 2,
         "CreatedAt": "2026-11-06T00:00:00Z",
@@ -180,9 +186,10 @@ fn test_legacy_snapshot_v2_selective_restore_rejected() {
 #[test]
 fn test_restore_nonexistent_file_returns_io_error() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
-    let non_existent = tmp.path().join("snapshot_ghost_file.json");
+    let non_existent = snap_dir.join("snapshot_ghost_file.json");
     let res = journal.restore_snapshot(&non_existent, &[]);
     assert!(res.is_err());
     match res.unwrap_err() {
@@ -194,7 +201,7 @@ fn test_restore_nonexistent_file_returns_io_error() {
 #[test]
 fn test_restore_fails_when_transaction_is_active() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
 
     let snap_path = journal.start_snapshot(&["safe".to_string()]).unwrap();
 
@@ -214,16 +221,17 @@ fn test_restore_fails_when_transaction_is_active() {
 #[test]
 fn test_revert_gracefully_tolerates_corrupted_files_in_directory() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
     // Drop multiple corrupted/malformed snapshots in the journal directory
-    let corrupt1 = tmp.path().join("snapshot_20261106_000000_bad1.json");
+    let corrupt1 = snap_dir.join("snapshot_20261106_000000_bad1.json");
     fs::write(&corrupt1, b"corrupted garbage content").unwrap();
 
-    let corrupt2 = tmp.path().join("snapshot_20261106_000001_bad2.json");
+    let corrupt2 = snap_dir.join("snapshot_20261106_000001_bad2.json");
     fs::write(&corrupt2, b"{\"Version\": 999}").unwrap();
 
-    let corrupt3 = tmp.path().join("snapshot_20261106_000002_bad3.json");
+    let corrupt3 = snap_dir.join("snapshot_20261106_000002_bad3.json");
     fs::write(&corrupt3, b"").unwrap();
 
     // Attempting revert when only corrupted files exist must fail gracefully without panic
@@ -268,7 +276,8 @@ fn test_snapshot_optional_fields_serde_resilience() {
 #[test]
 fn test_snapshot_rejects_parent_dir_in_file_moves() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
     for (src, dst) in [
         (
@@ -295,7 +304,7 @@ fn test_snapshot_rejects_parent_dir_in_file_moves() {
                 owners: vec!["startup_item:evil".to_string()],
             },
         );
-        let snap_path = tmp.path().join("snapshot_traversal_filemove.json");
+        let snap_path = snap_dir.join("snapshot_traversal_filemove.json");
         fs::write(&snap_path, serde_json::to_string(&snap).unwrap()).unwrap();
         let res = journal.restore_snapshot(&snap_path, &[]);
         assert!(res.is_err(), "ParentDir in file_moves must be rejected");
@@ -306,9 +315,10 @@ fn test_snapshot_rejects_parent_dir_in_file_moves() {
 #[test]
 fn dry_run_restore_does_not_write_snapshot_or_create_a_lock() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().into())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
     journal.set_dry_run(true);
-    let path = tmp.path().join("snapshot_preview.json");
+    let path = snap_dir.join("snapshot_preview.json");
     let snapshot = Snapshot {
         options: vec!["preview".into()],
         ..Default::default()
@@ -318,15 +328,16 @@ fn dry_run_restore_does_not_write_snapshot_or_create_a_lock() {
     journal.restore_snapshot(&path, &[]).unwrap();
     assert_eq!(journal.revert(&[]).unwrap(), 1);
     assert_eq!(fs::read(path).unwrap(), original);
-    assert!(!tmp.path().join(".journal.lock").exists());
+    assert!(!snap_dir.join(".journal.lock").exists());
 }
 
 #[test]
 fn failed_completion_keeps_transaction_locked_and_retryable() {
     use std::os::windows::fs::OpenOptionsExt;
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().into())).unwrap();
-    let second = Journal::new(Some(tmp.path().into())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let second = Journal::new(Some(snap_dir)).unwrap();
     let path = journal.start_snapshot(&["retry".into()]).unwrap();
     let reader = fs::OpenOptions::new()
         .read(true)
@@ -352,7 +363,7 @@ fn failed_completion_keeps_transaction_locked_and_retryable() {
 fn baseline_write_failure_must_be_retried_before_reuse() {
     use std::os::windows::fs::OpenOptionsExt;
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().into())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
     let path = journal.start_snapshot(&["retry".into()]).unwrap();
     journal.set_current_key(Some("retry".into()));
     let key = r"HKCU:\Software\WinTweakTest\ReadOnlyCapture";
@@ -383,8 +394,8 @@ fn malformed_registry_baselines_are_rejected_before_restore() {
         snapshot.registry.insert(
             "invalid".into(),
             RegistrySnapshotEntry {
-                path: r"HKCU:\Software\WinTweakTest\InvalidBaseline".into(),
-                name: "value".into(),
+                path: r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled".into(),
+                name: "WinTweakTest_InvalidBaseline".into(),
                 key_existed: true,
                 exists: true,
                 kind: Some(kind.into()),

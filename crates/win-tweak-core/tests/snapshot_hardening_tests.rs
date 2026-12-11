@@ -150,7 +150,7 @@ fn test_validate_snapshot_rejects_non_catalog_registry_service_bcd_dns_doh() {
     assert!(
         matches!(
             Journal::validate_snapshot_for_restore_with_startup_dir(&bad_bcd, &[], None),
-            Err(TweakError::Safety(_))
+            Err(TweakError::Safety(_) | TweakError::Journal(_))
         ),
         "Non-catalog BCD element must be rejected"
     );

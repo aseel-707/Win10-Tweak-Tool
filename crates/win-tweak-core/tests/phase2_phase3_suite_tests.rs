@@ -218,7 +218,7 @@ fn test_tcp_global_snapshot_and_cross_snapshot_conflict() {
     assert!(!tcp_live.congestionprovider.is_empty());
 
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
 
     // Snapshot 1: tcp_latency captures TCP global state
     let snap1_path = journal

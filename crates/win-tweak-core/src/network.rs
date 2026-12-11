@@ -1409,7 +1409,7 @@ mod dns_baseline_tests {
             );
 
             let tmp = tempfile::tempdir().unwrap();
-            let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+            let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
             journal.start_snapshot(&[preset_name.to_string()]).unwrap();
 
             let mut global_calls: Vec<Vec<String>> = Vec::new();
