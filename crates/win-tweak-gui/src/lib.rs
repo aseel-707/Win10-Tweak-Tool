@@ -2318,37 +2318,6 @@ impl TweakToolApp {
                         }
                     }
 
-                    // Risk-tier filter chips (All / Safe / Caution / Advanced)
-                    if self.active_tab != ActiveTab::Restore || !self.search_query.is_empty() {
-                        egui::Frame::none()
-                            .fill(egui::Color32::from_rgb(10, 14, 20))
-                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85)))
-                            .rounding(egui::Rounding::same(6.0))
-                            .inner_margin(egui::Margin::symmetric(4.0, 2.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    for (variant, ar, en) in [
-                                        (RiskFilter::All, "الكل", "All"),
-                                        (RiskFilter::Safe, "آمن", "Safe"),
-                                        (RiskFilter::Caution, "حذر", "Caution"),
-                                        (RiskFilter::Advanced, "متقدم", "Advanced"),
-                                    ] {
-                                        let chip_label = self.tr_fmt(ar, en);
-                                        if localized_selectable_label(
-                                            ui,
-                                            self.risk_filter == variant,
-                                            &chip_label,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.risk_filter = variant;
-                                        }
-                                    }
-                                });
-                            });
-                    }
-
                     if self.active_tab != ActiveTab::Restore && self.search_query.is_empty() {
                         let tab_keys = self.active_tab.keys();
 
@@ -2380,6 +2349,37 @@ impl TweakToolApp {
                         );
                     }
                 });
+
+                // Dedicated Risk-tier filter bar (All / Safe / Caution / Advanced)
+                if self.active_tab != ActiveTab::Restore || !self.search_query.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let filter_lbl = self.tr_fmt("مستوى الخطورة:", "Risk Filter:");
+                        localized_colored_label(
+                            ui,
+                            egui::Color32::from_rgb(148, 163, 184),
+                            &filter_lbl,
+                        );
+                        for (variant, ar, en) in [
+                            (RiskFilter::All, "الكل", "All"),
+                            (RiskFilter::Safe, "آمن", "Safe"),
+                            (RiskFilter::Caution, "حذر", "Caution"),
+                            (RiskFilter::Advanced, "متقدم", "Advanced"),
+                        ] {
+                            let chip_label = self.tr_fmt(ar, en);
+                            if localized_selectable_label(
+                                ui,
+                                self.risk_filter == variant,
+                                &chip_label,
+                            )
+                            .clicked()
+                            {
+                                self.risk_filter = variant;
+                            }
+                        }
+                    });
+                }
 
                 ui.add_space(6.0);
                 ui.separator();
@@ -3195,7 +3195,7 @@ impl TweakToolApp {
         }
 
         a11y::tweak_card_group(ui, ("a11y_tweak_card", def.key), raw_title, |ui| {
-            let max_chars = ((ui.available_width() - 48.0) / 9.0).max(20.0) as usize;
+            let max_chars = ((ui.available_width() - 64.0) / 10.0).max(18.0) as usize;
             let title = if self.lang == AppLang::Arabic {
                 LocalizedText::shaped_wrapped(def.name_ar, max_chars)
             } else {
@@ -3238,9 +3238,15 @@ impl TweakToolApp {
 
             // Row 2: Indented badge strip + wrapped localized description + optional inline advisory callout
             ui.add_space(3.0);
-            ui.horizontal(|ui| {
-                ui.add_space(22.0);
-                ui.vertical(|ui| {
+            let wrap_label = self.lang != AppLang::Arabic;
+            egui::Frame::none()
+                .inner_margin(egui::Margin {
+                    left: 22.0,
+                    right: 0.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                })
+                .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         ui.spacing_mut().item_spacing.y = 3.0;
@@ -3288,10 +3294,10 @@ impl TweakToolApp {
                     });
 
                     ui.add_space(3.0);
-                    let desc_max_chars = ((ui.available_width() - 24.0) / 9.0).max(20.0) as usize;
+                    let desc_max_chars = ((ui.available_width() - 32.0) / 10.0).max(18.0) as usize;
                     let desc_text =
                         self.tr_wrapped(def.description_ar, def.description_en, desc_max_chars);
-                    localized_label_styled(ui, &desc_text, true, |rt| {
+                    localized_label_styled(ui, &desc_text, wrap_label, |rt| {
                         rt.color(egui::Color32::from_rgb(187, 202, 191))
                     });
 
@@ -3309,19 +3315,18 @@ impl TweakToolApp {
                             .inner_margin(egui::Margin::symmetric(8.0, 5.0))
                             .show(ui, |ui| {
                                 let adv_max_chars =
-                                    ((ui.available_width() - 20.0) / 9.0).max(18.0) as usize;
+                                    ((ui.available_width() - 28.0) / 10.0).max(16.0) as usize;
                                 let adv_text = self.tr_wrapped(
                                     &adv_ar_prefixed,
                                     &adv_en_prefixed,
                                     adv_max_chars,
                                 );
-                                localized_label_styled(ui, &adv_text, true, |rt| {
+                                localized_label_styled(ui, &adv_text, wrap_label, |rt| {
                                     rt.small().color(egui::Color32::from_rgb(255, 185, 95))
                                 });
                             });
                     }
                 });
-            });
         });
 
         ui.add_space(5.0);
