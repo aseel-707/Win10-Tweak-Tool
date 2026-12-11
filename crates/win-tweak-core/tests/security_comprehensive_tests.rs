@@ -1698,3 +1698,161 @@ fn test_winget_injection_html_escaping_profile_limits_and_crypto_ct() {
     ));
     assert!(!verify_sha256(b"tampered", &digest));
 }
+
+#[test]
+fn test_export_profile_rejects_symlinks_ancestor_junctions_and_traversal() {
+    let tmp = tempdir().unwrap();
+    let keys = vec!["telemetry".to_string()];
+
+    // 1. Reject `..` path traversal components before touching the filesystem
+    let sub_dir = tmp.path().join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let traversal_path = sub_dir.join("..").join("escaped_profile.json");
+    let res_traversal = export_profile(&traversal_path, &keys);
+    assert!(
+        matches!(res_traversal, Err(TweakError::Safety(_))),
+        "export_profile must reject '..' traversal path, got {:?}",
+        res_traversal
+    );
+    assert!(
+        !tmp.path().join("escaped_profile.json").exists(),
+        "Traversal export must not create a file outside the intended directory"
+    );
+
+    let rel_traversal = Path::new("..").join("rel_escaped_profile.json");
+    assert!(
+        matches!(
+            export_profile(&rel_traversal, &keys),
+            Err(TweakError::Safety(_))
+        ),
+        "export_profile must reject relative '..' traversal path"
+    );
+
+    // 2. Reject immediate parent junction
+    let outside_dir = tmp.path().join("outside_target");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let parent_junction = tmp.path().join("parent_junction");
+    assert!(create_junction(&parent_junction, &outside_dir));
+
+    let res_parent_j = export_profile(&parent_junction.join("profile.json"), &keys);
+    assert!(
+        matches!(res_parent_j, Err(TweakError::Safety(_))),
+        "export_profile must reject immediate parent junction, got {:?}",
+        res_parent_j
+    );
+    assert!(
+        !outside_dir.join("profile.json").exists(),
+        "Immediate parent junction must not write into outside target"
+    );
+    let _ = fs::remove_dir(&parent_junction);
+
+    // 3. Reject grandparent ancestor junction (both existing and non-existent intermediate subdirs)
+    let outside_gp = tmp.path().join("outside_grandparent");
+    let outside_gp_existing_child = outside_gp.join("existing_child");
+    fs::create_dir_all(&outside_gp_existing_child).unwrap();
+    let gp_junction = tmp.path().join("grandparent_junction");
+    assert!(create_junction(&gp_junction, &outside_gp));
+
+    let res_gp_existing = export_profile(
+        &gp_junction.join("existing_child").join("profile.json"),
+        &keys,
+    );
+    assert!(
+        matches!(res_gp_existing, Err(TweakError::Safety(_))),
+        "export_profile must reject grandparent junction with existing child, got {:?}",
+        res_gp_existing
+    );
+    assert!(
+        !outside_gp_existing_child.join("profile.json").exists(),
+        "Grandparent junction must not write into outside target"
+    );
+
+    let res_gp_missing = export_profile(
+        &gp_junction
+            .join("new_child")
+            .join("deep")
+            .join("profile.json"),
+        &keys,
+    );
+    assert!(
+        matches!(res_gp_missing, Err(TweakError::Safety(_))),
+        "export_profile must reject grandparent junction before creating subdirs, got {:?}",
+        res_gp_missing
+    );
+    assert!(
+        !outside_gp.join("new_child").exists(),
+        "Grandparent junction check must run before create_dir_all"
+    );
+    let _ = fs::remove_dir(&gp_junction);
+
+    // 4. Reject target reparse point (junction at target path + file symlink when permitted)
+    let target_junction = tmp.path().join("target_reparse.json");
+    assert!(create_junction(&target_junction, &outside_dir));
+    let res_target_j = export_profile(&target_junction, &keys);
+    assert!(
+        matches!(res_target_j, Err(TweakError::Safety(_))),
+        "export_profile must reject reparse point at target path, got {:?}",
+        res_target_j
+    );
+    let _ = fs::remove_dir(&target_junction);
+
+    let sentinel_target = outside_dir.join("sentinel.txt");
+    fs::write(&sentinel_target, "DO_NOT_OVERWRITE").unwrap();
+    let target_symlink = tmp.path().join("target_symlink.json");
+    if std::os::windows::fs::symlink_file(&sentinel_target, &target_symlink).is_ok() {
+        let res_sym = export_profile(&target_symlink, &keys);
+        assert!(
+            matches!(res_sym, Err(TweakError::Safety(_))),
+            "export_profile must reject target file symlink, got {:?}",
+            res_sym
+        );
+        assert_eq!(
+            fs::read_to_string(&sentinel_target).unwrap(),
+            "DO_NOT_OVERWRITE",
+            "Target symlink rejection must leave symlink destination untouched"
+        );
+        let _ = fs::remove_file(&target_symlink);
+    }
+
+    // 5. Normal regular file creation and re-export (both longer and shorter payloads)
+    let normal_path = tmp.path().join("nested").join("regular_profile.json");
+    let keys_long = vec![
+        "telemetry".to_string(),
+        "harden_smb".to_string(),
+        "harden_llmnr".to_string(),
+    ];
+    export_profile(&normal_path, &keys_long).expect("Initial regular profile export must succeed");
+    let info_long = import_profile_with_info(&normal_path).unwrap();
+    assert_eq!(info_long.checksum_verified, Some(true));
+    assert_eq!(info_long.keys, keys_long);
+
+    let keys_short = vec!["safe".to_string()];
+    export_profile(&normal_path, &keys_short)
+        .expect("Re-exporting shorter profile over regular file must succeed");
+    let info_short = import_profile_with_info(&normal_path).unwrap();
+    assert_eq!(info_short.checksum_verified, Some(true));
+    assert_eq!(info_short.keys, keys_short);
+
+    // 6. Bare filename (empty path.parent()) resolves against CWD and writes cleanly
+    {
+        let _env_guard = ENV_MUTEX.lock().unwrap();
+        let prev_cwd = std::env::current_dir().unwrap();
+        struct CwdGuard(PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let _cwd_guard = CwdGuard(prev_cwd);
+
+        let bare_dir = tmp.path().join("bare_cwd");
+        fs::create_dir_all(&bare_dir).unwrap();
+        std::env::set_current_dir(&bare_dir).unwrap();
+
+        export_profile(Path::new("bare_profile.json"), &keys)
+            .expect("Bare filename export in normal CWD must succeed");
+        let bare_info = import_profile_with_info(&bare_dir.join("bare_profile.json")).unwrap();
+        assert_eq!(bare_info.checksum_verified, Some(true));
+        assert_eq!(bare_info.keys, keys);
+    }
+}

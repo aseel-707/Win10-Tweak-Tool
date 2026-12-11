@@ -466,7 +466,29 @@ pub fn import_profile(path: &std::path::Path) -> Result<Vec<String>> {
     Ok(import_profile_with_info(path)?.keys)
 }
 
+fn reject_reparse_ancestors(dir: &std::path::Path) -> Result<()> {
+    for ancestor in dir.ancestors() {
+        if !ancestor.as_os_str().is_empty() && crate::cleaner::is_reparse_point(ancestor) {
+            return Err(TweakError::Safety(format!(
+                "Refusing to export profile when ancestor directory is a reparse point: {:?}",
+                ancestor
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn export_profile(path: &std::path::Path, keys: &[String]) -> Result<()> {
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
     if keys.is_empty() {
         return Err(TweakError::Profile(
             "Cannot export an empty tweak profile.".to_string(),
@@ -478,25 +500,46 @@ pub fn export_profile(path: &std::path::Path, keys: &[String]) -> Result<()> {
             MAX_PROFILE_KEYS
         )));
     }
-    if crate::cleaner::is_reparse_point(path) {
+    if path.as_os_str().encode_wide().any(|unit| unit == 0) {
+        return Err(TweakError::Safety(
+            "Profile export path must not contain NUL bytes.".to_string(),
+        ));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(TweakError::Safety(format!(
+            "Path traversal '..' is prohibited in profile export path: {:?}",
+            path
+        )));
+    }
+    let file_name = path.file_name().ok_or_else(|| {
+        TweakError::Safety(format!(
+            "Profile export path must include a target file name: {:?}",
+            path
+        ))
+    })?;
+
+    let parent_dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir()?.join(p)
+            }
+        }
+        _ => std::env::current_dir()?,
+    };
+
+    let initial_target = parent_dir.join(file_name);
+    if crate::cleaner::is_reparse_point(&initial_target) {
         return Err(TweakError::Safety(format!(
             "Refusing to export profile to a reparse point or symlink: {:?}",
             path
         )));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if crate::cleaner::is_reparse_point(parent) {
-                return Err(TweakError::Safety(format!(
-                    "Refusing to export profile into a reparse point directory: {:?}",
-                    parent
-                )));
-            }
-            if !parent.exists() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-    }
+    reject_reparse_ancestors(&parent_dir)?;
 
     let bytes = canonical_keys_bytes(keys)?;
     let digest = crate::crypto::compute_sha256(&bytes)?;
@@ -514,7 +557,57 @@ pub fn export_profile(path: &std::path::Path, keys: &[String]) -> Result<()> {
     });
 
     let s = serde_json::to_string_pretty(&json)?;
-    std::fs::write(path, s)?;
+
+    if !parent_dir.exists() {
+        std::fs::create_dir_all(&parent_dir)?;
+    }
+    reject_reparse_ancestors(&parent_dir)?;
+
+    let canonical_parent = dunce::canonicalize(&parent_dir)?;
+    reject_reparse_ancestors(&canonical_parent)?;
+
+    // Hold a verified, delete-locked directory handle on the canonical parent
+    // so it cannot be renamed into a junction while we open and write the file.
+    let _parent_lock = crate::cleaner::open_verified_dir_handle(&canonical_parent)?;
+
+    let target_path = canonical_parent.join(file_name);
+    if crate::cleaner::is_reparse_point(&target_path) {
+        return Err(TweakError::Safety(format!(
+            "Refusing to export profile to a reparse point or symlink: {:?}",
+            target_path
+        )));
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&target_path)?;
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let raw_handle = HANDLE(file.as_raw_handle());
+    unsafe { GetFileInformationByHandle(raw_handle, &mut info) }.map_err(|e| {
+        TweakError::Safety(format!(
+            "Failed to verify profile output handle for {:?}: {}",
+            target_path, e
+        ))
+    })?;
+
+    if (info.dwFileAttributes & crate::cleaner::FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
+        return Err(TweakError::Safety(format!(
+            "Refusing to export profile to a reparse point or symlink: {:?}",
+            target_path
+        )));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Err(TweakError::Safety(format!(
+            "Refusing to export profile to a directory: {:?}",
+            target_path
+        )));
+    }
+
+    file.set_len(0)?;
+    file.write_all(s.as_bytes())?;
     Ok(())
 }
 
