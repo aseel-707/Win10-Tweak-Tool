@@ -357,3 +357,50 @@ fn test_cli_plan_success_text_and_json_and_key_deduplication() {
         "Positional key 'gamemode' must be included"
     );
 }
+
+#[test]
+fn test_format_batch_result_text_groups_applied_failed_and_skipped() {
+    use std::path::PathBuf;
+    use win_tweak_core::operations::{BatchItemStatus, BatchResult, BatchResultItem};
+
+    let res = BatchResult {
+        success: false,
+        results: vec![
+            BatchResultItem {
+                key: "safe".to_string(),
+                status: BatchItemStatus::Applied,
+                success: true,
+                message: "Applied".to_string(),
+                reversible: true,
+            },
+            BatchResultItem {
+                key: "telemetry".to_string(),
+                status: BatchItemStatus::Failed,
+                success: false,
+                message: "Access denied writing HKLM\\SOFTWARE\\Policies".to_string(),
+                reversible: true,
+            },
+            BatchResultItem {
+                key: "copilot".to_string(),
+                status: BatchItemStatus::Skipped,
+                success: false,
+                message: "Skipped after earlier failure".to_string(),
+                reversible: true,
+            },
+        ],
+        snapshot_path: Some(PathBuf::from("C:\\Snapshots\\snapshot_20261211_103012.json")),
+        message: "Applied 1, Failed 1, Skipped 1.\ntelemetry: Access denied writing HKLM\\SOFTWARE\\Policies".to_string(),
+        title: "Apply".to_string(),
+        icon: "Error".to_string(),
+    };
+
+    let output = win_tweak_cli::format_batch_result_text(&res);
+    assert!(output.contains("Status: Completed with errors"));
+    assert!(output.contains("Applied (1):"));
+    assert!(output.contains("(safe)"));
+    assert!(output.contains("Failed (1):"));
+    assert!(output.contains("(telemetry): Access denied writing HKLM\\SOFTWARE\\Policies"));
+    assert!(output.contains("Skipped (1):"));
+    assert!(output.contains("(copilot): Skipped after earlier failure"));
+    assert!(output.contains("snapshot_20261211_103012.json"));
+}
