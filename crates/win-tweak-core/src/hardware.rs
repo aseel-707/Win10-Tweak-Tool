@@ -79,17 +79,14 @@ pub fn detect_cpu_architecture() -> CpuArchitectureInfo {
     let mut brand_name = String::new();
     let mut vendor_str = String::new();
 
-    // Open CentralProcessor\0 once for both ProcessorNameString and VendorIdentifier
-    if let Ok(cpu_key) = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
-        .open_subkey_with_flags(
-            "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
-            winreg::enums::KEY_READ,
-        )
-    {
-        if let Ok(s) = cpu_key.get_value::<String, _>("ProcessorNameString") {
+    const CPU_REG_PATH: &str = "HKLM:\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0";
+    if let Ok(Some((_, val))) = crate::registry::reg_get_raw(CPU_REG_PATH, "ProcessorNameString") {
+        if let Some(s) = val.as_str() {
             brand_name = s.trim().to_string();
         }
-        if let Ok(s) = cpu_key.get_value::<String, _>("VendorIdentifier") {
+    }
+    if let Ok(Some((_, val))) = crate::registry::reg_get_raw(CPU_REG_PATH, "VendorIdentifier") {
+        if let Some(s) = val.as_str() {
             vendor_str = s.trim().to_string();
         }
     }
