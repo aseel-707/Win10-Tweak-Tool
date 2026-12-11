@@ -8,6 +8,7 @@ use crate::registry::{
 };
 use indexmap::IndexMap;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,18 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+
+enum TrackedNewerSnapshot {
+    Loaded {
+        filename: String,
+        snapshot: Box<Snapshot>,
+    },
+    Corrupt {
+        filename: String,
+        error: String,
+    },
+}
+
 struct RestoreFlagGuard<'a>(&'a Mutex<bool>);
 
 impl<'a> Drop for RestoreFlagGuard<'a> {
@@ -819,6 +832,18 @@ impl Journal {
         if self.is_dry_run() {
             return Ok(());
         }
+        if !crate::is_valid_bcd_element(name) {
+            return Err(TweakError::Safety(format!(
+                "Invalid or disallowed BCD element name: {:?}",
+                name
+            )));
+        }
+        if !crate::is_valid_bcd_setting(name, value) {
+            return Err(TweakError::Safety(format!(
+                "Invalid BCD element value for '{}': '{}'",
+                name, value
+            )));
+        }
         self.save_bcd_original_state(name)?;
         crate::bcd::set_bcd_value(name, value)
     }
@@ -1190,7 +1215,7 @@ impl Journal {
                 return Err(TweakError::Journal("Missing BCD baseline value".into()));
             }
             if let Some(val) = &bcd_entry.value {
-                if !crate::is_valid_bcd_value(val) {
+                if !crate::is_valid_bcd_setting(&bcd_entry.name, val) {
                     return Err(TweakError::Journal(format!(
                         "Invalid BCD value {:?} for element {:?}",
                         val, bcd_entry.name
@@ -1421,7 +1446,228 @@ impl Journal {
         } else {
             None
         };
-        self.restore_snapshot_unlocked(snapshot_path, None, keys, startup_dir_override)
+        self.restore_snapshot_unlocked(snapshot_path, None, keys, startup_dir_override, None)
+            .map(|_| ())
+    }
+
+    fn check_newer_snapshot_overlap(
+        snapshot: &Snapshot,
+        newer_snap: &Snapshot,
+        f_name: &str,
+        keys: &[String],
+        selected_keys: &HashSet<&str>,
+    ) -> Result<()> {
+        if newer_snap.status == "Restored" {
+            return Ok(());
+        }
+        if keys.is_empty() || newer_snap.version != 3 {
+            return Err(TweakError::Journal(format!(
+                "Restore newer snapshot first: {f_name}"
+            )));
+        }
+
+        let newer_restored_keys: HashSet<&str> = newer_snap
+            .restored_keys
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        // 1. Check registry overlaps
+        for reg_entry in snapshot.registry.values() {
+            let has_selected_owner = reg_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_entry) =
+                    newer_snap.find_registry_entry(&reg_entry.path, &reg_entry.name)
+                {
+                    let has_unrestored = newer_entry
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (Registry).",
+                            f_name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 2. Check service overlaps
+        for svc_entry in snapshot.services.values() {
+            let has_selected_owner = svc_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_entry) = newer_snap.find_service_entry(&svc_entry.name) {
+                    let has_unrestored = newer_entry
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (Service {}).",
+                            f_name, svc_entry.name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 3. Check BCD overlaps
+        for bcd_entry in snapshot.bcd.values() {
+            let has_selected_owner = bcd_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_entry) = newer_snap.find_bcd_entry(&bcd_entry.name) {
+                    let has_unrestored = newer_entry
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (BCD {}).",
+                            f_name, bcd_entry.name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 4. Check DNS overlaps
+        for dns_entry in snapshot.dns.values() {
+            let has_selected_owner = dns_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_entry) = newer_snap.dns.values().find(|newer| {
+                    newer
+                        .interface_alias
+                        .eq_ignore_ascii_case(&dns_entry.interface_alias)
+                        || (!dns_entry.interface_guid.is_empty()
+                            && newer
+                                .interface_guid
+                                .eq_ignore_ascii_case(&dns_entry.interface_guid))
+                }) {
+                    let has_unrestored = newer_entry
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (DNS {}).",
+                            f_name, dns_entry.interface_alias
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 5. Check AppX overlaps
+        for appx_entry in snapshot.appx.values() {
+            let has_selected_owner = appx_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_entry) = newer_snap.find_appx_entry(&appx_entry.package_name) {
+                    let has_unrestored = newer_entry
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (AppX {}).",
+                            f_name, appx_entry.package_name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 6. Check TCP global settings overlaps
+        if let Some(tcp_entry) = &snapshot.tcp {
+            let has_selected_owner = tcp_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_tcp) = &newer_snap.tcp {
+                    let has_unrestored = newer_tcp
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (TCP Global Settings).",
+                            f_name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 7. Check Power overlaps
+        if let Some(power_snap) = &snapshot.power {
+            if let Some(newer_power) = &newer_snap.power {
+                let has_selected_owner = power_snap
+                    .owners
+                    .iter()
+                    .any(|o| selected_keys.contains(o.as_str()))
+                    || power_snap
+                        .settings
+                        .values()
+                        .any(|s| s.owners.iter().any(|o| selected_keys.contains(o.as_str())));
+                if has_selected_owner {
+                    let has_unrestored = newer_power
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()))
+                        || newer_power.settings.values().any(|s| {
+                            s.owners
+                                .iter()
+                                .any(|o| !newer_restored_keys.contains(o.as_str()))
+                        });
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (Power policy changes).",
+                            f_name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 8. Check DoH overlaps
+        for doh_entry in snapshot.doh.values() {
+            let has_selected_owner = doh_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_doh) = newer_snap.find_doh_entry(&doh_entry.server_address) {
+                    let has_unrestored = newer_doh
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (DoH {}).",
+                            f_name, doh_entry.server_address
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn restore_snapshot_unlocked(
@@ -1430,7 +1676,8 @@ impl Journal {
         preloaded: Option<Snapshot>,
         keys: &[String],
         startup_dir_override: Option<&Path>,
-    ) -> Result<()> {
+        newer_snapshots: Option<&[TrackedNewerSnapshot]>,
+    ) -> Result<Snapshot> {
         if self.is_active() {
             return Err(TweakError::Journal(
                 "Finish the active transaction before restoring.".to_string(),
@@ -1451,8 +1698,39 @@ impl Journal {
             .file_name()
             .and_then(|f| f.to_str())
             .unwrap_or_default();
+        let selected_keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
 
-        {
+        if let Some(tracked_newer) = newer_snapshots {
+            for newer in tracked_newer {
+                match newer {
+                    TrackedNewerSnapshot::Corrupt {
+                        filename: f_name,
+                        error,
+                    } => {
+                        if f_name.as_str() > filename {
+                            return Err(TweakError::Journal(format!(
+                                "Cannot evaluate rollback safety because newer snapshot {} is corrupt: {}",
+                                f_name, error
+                            )));
+                        }
+                    }
+                    TrackedNewerSnapshot::Loaded {
+                        filename: f_name,
+                        snapshot: newer_snap,
+                    } => {
+                        if f_name.as_str() > filename {
+                            Self::check_newer_snapshot_overlap(
+                                &snapshot,
+                                newer_snap,
+                                f_name,
+                                keys,
+                                &selected_keys,
+                            )?;
+                        }
+                    }
+                }
+            }
+        } else {
             for item in fs::read_dir(&self.snapshot_dir)? {
                 let file_p = item?.path();
                 let f_name = file_p
@@ -1462,229 +1740,45 @@ impl Journal {
                 if f_name.starts_with("snapshot_") && f_name.ends_with(".json") && f_name > filename
                 {
                     let newer_snap = Self::read_json_snapshot(&file_p).map_err(|e| {
-                            TweakError::Journal(format!(
-                                "Cannot evaluate rollback safety because newer snapshot {} is corrupt: {}",
-                                f_name, e
-                            ))
-                        })?;
-                    if newer_snap.status != "Restored"
-                        && (keys.is_empty() || newer_snap.version != 3)
-                    {
-                        return Err(TweakError::Journal(format!(
-                            "Restore newer snapshot first: {f_name}"
-                        )));
-                    }
-                    if newer_snap.version == 3 {
-                        // 1. Check registry overlaps
-                        for reg_entry in snapshot.registry.values() {
-                            let has_selected_owner =
-                                reg_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_entry) =
-                                    newer_snap.find_registry_entry(&reg_entry.path, &reg_entry.name)
-                                {
-                                    let has_unrestored = newer_entry
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                            "Restore newer dependent options first: {} (Registry).",
-                                            f_name
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 2. Check service overlaps
-                        for svc_entry in snapshot.services.values() {
-                            let has_selected_owner =
-                                svc_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_entry) =
-                                    newer_snap.find_service_entry(&svc_entry.name)
-                                {
-                                    let has_unrestored = newer_entry
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                                "Restore newer dependent options first: {} (Service {}).",
-                                                f_name, svc_entry.name
-                                            )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 3. Check BCD overlaps
-                        for bcd_entry in snapshot.bcd.values() {
-                            let has_selected_owner =
-                                bcd_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_entry) =
-                                    newer_snap.find_bcd_entry(&bcd_entry.name)
-                                {
-                                    let has_unrestored = newer_entry
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                            "Restore newer dependent options first: {} (BCD {}).",
-                                            f_name, bcd_entry.name
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 4. Check DNS overlaps
-                        for dns_entry in snapshot.dns.values() {
-                            let has_selected_owner =
-                                dns_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_entry) = newer_snap.dns.values().find(|newer| {
-                                    newer
-                                        .interface_alias
-                                        .eq_ignore_ascii_case(&dns_entry.interface_alias)
-                                        || (!dns_entry.interface_guid.is_empty()
-                                            && newer
-                                                .interface_guid
-                                                .eq_ignore_ascii_case(&dns_entry.interface_guid))
-                                }) {
-                                    let has_unrestored = newer_entry
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                            "Restore newer dependent options first: {} (DNS {}).",
-                                            f_name, dns_entry.interface_alias
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 5. Check AppX overlaps
-                        for appx_entry in snapshot.appx.values() {
-                            let has_selected_owner =
-                                appx_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_entry) =
-                                    newer_snap.find_appx_entry(&appx_entry.package_name)
-                                {
-                                    let has_unrestored = newer_entry
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                            "Restore newer dependent options first: {} (AppX {}).",
-                                            f_name, appx_entry.package_name
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 6. Check TCP global settings overlaps
-                        if let Some(tcp_entry) = &snapshot.tcp {
-                            let has_selected_owner =
-                                tcp_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_tcp) = &newer_snap.tcp {
-                                    let has_unrestored = newer_tcp
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                                "Restore newer dependent options first: {} (TCP Global Settings).",
-                                                f_name
-                                            )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 7. Check Power overlaps
-                        if let Some(power_snap) = &snapshot.power {
-                            if let Some(newer_power) = &newer_snap.power {
-                                let has_selected_owner =
-                                    power_snap.owners.iter().any(|o| keys.contains(o))
-                                        || power_snap
-                                            .settings
-                                            .values()
-                                            .any(|s| s.owners.iter().any(|o| keys.contains(o)));
-                                if has_selected_owner {
-                                    let has_unrestored = newer_power
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o))
-                                        || newer_power.settings.values().any(|s| {
-                                            s.owners
-                                                .iter()
-                                                .any(|o| !newer_snap.restored_keys.contains(o))
-                                        });
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                                "Restore newer dependent options first: {} (Power policy changes).",
-                                                f_name
-                                            )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 8. Check DoH overlaps
-                        for doh_entry in snapshot.doh.values() {
-                            let has_selected_owner =
-                                doh_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_doh) =
-                                    newer_snap.find_doh_entry(&doh_entry.server_address)
-                                {
-                                    let has_unrestored = newer_doh
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                            "Restore newer dependent options first: {} (DoH {}).",
-                                            f_name, doh_entry.server_address
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-                    }
+                        TweakError::Journal(format!(
+                            "Cannot evaluate rollback safety because newer snapshot {} is corrupt: {}",
+                            f_name, e
+                        ))
+                    })?;
+                    Self::check_newer_snapshot_overlap(
+                        &snapshot,
+                        &newer_snap,
+                        f_name,
+                        keys,
+                        &selected_keys,
+                    )?;
                 }
             }
         }
 
         if self.is_dry_run() {
-            return Ok(());
+            return Ok(snapshot);
         }
 
         *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) = true;
         let _restore_guard = RestoreFlagGuard(&self.is_restoring);
         let mut errors = Vec::new();
-        let mut failed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut failed_keys: HashSet<String> = HashSet::new();
 
+        let restored_keys_set: HashSet<&str> =
+            snapshot.restored_keys.iter().map(String::as_str).collect();
         let should_restore = |owners: &[String]| {
             if owners.is_empty() {
-                return keys.is_empty();
+                return selected_keys.is_empty();
             }
             let pending = || {
                 owners
                     .iter()
-                    .filter(|o| !snapshot.restored_keys.contains(o))
+                    .filter(|o| !restored_keys_set.contains(o.as_str()))
             };
-            pending().next().is_some() && (keys.is_empty() || pending().all(|o| keys.contains(o)))
+            pending().next().is_some()
+                && (selected_keys.is_empty()
+                    || pending().all(|o| selected_keys.contains(o.as_str())))
         };
 
         // Restore registry entries in reverse order
@@ -2004,17 +2098,18 @@ impl Journal {
             }
         }
 
-        // Restore AppX entries
-        let mut appx_entries: Vec<crate::models::AppxSnapshotEntry> =
-            snapshot.appx.values().cloned().collect();
+        // Restore AppX entries in a single batched PowerShell invocation
+        let mut appx_entries: Vec<crate::models::AppxSnapshotEntry> = snapshot
+            .appx
+            .values()
+            .filter(|entry| should_restore(&entry.owners))
+            .cloned()
+            .collect();
         appx_entries.reverse();
 
-        for entry in appx_entries {
-            if !should_restore(&entry.owners) {
-                continue;
-            }
-
-            if let Err(e) = crate::debloat::restore_appx_package(&entry) {
+        let appx_results = crate::debloat::restore_appx_packages(&appx_entries);
+        for (entry, res) in appx_entries.into_iter().zip(appx_results) {
+            if let Err(e) = res {
                 for o in &entry.owners {
                     failed_keys.insert(o.clone());
                 }
@@ -2036,37 +2131,15 @@ impl Journal {
         }
 
         if let Some(power) = &snapshot.power {
-            for setting in power
-                .settings
-                .values()
-                .filter(|s| should_restore(&s.owners))
-            {
-                if let Err(e) = crate::power::restore_power_setting(setting) {
-                    failed_keys.extend(setting.owners.iter().cloned());
-                    errors.push(format!("Power setting restore error: {e}"));
-                }
-            }
-            if should_restore(&power.owners) {
-                let activate = if power.scheme.is_empty() {
-                    Ok(())
-                } else {
-                    crate::power::set_active_scheme(&power.scheme)
-                };
-                match activate {
-                    Err(e) => {
-                        failed_keys.extend(power.owners.iter().cloned());
-                        errors.push(format!("Power scheme restore error: {e}"));
-                    }
-                    Ok(()) => {
-                        for created in &power.created_schemes {
-                            if let Err(e) = crate::power::delete_power_scheme(created) {
-                                failed_keys.extend(power.owners.iter().cloned());
-                                errors.push(format!("Power scheme removal error: {e}"));
-                            }
-                        }
-                    }
-                }
-            }
+            restore_power_snapshot_with(
+                power,
+                should_restore,
+                crate::power::restore_power_setting_no_activate,
+                crate::power::set_active_scheme,
+                crate::power::delete_power_scheme,
+                &mut failed_keys,
+                &mut errors,
+            );
         }
 
         // Mark restored keys
@@ -2101,7 +2174,7 @@ impl Journal {
             return Err(TweakError::Journal(errors.join("; ")));
         }
 
-        Ok(())
+        Ok(snapshot)
     }
 
     pub fn revert(&self, keys: &[String]) -> Result<usize> {
@@ -2167,16 +2240,36 @@ impl Journal {
 
         files.sort_by(|a, b| b.0.cmp(&a.0)); // Descending order
 
-        for (_, path) in files {
+        let mut newer_snapshots: Vec<TrackedNewerSnapshot> = Vec::new();
+
+        for (name, path) in files {
             let snap = match Self::read_json_snapshot(&path) {
                 Ok(s) => s,
                 Err(e @ TweakError::Safety(_)) => return Err(e),
-                Err(_) => continue,
+                Err(e) => {
+                    newer_snapshots.push(TrackedNewerSnapshot::Corrupt {
+                        filename: name,
+                        error: e.to_string(),
+                    });
+                    continue;
+                }
             };
             if snap.version < 2 || snap.version > 3 {
+                if snap.status != "Restored" {
+                    newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                        filename: name,
+                        snapshot: Box::new(snap),
+                    });
+                }
                 continue;
             }
             if snap.version != 3 && !keys.is_empty() {
+                if snap.status != "Restored" {
+                    newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                        filename: name,
+                        snapshot: Box::new(snap),
+                    });
+                }
                 continue;
             }
             let pending: Vec<String> = snap
@@ -2196,12 +2289,30 @@ impl Journal {
             };
 
             if selected.is_empty() {
+                if snap.status != "Restored" {
+                    newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                        filename: name,
+                        snapshot: Box::new(snap),
+                    });
+                }
                 continue;
             }
 
             let restore_keys: &[String] = if keys.is_empty() { &[] } else { &selected };
 
-            self.restore_snapshot_unlocked(&path, Some(snap), restore_keys, startup_dir_override)?;
+            let updated_snap = self.restore_snapshot_unlocked(
+                &path,
+                Some(snap),
+                restore_keys,
+                startup_dir_override,
+                Some(&newer_snapshots),
+            )?;
+            if updated_snap.status != "Restored" {
+                newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                    filename: name,
+                    snapshot: Box::new(updated_snap),
+                });
+            }
             restored_count += selected.len();
 
             remaining.retain(|k| !selected.contains(k));
@@ -2230,5 +2341,344 @@ impl Journal {
         }
 
         Ok(restored_count)
+    }
+}
+
+fn restore_power_snapshot_with<FShould, FRestore, FActivate, FDelete>(
+    power: &crate::models::PowerSnapshot,
+    should_restore: FShould,
+    mut restore_setting: FRestore,
+    mut activate_scheme: FActivate,
+    mut delete_scheme: FDelete,
+    failed_keys: &mut std::collections::HashSet<String>,
+    errors: &mut Vec<String>,
+) where
+    FShould: Fn(&[String]) -> bool,
+    FRestore: FnMut(&crate::models::PowerSettingEntry) -> Result<()>,
+    FActivate: FnMut(&str) -> Result<()>,
+    FDelete: FnMut(&str) -> Result<()>,
+{
+    let mut schemes_to_activate: IndexMap<String, (String, Vec<String>)> = IndexMap::new();
+
+    for setting in power
+        .settings
+        .values()
+        .filter(|s| should_restore(&s.owners))
+    {
+        match restore_setting(setting) {
+            Err(e) => {
+                failed_keys.extend(setting.owners.iter().cloned());
+                errors.push(format!("Power setting restore error: {e}"));
+            }
+            Ok(()) => {
+                if setting.exists && !setting.scheme_guid.is_empty() {
+                    let norm = setting.scheme_guid.to_ascii_lowercase();
+                    let entry = schemes_to_activate
+                        .entry(norm)
+                        .or_insert_with(|| (setting.scheme_guid.clone(), Vec::new()));
+                    for owner in &setting.owners {
+                        if !entry.1.contains(owner) {
+                            entry.1.push(owner.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let restore_power_scheme = should_restore(&power.owners);
+    let power_scheme_norm = if restore_power_scheme && !power.scheme.is_empty() {
+        Some(power.scheme.to_ascii_lowercase())
+    } else {
+        None
+    };
+
+    let mut deferred_power_scheme_owners = Vec::new();
+    for (norm_scheme, (scheme_guid, owners)) in schemes_to_activate {
+        if power_scheme_norm.as_deref() == Some(norm_scheme.as_str()) {
+            deferred_power_scheme_owners = owners;
+            continue;
+        }
+        if let Err(e) = activate_scheme(&scheme_guid) {
+            failed_keys.extend(owners);
+            errors.push(format!("Power scheme activation error: {e}"));
+        }
+    }
+
+    if restore_power_scheme {
+        let activate = if power.scheme.is_empty() {
+            Ok(())
+        } else {
+            activate_scheme(&power.scheme)
+        };
+        match activate {
+            Err(e) => {
+                failed_keys.extend(power.owners.iter().cloned());
+                failed_keys.extend(deferred_power_scheme_owners);
+                errors.push(format!("Power scheme restore error: {e}"));
+            }
+            Ok(()) => {
+                for created in &power.created_schemes {
+                    if let Err(e) = delete_scheme(created) {
+                        failed_keys.extend(power.owners.iter().cloned());
+                        errors.push(format!("Power scheme removal error: {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod power_rollback_tests {
+    use super::*;
+    use crate::models::{PowerSettingEntry, PowerSnapshot};
+    use std::collections::HashSet;
+
+    const SCHEME_A: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+    const SCHEME_B: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+    const CREATED_SCHEME: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
+
+    fn make_setting(
+        scheme: &str,
+        setting_guid: &str,
+        exists: bool,
+        owners: &[&str],
+    ) -> PowerSettingEntry {
+        PowerSettingEntry {
+            scheme_guid: scheme.to_string(),
+            subgroup_guid: crate::power::SUB_PROCESSOR.to_string(),
+            setting_guid: setting_guid.to_string(),
+            ac_value_index: Some(100),
+            dc_value_index: Some(50),
+            exists,
+            owners: owners.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn test_full_rollback_activates_scheme_once_and_deletes_created_schemes() {
+        let mut settings = IndexMap::new();
+        for (idx, guid) in [
+            crate::power::CPMINCORES,
+            crate::power::CPMAXCORES,
+            crate::power::SCHEDPOLICY,
+            crate::power::HETEROPOLICY,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let owner = if idx < 2 { "cpu_unpark" } else { "cpu_pcores" };
+            settings.insert(
+                format!("k{idx}"),
+                make_setting(SCHEME_A, guid, true, &[owner]),
+            );
+        }
+
+        let power = PowerSnapshot {
+            scheme: SCHEME_A.to_string(),
+            created_schemes: vec![CREATED_SCHEME.to_string()],
+            settings,
+            owners: vec!["cpu_unpark".to_string(), "cpu_pcores".to_string()],
+        };
+
+        let mut restored = Vec::new();
+        let mut activated = Vec::new();
+        let mut deleted = Vec::new();
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+
+        restore_power_snapshot_with(
+            &power,
+            |_| true,
+            |entry| {
+                restored.push(entry.setting_guid.clone());
+                Ok(())
+            },
+            |scheme| {
+                activated.push(scheme.to_string());
+                Ok(())
+            },
+            |scheme| {
+                deleted.push(scheme.to_string());
+                Ok(())
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        assert_eq!(restored.len(), 4);
+        assert_eq!(activated, vec![SCHEME_A.to_string()]);
+        assert_eq!(deleted, vec![CREATED_SCHEME.to_string()]);
+        assert!(failed_keys.is_empty());
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn test_partial_rollback_activates_affected_scheme_once_when_power_owners_false() {
+        let mut settings = IndexMap::new();
+        settings.insert(
+            "min".to_string(),
+            make_setting(SCHEME_A, crate::power::CPMINCORES, true, &["cpu_unpark"]),
+        );
+        settings.insert(
+            "max".to_string(),
+            make_setting(SCHEME_A, crate::power::CPMAXCORES, true, &["cpu_unpark"]),
+        );
+        settings.insert(
+            "sched".to_string(),
+            make_setting(SCHEME_A, crate::power::SCHEDPOLICY, true, &["cpu_pcores"]),
+        );
+
+        let power = PowerSnapshot {
+            scheme: SCHEME_A.to_string(),
+            created_schemes: vec![CREATED_SCHEME.to_string()],
+            settings,
+            owners: vec!["cpu_unpark".to_string(), "cpu_pcores".to_string()],
+        };
+
+        let mut restored = Vec::new();
+        let mut activated = Vec::new();
+        let mut deleted = Vec::new();
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+
+        // Only cpu_unpark is being restored, so should_restore(&power.owners) is false
+        restore_power_snapshot_with(
+            &power,
+            |owners| owners.iter().all(|o| o == "cpu_unpark"),
+            |entry| {
+                restored.push(entry.setting_guid.clone());
+                Ok(())
+            },
+            |scheme| {
+                activated.push(scheme.to_string());
+                Ok(())
+            },
+            |scheme| {
+                deleted.push(scheme.to_string());
+                Ok(())
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        assert_eq!(
+            restored,
+            vec![
+                crate::power::CPMINCORES.to_string(),
+                crate::power::CPMAXCORES.to_string(),
+            ]
+        );
+        assert_eq!(activated, vec![SCHEME_A.to_string()]);
+        assert!(deleted.is_empty());
+        assert!(failed_keys.is_empty());
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn test_nonexistent_and_failed_settings_do_not_trigger_activation() {
+        let mut settings = IndexMap::new();
+        settings.insert(
+            "missing".to_string(),
+            make_setting(SCHEME_A, crate::power::CPMINCORES, false, &["cpu_unpark"]),
+        );
+        settings.insert(
+            "failing".to_string(),
+            make_setting(SCHEME_B, crate::power::CPMAXCORES, true, &["cpu_pcores"]),
+        );
+
+        let power = PowerSnapshot {
+            scheme: SCHEME_A.to_string(),
+            created_schemes: Vec::new(),
+            settings,
+            owners: vec!["other_owner".to_string()],
+        };
+
+        let mut activated = Vec::new();
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+
+        restore_power_snapshot_with(
+            &power,
+            |owners| owners.iter().all(|o| o != "other_owner"),
+            |entry| {
+                if entry.setting_guid == crate::power::CPMAXCORES {
+                    Err(TweakError::Power("write failed".to_string()))
+                } else {
+                    Ok(())
+                }
+            },
+            |scheme| {
+                activated.push(scheme.to_string());
+                Ok(())
+            },
+            |_| Ok(()),
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        assert!(activated.is_empty());
+        assert!(failed_keys.contains("cpu_pcores"));
+        assert!(!failed_keys.contains("cpu_unpark"));
+        assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn test_multiple_schemes_deduplicate_case_insensitively_and_gate_delete() {
+        let mut settings = IndexMap::new();
+        settings.insert(
+            "a_upper".to_string(),
+            make_setting(
+                &SCHEME_A.to_ascii_uppercase(),
+                crate::power::CPMINCORES,
+                true,
+                &["cpu_unpark"],
+            ),
+        );
+        settings.insert(
+            "b".to_string(),
+            make_setting(SCHEME_B, crate::power::CPMAXCORES, true, &["cpu_pcores"]),
+        );
+
+        let power = PowerSnapshot {
+            scheme: SCHEME_A.to_string(),
+            created_schemes: vec![CREATED_SCHEME.to_string()],
+            settings,
+            owners: vec!["cpu_unpark".to_string(), "cpu_pcores".to_string()],
+        };
+
+        let mut activated = Vec::new();
+        let mut deleted = Vec::new();
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+
+        restore_power_snapshot_with(
+            &power,
+            |_| true,
+            |_| Ok(()),
+            |scheme| {
+                activated.push(scheme.to_string());
+                if scheme.eq_ignore_ascii_case(SCHEME_A) {
+                    Err(TweakError::Power("activate failed".to_string()))
+                } else {
+                    Ok(())
+                }
+            },
+            |scheme| {
+                deleted.push(scheme.to_string());
+                Ok(())
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        // SCHEME_B activated once, SCHEME_A activated once (not duplicated for uppercase setting)
+        assert_eq!(activated, vec![SCHEME_B.to_string(), SCHEME_A.to_string()]);
+        // delete_power_scheme remains gated on SCHEME_A activation succeeding
+        assert!(deleted.is_empty());
+        assert!(failed_keys.contains("cpu_unpark"));
+        assert!(failed_keys.contains("cpu_pcores"));
+        assert_eq!(errors.len(), 1);
     }
 }

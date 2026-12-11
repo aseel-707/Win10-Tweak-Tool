@@ -1,18 +1,34 @@
 use crate::error::{Result, TweakError};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+use windows::core::{PCWSTR, PWSTR};
+use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows::Wdk::Storage::FileSystem::{
+    NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT,
+    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_OPTIONS,
 };
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, UNICODE_STRING,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FileDispositionInfo, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+const STATUS_OBJECT_NAME_NOT_FOUND_RAW: i32 = 0xC000_0034_u32 as i32;
+const STATUS_OBJECT_PATH_NOT_FOUND_RAW: i32 = 0xC000_003A_u32 as i32;
+const MAX_CLEANUP_DEPTH: usize = 128;
 
 pub const FILE_ATTRIBUTE_REPARSE_POINT_MASK: u32 = 0x00000400;
 
@@ -120,35 +136,270 @@ fn path_to_wide_checked(path: &Path) -> Result<Vec<u16>> {
     Ok(wide)
 }
 
-/// Internal helper: deletes a file safely via open kernel handle without following reparse points,
-/// returning `Ok(Some(file_size))` if removed, `Ok(None)` if skipped (reparse point or directory).
-fn safe_delete_file_via_handle_with_size(path: &Path) -> Result<Option<u64>> {
-    let wide = path_to_wide_checked(path)?;
-
-    let handle_raw = unsafe {
-        CreateFileW(
-            PCWSTR::from_raw(wide.as_ptr()),
-            0x00010000 | 0x0080, // DELETE | FILE_READ_ATTRIBUTES
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT, // DO NOT FOLLOW REPARSE POINTS!
-            None,
-        )
-    };
-
-    let handle = match handle_raw {
-        Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => SafeHandle(h),
-        Err(e) => {
+fn child_name_to_wide_checked(child_name: &OsStr) -> Result<Vec<u16>> {
+    let mut wide: Vec<u16> = Vec::new();
+    for unit in child_name.encode_wide() {
+        if unit == 0 || unit == b'\\' as u16 || unit == b'/' as u16 {
             return Err(TweakError::Safety(format!(
-                "Failed to open handle for file deletion {:?}: {}",
-                path, e
+                "Invalid direct child name: {:?}",
+                child_name
             )));
         }
-        _ => {
+        wide.push(unit);
+    }
+    if wide.is_empty()
+        || wide.as_slice() == [b'.' as u16]
+        || wide.as_slice() == [b'.' as u16, b'.' as u16]
+    {
+        return Err(TweakError::Safety(format!(
+            "Invalid direct child name: {:?}",
+            child_name
+        )));
+    }
+    if wide.len() * 2 > u16::MAX as usize {
+        return Err(TweakError::Safety(format!(
+            "Child name exceeds UNICODE_STRING limit: {:?}",
+            child_name
+        )));
+    }
+    Ok(wide)
+}
+
+fn open_child_handle_relative(
+    parent_handle: HANDLE,
+    child_name: &OsStr,
+    desired_access: u32,
+    share_access: FILE_SHARE_MODE,
+    create_options: NTCREATEFILE_CREATE_OPTIONS,
+) -> Result<std::result::Result<SafeHandle, NTSTATUS>> {
+    let mut wide = child_name_to_wide_checked(child_name)?;
+    let byte_len = (wide.len() * 2) as u16;
+    let unicode_name = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: PWSTR::from_raw(wide.as_mut_ptr()),
+    };
+    let obj_attrs = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent_handle,
+        ObjectName: &unicode_name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut handle = HANDLE::default();
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_ACCESS_RIGHTS(desired_access),
+            &obj_attrs,
+            &mut iosb,
+            None,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            share_access,
+            FILE_OPEN,
+            create_options,
+            None,
+            0,
+        )
+    };
+    if status.is_err() {
+        return Ok(Err(status));
+    }
+    if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+        return Err(TweakError::Safety(format!(
+            "Invalid handle returned for relative open of {:?}",
+            child_name
+        )));
+    }
+    Ok(Ok(SafeHandle(handle)))
+}
+
+struct DirEntryInfo {
+    name: OsString,
+    attributes: u32,
+}
+
+fn enumerate_dir_entries_by_handle(dir_handle: HANDLE) -> Result<Vec<DirEntryInfo>> {
+    // 64 KiB buffer aligned to 8 bytes as required by FILE_ID_BOTH_DIR_INFO.
+    let mut buffer = vec![0u64; 8192];
+    let buf_bytes = buffer.len() * std::mem::size_of::<u64>();
+    let mut entries = Vec::new();
+    let mut first = true;
+    let fixed_offset = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+    let align = std::mem::align_of::<FILE_ID_BOTH_DIR_INFO>();
+
+    loop {
+        let info_class = if first {
+            first = false;
+            FileIdBothDirectoryRestartInfo
+        } else {
+            FileIdBothDirectoryInfo
+        };
+
+        let res = unsafe {
+            GetFileInformationByHandleEx(
+                dir_handle,
+                info_class,
+                buffer.as_mut_ptr() as *mut std::ffi::c_void,
+                buf_bytes as u32,
+            )
+        };
+
+        if let Err(e) = res {
+            if e.code() == ERROR_NO_MORE_FILES.to_hresult() {
+                break;
+            }
             return Err(TweakError::Safety(format!(
-                "Invalid handle returned for file deletion {:?}",
-                path
+                "Failed to enumerate directory via handle: {}",
+                e
+            )));
+        }
+
+        let base_ptr = buffer.as_ptr() as *const u8;
+        let mut offset = 0usize;
+        loop {
+            if !offset.is_multiple_of(align)
+                || offset > buf_bytes
+                || buf_bytes - offset < std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>()
+            {
+                return Err(TweakError::Safety(
+                    "Corrupted directory enumeration buffer from GetFileInformationByHandleEx"
+                        .to_string(),
+                ));
+            }
+
+            let entry_ptr = unsafe { base_ptr.add(offset) as *const FILE_ID_BOTH_DIR_INFO };
+            let (next_offset, attributes, name_len_bytes) = unsafe {
+                (
+                    (*entry_ptr).NextEntryOffset,
+                    (*entry_ptr).FileAttributes,
+                    (*entry_ptr).FileNameLength as usize,
+                )
+            };
+
+            if name_len_bytes % 2 != 0
+                || offset
+                    .checked_add(fixed_offset)
+                    .and_then(|v| v.checked_add(name_len_bytes))
+                    .is_none_or(|end| end > buf_bytes)
+            {
+                return Err(TweakError::Safety(
+                    "Corrupted file name length in GetFileInformationByHandleEx buffer".to_string(),
+                ));
+            }
+
+            let name_units = name_len_bytes / 2;
+            let name_slice = unsafe {
+                let name_ptr = std::ptr::addr_of!((*entry_ptr).FileName) as *const u16;
+                std::slice::from_raw_parts(name_ptr, name_units)
+            };
+
+            if name_slice != [b'.' as u16] && name_slice != [b'.' as u16, b'.' as u16] {
+                entries.push(DirEntryInfo {
+                    name: OsString::from_wide(name_slice),
+                    attributes,
+                });
+            }
+
+            if next_offset == 0 {
+                break;
+            }
+            offset = match offset.checked_add(next_offset as usize) {
+                Some(next) if next <= buf_bytes => next,
+                _ => {
+                    return Err(TweakError::Safety(
+                        "Invalid NextEntryOffset in GetFileInformationByHandleEx buffer"
+                            .to_string(),
+                    ));
+                }
+            };
+        }
+    }
+
+    Ok(entries)
+}
+
+fn open_verified_dir_handle_relative_status(
+    parent_handle: HANDLE,
+    child_name: &OsStr,
+    display_path: &Path,
+) -> Result<std::result::Result<SafeHandle, NTSTATUS>> {
+    let handle = match open_child_handle_relative(
+        parent_handle,
+        child_name,
+        0x0001 | 0x0080 | 0x0010_0000, // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        FILE_SHARE_READ,
+        FILE_DIRECTORY_FILE
+            | FILE_OPEN_FOR_BACKUP_INTENT
+            | FILE_OPEN_REPARSE_POINT
+            | FILE_SYNCHRONOUS_IO_NONALERT,
+    )? {
+        Ok(h) => h,
+        Err(status) => return Ok(Err(status)),
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
+    if let Err(e) = ok {
+        return Err(TweakError::Safety(format!(
+            "Failed to query directory information for {:?}: {}",
+            display_path, e
+        )));
+    }
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
+        return Err(TweakError::Safety(format!(
+            "Directory {:?} is a reparse point or junction",
+            display_path
+        )));
+    }
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+        return Err(TweakError::Safety(format!(
+            "Path {:?} is not a directory",
+            display_path
+        )));
+    }
+
+    Ok(Ok(handle))
+}
+
+fn open_verified_dir_handle_relative(
+    parent_handle: HANDLE,
+    child_name: &OsStr,
+    display_path: &Path,
+) -> Result<SafeHandle> {
+    match open_verified_dir_handle_relative_status(parent_handle, child_name, display_path)? {
+        Ok(h) => Ok(h),
+        Err(status) => Err(TweakError::Safety(format!(
+            "Failed to open directory handle for {:?}: NTSTATUS(0x{:08X})",
+            display_path, status.0 as u32
+        ))),
+    }
+}
+
+/// Internal helper: deletes a file safely relative to an open parent directory handle without
+/// following reparse points, returning `Ok(Some(file_size))` if removed or `Ok(None)` if skipped
+/// (reparse point or directory).
+fn safe_delete_file_via_handle_with_size(
+    parent_handle: HANDLE,
+    child_name: &OsStr,
+    display_path: &Path,
+) -> Result<Option<u64>> {
+    let handle = match open_child_handle_relative(
+        parent_handle,
+        child_name,
+        0x0001_0000 | 0x0080 | 0x0010_0000, // DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+    )? {
+        Ok(h) => h,
+        Err(status) => {
+            return Err(TweakError::Safety(format!(
+                "Failed to open handle for file deletion {:?}: NTSTATUS(0x{:08X})",
+                display_path, status.0 as u32
             )));
         }
     };
@@ -159,7 +410,7 @@ fn safe_delete_file_via_handle_with_size(path: &Path) -> Result<Option<u64>> {
     if let Err(e) = ok {
         return Err(TweakError::Safety(format!(
             "Failed to query file information by handle for {:?}: {}",
-            path, e
+            display_path, e
         )));
     }
 
@@ -192,11 +443,76 @@ fn safe_delete_file_via_handle_with_size(path: &Path) -> Result<Option<u64>> {
     if let Err(e) = set_res {
         return Err(TweakError::Safety(format!(
             "Handle-based deletion (FileDispositionInfo) failed for {:?}: {}",
-            path, e
+            display_path, e
         )));
     }
 
     Ok(Some(file_size))
+}
+
+fn safe_delete_optional_file_relative(
+    parent_handle: HANDLE,
+    child_name: &OsStr,
+    display_path: &Path,
+) -> Result<()> {
+    let handle = match open_child_handle_relative(
+        parent_handle,
+        child_name,
+        0x0001_0000 | 0x0080 | 0x0010_0000, // DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+    )? {
+        Ok(h) => h,
+        Err(status)
+            if status.0 == STATUS_OBJECT_NAME_NOT_FOUND_RAW
+                || status.0 == STATUS_OBJECT_PATH_NOT_FOUND_RAW =>
+        {
+            return Ok(());
+        }
+        Err(status) => {
+            return Err(TweakError::Safety(format!(
+                "Failed to open handle for file deletion {:?}: NTSTATUS(0x{:08X})",
+                display_path, status.0 as u32
+            )));
+        }
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
+    if let Err(e) = ok {
+        return Err(TweakError::Safety(format!(
+            "Failed to query file information by handle for {:?}: {}",
+            display_path, e
+        )));
+    }
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+    {
+        return Err(TweakError::Safety(format!(
+            "Skipped non-cache file: {display_path:?}"
+        )));
+    }
+
+    let disp = FILE_DISPOSITION_INFO {
+        DeleteFile: windows::Win32::Foundation::BOOLEAN(1),
+    };
+    let set_res = unsafe {
+        SetFileInformationByHandle(
+            handle.0,
+            FileDispositionInfo,
+            &disp as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if let Err(e) = set_res {
+        return Err(TweakError::Safety(format!(
+            "Handle-based deletion (FileDispositionInfo) failed for {:?}: {}",
+            display_path, e
+        )));
+    }
+
+    Ok(())
 }
 
 /// Deletes a file safely using an open Windows handle without following reparse points.
@@ -204,40 +520,44 @@ fn safe_delete_file_via_handle_with_size(path: &Path) -> Result<Option<u64>> {
 /// Returns Ok(true) if removed, Ok(false) if skipped (e.g. reparse point or directory detected on handle),
 /// or Err on I/O failure.
 pub fn safe_delete_file_via_handle(path: &Path) -> Result<bool> {
-    Ok(safe_delete_file_via_handle_with_size(path)?.is_some())
+    let parent = path.parent().ok_or_else(|| {
+        TweakError::Safety(format!(
+            "Failed to open handle for file deletion {:?}: missing parent directory",
+            path
+        ))
+    })?;
+    let child_name = path.file_name().ok_or_else(|| {
+        TweakError::Safety(format!(
+            "Failed to open handle for file deletion {:?}: missing file name",
+            path
+        ))
+    })?;
+    let parent_handle = open_verified_dir_handle(parent)?;
+    Ok(safe_delete_file_via_handle_with_size(parent_handle.0, child_name, path)?.is_some())
 }
 
-/// Deletes an empty directory safely using an open Windows handle without following reparse points.
+/// Deletes an empty directory safely relative to an open parent directory handle without
+/// following reparse points.
 /// Checks reparse attributes on the opened handle.
 /// Returns Ok(true) if removed, Ok(false) if skipped (e.g. reparse point or non-directory detected on handle),
 /// or Err on I/O failure.
-pub fn safe_delete_dir_via_handle(path: &Path) -> Result<bool> {
-    let wide = path_to_wide_checked(path)?;
-
-    let handle_raw = unsafe {
-        CreateFileW(
-            PCWSTR::from_raw(wide.as_ptr()),
-            0x00010000 | 0x0080, // DELETE | FILE_READ_ATTRIBUTES
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, // Directory semantics + do not follow reparse points!
-            None,
-        )
-    };
-
-    let handle = match handle_raw {
-        Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => SafeHandle(h),
-        Err(e) => {
+fn safe_delete_dir_via_parent_handle(
+    parent_handle: HANDLE,
+    child_name: &OsStr,
+    display_path: &Path,
+) -> Result<bool> {
+    let handle = match open_child_handle_relative(
+        parent_handle,
+        child_name,
+        0x0001_0000 | 0x0080 | 0x0010_0000, // DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+    )? {
+        Ok(h) => h,
+        Err(status) => {
             return Err(TweakError::Safety(format!(
-                "Failed to open handle for directory deletion {:?}: {}",
-                path, e
-            )));
-        }
-        _ => {
-            return Err(TweakError::Safety(format!(
-                "Invalid handle returned for directory deletion {:?}",
-                path
+                "Failed to open handle for directory deletion {:?}: NTSTATUS(0x{:08X})",
+                display_path, status.0 as u32
             )));
         }
     };
@@ -247,7 +567,7 @@ pub fn safe_delete_dir_via_handle(path: &Path) -> Result<bool> {
     if let Err(e) = ok {
         return Err(TweakError::Safety(format!(
             "Failed to query directory information by handle for {:?}: {}",
-            path, e
+            display_path, e
         )));
     }
 
@@ -277,11 +597,32 @@ pub fn safe_delete_dir_via_handle(path: &Path) -> Result<bool> {
     if let Err(e) = set_res {
         return Err(TweakError::Safety(format!(
             "Handle-based directory deletion (FileDispositionInfo) failed for {:?}: {}",
-            path, e
+            display_path, e
         )));
     }
 
     Ok(true)
+}
+
+/// Deletes an empty directory safely using an open Windows handle without following reparse points.
+/// Checks reparse attributes on the opened handle.
+/// Returns Ok(true) if removed, Ok(false) if skipped (e.g. reparse point or non-directory detected on handle),
+/// or Err on I/O failure.
+pub fn safe_delete_dir_via_handle(path: &Path) -> Result<bool> {
+    let parent = path.parent().ok_or_else(|| {
+        TweakError::Safety(format!(
+            "Failed to open handle for directory deletion {:?}: missing parent directory",
+            path
+        ))
+    })?;
+    let child_name = path.file_name().ok_or_else(|| {
+        TweakError::Safety(format!(
+            "Failed to open handle for directory deletion {:?}: missing directory name",
+            path
+        ))
+    })?;
+    let parent_handle = open_verified_dir_handle(parent)?;
+    safe_delete_dir_via_parent_handle(parent_handle.0, child_name, path)
 }
 
 fn normalize_path_key(p: &Path) -> String {
@@ -711,13 +1052,13 @@ pub fn clear_spool_queue_with_stats_with_root(
     target_path: &Path,
     system_root: &Path,
 ) -> Result<CleanupStats> {
-    validate_spool_cleanup_path_with_root(target_path, system_root)?;
-    clear_directory_contents_internal(target_path)
+    let canonical = validate_spool_cleanup_path_with_root(target_path, system_root)?;
+    clear_directory_contents_internal(&canonical)
 }
 
 pub fn clear_safe_directory_with_stats(target_path: &Path) -> Result<CleanupStats> {
-    validate_safe_cleanup_path(target_path)?;
-    clear_directory_contents_internal(target_path)
+    let canonical = validate_safe_cleanup_path(target_path)?;
+    clear_directory_contents_internal(&canonical)
 }
 
 /// Verifies using Windows kernel handles that neither the given path nor any of its ancestors
@@ -805,7 +1146,7 @@ pub fn open_verified_dir_handle(path: &Path) -> Result<SafeHandle> {
         CreateFileW(
             PCWSTR::from_raw(wide.as_ptr()),
             0x0001 | 0x0080, // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SHARE_READ,
             None,
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -878,34 +1219,175 @@ pub(crate) fn lock_local_directory(path: &Path) -> Result<Vec<SafeHandle>> {
 pub(crate) fn clear_explorer_caches(local: &Path) -> Result<()> {
     let icon_file = local.join("IconCache.db");
     validate_safe_cleanup_path(&icon_file)?;
-    let _local_guard = lock_local_directory(local)?;
-    let remove_file = |path: &Path| -> Result<()> {
-        if !safe_delete_file_via_handle(path)? {
-            return Err(TweakError::Safety(format!(
-                "Skipped non-cache file: {path:?}"
-            )));
-        }
-        Ok(())
-    };
-    if icon_file.try_exists()? {
-        remove_file(&icon_file)?;
-    }
+    let local_guard = lock_local_directory(local)?;
+    let local_handle = local_guard
+        .last()
+        .ok_or_else(|| TweakError::Safety(format!("Failed to lock directory: {local:?}")))?
+        .0;
+
+    safe_delete_optional_file_relative(local_handle, OsStr::new("IconCache.db"), &icon_file)?;
+
     let explorer = local.join(r"Microsoft\Windows\Explorer");
     validate_safe_cleanup_path(&explorer)?;
-    if explorer.try_exists()? {
-        let _guard = lock_directory_chain(&explorer, local)?;
-        for entry in fs::read_dir(&explorer)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if (name.starts_with("iconcache_") || name.starts_with("thumbcache_"))
-                && name.ends_with(".db")
-                && entry.file_type()?.is_file()
+
+    let mut current_handle = local_handle;
+    let mut current_path = local.to_path_buf();
+    let mut sub_guards = Vec::with_capacity(3);
+    for component in ["Microsoft", "Windows", "Explorer"] {
+        current_path.push(component);
+        match open_verified_dir_handle_relative_status(
+            current_handle,
+            OsStr::new(component),
+            &current_path,
+        )? {
+            Ok(guard) => {
+                current_handle = guard.0;
+                sub_guards.push(guard);
+            }
+            Err(status)
+                if status.0 == STATUS_OBJECT_NAME_NOT_FOUND_RAW
+                    || status.0 == STATUS_OBJECT_PATH_NOT_FOUND_RAW =>
             {
-                remove_file(&entry.path())?;
+                return Ok(());
+            }
+            Err(status) => {
+                return Err(TweakError::Safety(format!(
+                    "Failed to open directory handle for {:?}: NTSTATUS(0x{:08X})",
+                    current_path, status.0 as u32
+                )));
+            }
+        }
+    }
+
+    for entry in enumerate_dir_entries_by_handle(current_handle)? {
+        if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0
+            || (entry.attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+        {
+            continue;
+        }
+        let name = entry.name.to_string_lossy().to_ascii_lowercase();
+        if (name.starts_with("iconcache_") || name.starts_with("thumbcache_"))
+            && name.ends_with(".db")
+        {
+            let entry_path = explorer.join(&entry.name);
+            if safe_delete_file_via_handle_with_size(current_handle, &entry.name, &entry_path)?
+                .is_none()
+            {
+                return Err(TweakError::Safety(format!(
+                    "Skipped non-cache file: {entry_path:?}"
+                )));
             }
         }
     }
     Ok(())
+}
+
+fn clear_dir_handle_recursive(
+    dir_handle: HANDLE,
+    dir_path: &Path,
+    depth: usize,
+    stats: &mut CleanupStats,
+) {
+    if depth >= MAX_CLEANUP_DEPTH {
+        stats.dirs_failed += 1;
+        stats.errors.push(format!(
+            "Maximum cleanup recursion depth ({}) exceeded at {:?}",
+            MAX_CLEANUP_DEPTH, dir_path
+        ));
+        return;
+    }
+
+    let entries = match enumerate_dir_entries_by_handle(dir_handle) {
+        Ok(e) => e,
+        Err(e) => {
+            stats.dirs_failed += 1;
+            stats
+                .errors
+                .push(format!("Failed to read directory {:?}: {}", dir_path, e));
+            return;
+        }
+    };
+
+    let mut subdirs = Vec::new();
+
+    for entry in entries {
+        let entry_path = dir_path.join(&entry.name);
+
+        if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
+            stats.files_failed += 1;
+            stats.errors.push(format!(
+                "Skipping reparse point or symlink entry: {:?}",
+                entry_path
+            ));
+            continue;
+        }
+
+        if (entry.attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            subdirs.push(entry.name);
+        } else {
+            match safe_delete_file_via_handle_with_size(dir_handle, &entry.name, &entry_path) {
+                Ok(Some(size)) => {
+                    stats.bytes_freed += size;
+                    stats.files_removed += 1;
+                }
+                Ok(None) => {
+                    stats.files_failed += 1;
+                    stats.errors.push(format!(
+                        "File {:?} was skipped by handle deletion",
+                        entry_path
+                    ));
+                }
+                Err(e) => {
+                    stats.files_failed += 1;
+                    stats
+                        .errors
+                        .push(format!("Failed to remove file {:?}: {}", entry_path, e));
+                }
+            }
+        }
+    }
+
+    for subdir_name in subdirs {
+        let subdir_path = dir_path.join(&subdir_name);
+
+        let child_guard =
+            match open_verified_dir_handle_relative(dir_handle, &subdir_name, &subdir_path) {
+                Ok(h) => h,
+                Err(e) => {
+                    stats.dirs_failed += 1;
+                    stats.errors.push(format!(
+                        "Directory handle verification failed for {:?}: {}",
+                        subdir_path, e
+                    ));
+                    continue;
+                }
+            };
+
+        clear_dir_handle_recursive(child_guard.0, &subdir_path, depth + 1, stats);
+
+        // Release the FILE_SHARE_READ-only handle before opening with DELETE access relative to dir_handle.
+        drop(child_guard);
+
+        match safe_delete_dir_via_parent_handle(dir_handle, &subdir_name, &subdir_path) {
+            Ok(true) => {
+                stats.dirs_removed += 1;
+            }
+            Ok(false) => {
+                stats.dirs_failed += 1;
+                stats.errors.push(format!(
+                    "Directory {:?} was skipped by handle deletion",
+                    subdir_path
+                ));
+            }
+            Err(e) => {
+                stats.dirs_failed += 1;
+                stats.errors.push(format!(
+                    "Failed to remove directory {:?}: {}",
+                    subdir_path, e
+                ));
+            }
+        }
+    }
 }
 
 fn clear_directory_contents_internal(canonical_root: &Path) -> Result<CleanupStats> {
@@ -914,194 +1396,19 @@ fn clear_directory_contents_internal(canonical_root: &Path) -> Result<CleanupSta
         Err(e) => return Err(e.into()),
         Ok(_) => {}
     }
-    let _root_guard = lock_local_directory(canonical_root)?;
+    let root_guard = lock_local_directory(canonical_root)?;
+    let root_handle = root_guard
+        .last()
+        .ok_or_else(|| {
+            TweakError::Safety(format!(
+                "Failed to lock root directory: {:?}",
+                canonical_root
+            ))
+        })?
+        .0;
 
-    let mut queue = VecDeque::new();
-    queue.push_back(canonical_root.to_path_buf());
-
-    let mut dirs_to_remove = Vec::new();
     let mut stats = CleanupStats::default();
-
-    while let Some(current_dir) = queue.pop_front() {
-        // Boundary safety check: Ensure current_dir is inside canonical_root
-        if !current_dir.starts_with(canonical_root) {
-            return Err(TweakError::Safety(format!(
-                "Directory escaped sandbox root: {:?}",
-                current_dir
-            )));
-        }
-
-        // Verify ancestor chain for current_dir before reading its entries
-        let _ancestors = match lock_directory_chain(
-            current_dir
-                .parent()
-                .filter(|p| p.starts_with(canonical_root))
-                .unwrap_or(canonical_root),
-            canonical_root,
-        ) {
-            Ok(guards) => guards,
-            Err(e) => {
-                stats.dirs_failed += 1;
-                stats.errors.push(format!(
-                    "Ancestor verification failed for directory {:?}: {}",
-                    current_dir, e
-                ));
-                continue;
-            }
-        };
-
-        // Verify current directory handle directly
-        let _dir_guard = match if current_dir == canonical_root {
-            Ok(None)
-        } else {
-            open_verified_dir_handle(&current_dir).map(Some)
-        } {
-            Ok(h) => h,
-            Err(e) => {
-                stats.dirs_failed += 1;
-                stats.errors.push(format!(
-                    "Directory handle verification failed for {:?}: {}",
-                    current_dir, e
-                ));
-                continue;
-            }
-        };
-
-        let entries = match fs::read_dir(&current_dir) {
-            Ok(e) => e,
-            Err(e) => {
-                stats.dirs_failed += 1;
-                stats
-                    .errors
-                    .push(format!("Failed to read directory {:?}: {}", current_dir, e));
-                continue;
-            }
-        };
-
-        for entry in entries {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    stats.files_failed += 1;
-                    stats
-                        .errors
-                        .push(format!("Failed to read directory entry: {}", e));
-                    continue;
-                }
-            };
-
-            let entry_path = entry.path();
-
-            if !entry_path.starts_with(canonical_root) {
-                stats.files_failed += 1;
-                stats
-                    .errors
-                    .push(format!("Entry escaped sandbox root: {:?}", entry_path));
-                continue;
-            }
-
-            // NOTE: `_root_guard`, `_ancestors`, and `_dir_guard` hold open non-FILE_SHARE_DELETE
-            // handles to the entire ancestor chain of `current_dir`, preventing ancestor swaps
-            // without redundant per-file kernel handle re-verification.
-            let ft = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(e) => {
-                    stats.files_failed += 1;
-                    stats
-                        .errors
-                        .push(format!("Failed to read file type {:?}: {}", entry_path, e));
-                    continue;
-                }
-            };
-
-            if ft.is_symlink() {
-                stats.files_failed += 1;
-                stats.errors.push(format!(
-                    "Skipping reparse point or symlink entry: {:?}",
-                    entry_path
-                ));
-                continue;
-            }
-
-            if ft.is_file() {
-                match safe_delete_file_via_handle_with_size(&entry_path) {
-                    Ok(Some(size)) => {
-                        stats.bytes_freed += size;
-                        stats.files_removed += 1;
-                    }
-                    Ok(None) => {
-                        stats.files_failed += 1;
-                        stats.errors.push(format!(
-                            "File {:?} was skipped by handle deletion",
-                            entry_path
-                        ));
-                    }
-                    Err(e) => {
-                        stats.files_failed += 1;
-                        stats
-                            .errors
-                            .push(format!("Failed to remove file {:?}: {}", entry_path, e));
-                    }
-                }
-            } else if ft.is_dir() {
-                // Guard against non-symlink/non-mountpoint reparse points on directories before queueing
-                if is_reparse_point(&entry_path) {
-                    stats.files_failed += 1;
-                    stats.errors.push(format!(
-                        "Skipping reparse point or symlink entry: {:?}",
-                        entry_path
-                    ));
-                    continue;
-                }
-                dirs_to_remove.push(entry_path.clone());
-                queue.push_back(entry_path);
-            }
-        }
-    }
-
-    // Remove empty subdirectories from deepest to shallowest
-    dirs_to_remove.reverse();
-    for d in dirs_to_remove {
-        if d == canonical_root {
-            continue;
-        }
-
-        if !d.starts_with(canonical_root) {
-            continue;
-        }
-
-        // Verify ancestor chain before deleting directory
-        let _ancestors =
-            match lock_directory_chain(d.parent().unwrap_or(canonical_root), canonical_root) {
-                Ok(guards) => guards,
-                Err(e) => {
-                    stats.dirs_failed += 1;
-                    stats.errors.push(format!(
-                        "Ancestor validation failed before removing directory {:?}: {}",
-                        d, e
-                    ));
-                    continue;
-                }
-            };
-
-        match safe_delete_dir_via_handle(&d) {
-            Ok(true) => {
-                stats.dirs_removed += 1;
-            }
-            Ok(false) => {
-                stats.dirs_failed += 1;
-                stats
-                    .errors
-                    .push(format!("Directory {:?} was skipped by handle deletion", d));
-            }
-            Err(e) => {
-                stats.dirs_failed += 1;
-                stats
-                    .errors
-                    .push(format!("Failed to remove directory {:?}: {}", d, e));
-            }
-        }
-    }
+    clear_dir_handle_recursive(root_handle, canonical_root, 0, &mut stats);
 
     Ok(stats)
 }

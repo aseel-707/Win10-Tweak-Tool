@@ -133,34 +133,29 @@ pub fn is_valid_appx_name(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'-'))
 }
 
-/// Validates a BCD element identifier, blocking flags and kernel-integrity-weakening elements.
+/// Validates a BCD element identifier against the strict allowlist of elements
+/// managed by this tool.
 pub fn is_valid_bcd_element(s: &str) -> bool {
-    if s.is_empty() || s.len() > 64 || s.starts_with(['-', '/']) {
-        return false;
-    }
-    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return false;
-    }
-    let lower = s.to_ascii_lowercase();
-    !matches!(
-        lower.as_str(),
-        "testsigning"
-            | "nointegritychecks"
-            | "disable_integrity_checks"
-            | "debug"
-            | "bootdebug"
-            | "loadoptions"
-            | "noexecute"
-    )
+    s.eq_ignore_ascii_case("disabledynamictick")
 }
 
-/// Validates a BCD element value token (ASCII alphanumeric or `._-`, no leading `-`/`/`).
+/// Validates a BCD element value token against the strict allowlist of boolean values.
 pub fn is_valid_bcd_value(s: &str) -> bool {
-    if s.is_empty() || s.len() > 128 || s.starts_with(['-', '/']) {
-        return false;
+    s.eq_ignore_ascii_case("yes")
+        || s.eq_ignore_ascii_case("no")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("off")
+}
+
+/// Validates a BCD `(element, value)` pair against the strict per-element allowlist.
+pub fn is_valid_bcd_setting(name: &str, value: &str) -> bool {
+    if name.eq_ignore_ascii_case("disabledynamictick") {
+        is_valid_bcd_value(value)
+    } else {
+        false
     }
-    s.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Validates a DNS-over-HTTPS (DoH) URI template (`https://`, ASCII graphic, no quotes/metachars).

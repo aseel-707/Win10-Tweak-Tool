@@ -8,7 +8,7 @@ pub fn set_bcd_value(name: &str, value: &str) -> Result<()> {
             name
         )));
     }
-    if !crate::is_valid_bcd_value(value) {
+    if !crate::is_valid_bcd_setting(name, value) {
         return Err(TweakError::Safety(format!(
             "Invalid BCD element value for '{}': '{}'",
             name, value
