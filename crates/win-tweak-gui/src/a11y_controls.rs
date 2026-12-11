@@ -29,8 +29,9 @@ pub fn accessible_label<'a>(lang: AppLang, ar: &'a str, en: &'a str) -> &'a str 
     }
 }
 
-/// Renders a `ComboBox` with a persistent bilingual visible label bound via
-/// `egui::ComboBox::from_label` and programmatic AccessKit name + selected value.
+/// Renders a `ComboBox` with a persistent bilingual visible label and
+/// programmatic AccessKit name + selected value (using unshaped logical Arabic
+/// for both the label and combo box nodes).
 pub fn labeled_combo_box<R>(
     ui: &mut egui::Ui,
     lang: AppLang,
@@ -42,21 +43,33 @@ pub fn labeled_combo_box<R>(
     let visible = visible_label(lang, label_ar, label_en);
     let a11y_name = accessible_label(lang, label_ar, label_en);
 
-    let ir = egui::ComboBox::from_label(visible)
-        .selected_text(selected_text)
-        .show_ui(ui, add_contents);
+    ui.horizontal(|ui| {
+        let combo = egui::ComboBox::from_id_salt(a11y_name)
+            .selected_text(selected_text)
+            .show_ui(ui, add_contents);
 
-    ir.response.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(
-            egui::WidgetType::ComboBox,
-            ui.is_enabled(),
-            a11y_name,
-        );
-        info.current_text_value = Some(selected_text.to_string());
-        info
-    });
+        let label_response = ui.label(visible);
+        label_response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), a11y_name)
+        });
 
-    ir
+        let response = combo.response.labelled_by(label_response.id);
+        response.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(
+                egui::WidgetType::ComboBox,
+                ui.is_enabled(),
+                a11y_name,
+            );
+            info.current_text_value = Some(selected_text.to_string());
+            info
+        });
+
+        egui::InnerResponse {
+            inner: combo.inner,
+            response,
+        }
+    })
+    .inner
 }
 
 /// Renders a single-line search `TextEdit` paired with a persistent adjacent
@@ -82,12 +95,15 @@ pub fn labeled_search_input(
         egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), a11y_label)
     });
 
-    ui.add(
-        egui::TextEdit::singleline(query)
-            .hint_text(hint)
-            .desired_width(desired_width),
-    )
-    .labelled_by(label_response.id)
+    let response = ui
+        .add(
+            egui::TextEdit::singleline(query)
+                .hint_text(hint)
+                .desired_width(desired_width),
+        )
+        .labelled_by(label_response.id);
+    crate::a11y::set_accessible_name(ui.ctx(), response.id, a11y_label);
+    response
 }
 
 /// Renders an action button with explicit bilingual visible context and a
