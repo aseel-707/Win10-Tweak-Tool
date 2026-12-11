@@ -4807,11 +4807,33 @@ mod tests {
             let plan_pos = find_text_center(&out.shapes, "Preview Plan")
                 .expect("Preview Plan button must be visible");
             let _ = click_at(&ctx, &mut app, size, plan_pos);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.is_plan_review_loading() && std::time::Instant::now() < deadline {
+                app.poll_worker_results(None);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                !app.is_plan_review_loading(),
+                "Preset '{}' plan review worker timed out",
+                name
+            );
+            if let Some(ActiveModal::PlanReview(ref modal)) = app.active_modal {
+                let plan = modal
+                    .plan
+                    .as_ref()
+                    .expect("Plan review modal must populate plan");
+                assert!(
+                    plan.success,
+                    "Preset '{}' failed Preview Plan: {}",
+                    name, plan.message
+                );
+            }
             assert!(
                 !app.status_is_error,
                 "Preset '{}' failed Preview Plan: {}",
                 name, app.status_message
             );
+            app.active_modal = None;
 
             // Dry-run apply the exact preset keys
             let keys: Vec<String> = app.selected_keys.iter().cloned().collect();
@@ -4867,11 +4889,33 @@ mod tests {
             let plan_pos = find_text_center(&out.shapes, "Preview Plan")
                 .expect("Preview Plan button must exist");
             let _ = click_at(&ctx, &mut app, size, plan_pos);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.is_plan_review_loading() && std::time::Instant::now() < deadline {
+                app.poll_worker_results(None);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                !app.is_plan_review_loading(),
+                "Select All on {:?} plan review worker timed out",
+                tab
+            );
+            if let Some(ActiveModal::PlanReview(ref modal)) = app.active_modal {
+                let plan = modal
+                    .plan
+                    .as_ref()
+                    .expect("Plan review modal must populate plan");
+                assert!(
+                    plan.success,
+                    "Select All on {:?} caused plan conflict: {}",
+                    tab, plan.message
+                );
+            }
             assert!(
                 !app.status_is_error,
                 "Select All on {:?} caused plan conflict: {}",
                 tab, app.status_message
             );
+            app.active_modal = None;
         }
 
         // Dry-run apply the combined Select-All set across ALL 11 tabs
@@ -5523,6 +5567,7 @@ mod tests {
         assert!(!app.is_busy);
         assert!(app.is_plan_review_loading());
 
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
         let loading_out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
         assert!(find_text_center(
             &loading_out.shapes,
@@ -5567,6 +5612,7 @@ mod tests {
         app.poll_worker_results(None);
         assert!(!app.is_plan_review_loading());
 
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
         let ready_out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
         assert!(find_text_center(&ready_out.shapes, "AllowTelemetry").is_some());
         assert!(find_text_center(&ready_out.shapes, "Confirm & Apply (3)").is_some());
@@ -5604,6 +5650,7 @@ mod tests {
         // Opening restore confirmation modal must not spawn restore worker
         app.open_restore_confirm();
         assert!(!app.is_busy);
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
         let modal_out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
         assert!(find_text_center(&modal_out.shapes, "Confirm & Restore").is_some());
         assert!(find_text_center(&modal_out.shapes, "snapshot_001.json").is_some());
