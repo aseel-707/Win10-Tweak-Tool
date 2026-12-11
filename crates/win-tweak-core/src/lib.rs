@@ -65,11 +65,6 @@ use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
-#[cfg(windows)]
-extern "system" {
-    fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
-}
-
 /// Validates that a string is safe to pass to PowerShell (no control chars, NUL,
 /// ASCII quotes, Unicode single/double quotes U+2018..=U+201F, or shell metacharacters).
 pub fn is_valid_powershell_safe_str(s: &str) -> bool {
@@ -241,7 +236,9 @@ fn resolve_system32_dir() -> Result<PathBuf> {
     #[cfg(windows)]
     let raw_sys32: Option<PathBuf> = {
         let mut buf = [0u16; 512];
-        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        let len = unsafe {
+            windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buf))
+        };
         if len > 0 && (len as usize) < buf.len() {
             let s = String::from_utf16_lossy(&buf[..len as usize]);
             if !s.is_empty() {
