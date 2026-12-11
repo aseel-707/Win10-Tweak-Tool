@@ -338,23 +338,18 @@ pub fn accessible_status_region(
         builder.set_name(name);
     });
 
+    let status_text = crate::bidi::LocalizedText::new(shaped_message, logical_message);
     let resp = ctx.with_accessibility_parent(id, || {
         if is_busy {
             ui.horizontal(|ui| {
                 ui.spinner();
-                accessible_wrapped_label(
-                    ui,
-                    egui::RichText::new(shaped_message).color(color),
-                    logical_message,
-                );
+                crate::widgets::localized_label_styled(ui, &status_text, true, |rt| {
+                    rt.color(color)
+                });
             })
             .response
         } else {
-            accessible_wrapped_label(
-                ui,
-                egui::RichText::new(shaped_message).color(color),
-                logical_message,
-            )
+            crate::widgets::localized_label_styled(ui, &status_text, true, |rt| rt.color(color))
         }
     });
 

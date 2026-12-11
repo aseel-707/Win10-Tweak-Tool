@@ -1,0 +1,348 @@
+//! Shared accessible widget helpers that separate visually shaped Arabic glyphs
+//! from logical Unicode strings for AccessKit and clipboard operations.
+
+use eframe::egui;
+
+use crate::bidi::LocalizedText;
+
+/// Sets the BCP-47 language tag (e.g. `"ar"` or `"en"`) on the root AccessKit node.
+pub fn set_root_language(ctx: &egui::Context, language: &str) {
+    ctx.accesskit_node_builder(egui::accesskit_root_id(), |builder| {
+        builder.set_language(language.to_owned());
+    });
+}
+
+fn apply_logical_accessibility_and_copy(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    widget_type: egui::WidgetType,
+    enabled: bool,
+    selected: Option<bool>,
+    logical: &str,
+) {
+    let effective_enabled = ui.is_enabled() && enabled;
+    response.widget_info(|| match selected {
+        Some(is_selected) => {
+            egui::WidgetInfo::selected(widget_type, effective_enabled, is_selected, logical)
+        }
+        None => egui::WidgetInfo::labeled(widget_type, effective_enabled, logical),
+    });
+
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_name(logical.to_owned());
+    });
+
+    let copy_requested = (response.hovered() || response.has_focus())
+        && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+    if copy_requested {
+        ui.ctx().copy_text(logical.to_owned());
+    }
+
+    let logical_for_menu = logical.to_owned();
+    response.context_menu(|ui| {
+        if ui.button("Copy").clicked() {
+            ui.ctx().copy_text(logical_for_menu.clone());
+            ui.close_menu();
+        }
+    });
+}
+
+/// Renders a button displaying `text.visual` while exposing `text.logical`
+/// to AccessKit and clipboard actions.
+pub fn localized_button(ui: &mut egui::Ui, text: &LocalizedText) -> egui::Response {
+    localized_button_styled(ui, text, true, |rt| rt)
+}
+
+/// Renders a styled, optionally enabled button displaying `text.visual` while
+/// exposing `text.logical` to AccessKit and clipboard actions.
+pub fn localized_button_styled(
+    ui: &mut egui::Ui,
+    text: &LocalizedText,
+    enabled: bool,
+    style: impl FnOnce(egui::RichText) -> egui::RichText,
+) -> egui::Response {
+    let rich = style(egui::RichText::new(text.visual()));
+    let response = if enabled {
+        ui.add(egui::Button::new(rich))
+    } else {
+        ui.add_enabled(false, egui::Button::new(rich))
+    };
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::Button,
+        enabled,
+        None,
+        text.logical(),
+    );
+    response
+}
+
+/// Renders a checkbox displaying `text.visual` while exposing `text.logical`
+/// to AccessKit and clipboard actions.
+pub fn localized_checkbox(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    text: &LocalizedText,
+) -> egui::Response {
+    localized_checkbox_enabled(ui, true, checked, text)
+}
+
+/// Renders an optionally enabled checkbox displaying `text.visual` while
+/// exposing `text.logical` to AccessKit and clipboard actions.
+pub fn localized_checkbox_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    checked: &mut bool,
+    text: &LocalizedText,
+) -> egui::Response {
+    localized_checkbox_with_description(ui, enabled, checked, text, None)
+}
+
+/// Renders an optionally enabled checkbox displaying `text.visual` while
+/// exposing `text.logical` and optional `description` to AccessKit and clipboard actions.
+pub fn localized_checkbox_with_description(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    checked: &mut bool,
+    text: &LocalizedText,
+    description: Option<&str>,
+) -> egui::Response {
+    let response = if enabled {
+        ui.checkbox(checked, text.visual())
+    } else {
+        ui.add_enabled(false, egui::Checkbox::new(checked, text.visual()))
+    };
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::Checkbox,
+        enabled,
+        Some(*checked),
+        text.logical(),
+    );
+    if let Some(desc) = description {
+        if !desc.is_empty() {
+            ui.ctx().accesskit_node_builder(response.id, |builder| {
+                builder.set_description(desc.to_owned());
+            });
+        }
+    }
+    response
+}
+
+/// Renders a category navigation tab with `Role::Tab`, explicit `selected` state,
+/// `text.visual` for rendering, and `text.logical` for AccessKit and clipboard copy.
+pub fn localized_tab(ui: &mut egui::Ui, selected: bool, text: &LocalizedText) -> egui::Response {
+    let response = ui.selectable_label(selected, text.visual());
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::SelectableLabel,
+        true,
+        Some(selected),
+        text.logical(),
+    );
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_role(egui::accesskit::Role::Tab);
+        builder.set_selected(selected);
+    });
+    response
+}
+
+/// Renders a selectable label displaying `text.visual` while exposing `text.logical`
+/// to AccessKit and clipboard actions.
+pub fn localized_selectable_label(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: &LocalizedText,
+) -> egui::Response {
+    let response = ui.selectable_label(selected, text.visual());
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::SelectableLabel,
+        true,
+        Some(selected),
+        text.logical(),
+    );
+    response
+}
+
+/// Renders a label displaying `text.visual` while exposing `text.logical`
+/// to AccessKit and clipboard actions.
+pub fn localized_label(ui: &mut egui::Ui, text: &LocalizedText) -> egui::Response {
+    localized_label_styled(ui, text, false, |rt| rt)
+}
+
+/// Renders a styled, optionally wrapped label displaying `text.visual` while
+/// exposing `text.logical` to AccessKit and clipboard actions.
+pub fn localized_label_styled(
+    ui: &mut egui::Ui,
+    text: &LocalizedText,
+    wrap: bool,
+    style: impl FnOnce(egui::RichText) -> egui::RichText,
+) -> egui::Response {
+    let rich = style(egui::RichText::new(text.visual()));
+    let mut label = egui::Label::new(rich).selectable(false);
+    if wrap {
+        label = label.wrap();
+    }
+    let response = ui.add(label);
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::Label,
+        true,
+        None,
+        text.logical(),
+    );
+    response
+}
+
+/// Renders a heading label displaying `text.visual` with logical AccessKit/clipboard text.
+pub fn localized_heading(ui: &mut egui::Ui, text: &LocalizedText) -> egui::Response {
+    localized_label_styled(ui, text, false, |rt| rt.heading())
+}
+
+/// Renders a bold/strong label displaying `text.visual` with logical AccessKit/clipboard text.
+pub fn localized_strong(ui: &mut egui::Ui, text: &LocalizedText) -> egui::Response {
+    localized_label_styled(ui, text, false, |rt| rt.strong())
+}
+
+/// Renders a colored label displaying `text.visual` with logical AccessKit/clipboard text.
+pub fn localized_colored_label(
+    ui: &mut egui::Ui,
+    color: egui::Color32,
+    text: &LocalizedText,
+) -> egui::Response {
+    localized_label_styled(ui, text, false, |rt| rt.color(color))
+}
+
+/// Renders a wrapped label displaying `text.visual` with logical AccessKit/clipboard text.
+pub fn localized_wrapped_label(ui: &mut egui::Ui, text: &LocalizedText) -> egui::Response {
+    localized_label_styled(ui, text, true, |rt| rt)
+}
+
+/// Renders a single-line text input whose visual hint uses `hint.visual` and whose
+/// AccessKit accessible name uses `hint.logical`.
+pub fn localized_text_edit_singleline(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &LocalizedText,
+    desired_width: f32,
+) -> egui::Response {
+    let response = ui.add(
+        egui::TextEdit::singleline(value)
+            .hint_text(hint.visual())
+            .desired_width(desired_width),
+    );
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_name(hint.logical().to_owned());
+    });
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contains_presentation_forms(s: &str) -> bool {
+        s.chars().any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c))
+    }
+
+    #[test]
+    fn test_localized_widgets_expose_logical_accesskit_names_and_copy() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        let btn_text = LocalizedText::shaped("تطبيق التعديلات المختارة");
+        let chk_text = LocalizedText::shaped("تعطيل القياس عن بُعد");
+        let tab_text = LocalizedText::shaped("الأمان والخصوصية");
+        let lbl_text = LocalizedText::shaped_wrapped("تم إنشاء نقطة استعادة ويندوز بنجاح.", 40);
+
+        assert!(contains_presentation_forms(btn_text.visual()));
+        assert!(!contains_presentation_forms(btn_text.logical()));
+
+        let mut checked = true;
+        let mut label_center = egui::Pos2::ZERO;
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+
+        let out = ctx.run(raw_input, |ctx| {
+            set_root_language(ctx, "ar");
+            egui::CentralPanel::default().show(ctx, |ui| {
+                localized_button(ui, &btn_text);
+                localized_checkbox(ui, &mut checked, &chk_text);
+                localized_selectable_label(ui, true, &tab_text);
+                let resp = localized_wrapped_label(ui, &lbl_text);
+                label_center = resp.rect.center();
+            });
+        });
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit TreeUpdate must be generated when enabled");
+
+        let root_id = update
+            .tree
+            .as_ref()
+            .expect("Initial AccessKit TreeUpdate must include tree root")
+            .root;
+        let root_node = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == root_id)
+            .map(|(_, node)| node)
+            .expect("Root AccessKit node must exist");
+        assert_eq!(root_node.language(), Some("ar"));
+
+        let names: Vec<&str> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.name())
+            .collect();
+
+        for name in &names {
+            assert!(
+                !contains_presentation_forms(name),
+                "AccessKit node name must not contain Presentation Forms-B: {:?}",
+                name
+            );
+        }
+        assert!(names.contains(&btn_text.logical()));
+        assert!(names.contains(&chk_text.logical()));
+        assert!(names.contains(&tab_text.logical()));
+        assert!(names.contains(&lbl_text.logical()));
+
+        // Hover over the localized label and send Event::Copy -> must copy logical Unicode
+        let copy_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events: vec![egui::Event::PointerMoved(label_center), egui::Event::Copy],
+            ..Default::default()
+        };
+        let copy_out = ctx.run(copy_input, |ctx| {
+            set_root_language(ctx, "ar");
+            egui::CentralPanel::default().show(ctx, |ui| {
+                localized_button(ui, &btn_text);
+                localized_checkbox(ui, &mut checked, &chk_text);
+                localized_selectable_label(ui, true, &tab_text);
+                localized_wrapped_label(ui, &lbl_text);
+            });
+        });
+        assert_eq!(copy_out.platform_output.copied_text, lbl_text.logical());
+        assert!(!contains_presentation_forms(
+            &copy_out.platform_output.copied_text
+        ));
+    }
+}
