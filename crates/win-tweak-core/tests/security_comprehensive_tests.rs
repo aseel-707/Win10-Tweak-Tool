@@ -12,7 +12,8 @@ use win_tweak_core::cleaner::{
     verify_ancestor_chain_handles,
 };
 use win_tweak_core::debloat::{
-    is_safe_to_remove, restore_appx_package, PROTECTED_APPX_PATTERNS, SAFE_DEBLOAT_PATTERNS,
+    is_safe_to_remove, restore_appx_package, restore_appx_packages, PROTECTED_APPX_PATTERNS,
+    SAFE_DEBLOAT_PATTERNS,
 };
 use win_tweak_core::error::TweakError;
 use win_tweak_core::get_system32_exe;
@@ -847,6 +848,58 @@ fn test_restore_provisioned_appx_returns_explicit_irreversible_error() {
 }
 
 #[test]
+fn test_restore_appx_packages_batch_prevalidates_without_spawning() {
+    assert!(restore_appx_packages(&[]).is_empty());
+
+    let tmp = tempdir().unwrap();
+    let fake_manifest = tmp.path().join("AppxManifest.xml");
+    fs::write(&fake_manifest, "<Package/>").unwrap();
+
+    let entries = vec![
+        AppxSnapshotEntry {
+            package_name: "Microsoft.BingNews".to_string(),
+            package_family_name: "Microsoft.BingNews_8wekyb3d8bbwe".to_string(),
+            manifest_path: None,
+            is_provisioned: true,
+            owners: vec!["provisioned_app".to_string()],
+        },
+        AppxSnapshotEntry {
+            package_name: "Microsoft.BingWeather".to_string(),
+            package_family_name: "Microsoft.BingWeather_8wekyb3d8bbwe".to_string(),
+            manifest_path: Some(fake_manifest.to_string_lossy().to_string()),
+            is_provisioned: false,
+            owners: vec!["debloat".to_string()],
+        },
+        AppxSnapshotEntry {
+            package_name: "Microsoft.People".to_string(),
+            package_family_name: "Pkg\u{2019}; calc #".to_string(),
+            manifest_path: None,
+            is_provisioned: false,
+            owners: vec!["debloat".to_string()],
+        },
+        AppxSnapshotEntry {
+            package_name: "Microsoft.Todos".to_string(),
+            package_family_name: String::new(),
+            manifest_path: None,
+            is_provisioned: false,
+            owners: vec!["debloat".to_string()],
+        },
+    ];
+
+    let results = restore_appx_packages(&entries);
+    assert_eq!(results.len(), 4);
+    assert!(matches!(results[0], Err(TweakError::Debloat(_))));
+    assert!(results[0]
+        .as_ref()
+        .unwrap_err()
+        .to_string()
+        .contains("irreversible"));
+    assert!(matches!(results[1], Err(TweakError::Safety(_))));
+    assert!(matches!(results[2], Err(TweakError::Safety(_))));
+    assert!(matches!(results[3], Err(TweakError::Debloat(_))));
+}
+
+#[test]
 fn test_get_system32_exe_rejects_traversal_absolute_and_empty_inputs() {
     let malicious = [
         "",
@@ -1114,6 +1167,7 @@ fn test_bcd_and_power_reject_argument_injection_and_security_bypass() {
         delete_power_scheme, get_power_setting_value, restore_power_setting,
         set_active_power_scheme, set_power_value,
     };
+    use win_tweak_core::{is_valid_bcd_element, is_valid_bcd_setting, is_valid_bcd_value};
 
     for bad_elem in [
         "/import",
@@ -1126,9 +1180,32 @@ fn test_bcd_and_power_reject_argument_injection_and_security_bypass() {
         "bootdebug",
         "loadoptions",
         "noexecute",
+        "0x16000049",
+        "0x16000048",
+        "0x260000A0",
+        "0x25000020",
+        "nx",
+        "NX",
+        "hypervisorlaunchtype",
+        "vsmlaunchtype",
+        "flightsigning",
+        "kernel",
+        "hal",
+        "path",
+        "useplatformclock",
         "bad elem",
         "",
     ] {
+        assert!(
+            !is_valid_bcd_element(bad_elem),
+            "is_valid_bcd_element must reject element {:?}",
+            bad_elem
+        );
+        assert!(
+            !is_valid_bcd_setting(bad_elem, "yes"),
+            "is_valid_bcd_setting must reject element {:?}",
+            bad_elem
+        );
         assert!(
             matches!(set_bcd_value(bad_elem, "yes"), Err(TweakError::Safety(_))),
             "set_bcd_value must reject element {:?}",
@@ -1141,7 +1218,28 @@ fn test_bcd_and_power_reject_argument_injection_and_security_bypass() {
         );
     }
 
-    for bad_val in ["/import", "-f", "yes; calc", "", "bad value"] {
+    for bad_val in [
+        "/import",
+        "-f",
+        "yes; calc",
+        "",
+        "bad value",
+        "OptOut",
+        "AlwaysOff",
+        "1",
+        "0",
+        "yes ",
+    ] {
+        assert!(
+            !is_valid_bcd_value(bad_val),
+            "is_valid_bcd_value must reject value {:?}",
+            bad_val
+        );
+        assert!(
+            !is_valid_bcd_setting("disabledynamictick", bad_val),
+            "is_valid_bcd_setting must reject value {:?}",
+            bad_val
+        );
         assert!(
             matches!(
                 set_bcd_value("disabledynamictick", bad_val),
@@ -1149,6 +1247,50 @@ fn test_bcd_and_power_reject_argument_injection_and_security_bypass() {
             ),
             "set_bcd_value must reject value {:?}",
             bad_val
+        );
+    }
+
+    for good_elem in [
+        "disabledynamictick",
+        "DisableDynamicTick",
+        "DISABLEDYNAMICTICK",
+    ] {
+        assert!(
+            is_valid_bcd_element(good_elem),
+            "is_valid_bcd_element must accept allowlisted element {:?}",
+            good_elem
+        );
+        for good_val in ["yes", "no", "Yes", "No", "true", "false", "on", "off"] {
+            assert!(
+                is_valid_bcd_value(good_val),
+                "is_valid_bcd_value must accept allowlisted value {:?}",
+                good_val
+            );
+            assert!(
+                is_valid_bcd_setting(good_elem, good_val),
+                "is_valid_bcd_setting must accept ({:?}, {:?})",
+                good_elem,
+                good_val
+            );
+        }
+    }
+
+    let tmp_bcd = tempdir().unwrap();
+    let bcd_journal = Journal::new(Some(tmp_bcd.path().to_path_buf())).unwrap();
+    for bad_elem in [
+        "0x16000049",
+        "0x16000048",
+        "nx",
+        "hypervisorlaunchtype",
+        "kernel",
+    ] {
+        assert!(
+            matches!(
+                bcd_journal.save_bcd_original_state(bad_elem),
+                Err(TweakError::Safety(_))
+            ),
+            "Journal::save_bcd_original_state must reject element {:?}",
+            bad_elem
         );
     }
 
@@ -1277,20 +1419,81 @@ fn test_journal_rollback_rejects_escape_moves_bad_services_protected_reg_and_ove
     }
 
     // 4. Malicious BCD & Power snapshot entries rejected in pre-validation
-    let mut bad_bcd = Snapshot {
+    for bad_bcd_elem in [
+        "testsigning",
+        "0x16000049",
+        "0x16000048",
+        "0x260000A0",
+        "0x25000020",
+        "nx",
+        "hypervisorlaunchtype",
+        "vsmlaunchtype",
+        "flightsigning",
+        "kernel",
+        "hal",
+        "path",
+    ] {
+        let mut bad_bcd = Snapshot {
+            options: vec!["timerres".to_string()],
+            ..Snapshot::default()
+        };
+        bad_bcd.bcd.insert(
+            bad_bcd_elem.to_string(),
+            BcdSnapshotEntry {
+                name: bad_bcd_elem.to_string(),
+                exists: true,
+                value: Some("on".to_string()),
+                owners: vec!["timerres".to_string()],
+            },
+        );
+        assert!(
+            matches!(
+                Journal::validate_snapshot_for_restore(&bad_bcd, &[]),
+                Err(TweakError::Journal(_))
+            ),
+            "validate_snapshot_for_restore must reject non-allowlisted BCD element {:?}",
+            bad_bcd_elem
+        );
+    }
+
+    let mut bad_bcd_val = Snapshot {
         options: vec!["timerres".to_string()],
         ..Snapshot::default()
     };
-    bad_bcd.bcd.insert(
-        "testsigning".to_string(),
+    bad_bcd_val.bcd.insert(
+        "disabledynamictick".to_string(),
         BcdSnapshotEntry {
-            name: "testsigning".to_string(),
+            name: "disabledynamictick".to_string(),
             exists: true,
-            value: Some("on".to_string()),
+            value: Some("OptOut".to_string()),
             owners: vec!["timerres".to_string()],
         },
     );
-    assert!(Journal::validate_snapshot_for_restore(&bad_bcd, &[]).is_err());
+    assert!(matches!(
+        Journal::validate_snapshot_for_restore(&bad_bcd_val, &[]),
+        Err(TweakError::Journal(_))
+    ));
+
+    for valid_val in ["yes", "no", "Yes", "No"] {
+        let mut good_bcd = Snapshot {
+            options: vec!["timerres".to_string()],
+            ..Snapshot::default()
+        };
+        good_bcd.bcd.insert(
+            "disabledynamictick".to_string(),
+            BcdSnapshotEntry {
+                name: "disabledynamictick".to_string(),
+                exists: true,
+                value: Some(valid_val.to_string()),
+                owners: vec!["timerres".to_string()],
+            },
+        );
+        assert!(
+            Journal::validate_snapshot_for_restore(&good_bcd, &[]).is_ok(),
+            "validate_snapshot_for_restore must accept disabledynamictick={:?}",
+            valid_val
+        );
+    }
 
     let bad_power = Snapshot {
         options: vec!["cpu_unpark".to_string()],

@@ -289,6 +289,51 @@ fn test_benchmark_multi_entry_journal_transaction_and_revert() {
 }
 
 #[test]
+fn test_benchmark_multi_snapshot_history_revert_scaling() {
+    let test_key = "HKCU:\\Software\\WinTweakTest_BenchMultiSnapRevert";
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    const SNAPSHOT_COUNT: usize = 25;
+    const ENTRIES_PER_SNAPSHOT: usize = 10;
+
+    for s in 0..SNAPSHOT_COUNT {
+        let opt = format!("history_opt_{s:02}");
+        journal.start_snapshot(std::slice::from_ref(&opt)).unwrap();
+        journal.set_current_key(Some(opt));
+        for e in 0..ENTRIES_PER_SNAPSHOT {
+            let name = format!("HistVal_{s:02}_{e:02}");
+            journal
+                .set_reg(test_key, &name, &json!((s * 100 + e) as u32), "DWord")
+                .unwrap();
+        }
+        journal.set_current_key(None);
+        journal.complete_snapshot("Completed", &[]).unwrap();
+    }
+
+    let start_revert = Instant::now();
+    let restored = journal.revert(&[]).unwrap();
+    let revert_ms = start_revert.elapsed().as_secs_f64() * 1000.0;
+
+    for s in 0..SNAPSHOT_COUNT {
+        for e in 0..ENTRIES_PER_SNAPSHOT {
+            let name = format!("HistVal_{s:02}_{e:02}");
+            let _ = reg_remove_value(test_key, &name);
+        }
+    }
+    let _ = reg_remove_key_if_empty(test_key);
+
+    assert_eq!(restored, SNAPSHOT_COUNT);
+    println!(
+        "[PERF] Multi-snapshot History Revert ({} snapshots x {} entries): {:.2} ms ({:.2} ms/snapshot)",
+        SNAPSHOT_COUNT,
+        ENTRIES_PER_SNAPSHOT,
+        revert_ms,
+        revert_ms / SNAPSHOT_COUNT as f64
+    );
+}
+
+#[test]
 fn test_benchmark_diff_keys_gaming_and_max_presets() {
     let presets = presets_map();
     let gaming_keys = &presets["Gaming"].keys;
