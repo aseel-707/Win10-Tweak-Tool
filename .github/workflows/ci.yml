@@ -103,7 +103,6 @@ jobs:
             Write-Host "Adding Windows SDK bin directory to PATH: $sdkDir"
             Add-Content -Path $env:GITHUB_PATH -Value $sdkDir
           }
-          rc.exe /? | Select-Object -First 2
 
       - name: Build release binary
         run: cargo build --release --locked -p win-tweak-tool
