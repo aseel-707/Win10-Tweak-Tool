@@ -546,7 +546,7 @@ pub struct TweakToolApp {
     selected_keys: HashSet<String>,
     search_query: String,
     risk_filter: RiskFilter,
-    plan_review_modal: Option<TweakPlan>,
+    plan_review_modal: Option<(TweakPlan, ActiveTab)>,
     system: System,
     status_message: String,
     status_bilingual: Option<(String, String)>,
@@ -1745,7 +1745,7 @@ impl TweakToolApp {
                 true,
             );
         }
-        self.plan_review_modal = Some(plan);
+        self.plan_review_modal = Some((plan, self.active_tab));
     }
 
     fn restore_defaults(&mut self, ctx: &egui::Context) {
@@ -1996,6 +1996,7 @@ impl TweakToolApp {
                                     builder.set_description(tooltip.logical().to_owned());
                                 });
                                 if resp.clicked() {
+                                    this.plan_review_modal = None;
                                     this.selected_keys = p.keys.iter().cloned().collect();
                                     this.set_status(
                                         format!("تم اختيار تجهيز: {}", p.name_ar),
@@ -3194,20 +3195,14 @@ impl TweakToolApp {
         }
 
         a11y::tweak_card_group(ui, ("a11y_tweak_card", def.key), raw_title, |ui| {
-            let badge_reserve = 82.0
-                + if def.requires_restart { 88.0 } else { 0.0 }
-                + if is_unsupported { 105.0 } else { 0.0 }
-                + if !def.reversible { 125.0 } else { 95.0 }
-                + if def.gui_only { 85.0 } else { 0.0 }
-                + 44.0;
-            let max_chars = ((ui.available_width() - badge_reserve) / 8.0).max(24.0) as usize;
+            let max_chars = ((ui.available_width() - 48.0) / 9.0).max(20.0) as usize;
             let title = if self.lang == AppLang::Arabic {
                 LocalizedText::shaped_wrapped(def.name_ar, max_chars)
             } else {
                 LocalizedText::new(wrap_plain_words(def.name_en, max_chars), def.name_en)
             };
 
-            // Row 1: Checkbox + Title on left; Risk, Restart, Reversibility, GUI Only, Unsupported badges on right
+            // Row 1: Checkbox + Title (full card width to avoid overlap/clipping at narrow widths)
             ui.horizontal(|ui| {
                 if is_unsupported {
                     let tooltip = self.tr_fmt(
@@ -3239,73 +3234,71 @@ impl TweakToolApp {
                         self.selected_keys.remove(def.key);
                     }
                 }
-
-                // Metadata Badges on the right (added in reverse for right_to_left layout so visual order is Risk · Restart · Reversible · GUI Only · Unsupported)
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if is_unsupported {
-                        Self::render_badge_pill(
-                            ui,
-                            &unsupp_label,
-                            egui::Color32::from_rgb(255, 180, 171),
-                            egui::Color32::from_rgba_unmultiplied(147, 0, 10, 64),
-                        );
-                    }
-
-                    if def.gui_only {
-                        Self::render_badge_pill(
-                            ui,
-                            &gui_label,
-                            egui::Color32::from_rgb(123, 208, 255),
-                            egui::Color32::from_rgba_unmultiplied(0, 166, 224, 38),
-                        );
-                    }
-
-                    let (rev_fg, rev_bg) = if !def.reversible {
-                        (
-                            egui::Color32::from_rgb(255, 185, 95),
-                            egui::Color32::from_rgba_unmultiplied(226, 145, 0, 38),
-                        )
-                    } else {
-                        (
-                            egui::Color32::from_rgb(78, 222, 163),
-                            egui::Color32::from_rgba_unmultiplied(16, 185, 129, 36),
-                        )
-                    };
-                    Self::render_badge_pill(ui, &rev_label, rev_fg, rev_bg);
-
-                    if def.requires_restart {
-                        Self::render_badge_pill(
-                            ui,
-                            &restart_label,
-                            egui::Color32::from_rgb(123, 208, 255),
-                            egui::Color32::from_rgba_unmultiplied(0, 166, 224, 38),
-                        );
-                    }
-
-                    Self::render_badge_pill(ui, &risk_label, risk_fg, risk_bg);
-                });
             });
 
-            // Row 2: Wrapped localized description + optional inline advisory callout
+            // Row 2: Indented badge strip + wrapped localized description + optional inline advisory callout
             ui.add_space(3.0);
-            let desc_max_chars = ((ui.available_width() - 32.0) / 7.5).max(30.0) as usize;
-            let desc_text = self.tr_wrapped(def.description_ar, def.description_en, desc_max_chars);
             ui.horizontal(|ui| {
                 ui.add_space(22.0);
                 ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        Self::render_badge_pill(ui, &risk_label, risk_fg, risk_bg);
+
+                        if def.requires_restart {
+                            Self::render_badge_pill(
+                                ui,
+                                &restart_label,
+                                egui::Color32::from_rgb(123, 208, 255),
+                                egui::Color32::from_rgba_unmultiplied(0, 166, 224, 38),
+                            );
+                        }
+
+                        let (rev_fg, rev_bg) = if !def.reversible {
+                            (
+                                egui::Color32::from_rgb(255, 185, 95),
+                                egui::Color32::from_rgba_unmultiplied(226, 145, 0, 38),
+                            )
+                        } else {
+                            (
+                                egui::Color32::from_rgb(78, 222, 163),
+                                egui::Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+                            )
+                        };
+                        Self::render_badge_pill(ui, &rev_label, rev_fg, rev_bg);
+
+                        if def.gui_only {
+                            Self::render_badge_pill(
+                                ui,
+                                &gui_label,
+                                egui::Color32::from_rgb(123, 208, 255),
+                                egui::Color32::from_rgba_unmultiplied(0, 166, 224, 38),
+                            );
+                        }
+
+                        if is_unsupported {
+                            Self::render_badge_pill(
+                                ui,
+                                &unsupp_label,
+                                egui::Color32::from_rgb(255, 180, 171),
+                                egui::Color32::from_rgba_unmultiplied(147, 0, 10, 64),
+                            );
+                        }
+                    });
+
+                    ui.add_space(3.0);
+                    let desc_max_chars = ((ui.available_width() - 24.0) / 9.0).max(20.0) as usize;
+                    let desc_text =
+                        self.tr_wrapped(def.description_ar, def.description_en, desc_max_chars);
                     localized_label_styled(ui, &desc_text, true, |rt| {
                         rt.color(egui::Color32::from_rgb(187, 202, 191))
                     });
 
                     if let (Some(adv_ar), Some(adv_en)) = (def.advisory_ar, def.advisory_en) {
                         ui.add_space(5.0);
-                        let adv_max_chars =
-                            ((ui.available_width() - 24.0) / 7.5).max(28.0) as usize;
                         let adv_ar_prefixed = format!("⚠ {}", adv_ar);
                         let adv_en_prefixed = format!("⚠ {}", adv_en);
-                        let adv_text =
-                            self.tr_wrapped(&adv_ar_prefixed, &adv_en_prefixed, adv_max_chars);
                         egui::Frame::none()
                             .fill(egui::Color32::from_rgba_unmultiplied(226, 145, 0, 26))
                             .stroke(egui::Stroke::new(
@@ -3315,6 +3308,13 @@ impl TweakToolApp {
                             .rounding(egui::Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(8.0, 5.0))
                             .show(ui, |ui| {
+                                let adv_max_chars =
+                                    ((ui.available_width() - 20.0) / 9.0).max(18.0) as usize;
+                                let adv_text = self.tr_wrapped(
+                                    &adv_ar_prefixed,
+                                    &adv_en_prefixed,
+                                    adv_max_chars,
+                                );
                                 localized_label_styled(ui, &adv_text, true, |rt| {
                                     rt.small().color(egui::Color32::from_rgb(255, 185, 95))
                                 });
@@ -3328,9 +3328,13 @@ impl TweakToolApp {
     }
 
     fn render_plan_review_modal(&mut self, ctx: &egui::Context) {
-        let Some(plan) = self.plan_review_modal.clone() else {
+        let Some((plan, modal_tab)) = self.plan_review_modal.clone() else {
             return;
         };
+        if self.active_tab != modal_tab {
+            self.plan_review_modal = None;
+            return;
+        }
 
         let mut close_modal = false;
         let mut apply_now = false;
@@ -3357,7 +3361,7 @@ impl TweakToolApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(540.0)
             .max_width(680.0)
-            .max_height(560.0)
+            .max_height(440.0)
             .frame(
                 egui::Frame::window(&ctx.style())
                     .fill(egui::Color32::from_rgb(28, 32, 38))
@@ -3428,7 +3432,7 @@ impl TweakToolApp {
 
                 // Scrollable grouped item list: Advanced -> Caution -> Safe
                 egui::ScrollArea::vertical()
-                    .max_height(340.0)
+                    .max_height(240.0)
                     .show(ui, |ui| {
                         if plan.items.is_empty() {
                             let empty_lbl = self.tr_fmt(
@@ -3569,8 +3573,8 @@ impl TweakToolApp {
 
                                             for adv in &item.advisories {
                                                 let adv_max_chars =
-                                                    ((ui.available_width() - 16.0) / 7.5)
-                                                        .max(28.0)
+                                                    ((ui.available_width() - 24.0) / 9.0)
+                                                        .max(24.0)
                                                         as usize;
                                                 let localized_adv = if self.lang == AppLang::Arabic
                                                 {
