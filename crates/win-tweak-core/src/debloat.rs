@@ -249,13 +249,35 @@ pub fn remove_uwp_bloatware(journal: &Journal) -> Result<Vec<String>> {
     Ok(removed)
 }
 
-/// Safely removes provisioned bloatware packages from the Windows image via DISM boundary
-pub fn purge_provisioned_bloatware(journal: &Journal) -> Result<Vec<String>> {
-    if journal.is_dry_run() {
-        return Ok(Vec::new());
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BatchCommandResults {
+    ok: std::collections::HashSet<String>,
+    err: std::collections::HashMap<String, String>,
+}
+
+fn parse_batch_output(stdout: &str) -> BatchCommandResults {
+    let mut results = BatchCommandResults::default();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(key) = trimmed.strip_prefix("OK:") {
+            if !key.is_empty() {
+                results.ok.insert(key.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("ERR:") {
+            if let Some((key, msg)) = rest.split_once('|') {
+                if !key.is_empty() {
+                    results.err.insert(key.to_string(), msg.trim().to_string());
+                }
+            }
+        }
     }
-    let provisioned = provisioned_packages_checked()?;
-    let mut purged = Vec::new();
+    results
+}
+
+fn partition_provisioned_candidates(
+    provisioned: Vec<ProvisionedPackageInfo>,
+) -> (Vec<ProvisionedPackageInfo>, Vec<String>) {
+    let mut candidates = Vec::new();
     let mut errors = Vec::new();
 
     for pkg in provisioned {
@@ -267,60 +289,113 @@ pub fn purge_provisioned_bloatware(journal: &Journal) -> Result<Vec<String>> {
                 ));
                 continue;
             }
+            candidates.push(pkg);
+        }
+    }
 
-            // Record in journal snapshot
-            journal.save_appx_original_state(&pkg.package_name, &pkg.display_name, true, None)?;
+    (candidates, errors)
+}
 
-            // Use DISM boundary command with separated arguments and trusted path
-            let dism = crate::get_system32_exe("dism.exe")?;
-            let dism_out = Command::new(dism)
+const PROVISIONED_PURGE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $pkgs = $env:WTT_PROVISIONED_LIST -split \"`n\" | Where-Object { $_ -ne '' }; foreach ($p in $pkgs) { try { Remove-AppxProvisionedPackage -Online -PackageName $p -ErrorAction Stop | Out-Null; Write-Output \"OK:$p\" } catch { $msg = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim(); Write-Output \"ERR:$p|$msg\" } }";
+
+/// Safely removes provisioned bloatware packages from the Windows image in a single batched PowerShell invocation,
+/// falling back to DISM only for failed packages.
+pub fn purge_provisioned_bloatware(journal: &Journal) -> Result<Vec<String>> {
+    if journal.is_dry_run() {
+        return Ok(Vec::new());
+    }
+    let provisioned = provisioned_packages_checked()?;
+    let (candidates, mut errors) = partition_provisioned_candidates(provisioned);
+
+    // Record each valid candidate in journal snapshot BEFORE invoking any subprocess
+    for pkg in &candidates {
+        journal.save_appx_original_state(&pkg.package_name, &pkg.display_name, true, None)?;
+    }
+
+    if candidates.is_empty() {
+        if !errors.is_empty() {
+            return Err(TweakError::Debloat(format!(
+                "Failed to purge {} provisioned package(s): {}",
+                errors.len(),
+                errors.join("; ")
+            )));
+        }
+        return Ok(Vec::new());
+    }
+
+    // Batch provisioned removals in a single PowerShell invocation via env var (zero interpolation)
+    let pkg_list = candidates
+        .iter()
+        .map(|p| p.package_name.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let ps_exec = match crate::get_system32_exe("powershell.exe") {
+        Ok(ps) => Command::new(ps)
+            .env("WTT_PROVISIONED_LIST", &pkg_list)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                PROVISIONED_PURGE_PS_SCRIPT,
+            ])
+            .output()
+            .map_err(|e| format!("PowerShell spawn error: {}", e)),
+        Err(e) => Err(e.to_string()),
+    };
+
+    let (batch_results, ps_fallback_summary) = match ps_exec {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let parsed = parse_batch_output(&stdout);
+            let summary = format!("PowerShell {}", format_cmd_failure(&out));
+            (parsed, summary)
+        }
+        Err(err) => (BatchCommandResults::default(), err),
+    };
+
+    let mut purged = Vec::new();
+    for pkg in candidates {
+        if batch_results.ok.contains(&pkg.package_name) {
+            purged.push(pkg.display_name);
+            continue;
+        }
+
+        let ps_err = batch_results
+            .err
+            .get(&pkg.package_name)
+            .filter(|m| !m.is_empty())
+            .map(|m| format!("PowerShell: {}", m))
+            .unwrap_or_else(|| ps_fallback_summary.clone());
+
+        // Fallback to DISM only for failed packages
+        let dism_res = match crate::get_system32_exe("dism.exe") {
+            Ok(dism) => Command::new(dism)
                 .args([
                     "/Online",
                     "/NoRestart",
                     "/Remove-ProvisionedAppxPackage",
                     &format!("/PackageName:{}", pkg.package_name),
                 ])
-                .output();
+                .output()
+                .map_err(|e| format!("DISM spawn error: {}", e)),
+            Err(e) => Err(e.to_string()),
+        };
 
-            let dism_err = match dism_out {
-                Ok(out) if out.status.success() => {
-                    purged.push(pkg.display_name);
-                    continue;
-                }
-                Ok(out) => format!("DISM {}", format_cmd_failure(&out)),
-                Err(e) => format!("DISM spawn error: {}", e),
-            };
-
-            // Fallback to PowerShell Remove-AppxProvisionedPackage passing name via env var
-            let ps_res = match crate::get_system32_exe("powershell.exe") {
-                Ok(ps) => Command::new(ps)
-                    .env("WTT_PKG", &pkg.package_name)
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        "Remove-AppxProvisionedPackage -Online -PackageName $env:WTT_PKG -ErrorAction Stop",
-                    ])
-                    .output()
-                    .map_err(|e| format!("PowerShell spawn error: {}", e)),
-                Err(e) => Err(e.to_string()),
-            };
-
-            match ps_res {
-                Ok(out) if out.status.success() => {
-                    purged.push(pkg.display_name);
-                }
-                Ok(out) => {
-                    errors.push(format!(
-                        "{}: {}; PowerShell {}",
-                        pkg.package_name,
-                        dism_err,
-                        format_cmd_failure(&out)
-                    ));
-                }
-                Err(ps_err) => {
-                    errors.push(format!("{}: {}; {}", pkg.package_name, dism_err, ps_err));
-                }
+        match dism_res {
+            Ok(out) if out.status.success() => {
+                purged.push(pkg.display_name);
+            }
+            Ok(out) => {
+                errors.push(format!(
+                    "{}: {}; DISM {}",
+                    pkg.package_name,
+                    ps_err,
+                    format_cmd_failure(&out)
+                ));
+            }
+            Err(dism_err) => {
+                errors.push(format!("{}: {}; {}", pkg.package_name, ps_err, dism_err));
             }
         }
     }
@@ -336,69 +411,395 @@ pub fn purge_provisioned_bloatware(journal: &Journal) -> Result<Vec<String>> {
     Ok(purged)
 }
 
-/// Reinstalls or registers a previously removed AppX package for rollback
-pub fn restore_appx_package(entry: &AppxSnapshotEntry) -> Result<()> {
-    if entry.is_provisioned {
-        return Err(TweakError::Debloat(format!(
-            "Provisioned package removal is irreversible: {} has no documented offline image restoration source",
-            entry.package_name
-        )));
-    }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct AppxRestoreBatchItem {
+    idx: usize,
+    manifest: Option<String>,
+    family: Option<String>,
+}
 
-    if let Some(manifest) = &entry.manifest_path {
-        let manifest_path = std::path::Path::new(manifest);
-        if !crate::is_safe_appx_manifest_path(manifest_path) {
-            return Err(TweakError::Safety(format!(
-                "Refusing unsafe AppX manifest path during rollback: {}",
-                manifest
-            )));
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppxRestorePlanItem {
+    payload: AppxRestoreBatchItem,
+    invalid_family_fallback: bool,
+}
+
+fn prepare_appx_restore_batch<F>(
+    entries: &[AppxSnapshotEntry],
+    is_safe_manifest: F,
+) -> (Vec<Option<Result<()>>>, Vec<AppxRestorePlanItem>)
+where
+    F: Fn(&std::path::Path) -> bool,
+{
+    let mut results: Vec<Option<Result<()>>> = (0..entries.len()).map(|_| None).collect();
+    let mut runnable = Vec::new();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.is_provisioned {
+            results[idx] = Some(Err(TweakError::Debloat(format!(
+                "Provisioned package removal is irreversible: {} has no documented offline image restoration source",
+                entry.package_name
+            ))));
+            continue;
         }
-        let ps = crate::get_system32_exe("powershell.exe")?;
-        let status = Command::new(ps)
-            .env("WTT_MANIFEST", manifest)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Add-AppxPackage -DisableDevelopmentMode -Register $env:WTT_MANIFEST -ErrorAction Stop",
-            ])
-            .status();
 
-        if let Ok(s) = status {
-            if s.success() {
-                return Ok(());
+        let validated_manifest = match &entry.manifest_path {
+            Some(manifest) => {
+                if !is_safe_manifest(std::path::Path::new(manifest)) {
+                    results[idx] = Some(Err(TweakError::Safety(format!(
+                        "Refusing unsafe AppX manifest path during rollback: {}",
+                        manifest
+                    ))));
+                    continue;
+                }
+                Some(manifest.clone())
             }
-        }
-    }
+            None => None,
+        };
 
-    // Fallback: Register by package family name
-    if !entry.package_family_name.is_empty() {
-        if !crate::is_valid_appx_name(&entry.package_family_name) {
-            return Err(TweakError::Safety(format!(
+        let (validated_family, invalid_family_fallback) = if entry.package_family_name.is_empty() {
+            (None, false)
+        } else if crate::is_valid_appx_name(&entry.package_family_name) {
+            (Some(entry.package_family_name.clone()), false)
+        } else if validated_manifest.is_some() {
+            // Do not pass invalid family name to PowerShell; return TweakError::Safety only if manifest fails.
+            (None, true)
+        } else {
+            results[idx] = Some(Err(TweakError::Safety(format!(
                 "Refusing invalid AppX package family name during rollback: {}",
                 entry.package_family_name
-            )));
-        }
-        let ps = crate::get_system32_exe("powershell.exe")?;
-        let status = Command::new(ps)
-            .env("WTT_FAMILY", &entry.package_family_name)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Add-AppxPackage -RegisterByFamilyName -MainPackage $env:WTT_FAMILY -ErrorAction Stop",
-            ])
-            .status();
+            ))));
+            continue;
+        };
 
-        if let Ok(s) = status {
-            if s.success() {
-                return Ok(());
-            }
+        if validated_manifest.is_none() && validated_family.is_none() {
+            results[idx] = Some(Err(TweakError::Debloat(format!(
+                "Failed to reinstall or register package {}",
+                entry.package_name
+            ))));
+            continue;
+        }
+
+        runnable.push(AppxRestorePlanItem {
+            payload: AppxRestoreBatchItem {
+                idx,
+                manifest: validated_manifest,
+                family: validated_family,
+            },
+            invalid_family_fallback,
+        });
+    }
+
+    (results, runnable)
+}
+
+fn resolve_appx_restore_results(
+    entries: &[AppxSnapshotEntry],
+    mut results: Vec<Option<Result<()>>>,
+    runnable: &[AppxRestorePlanItem],
+    batch_results: &BatchCommandResults,
+    fallback_err: Option<&str>,
+) -> Vec<Result<()>> {
+    for item in runnable {
+        let idx = item.payload.idx;
+        let entry = &entries[idx];
+        let key = idx.to_string();
+
+        if batch_results.ok.contains(&key) {
+            results[idx] = Some(Ok(()));
+        } else if item.invalid_family_fallback {
+            results[idx] = Some(Err(TweakError::Safety(format!(
+                "Refusing invalid AppX package family name during rollback: {}",
+                entry.package_family_name
+            ))));
+        } else if let Some(msg) = batch_results.err.get(&key).filter(|m| !m.is_empty()) {
+            results[idx] = Some(Err(TweakError::Debloat(format!(
+                "Failed to reinstall or register package {}: {}",
+                entry.package_name, msg
+            ))));
+        } else if let Some(err) = fallback_err.filter(|e| !e.is_empty()) {
+            results[idx] = Some(Err(TweakError::Debloat(format!(
+                "Failed to reinstall or register package {}: {}",
+                entry.package_name, err
+            ))));
+        } else {
+            results[idx] = Some(Err(TweakError::Debloat(format!(
+                "Failed to reinstall or register package {}",
+                entry.package_name
+            ))));
         }
     }
 
-    Err(TweakError::Debloat(format!(
-        "Failed to reinstall or register package {}",
-        entry.package_name
-    )))
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            r.unwrap_or_else(|| {
+                Err(TweakError::Debloat(format!(
+                    "Failed to reinstall or register package {}",
+                    entries[idx].package_name
+                )))
+            })
+        })
+        .collect()
+}
+
+const APPX_RESTORE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @($env:WTT_APPX_RESTORE_JSON | ConvertFrom-Json); foreach ($item in $items) { $restored = $false; $lastErr = ''; if ($null -ne $item.manifest -and $item.manifest -ne '') { try { Add-AppxPackage -DisableDevelopmentMode -Register $item.manifest -ErrorAction Stop | Out-Null; $restored = $true } catch { $lastErr = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim() } } if (-not $restored -and $null -ne $item.family -and $item.family -ne '') { try { Add-AppxPackage -RegisterByFamilyName -MainPackage $item.family -ErrorAction Stop | Out-Null; $restored = $true } catch { $lastErr = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim() } } if ($restored) { Write-Output \"OK:$($item.idx)\" } else { Write-Output \"ERR:$($item.idx)|$lastErr\" } }";
+
+/// Reinstalls or registers a batch of previously removed AppX packages in a single PowerShell invocation.
+/// Pre-validates `is_provisioned`, manifest paths, and package family names in Rust before spawning any subprocess.
+pub fn restore_appx_packages(entries: &[AppxSnapshotEntry]) -> Vec<Result<()>> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    let (results, runnable) =
+        prepare_appx_restore_batch(entries, crate::is_safe_appx_manifest_path);
+
+    if runnable.is_empty() {
+        return resolve_appx_restore_results(
+            entries,
+            results,
+            &runnable,
+            &BatchCommandResults::default(),
+            None,
+        );
+    }
+
+    let payloads: Vec<&AppxRestoreBatchItem> = runnable.iter().map(|r| &r.payload).collect();
+    let json_payload = match serde_json::to_string(&payloads) {
+        Ok(json) => json,
+        Err(e) => {
+            let msg = format!("Failed to serialize AppX restore batch: {}", e);
+            return resolve_appx_restore_results(
+                entries,
+                results,
+                &runnable,
+                &BatchCommandResults::default(),
+                Some(&msg),
+            );
+        }
+    };
+
+    let ps = match crate::get_system32_exe("powershell.exe") {
+        Ok(ps) => ps,
+        Err(e) => {
+            let msg = e.to_string();
+            return resolve_appx_restore_results(
+                entries,
+                results,
+                &runnable,
+                &BatchCommandResults::default(),
+                Some(&msg),
+            );
+        }
+    };
+
+    let output = match Command::new(ps)
+        .env("WTT_APPX_RESTORE_JSON", &json_payload)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            APPX_RESTORE_PS_SCRIPT,
+        ])
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) => {
+            let msg = format!("PowerShell spawn error: {}", e);
+            return resolve_appx_restore_results(
+                entries,
+                results,
+                &runnable,
+                &BatchCommandResults::default(),
+                Some(&msg),
+            );
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let batch_results = parse_batch_output(&stdout);
+    let fallback_err = if output.status.success() {
+        None
+    } else {
+        Some(format_cmd_failure(&output))
+    };
+
+    resolve_appx_restore_results(
+        entries,
+        results,
+        &runnable,
+        &batch_results,
+        fallback_err.as_deref(),
+    )
+}
+
+/// Reinstalls or registers a previously removed AppX package for rollback
+pub fn restore_appx_package(entry: &AppxSnapshotEntry) -> Result<()> {
+    restore_appx_packages(std::slice::from_ref(entry))
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| {
+            Err(TweakError::Debloat(format!(
+                "Failed to reinstall or register package {}",
+                entry.package_name
+            )))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_batch_output_handles_ok_err_crlf_and_noise() {
+        let stdout = "\r\n  noise line\r\nOK:Pkg.One_1.0\r\nERR:Pkg.Two_1.0|Access denied | code 5\r\nERR:MalformedNoPipe\r\nOK:\r\nERR:|missing key\r\nOK:0\r\nERR:1|Not found\r\n";
+        let parsed = parse_batch_output(stdout);
+
+        assert!(parsed.ok.contains("Pkg.One_1.0"));
+        assert!(parsed.ok.contains("0"));
+        assert_eq!(parsed.ok.len(), 2);
+
+        assert_eq!(
+            parsed.err.get("Pkg.Two_1.0").map(String::as_str),
+            Some("Access denied | code 5")
+        );
+        assert_eq!(parsed.err.get("1").map(String::as_str), Some("Not found"));
+        assert_eq!(parsed.err.len(), 2);
+    }
+
+    #[test]
+    fn test_partition_provisioned_candidates_filters_safe_protected_and_invalid() {
+        let provisioned = vec![
+            ProvisionedPackageInfo {
+                display_name: "Microsoft.BingNews".to_string(),
+                package_name: "Microsoft.BingNews_4.55.0_neutral_~_8wekyb3d8bbwe".to_string(),
+            },
+            ProvisionedPackageInfo {
+                display_name: "Microsoft.WindowsStore".to_string(),
+                package_name: "Microsoft.WindowsStore_1.0_neutral_~_8wekyb3d8bbwe".to_string(),
+            },
+            ProvisionedPackageInfo {
+                display_name: "Microsoft.BingWeather".to_string(),
+                package_name: "Microsoft.BingWeather; calc".to_string(),
+            },
+            ProvisionedPackageInfo {
+                display_name: "Contoso.EnterpriseApp".to_string(),
+                package_name: "Contoso.EnterpriseApp_1.0".to_string(),
+            },
+        ];
+
+        let (candidates, errors) = partition_provisioned_candidates(provisioned);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].display_name, "Microsoft.BingNews");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("rejected invalid provisioned AppX package name"));
+    }
+
+    #[test]
+    fn test_restore_appx_packages_empty_slice_returns_empty() {
+        assert!(restore_appx_packages(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_restore_appx_packages_prevalidates_provisioned_unsafe_manifest_and_invalid_family() {
+        let entries = vec![
+            AppxSnapshotEntry {
+                package_name: "Microsoft.BingNews".to_string(),
+                package_family_name: "Microsoft.BingNews_8wekyb3d8bbwe".to_string(),
+                manifest_path: None,
+                is_provisioned: true,
+                owners: vec!["provisioned_app".to_string()],
+            },
+            AppxSnapshotEntry {
+                package_name: "Microsoft.BingWeather".to_string(),
+                package_family_name: "Microsoft.BingWeather_8wekyb3d8bbwe".to_string(),
+                manifest_path: Some(r"C:\Temp\AppxManifest.xml".to_string()),
+                is_provisioned: false,
+                owners: vec!["debloat".to_string()],
+            },
+            AppxSnapshotEntry {
+                package_name: "Microsoft.People".to_string(),
+                package_family_name: "Bad;FamilyName".to_string(),
+                manifest_path: None,
+                is_provisioned: false,
+                owners: vec!["debloat".to_string()],
+            },
+            AppxSnapshotEntry {
+                package_name: "Microsoft.Todos".to_string(),
+                package_family_name: String::new(),
+                manifest_path: None,
+                is_provisioned: false,
+                owners: vec!["debloat".to_string()],
+            },
+        ];
+
+        // None of these are runnable, so no PowerShell process is spawned.
+        let results = restore_appx_packages(&entries);
+        assert_eq!(results.len(), 4);
+        assert!(matches!(results[0], Err(TweakError::Debloat(_))));
+        assert!(results[0]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("irreversible"));
+        assert!(matches!(results[1], Err(TweakError::Safety(_))));
+        assert!(results[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("unsafe AppX manifest path"));
+        assert!(matches!(results[2], Err(TweakError::Safety(_))));
+        assert!(results[2]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid AppX package family name"));
+        assert!(matches!(results[3], Err(TweakError::Debloat(_))));
+    }
+
+    #[test]
+    fn test_prepare_and_resolve_invalid_fallback_family_never_sent_to_powershell() {
+        let entries = vec![
+            AppxSnapshotEntry {
+                package_name: "Microsoft.BingNews".to_string(),
+                package_family_name: "Bad;FamilyName".to_string(),
+                manifest_path: Some(
+                    r"C:\Program Files\WindowsApps\News\AppxManifest.xml".to_string(),
+                ),
+                is_provisioned: false,
+                owners: vec!["debloat".to_string()],
+            },
+            AppxSnapshotEntry {
+                package_name: "Microsoft.BingWeather".to_string(),
+                package_family_name: "Bad'Family2".to_string(),
+                manifest_path: Some(
+                    r"C:\Program Files\WindowsApps\Weather\AppxManifest.xml".to_string(),
+                ),
+                is_provisioned: false,
+                owners: vec!["debloat".to_string()],
+            },
+        ];
+
+        let (pre_results, runnable) = prepare_appx_restore_batch(&entries, |_| true);
+        assert_eq!(runnable.len(), 2);
+        // Invalid family names must be stripped from the PowerShell JSON payload
+        assert_eq!(runnable[0].payload.family, None);
+        assert!(runnable[0].invalid_family_fallback);
+        assert_eq!(runnable[1].payload.family, None);
+        assert!(runnable[1].invalid_family_fallback);
+
+        // Simulate entry 0 manifest succeeding and entry 1 manifest failing
+        let batch = parse_batch_output("OK:0\nERR:1|Manifest missing\n");
+        let final_results =
+            resolve_appx_restore_results(&entries, pre_results, &runnable, &batch, None);
+        assert!(final_results[0].is_ok());
+        assert!(matches!(final_results[1], Err(TweakError::Safety(_))));
+        assert!(final_results[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid AppX package family name"));
+    }
 }

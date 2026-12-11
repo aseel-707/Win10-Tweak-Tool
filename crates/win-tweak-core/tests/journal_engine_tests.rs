@@ -697,3 +697,173 @@ fn test_startup_toggle_auto_snapshot_and_rollback() {
     assert!(shortcut.exists());
     assert!(!shortcut_disabled.exists());
 }
+
+#[test]
+fn test_multi_snapshot_full_revert_restores_all_in_order() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let test_key = "HKCU:\\Software\\WinTweakTest_MultiSnapFullRevert";
+    let shared_val = "SharedVal";
+
+    reg_set_raw(test_key, shared_val, &json!(100), "DWord").unwrap();
+    let mut snap_paths = Vec::new();
+
+    for i in 0..5u32 {
+        let val_name = format!("DistinctVal_{i}");
+        reg_set_raw(test_key, &val_name, &json!(i), "DWord").unwrap();
+
+        let opt = format!("multi_opt_{i}");
+        let snap_path = journal.start_snapshot(std::slice::from_ref(&opt)).unwrap();
+        journal.set_current_key(Some(opt));
+        journal
+            .set_reg(test_key, shared_val, &json!(200 + i), "DWord")
+            .unwrap();
+        journal
+            .set_reg(test_key, &val_name, &json!(500 + i), "DWord")
+            .unwrap();
+        journal.complete_snapshot("Completed", &[]).unwrap();
+        snap_paths.push(snap_path);
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let restored = journal.revert(&[]).unwrap();
+    assert_eq!(restored, 5);
+
+    let (_, final_shared) = reg_get_raw(test_key, shared_val).unwrap().unwrap();
+    assert_eq!(final_shared, json!(100));
+
+    for i in 0..5u32 {
+        let val_name = format!("DistinctVal_{i}");
+        let (_, final_val) = reg_get_raw(test_key, &val_name).unwrap().unwrap();
+        assert_eq!(final_val, json!(i));
+        let _ = reg_remove_value(test_key, &val_name);
+    }
+
+    for path in &snap_paths {
+        let content = std::fs::read_to_string(path).unwrap();
+        let snap: win_tweak_core::models::Snapshot = serde_json::from_str(&content).unwrap();
+        assert_eq!(snap.status, "Restored");
+    }
+
+    let _ = reg_remove_value(test_key, shared_val);
+    let _ = reg_remove_key_if_empty(test_key);
+}
+
+#[test]
+fn test_selective_revert_blocked_by_newer_overlap_and_partially_restored_snapshot() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let test_key = "HKCU:\\Software\\WinTweakTest_SelectiveRevertTracked";
+    let shared_val = "SharedVal";
+    let other_val = "OtherVal";
+
+    reg_set_raw(test_key, shared_val, &json!(10), "DWord").unwrap();
+    reg_set_raw(test_key, other_val, &json!(20), "DWord").unwrap();
+
+    // Older snapshot modifies SharedVal under older_opt
+    journal.start_snapshot(&["older_opt".to_string()]).unwrap();
+    journal.set_current_key(Some("older_opt".to_string()));
+    journal
+        .set_reg(test_key, shared_val, &json!(11), "DWord")
+        .unwrap();
+    journal.complete_snapshot("Completed", &[]).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+
+    // Newer snapshot modifies SharedVal under newer_overlap_opt and OtherVal under newer_other_opt
+    let newer_path = journal
+        .start_snapshot(&[
+            "newer_overlap_opt".to_string(),
+            "newer_other_opt".to_string(),
+        ])
+        .unwrap();
+    journal.set_current_key(Some("newer_overlap_opt".to_string()));
+    journal
+        .set_reg(test_key, shared_val, &json!(12), "DWord")
+        .unwrap();
+    journal.set_current_key(Some("newer_other_opt".to_string()));
+    journal
+        .set_reg(test_key, other_val, &json!(22), "DWord")
+        .unwrap();
+    journal.complete_snapshot("Completed", &[]).unwrap();
+
+    // Selective revert of older_opt must fail while newer snapshot is untouched
+    let blocked = journal.revert(&["older_opt".to_string()]);
+    assert!(blocked.is_err());
+    assert!(
+        blocked
+            .unwrap_err()
+            .to_string()
+            .contains("Restore newer dependent options first"),
+        "Expected dependency order error for untouched newer snapshot"
+    );
+
+    // Partially restore newer snapshot (only newer_other_opt)
+    let partial_count = journal.revert(&["newer_other_opt".to_string()]).unwrap();
+    assert_eq!(partial_count, 1);
+
+    let newer_snap: win_tweak_core::models::Snapshot =
+        serde_json::from_str(&std::fs::read_to_string(&newer_path).unwrap()).unwrap();
+    assert_eq!(newer_snap.status, "PartiallyRestored");
+
+    // Selective revert of older_opt must still fail while PartiallyRestored newer snapshot owns SharedVal
+    let blocked_partial = journal.revert(&["older_opt".to_string()]);
+    assert!(blocked_partial.is_err());
+    assert!(
+        blocked_partial
+            .unwrap_err()
+            .to_string()
+            .contains("Restore newer dependent options first"),
+        "Expected dependency order error for PartiallyRestored newer snapshot"
+    );
+
+    // Reverting both newer_overlap_opt and older_opt in one call succeeds in descending order
+    let combined_count = journal
+        .revert(&["newer_overlap_opt".to_string(), "older_opt".to_string()])
+        .unwrap();
+    assert_eq!(combined_count, 2);
+
+    let (_, final_shared) = reg_get_raw(test_key, shared_val).unwrap().unwrap();
+    let (_, final_other) = reg_get_raw(test_key, other_val).unwrap().unwrap();
+    assert_eq!(final_shared, json!(10));
+    assert_eq!(final_other, json!(20));
+
+    let _ = reg_remove_value(test_key, shared_val);
+    let _ = reg_remove_value(test_key, other_val);
+    let _ = reg_remove_key_if_empty(test_key);
+}
+
+#[test]
+fn test_revert_blocked_by_corrupt_newer_snapshot() {
+    let tmp = tempdir().unwrap();
+    let older_path = tmp.path().join("snapshot_20260101_000001.json");
+    let newer_corrupt_path = tmp.path().join("snapshot_20260102_000001.json");
+
+    let older = win_tweak_core::models::Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["older_opt".to_string()],
+        ..win_tweak_core::models::Snapshot::default()
+    };
+    std::fs::write(&older_path, serde_json::to_string_pretty(&older).unwrap()).unwrap();
+    std::fs::write(&newer_corrupt_path, "{ not valid json !!!").unwrap();
+
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    let full_err = journal.revert(&[]).unwrap_err().to_string();
+    assert!(
+        full_err.contains("Cannot evaluate rollback safety")
+            && full_err.contains("snapshot_20260102_000001.json"),
+        "Expected corrupt newer snapshot error on full revert, got: {full_err}"
+    );
+
+    let selective_err = journal
+        .revert(&["older_opt".to_string()])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        selective_err.contains("Cannot evaluate rollback safety")
+            && selective_err.contains("snapshot_20260102_000001.json"),
+        "Expected corrupt newer snapshot error on selective revert, got: {selective_err}"
+    );
+}
