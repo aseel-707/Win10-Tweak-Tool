@@ -1995,7 +1995,7 @@ impl Journal {
                         dir
                     )));
                 }
-                let guard = crate::cleaner::lock_local_directory(&dir)?;
+                let guard = crate::cleaner::lock_local_directory_for_rename(&dir)?;
                 let canon = dunce::canonicalize(&dir).map_err(|e| {
                     TweakError::Safety(format!("Cannot canonicalize Startup directory: {}", e))
                 })?;

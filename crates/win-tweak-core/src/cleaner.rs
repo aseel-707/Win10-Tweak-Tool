@@ -1113,14 +1113,16 @@ pub fn verify_ancestor_chain_handles(path: &Path, canonical_root: &Path) -> Resu
     Ok(())
 }
 
-/// Opens an existing directory verifying on the kernel handle that it is not a reparse point.
-pub fn open_verified_dir_handle(path: &Path) -> Result<SafeHandle> {
+fn open_verified_dir_handle_with_share(
+    path: &Path,
+    share_mode: FILE_SHARE_MODE,
+) -> Result<SafeHandle> {
     let wide = path_to_wide_checked(path)?;
     let handle_raw = unsafe {
         CreateFileW(
             PCWSTR::from_raw(wide.as_ptr()),
             0x0001 | 0x0080, // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
-            FILE_SHARE_READ,
+            share_mode,
             None,
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -1170,16 +1172,40 @@ pub fn open_verified_dir_handle(path: &Path) -> Result<SafeHandle> {
     Ok(handle)
 }
 
-fn lock_directory_chain(path: &Path, root: &Path) -> Result<Vec<SafeHandle>> {
+/// Opens an existing directory verifying on the kernel handle that it is not a reparse point.
+pub fn open_verified_dir_handle(path: &Path) -> Result<SafeHandle> {
+    open_verified_dir_handle_with_share(path, FILE_SHARE_READ)
+}
+
+fn lock_directory_chain(
+    path: &Path,
+    root: &Path,
+    leaf_share_mode: FILE_SHARE_MODE,
+) -> Result<Vec<SafeHandle>> {
     let mut paths: Vec<_> = path
         .ancestors()
         .take_while(|p| p.starts_with(root) && *p != root)
         .collect();
     paths.reverse();
-    paths.into_iter().map(open_verified_dir_handle).collect()
+    let last_idx = paths.len().saturating_sub(1);
+    paths
+        .into_iter()
+        .enumerate()
+        .map(|(idx, dir)| {
+            let share_mode = if idx == last_idx {
+                leaf_share_mode
+            } else {
+                FILE_SHARE_READ
+            };
+            open_verified_dir_handle_with_share(dir, share_mode)
+        })
+        .collect()
 }
 
-pub(crate) fn lock_local_directory(path: &Path) -> Result<Vec<SafeHandle>> {
+fn lock_local_directory_with_leaf_share(
+    path: &Path,
+    leaf_share_mode: FILE_SHARE_MODE,
+) -> Result<Vec<SafeHandle>> {
     let volume = path
         .ancestors()
         .last()
@@ -1187,7 +1213,19 @@ pub(crate) fn lock_local_directory(path: &Path) -> Result<Vec<SafeHandle>> {
         .ok_or_else(|| {
             TweakError::Safety(format!("Expected a directory on a local volume: {path:?}"))
         })?;
-    lock_directory_chain(path, volume)
+    lock_directory_chain(path, volume, leaf_share_mode)
+}
+
+pub(crate) fn lock_local_directory(path: &Path) -> Result<Vec<SafeHandle>> {
+    lock_local_directory_with_leaf_share(path, FILE_SHARE_READ)
+}
+
+/// Pins the ancestor chain with exclusive write/delete locks (`FILE_SHARE_READ`) and pins the
+/// leaf directory without `FILE_SHARE_DELETE` (`FILE_SHARE_READ | FILE_SHARE_WRITE`) so child
+/// files inside the leaf directory can be renamed via `SetFileInformationByHandle(FileRenameInfo)`
+/// while still blocking deletion or renaming of the leaf directory and all of its ancestors.
+pub(crate) fn lock_local_directory_for_rename(path: &Path) -> Result<Vec<SafeHandle>> {
+    lock_local_directory_with_leaf_share(path, FILE_SHARE_READ | FILE_SHARE_WRITE)
 }
 
 pub(crate) fn clear_explorer_caches(local: &Path) -> Result<()> {

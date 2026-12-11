@@ -387,8 +387,9 @@ fn apply_startup_program_state(
         }
 
         // Pin the entire directory chain from the volume root to Startup before canonicalization
-        // so no ancestor or Startup itself can be a junction or swapped during the toggle.
-        let _startup_guard = crate::cleaner::lock_local_directory(&startup_dir)?;
+        // so no ancestor or Startup itself can be a junction or swapped during the toggle, while
+        // still allowing SetFileInformationByHandle(FileRenameInfo) on child files inside Startup.
+        let _startup_guard = crate::cleaner::lock_local_directory_for_rename(&startup_dir)?;
 
         // Reject reparse points / symlinks before canonicalization
         if crate::cleaner::is_reparse_point(&startup_dir)
@@ -534,5 +535,48 @@ mod tests {
         );
         assert_eq!(fs::read(&src).unwrap(), b"disabled_payload");
         assert_eq!(fs::read(&dst).unwrap(), b"existing_payload");
+    }
+
+    #[test]
+    fn test_lock_local_directory_for_rename_allows_child_rename_and_blocks_dir_rename() {
+        let tmp = tempdir().unwrap();
+        let programs = tmp
+            .path()
+            .join("AppData\\Microsoft\\Windows\\Start Menu\\Programs");
+        let startup = programs.join("Startup");
+        fs::create_dir_all(&startup).unwrap();
+
+        let src = startup.join("MockApp.lnk");
+        let dst = startup.join("MockApp.lnk.disabled");
+        fs::write(&src, b"mock shortcut").unwrap();
+
+        let guard = crate::cleaner::lock_local_directory_for_rename(&startup).unwrap();
+
+        let renamed_startup = programs.join("Startup_Renamed");
+        assert!(
+            fs::rename(&startup, &renamed_startup).is_err(),
+            "Holding lock_local_directory_for_rename guard must block renaming Startup"
+        );
+
+        let renamed_programs = tmp
+            .path()
+            .join("AppData\\Microsoft\\Windows\\Start Menu\\Programs_Renamed");
+        assert!(
+            fs::rename(&programs, &renamed_programs).is_err(),
+            "Holding lock_local_directory_for_rename guard must block renaming ancestor directory"
+        );
+
+        move_file_no_overwrite(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert!(dst.exists());
+
+        move_file_no_overwrite(&dst, &src).unwrap();
+        assert!(src.exists());
+        assert!(!dst.exists());
+
+        drop(guard);
+
+        fs::rename(&startup, &renamed_startup).unwrap();
+        assert!(renamed_startup.exists());
     }
 }
