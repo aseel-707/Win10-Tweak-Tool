@@ -554,7 +554,7 @@ pub fn reg_values_equivalent(cur_kind: &str, prop_kind: &str, cur: &Value, prop:
     {
         let coerce_str = |v: &Value| -> Option<String> {
             if let Some(s) = v.as_str() {
-                Some(s.to_string())
+                Some(s.split('\0').next().unwrap_or("").to_string())
             } else if let Some(n) = v.as_i64() {
                 Some(n.to_string())
             } else if let Some(n) = v.as_u64() {
@@ -564,7 +564,7 @@ pub fn reg_values_equivalent(cur_kind: &str, prop_kind: &str, cur: &Value, prop:
             }
         };
         match (cur.as_str(), coerce_str(prop)) {
-            (Some(c), Some(p)) => c == p,
+            (Some(c), Some(p)) => c.split('\0').next().unwrap_or("") == p,
             _ => false,
         }
     } else {
@@ -975,5 +975,46 @@ mod tests {
             assert_eq!(decoded_kind, kind);
             assert_eq!(decoded_val, expected_decoded);
         }
+    }
+
+    #[test]
+    fn test_reg_values_equivalent_string_nul_truncation() {
+        assert!(reg_values_equivalent(
+            "String",
+            "String",
+            &json!("Hello"),
+            &json!("Hello\0World"),
+        ));
+        assert!(reg_values_equivalent(
+            "String",
+            "String",
+            &json!(""),
+            &json!("\0Trailing"),
+        ));
+        assert!(reg_values_equivalent(
+            "String",
+            "String",
+            &json!("Hello\0A"),
+            &json!("Hello\0B"),
+        ));
+        assert!(!reg_values_equivalent(
+            "String",
+            "String",
+            &json!("Hello"),
+            &json!("World\0Hello"),
+        ));
+
+        assert!(reg_values_equivalent(
+            "ExpandString",
+            "ExpandString",
+            &json!("%SystemRoot%\\System32"),
+            &json!("%SystemRoot%\\System32\0extra"),
+        ));
+        assert!(!reg_values_equivalent(
+            "ExpandString",
+            "ExpandString",
+            &json!("%SystemRoot%\\System32"),
+            &json!("%ProgramFiles%\0System32"),
+        ));
     }
 }
