@@ -1,6 +1,5 @@
-# Repeatable release pipeline: lint, test, build, hash, read-only smoke tests.
-# Never applies tweaks and never needs elevation. Windows PowerShell 5.1 compatible.
-param([switch]$CopyToRoot)
+# Repeatable local release dry-run pipeline: lint, test, build, stage into dist/, hash, read-only smoke tests.
+# Never applies tweaks, never modifies the repository root, and never needs elevation. Windows PowerShell 5.1 compatible.
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -15,19 +14,64 @@ function Invoke-Step([string]$Name, [scriptblock]$Body) {
 Invoke-Step 'cargo fmt --check' { cargo fmt --all -- --check }
 Invoke-Step 'cargo clippy'      { cargo clippy --workspace --all-targets --locked -- -D warnings }
 Invoke-Step 'cargo test'        { cargo test --workspace --locked }
-Invoke-Step 'cargo build'       { cargo build --release --locked -p win-tweak-tool }
+Invoke-Step 'cargo build'       { cargo build --release --locked --workspace }
 
-$exe = Join-Path $root 'target\release\win-tweak-tool.exe'
-$hash = (Get-FileHash -Algorithm SHA256 $exe).Hash
-Set-Content -Path "$exe.sha256" -Value "$hash  win-tweak-tool.exe" -Encoding ascii
-Write-Host "SHA-256: $hash"
+$distDir = Join-Path $root 'dist'
+if (Test-Path $distDir) {
+    Remove-Item -Recurse -Force $distDir
+}
+New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$binaries = @('win-tweak-tool.exe', 'win-tweak-cli.exe', 'win-tweak-gui.exe')
+$sumLines = @()
+
+Write-Host '==> staging binaries and generating SHA-256 checksums in dist/' -ForegroundColor Cyan
+foreach ($binName in $binaries) {
+    $src = Join-Path $root (Join-Path 'target\release' $binName)
+    if (-not (Test-Path $src)) {
+        throw "Expected release binary not found: $src"
+    }
+
+    $staged = Join-Path $distDir $binName
+    Copy-Item -Path $src -Destination $staged -Force
+
+    $hash = (Get-FileHash -Algorithm SHA256 -Path $staged).Hash.ToLowerInvariant()
+    $line = "$hash  $binName"
+    $sumLines += $line
+
+    $shaFile = Join-Path $distDir "$binName.sha256"
+    [System.IO.File]::WriteAllText($shaFile, "$line`n", $utf8NoBom)
+    Write-Host "  $binName  $hash"
+}
+
+$sumsPath = Join-Path $distDir 'SHA256SUMS.txt'
+[System.IO.File]::WriteAllText($sumsPath, (($sumLines -join "`n") + "`n"), $utf8NoBom)
+
+foreach ($entry in (Get-Content -Path $sumsPath)) {
+    if ($entry -notmatch '^([0-9a-f]{64})  (.+)$') {
+        throw "Malformed SHA256SUMS.txt line: $entry"
+    }
+    $expectedHash = $Matches[1]
+    $fileName = $Matches[2]
+    $actualHash = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $distDir $fileName)).Hash.ToLowerInvariant()
+    if ($actualHash -ne $expectedHash) {
+        throw "Checksum mismatch for $fileName: expected $expectedHash, got $actualHash"
+    }
+}
 
 # --- Read-only smoke tests ---
 $expectedVersion = (Select-String -Path 'crates\win-tweak-tool\Cargo.toml' -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 
-function Invoke-Exe([string[]]$ExeArgs) {
-    $out = & $exe @ExeArgs 2>&1 | Out-String
-    return @{ Out = $out; Code = $LASTEXITCODE }
+function Invoke-Exe([string]$ExePath, [string[]]$ExeArgs) {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $ExePath @ExeArgs 2>&1 | Out-String
+        return @{ Out = $out; Code = $LASTEXITCODE }
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
 }
 function Assert-Smoke([bool]$Ok, [string]$What, [string]$Detail) {
     if (-not $Ok) { throw "Smoke test failed: $What`n$Detail" }
@@ -35,30 +79,28 @@ function Assert-Smoke([bool]$Ok, [string]$What, [string]$Detail) {
 }
 
 Write-Host '==> smoke tests' -ForegroundColor Cyan
-$r = Invoke-Exe @('--help')
-Assert-Smoke ($r.Code -eq 0) '--help' $r.Out
+foreach ($binName in @('win-tweak-tool.exe', 'win-tweak-cli.exe')) {
+    $exe = Join-Path $distDir $binName
+    $r = Invoke-Exe $exe @('--help')
+    Assert-Smoke ($r.Code -eq 0) "$binName --help" $r.Out
 
-$r = Invoke-Exe @('--version')
-Assert-Smoke ($r.Code -eq 0 -and $r.Out -match [regex]::Escape($expectedVersion)) "--version = $expectedVersion" $r.Out
+    $r = Invoke-Exe $exe @('--version')
+    Assert-Smoke ($r.Code -eq 0 -and $r.Out -match [regex]::Escape($expectedVersion)) "$binName --version = $expectedVersion" $r.Out
 
-$r = Invoke-Exe @('--check', '--json')
-Assert-Smoke ($r.Code -eq 0 -and ($r.Out | ConvertFrom-Json).Success -eq $true) '--check --json' $r.Out
+    $r = Invoke-Exe $exe @('--check', '--json')
+    Assert-Smoke ($r.Code -eq 0 -and ($r.Out | ConvertFrom-Json).Success -eq $true) "$binName --check --json" $r.Out
 
-$r = Invoke-Exe @('--hardware-diag', '--json')
-Assert-Smoke ($r.Code -eq 0) '--hardware-diag --json' $r.Out
+    $r = Invoke-Exe $exe @('--hardware-diag', '--json')
+    Assert-Smoke ($r.Code -eq 0) "$binName --hardware-diag --json" $r.Out
 
-$r = Invoke-Exe @('--safe', '--plan', '--json')
-Assert-Smoke ($r.Code -eq 0 -and $r.Out -match '"ReadOnly":\s*true') '--safe --plan --json is read-only' $r.Out
+    $r = Invoke-Exe $exe @('--safe', '--plan', '--json')
+    Assert-Smoke ($r.Code -eq 0 -and $r.Out -match '"ReadOnly":\s*true') "$binName --safe --plan --json is read-only" $r.Out
 
-$r = Invoke-Exe @('--safe', '--plan', '--clean-caches', '--json')
-Assert-Smoke ($r.Code -eq 2) '--plan rejects mutating action (exit 2)' $r.Out
-
-if ($CopyToRoot) {
-    $dest = Join-Path $root 'win-tweak-tool.exe'
-    Copy-Item $exe $dest -Force
-    $destHash = (Get-FileHash -Algorithm SHA256 $dest).Hash
-    if ($destHash -ne $hash) { throw "Root copy hash mismatch: $destHash" }
-    Write-Host "Copied to $dest (hash verified)"
+    $r = Invoke-Exe $exe @('--safe', '--plan', '--clean-caches', '--json')
+    Assert-Smoke ($r.Code -eq 2) "$binName --plan rejects mutating action (exit 2)" $r.Out
 }
 
-Write-Host "Release OK: $expectedVersion  $hash" -ForegroundColor Green
+$guiExe = Join-Path $distDir 'win-tweak-gui.exe'
+Assert-Smoke ((Test-Path $guiExe) -and (Get-Item $guiExe).Length -gt 0) 'win-tweak-gui.exe staged and non-empty' $guiExe
+
+Write-Host "Release dry-run OK: $expectedVersion (staged in $distDir)" -ForegroundColor Green
