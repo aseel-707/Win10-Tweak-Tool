@@ -42,6 +42,27 @@
 
 ---
 
+## التحميل والتحقق من السلامة (GitHub Releases)
+
+يتم نشر الملفات التنفيذية المجمّعة لنظام ويندوز تلقائياً عبر [إصدارات GitHub (GitHub Releases)](https://github.com/aseel-707/Win10-Tweak-Tool/releases/latest) مع كل إصدار موسوم:
+- `win-tweak-tool-x86_64-pc-windows-msvc.exe` (الملف التنفيذي الشامل والموصى به مع الأيقونة والمانيفست المدمجين)
+- `win-tweak-cli-x86_64-pc-windows-msvc.exe` (النسخة الطرفية المستقلة)
+- `win-tweak-gui-x86_64-pc-windows-msvc.exe` (الواجهة الرسومية المستقلة)
+- `SHA256SUMS.txt` (بصمات SHA-256 لجميع ملفات الإصدار)
+
+تحقق من سلامة الملف التنفيذي ومصدره قبل التشغيل:
+
+```powershell
+# 1. التحقق من بصمة SHA-256 ومطابقتها مع SHA256SUMS.txt
+Get-FileHash .\win-tweak-tool-x86_64-pc-windows-msvc.exe -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
+
+# 2. التحقق من شهادة مصدر البناء عبر GitHub Actions (يتطلب GitHub CLI)
+gh attestation verify .\win-tweak-tool-x86_64-pc-windows-msvc.exe --repo aseel-707/Win10-Tweak-Tool
+```
+
+---
+
 ## البناء والتجميع (Build Instructions)
 
 يتطلب بناء المشروع تثبيت **Rust 1.89.0+** (المحدد في بيانات حزم `Cargo.lock` ومثبت على GNU أو MSVC):
@@ -53,13 +74,12 @@ cargo build --release --locked --workspace
 # تشغيل حزمة الاختبارات الشاملة المعزولة (Unit & Integration Tests)
 cargo test --workspace --locked
 
-# إصدار كامل بأمر واحد: fmt + clippy + tests + build + SHA-256 + فحوصات قراءة فقط
-# (أضف -CopyToRoot لنسخ الملف التنفيذي إلى جذر المشروع)
+# تجربة إصدار محلي: fmt + clippy + tests + بناء مساحة العمل + SHA-256 + فحوصات قراءة فقط
+# يتم تجهيز الملفات التنفيذية وبصمات .sha256 داخل مجلد dist\ دون تعديل جذر المستودع
 powershell -ExecutionPolicy Bypass -File scripts\release.ps1
 ```
 
-تتواجد الملفات التنفيذية الناتجة داخل المجلد:
-`target\release\`
+تتواجد الملفات التنفيذية الناتجة محلياً داخل المجلد `target\release\` (ويجهزها `scripts\release.ps1` داخل `dist\`):
 - `win-tweak-tool.exe` (الملف التنفيذي الشامل والموصى به مع الأيقونة والمانيفست المدمجين)
 - `win-tweak-cli.exe` (النسخة الطرفية المستقلة)
 - `win-tweak-gui.exe` (الواجهة الرسومية المستقلة)

@@ -21,3 +21,7 @@ TestResults/
 
 dist/
 Win10-Tweak-Tool.build_*.exe
+win-tweak-tool.exe
+win-tweak-cli.exe
+win-tweak-gui.exe
+*.sha256
