@@ -5873,12 +5873,16 @@ mod tests {
         assert!(app.status_message.contains("1 applied, 1 failed"));
 
         let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
         let size = egui::vec2(1280.0, 800.0);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             ..Default::default()
         };
 
+        // Warmup frame so TopBottomPanel::bottom caches its PanelState height and the centered
+        // modal caches its AreaState rect before asserting positions and clicking.
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         // Render in English
         let out_en = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         assert!(find_text_center(&out_en.shapes, "Batch Execution Results").is_some());
@@ -5902,26 +5906,7 @@ mod tests {
         // Click Copy Diagnostic Report and verify clipboard text
         let copy_pos = find_text_center(&out_en.shapes, "📋 Copy Diagnostic Report")
             .expect("Copy Diagnostic Report button must be rendered");
-        let click_input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-            events: vec![
-                egui::Event::PointerMoved(copy_pos),
-                egui::Event::PointerButton {
-                    pos: copy_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-                egui::Event::PointerButton {
-                    pos: copy_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-            ..Default::default()
-        };
-        let copy_out = ctx.run(click_input, |ctx| app.render_ui(ctx));
+        let copy_out = click_at(&ctx, &mut app, size, copy_pos);
         assert!(copy_out
             .platform_output
             .copied_text
@@ -5934,6 +5919,7 @@ mod tests {
         // Switch to Arabic and verify Arabic modal title and status message
         app.set_lang(AppLang::Arabic);
         assert!(app.status_message.contains("توقف تطبيق الدفعة"));
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let out_ar = ctx.run(input, |ctx| app.render_ui(ctx));
         let shaped_ar_title = bidi::shape_arabic("نتائج تنفيذ الدفعة");
         assert!(find_text_center(&out_ar.shapes, &shaped_ar_title).is_some());

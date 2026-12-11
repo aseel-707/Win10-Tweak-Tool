@@ -325,11 +325,16 @@ fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback
         serde_json::from_str(&fs::read_to_string(snap_path).unwrap()).unwrap();
     assert_eq!(snap_json["Status"], "CompletedWithErrors");
 
-    // Scoped Journal::revert(&rollback_keys) succeeds cleanly
+    // Scoped Journal::revert(&rollback_keys) restores the 1 applied reversible key ("safe")
     let reverted = journal
         .revert(&rollback_keys)
         .expect("Scoped rollback of applied reversible keys must succeed");
-    assert_eq!(reverted, 0);
+    assert_eq!(reverted, 1);
+
+    let snap_after: win_tweak_core::models::Snapshot =
+        serde_json::from_str(&fs::read_to_string(snap_path).unwrap()).unwrap();
+    assert_eq!(snap_after.restored_keys, vec!["safe".to_string()]);
+    assert_eq!(snap_after.status, "PartiallyRestored");
 }
 
 // =========================================================================
