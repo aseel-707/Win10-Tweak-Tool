@@ -15,18 +15,17 @@ use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Component, Path, PathBuf};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    GetAce, GetAclInformation, GetSecurityDescriptorControl, IsWellKnownSid,
+    AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorControl, IsWellKnownSid,
     WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-    ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    SE_DACL_PRESENT, SE_DACL_PROTECTED,
+    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PRESENT, SE_DACL_PROTECTED,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -114,10 +113,7 @@ fn validate_path_syntax(path: &Path) -> Result<()> {
             path
         )));
     }
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(TweakError::Safety(format!(
             "Snapshot path must not contain '..' traversal: {:?}",
             path
@@ -129,12 +125,7 @@ fn validate_path_syntax(path: &Path) -> Result<()> {
 fn parse_sddl(sddl: PCWSTR) -> Result<LocalFreeSdGuard> {
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl,
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &mut sd, None)
     }
     .map_err(|e| {
         TweakError::Safety(format!(
@@ -178,8 +169,10 @@ unsafe fn is_admin_or_system_sid(sid: PSID) -> bool {
     if sid.0.is_null() {
         return false;
     }
-    IsWellKnownSid(sid, WinBuiltinAdministratorsSid).as_bool()
-        || IsWellKnownSid(sid, WinLocalSystemSid).as_bool()
+    unsafe {
+        IsWellKnownSid(sid, WinBuiltinAdministratorsSid).as_bool()
+            || IsWellKnownSid(sid, WinLocalSystemSid).as_bool()
+    }
 }
 
 /// Verifies on an open kernel handle that:

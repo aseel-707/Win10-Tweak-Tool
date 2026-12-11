@@ -11,7 +11,10 @@ use std::borrow::Cow;
 /// All static `(registry_path, value_name)` pairs managed by tweaks in `catalog.rs` and `network.rs`.
 pub const ALLOWED_REGISTRY_ENTRIES: &[(&str, &str)] = &[
     // HKCU Accessibility & Input
-    (r"HKCU:\Control Panel\Accessibility\Keyboard Response", "Flags"),
+    (
+        r"HKCU:\Control Panel\Accessibility\Keyboard Response",
+        "Flags",
+    ),
     (r"HKCU:\Control Panel\Accessibility\StickyKeys", "Flags"),
     (r"HKCU:\Control Panel\Accessibility\ToggleKeys", "Flags"),
     (r"HKCU:\Control Panel\Desktop", "FontSmoothing"),
@@ -29,7 +32,10 @@ pub const ALLOWED_REGISTRY_ENTRIES: &[(&str, &str)] = &[
         r"HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32",
         "",
     ),
-    (r"HKCU:\Software\Classes\Directory\Background\shell\OpenPSAdmin", ""),
+    (
+        r"HKCU:\Software\Classes\Directory\Background\shell\OpenPSAdmin",
+        "",
+    ),
     (
         r"HKCU:\Software\Classes\Directory\Background\shell\OpenPSAdmin",
         "Icon",
@@ -39,12 +45,21 @@ pub const ALLOWED_REGISTRY_ENTRIES: &[(&str, &str)] = &[
         "",
     ),
     (r"HKCU:\Software\Classes\Directory\shell\OpenPSAdmin", ""),
-    (r"HKCU:\Software\Classes\Directory\shell\OpenPSAdmin", "Icon"),
-    (r"HKCU:\Software\Classes\Directory\shell\OpenPSAdmin\command", ""),
+    (
+        r"HKCU:\Software\Classes\Directory\shell\OpenPSAdmin",
+        "Icon",
+    ),
+    (
+        r"HKCU:\Software\Classes\Directory\shell\OpenPSAdmin\command",
+        "",
+    ),
     // HKCU Gaming, Privacy, Explorer, Shell
     (r"HKCU:\Software\Microsoft\GameBar", "AllowAutoGameMode"),
     (r"HKCU:\Software\Microsoft\GameBar", "AutoGameModeEnabled"),
-    (r"HKCU:\SOFTWARE\Microsoft\Windows Script Host\Settings", "Enabled"),
+    (
+        r"HKCU:\SOFTWARE\Microsoft\Windows Script Host\Settings",
+        "Enabled",
+    ),
     (
         r"HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\AdvertisingInfo",
         "Enabled",
@@ -97,7 +112,10 @@ pub const ALLOWED_REGISTRY_ENTRIES: &[(&str, &str)] = &[
         r"HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR",
         "HistoricalCaptureEnabled",
     ),
-    (r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run", "OneDrive"),
+    (
+        r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run",
+        "OneDrive",
+    ),
     (
         r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Search",
         "BackgroundAppGlobalToggle",
@@ -110,7 +128,10 @@ pub const ALLOWED_REGISTRY_ENTRIES: &[(&str, &str)] = &[
         r"HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search",
         "CortanaConsent",
     ),
-    (r"HKCU:\Software\Microsoft\Windows\DWM", "ColorizationOpaqueBlend"),
+    (
+        r"HKCU:\Software\Microsoft\Windows\DWM",
+        "ColorizationOpaqueBlend",
+    ),
     (r"HKCU:\Software\Microsoft\Windows\DWM", "Composition"),
     (
         r"HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer",
@@ -159,7 +180,10 @@ pub const ALLOWED_REGISTRY_ENTRIES: &[(&str, &str)] = &[
         r"HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games",
         "SFIO Priority",
     ),
-    (r"HKLM:\SOFTWARE\Microsoft\Windows Script Host\Settings", "Enabled"),
+    (
+        r"HKLM:\SOFTWARE\Microsoft\Windows Script Host\Settings",
+        "Enabled",
+    ),
     (
         r"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
         "NoAutorun",
@@ -169,9 +193,18 @@ pub const ALLOWED_REGISTRY_ENTRIES: &[(&str, &str)] = &[
         "NoDriveTypeAutoRun",
     ),
     (r"HKLM:\SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode"),
-    (r"HKLM:\SOFTWARE\Policies\Microsoft\Edge", "BackgroundModeEnabled"),
-    (r"HKLM:\SOFTWARE\Policies\Microsoft\Edge", "StartupBoostEnabled"),
-    (r"HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows", "CEIPEnable"),
+    (
+        r"HKLM:\SOFTWARE\Policies\Microsoft\Edge",
+        "BackgroundModeEnabled",
+    ),
+    (
+        r"HKLM:\SOFTWARE\Policies\Microsoft\Edge",
+        "StartupBoostEnabled",
+    ),
+    (
+        r"HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows",
+        "CEIPEnable",
+    ),
     (
         r"HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Policy Manager",
         "AllowCloudProtection",
@@ -216,7 +249,10 @@ pub const ALLOWED_REGISTRY_ENTRIES: &[(&str, &str)] = &[
         r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
         "AllowTelemetry",
     ),
-    (r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR"),
+    (
+        r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR",
+        "AllowGameDVR",
+    ),
     (
         r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\Kernel DMA Protection",
         "DeviceEnumerationPolicy",
@@ -402,10 +438,13 @@ pub fn is_allowed_registry_target(path: &str, value_name: &str) -> bool {
         return false;
     };
 
-    if ALLOWED_REGISTRY_ENTRIES.iter().any(|&(allowed_path, allowed_name)| {
-        canon_path.eq_ignore_ascii_case(allowed_path)
-            && value_name.eq_ignore_ascii_case(allowed_name)
-    }) {
+    if ALLOWED_REGISTRY_ENTRIES
+        .iter()
+        .any(|&(allowed_path, allowed_name)| {
+            canon_path.eq_ignore_ascii_case(allowed_path)
+                && value_name.eq_ignore_ascii_case(allowed_name)
+        })
+    {
         return true;
     }
 

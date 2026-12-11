@@ -102,13 +102,6 @@ pub fn temporary_cache_dirs() -> Result<Vec<PathBuf>> {
     ])
 }
 
-pub fn safe_user_temp_dirs() -> Vec<PathBuf> {
-    local_app_data()
-        .into_iter()
-        .map(|p| p.join("Temp"))
-        .collect()
-}
-
 pub struct SafeHandle(pub HANDLE);
 impl Drop for SafeHandle {
     fn drop(&mut self) {

@@ -36,8 +36,8 @@ fn test_default_dir_resolves_to_program_data_not_userprofile() {
 fn test_dry_run_journal_isolated_from_program_data() {
     let dry = Journal::new_dry_run();
     assert!(dry.is_dry_run());
-    let program_data = resolve_program_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\ProgramData"));
+    let program_data =
+        resolve_program_data_dir().unwrap_or_else(|_| std::path::PathBuf::from(r"C:\ProgramData"));
     let pd_lower = program_data.to_string_lossy().to_ascii_lowercase();
     let dry_lower = dry.snapshot_dir().to_string_lossy().to_ascii_lowercase();
     assert!(
@@ -80,7 +80,10 @@ fn test_validate_snapshot_rejects_non_catalog_registry_service_bcd_dns_doh() {
         ..Snapshot::default()
     };
     bad_hklm_service_key.registry.insert(
-        canonical_registry_id(r"HKLM:\SYSTEM\CurrentControlSet\Services\Spooler", "ImagePath"),
+        canonical_registry_id(
+            r"HKLM:\SYSTEM\CurrentControlSet\Services\Spooler",
+            "ImagePath",
+        ),
         RegistrySnapshotEntry {
             path: r"HKLM:\SYSTEM\CurrentControlSet\Services\Spooler".to_string(),
             name: "ImagePath".to_string(),
@@ -286,7 +289,7 @@ fn test_journal_new_sets_protected_admin_dacl_and_revert_rejects_user_writable_d
 
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{w, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
         SDDL_REVISION_1, SE_FILE_OBJECT,

@@ -11,7 +11,7 @@ use eframe::egui::accesskit::{Live, Rect as AccessRect, Role};
 
 /// Converts an `egui::Rect` to an `accesskit::Rect`.
 #[inline]
-pub fn to_accesskit_rect(rect: egui::Rect) -> AccessRect {
+fn to_accesskit_rect(rect: egui::Rect) -> AccessRect {
     AccessRect {
         x0: rect.min.x.into(),
         y0: rect.min.y.into(),
@@ -29,23 +29,14 @@ pub fn contains_arabic_presentation_forms(text: &str) -> bool {
 
 /// Overrides the AccessKit semantic `name` of an existing widget node with logical text.
 #[inline]
-pub fn set_accessible_name(ctx: &egui::Context, id: egui::Id, logical_name: impl Into<String>) {
+pub(crate) fn set_accessible_name(
+    ctx: &egui::Context,
+    id: egui::Id,
+    logical_name: impl Into<String>,
+) {
     let name = logical_name.into();
     ctx.accesskit_node_builder(id, |builder| {
         builder.set_name(name);
-    });
-}
-
-/// Sets the AccessKit semantic `description` of an existing widget node.
-#[inline]
-pub fn set_accessible_description(
-    ctx: &egui::Context,
-    id: egui::Id,
-    description: impl Into<String>,
-) {
-    let desc = description.into();
-    ctx.accesskit_node_builder(id, |builder| {
-        builder.set_description(desc);
     });
 }
 
@@ -54,7 +45,7 @@ pub fn set_accessible_description(
 ///
 /// All widgets rendered inside `add_contents` are automatically parented under this node
 /// in logical reading order via `Context::with_accessibility_parent`.
-pub fn landmark_region<R>(
+pub(crate) fn landmark_region<R>(
     ui: &mut egui::Ui,
     id_salt: impl Hash,
     role: Role,
@@ -85,7 +76,7 @@ pub fn landmark_region<R>(
 /// Renders a tweak card inside a visual `egui::Frame::group` wrapped in a semantic
 /// AccessKit `Role::Group` node so screen readers expose the checkbox and its metadata
 /// badges as one cohesive unit (WCAG 1.3.1 / ARIA17).
-pub fn tweak_card_group<R>(
+pub(crate) fn tweak_card_group<R>(
     ui: &mut egui::Ui,
     id_salt: impl Hash,
     group_name: impl Into<String>,
@@ -114,147 +105,11 @@ pub fn tweak_card_group<R>(
     frame_resp
 }
 
-/// Renders a category navigation tab with `Role::Tab`, explicit `selected` state,
-/// and raw unshaped logical text as its AccessKit name.
-pub fn accessible_tab(
-    ui: &mut egui::Ui,
-    selected: bool,
-    visual_label: impl Into<egui::WidgetText>,
-    logical_name: impl Into<String>,
-) -> egui::Response {
-    let resp = ui.selectable_label(selected, visual_label);
-    let name = logical_name.into();
-    ui.ctx().accesskit_node_builder(resp.id, |builder| {
-        builder.set_role(Role::Tab);
-        builder.set_selected(selected);
-        builder.set_name(name);
-    });
-    resp
-}
-
-/// Renders a button with `visual_text` while assigning `logical_name` to AccessKit.
-pub fn accessible_button(
-    ui: &mut egui::Ui,
-    visual_text: impl Into<egui::WidgetText>,
-    logical_name: impl Into<String>,
-) -> egui::Response {
-    let resp = ui.button(visual_text);
-    set_accessible_name(ui.ctx(), resp.id, logical_name);
-    resp
-}
-
-/// Renders an enableable button with `visual_text` while assigning `logical_name` to AccessKit.
-pub fn accessible_enabled_button(
-    ui: &mut egui::Ui,
-    enabled: bool,
-    visual_text: impl Into<egui::WidgetText>,
-    logical_name: impl Into<String>,
-) -> egui::Response {
-    let resp = ui.add_enabled(enabled, egui::Button::new(visual_text));
-    set_accessible_name(ui.ctx(), resp.id, logical_name);
-    resp
-}
-
-/// Renders a checkbox with `visual_text`, assigning raw `logical_name` and optional
-/// `description` (such as reversibility/availability badges) to AccessKit.
-pub fn accessible_checkbox(
-    ui: &mut egui::Ui,
-    checked: &mut bool,
-    enabled: bool,
-    visual_text: impl Into<egui::WidgetText>,
-    logical_name: impl Into<String>,
-    description: Option<&str>,
-) -> egui::Response {
-    let resp = if enabled {
-        ui.checkbox(checked, visual_text)
-    } else {
-        ui.add_enabled(false, egui::Checkbox::new(checked, visual_text))
-    };
-    let name = logical_name.into();
-    ui.ctx().accesskit_node_builder(resp.id, |builder| {
-        builder.set_name(name);
-        if let Some(desc) = description {
-            if !desc.is_empty() {
-                builder.set_description(desc.to_string());
-            }
-        }
-    });
-    resp
-}
-
-/// Renders a selectable label with `visual_text` while assigning `logical_name` to AccessKit.
-pub fn accessible_selectable_label(
-    ui: &mut egui::Ui,
-    selected: bool,
-    visual_text: impl Into<egui::WidgetText>,
-    logical_name: impl Into<String>,
-) -> egui::Response {
-    let resp = ui.selectable_label(selected, visual_text);
-    set_accessible_name(ui.ctx(), resp.id, logical_name);
-    resp
-}
-
-/// Renders a standard label with `visual_text` while assigning `logical_name` to AccessKit.
-pub fn accessible_label(
-    ui: &mut egui::Ui,
-    visual_text: impl Into<egui::WidgetText>,
-    logical_name: impl Into<String>,
-) -> egui::Response {
-    let resp = ui.label(visual_text);
-    set_accessible_name(ui.ctx(), resp.id, logical_name);
-    resp
-}
-
-/// Renders a colored label with `visual_text` while assigning `logical_name` to AccessKit.
-pub fn accessible_colored_label(
-    ui: &mut egui::Ui,
-    color: egui::Color32,
-    visual_text: impl Into<egui::RichText>,
-    logical_name: impl Into<String>,
-) -> egui::Response {
-    let resp = ui.colored_label(color, visual_text);
-    set_accessible_name(ui.ctx(), resp.id, logical_name);
-    resp
-}
-
-/// Renders a heading with `visual_text` while assigning `logical_name` to AccessKit.
-pub fn accessible_heading(
-    ui: &mut egui::Ui,
-    visual_text: impl Into<egui::RichText>,
-    logical_name: impl Into<String>,
-) -> egui::Response {
-    let resp = ui.heading(visual_text);
-    set_accessible_name(ui.ctx(), resp.id, logical_name);
-    resp
-}
-
-/// Renders bold (`strong`) label text while assigning `logical_name` to AccessKit.
-pub fn accessible_strong(
-    ui: &mut egui::Ui,
-    visual_text: impl Into<egui::RichText>,
-    logical_name: impl Into<String>,
-) -> egui::Response {
-    let resp = ui.strong(visual_text);
-    set_accessible_name(ui.ctx(), resp.id, logical_name);
-    resp
-}
-
-/// Renders a wrapped label with `visual_text` while assigning `logical_name` to AccessKit.
-pub fn accessible_wrapped_label(
-    ui: &mut egui::Ui,
-    visual_text: impl Into<egui::WidgetText>,
-    logical_name: impl Into<String>,
-) -> egui::Response {
-    let resp = ui.add(egui::Label::new(visual_text).wrap());
-    set_accessible_name(ui.ctx(), resp.id, logical_name);
-    resp
-}
-
 /// Tracks the last announced status message and error severity with a monotonic revision
 /// counter so repeated 50 ms busy repaints or 3 s idle repaints do not cause duplicate
 /// live-region announcements.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StatusLiveState {
+pub(crate) struct StatusLiveState {
     revision: u64,
     last_message: String,
     last_is_error: bool,
@@ -262,7 +117,7 @@ pub struct StatusLiveState {
 
 impl StatusLiveState {
     /// Creates a new tracker initialized with the initial status message (revision 1).
-    pub fn new(initial_message: impl Into<String>, is_error: bool) -> Self {
+    pub(crate) fn new(initial_message: impl Into<String>, is_error: bool) -> Self {
         Self {
             revision: 1,
             last_message: initial_message.into(),
@@ -274,7 +129,7 @@ impl StatusLiveState {
     ///
     /// Returns `true` and increments `revision` only when either the message text
     /// or severity actually changed.
-    pub fn sync(&mut self, message: &str, is_error: bool) -> bool {
+    pub(crate) fn sync(&mut self, message: &str, is_error: bool) -> bool {
         if self.revision == 0 || self.last_message != message || self.last_is_error != is_error {
             self.revision = self.revision.saturating_add(1);
             self.last_message.clear();
@@ -287,18 +142,13 @@ impl StatusLiveState {
     }
 
     /// Monotonic revision counter that increments strictly once per status change.
-    pub fn revision(&self) -> u64 {
+    pub(crate) fn revision(&self) -> u64 {
         self.revision
     }
 
     /// Returns the last tracked raw logical status message.
-    pub fn last_message(&self) -> &str {
+    pub(crate) fn last_message(&self) -> &str {
         &self.last_message
-    }
-
-    /// Returns whether the last tracked status message was an error alert.
-    pub fn last_is_error(&self) -> bool {
-        self.last_is_error
     }
 }
 
@@ -309,7 +159,7 @@ impl StatusLiveState {
 /// Uses `state` to deduplicate updates across 50 ms busy repaints and keeps the AccessKit
 /// node ID and raw logical `name` stable so screen readers announce exactly once per change.
 #[allow(clippy::too_many_arguments)]
-pub fn accessible_status_region(
+pub(crate) fn accessible_status_region(
     ui: &mut egui::Ui,
     id_salt: impl Hash,
     state: &mut StatusLiveState,
