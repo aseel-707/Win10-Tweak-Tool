@@ -2,9 +2,6 @@ use crate::error::{Result, TweakError};
 use crate::models::PowerSettingEntry;
 
 pub const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
-pub const SUB_PCIEXPRESS: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
-pub const ASPM: &str = "ee12f906-d277-404b-b6da-e5fa1a576df5";
-pub const PERFBOOSTMODE: &str = "be337238-0d82-4146-a960-4f3749d470c7";
 pub const CPMINCORES: &str = "0cc5b647-c1df-4637-891a-dec35c318583";
 pub const CPMAXCORES: &str = "ea062031-0e34-4ff1-9b6d-eb1059334028";
 pub const SCHEDPOLICY: &str = "93b8b6dc-0698-4d1c-9ee4-0644e900c85d";

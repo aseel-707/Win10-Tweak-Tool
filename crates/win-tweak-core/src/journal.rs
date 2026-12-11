@@ -39,8 +39,6 @@ impl<'a> Drop for RestoreFlagGuard<'a> {
 pub struct JournalLock {
     #[allow(dead_code)]
     file: Option<fs::File>,
-    #[allow(dead_code)]
-    path: PathBuf,
 }
 
 impl JournalLock {
@@ -68,17 +66,11 @@ impl JournalLock {
                         e
                     ))
                 })?;
-            Ok(Self {
-                file: Some(file),
-                path: lock_path,
-            })
+            Ok(Self { file: Some(file) })
         }
         #[cfg(not(windows))]
         {
-            Ok(Self {
-                file: None,
-                path: lock_path,
-            })
+            Ok(Self { file: None })
         }
     }
 }
@@ -630,14 +622,6 @@ impl Journal {
         }
         self.save_service_original_state(name)?;
         crate::services::ServiceManager::set_service_startup(name, startup_type)
-    }
-
-    pub fn save_power_setting(&self, subgroup: &str, setting: &str) -> Result<()> {
-        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
-            return Ok(());
-        }
-
-        self.capture_power_setting(subgroup, setting).map(|_| ())
     }
 
     fn capture_power_setting(&self, subgroup: &str, setting: &str) -> Result<String> {
