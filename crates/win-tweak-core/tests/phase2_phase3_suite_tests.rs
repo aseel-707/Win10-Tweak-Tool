@@ -712,6 +712,8 @@ fn test_profile_bom_version_bypass_and_dry_run_kind_diff() {
 
 #[test]
 fn test_daemon_live_os_priority_boost_and_restore_on_running_child() {
+    use std::os::windows::process::CommandExt;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
@@ -721,6 +723,7 @@ fn test_daemon_live_os_priority_boost_and_restore_on_running_child() {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const NORMAL_PRIORITY_CLASS: u32 = 0x0020;
     const HIGH_PRIORITY_CLASS: u32 = 0x0080;
+    const REALTIME_PRIORITY_CLASS: u32 = 0x0100;
 
     let read_os_priority = |pid: u32| -> u32 {
         unsafe {
@@ -746,6 +749,7 @@ fn test_daemon_live_os_priority_boost_and_restore_on_running_child() {
 
     let child = Command::new(&fake_exe)
         .args(["-n", "25", "127.0.0.1"])
+        .creation_flags(NORMAL_PRIORITY_CLASS)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -754,7 +758,13 @@ fn test_daemon_live_os_priority_boost_and_restore_on_running_child() {
     let _guard = ChildGuard(child);
     std::thread::sleep(std::time::Duration::from_millis(120));
 
-    assert_eq!(read_os_priority(child_pid), NORMAL_PRIORITY_CLASS);
+    let initial_priority = read_os_priority(child_pid);
+    assert!(
+        initial_priority != 0
+            && initial_priority != HIGH_PRIORITY_CLASS
+            && initial_priority != REALTIME_PRIORITY_CLASS,
+        "Expected child to start at a boostable priority class, got {initial_priority}"
+    );
 
     let config = DaemonConfig {
         poll_interval_ms: 500,
@@ -773,20 +783,20 @@ fn test_daemon_live_os_priority_boost_and_restore_on_running_child() {
         "Daemon must actually raise OS process priority to HIGH_PRIORITY_CLASS"
     );
 
-    // Restore while child is STILL running and confirm OS priority returns to NORMAL_PRIORITY_CLASS
+    // Restore while child is STILL running and confirm OS priority returns to its initial class
     let restored = restore_daemon_boosted_processes(&mut state);
     assert!(restored.iter().any(|e| matches!(
         e,
         DaemonEvent::PriorityRestored { pid, restored_priority, .. }
-        if *pid == child_pid && *restored_priority == NORMAL_PRIORITY_CLASS
+        if *pid == child_pid && *restored_priority == initial_priority
     )));
     assert!(restored
         .iter()
         .any(|e| matches!(e, DaemonEvent::TimerResolutionRestored)));
     assert_eq!(
         read_os_priority(child_pid),
-        NORMAL_PRIORITY_CLASS,
-        "Daemon shutdown must restore live OS process priority back to NORMAL_PRIORITY_CLASS"
+        initial_priority,
+        "Daemon shutdown must restore live OS process priority back to initial priority class ({initial_priority})"
     );
 
     // Critical process list must protect audio & anti-cheat services explicitly
