@@ -449,6 +449,16 @@ enum WorkerMessage {
     DaemonStopped {
         timer: TimerResolutionInfo,
     },
+    StartupProgramsLoaded {
+        result: std::result::Result<Vec<StartupProgram>, String>,
+        announce: bool,
+        clears_busy: bool,
+    },
+    StartupProgramToggled {
+        name: String,
+        enable: bool,
+        result: std::result::Result<Option<Vec<StartupProgram>>, String>,
+    },
 }
 
 fn tr_text(lang: AppLang, ar: &str, en: &str) -> LocalizedText {
@@ -536,6 +546,7 @@ pub struct TweakToolApp {
     winget_available: Option<bool>,
     winget_probing: bool,
     startup_programs: Option<Vec<StartupProgram>>,
+    startup_loading: bool,
     startup_selected_idx: Option<usize>,
     apps_selected: HashSet<String>,
     worker_tx: mpsc::Sender<WorkerMessage>,
@@ -676,6 +687,7 @@ impl Default for TweakToolApp {
             winget_available: None,
             winget_probing: false,
             startup_programs: None,
+            startup_loading: false,
             startup_selected_idx: None,
             apps_selected: HashSet::new(),
             worker_tx,
@@ -1013,6 +1025,92 @@ impl TweakToolApp {
                         false,
                     );
                 }
+                WorkerMessage::StartupProgramsLoaded {
+                    result,
+                    announce,
+                    clears_busy,
+                } => {
+                    self.startup_loading = false;
+                    if clears_busy {
+                        self.is_busy = false;
+                    }
+                    match result {
+                        Ok(progs) => {
+                            let new_len = progs.len();
+                            self.startup_programs = Some(progs);
+                            if announce {
+                                self.startup_selected_idx = None;
+                                self.set_status(
+                                    "تم تحديث قائمة برامج بدء التشغيل بنجاح.",
+                                    "Startup programs list refreshed successfully.",
+                                    false,
+                                );
+                            } else if let Some(idx) = self.startup_selected_idx {
+                                if idx >= new_len {
+                                    self.startup_selected_idx = new_len.checked_sub(1);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if self.startup_programs.is_none() {
+                                self.startup_programs = Some(Vec::new());
+                            }
+                            if announce {
+                                self.set_status(
+                                    format!("فشل تحديث القائمة: {}", e),
+                                    format!("Failed to refresh: {}", e),
+                                    true,
+                                );
+                            } else {
+                                self.set_status(
+                                    format!("فشل قراءة برامج بدء التشغيل: {}", e),
+                                    format!("Failed to query startup programs: {}", e),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+                WorkerMessage::StartupProgramToggled {
+                    name,
+                    enable,
+                    result,
+                } => {
+                    self.is_busy = false;
+                    self.startup_loading = false;
+                    match result {
+                        Ok(reloaded) => {
+                            if let Some(progs) = reloaded {
+                                let new_len = progs.len();
+                                self.startup_programs = Some(progs);
+                                if let Some(idx) = self.startup_selected_idx {
+                                    if idx >= new_len {
+                                        self.startup_selected_idx = new_len.checked_sub(1);
+                                    }
+                                }
+                            }
+                            let (ar, en) = if enable {
+                                (
+                                    format!("تم تفعيل برنامج بدء التشغيل: {}", name),
+                                    format!("Enabled startup program: {}", name),
+                                )
+                            } else {
+                                (
+                                    format!("تم تعطيل برنامج بدء التشغيل: {}", name),
+                                    format!("Disabled startup program: {}", name),
+                                )
+                            };
+                            self.set_status(ar, en, false);
+                        }
+                        Err(e) => {
+                            self.set_status(
+                                format!("فشل تغيير حالة البرنامج: {}", e),
+                                format!("Failed to toggle program state: {}", e),
+                                true,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1072,6 +1170,111 @@ impl TweakToolApp {
             if announce {
                 self.is_busy = false;
             }
+        }
+    }
+
+    fn start_startup_programs_load(&mut self, ctx: &egui::Context, announce: bool) {
+        if self.startup_loading || (announce && self.is_busy) {
+            return;
+        }
+        self.startup_loading = true;
+        if announce {
+            self.is_busy = true;
+            self.set_status(
+                "جارٍ تحديث قائمة برامج بدء التشغيل...",
+                "Refreshing startup programs list...",
+                false,
+            );
+        }
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+        if std::thread::Builder::new()
+            .name("win-tweak-startup-load".to_string())
+            .spawn(move || {
+                let result = get_startup_programs().map_err(|e| e.to_string());
+                let _ = tx.send(WorkerMessage::StartupProgramsLoaded {
+                    result,
+                    announce,
+                    clears_busy: announce,
+                });
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.startup_loading = false;
+            if announce {
+                self.is_busy = false;
+            }
+            if self.startup_programs.is_none() {
+                self.startup_programs = Some(Vec::new());
+            }
+            self.set_status(
+                "تعذّر بدء فحص برامج بدء التشغيل في الخلفية.",
+                "Failed to start background startup programs scan.",
+                true,
+            );
+        }
+    }
+
+    fn start_startup_program_toggle(
+        &mut self,
+        ctx: &egui::Context,
+        target: StartupProgram,
+        enable: bool,
+    ) {
+        if is_hklm_startup(&target) && !self.is_admin {
+            self.set_status(
+                "تعديل برامج HKLM يتطلب صلاحيات المسؤول.",
+                "Administrator privileges are required to modify HKLM startup entries.",
+                true,
+            );
+            return;
+        }
+        if self.is_busy || self.startup_loading {
+            return;
+        }
+        self.is_busy = true;
+        self.startup_loading = true;
+        let name = target.name.clone();
+        if enable {
+            self.set_status(
+                format!("جارٍ تفعيل برنامج بدء التشغيل: {}...", name),
+                format!("Enabling startup program: {}...", name),
+                false,
+            );
+        } else {
+            self.set_status(
+                format!("جارٍ تعطيل برنامج بدء التشغيل: {}...", name),
+                format!("Disabling startup program: {}...", name),
+                false,
+            );
+        }
+        let journal = Arc::clone(&self.journal);
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+        if std::thread::Builder::new()
+            .name("win-tweak-startup-toggle".to_string())
+            .spawn(move || {
+                let result = match set_startup_program_state(&target, enable, &journal) {
+                    Ok(()) => Ok(get_startup_programs().ok()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = tx.send(WorkerMessage::StartupProgramToggled {
+                    name,
+                    enable,
+                    result,
+                });
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.is_busy = false;
+            self.startup_loading = false;
+            self.set_status(
+                "تعذّر بدء عملية تغيير حالة برنامج بدء التشغيل في الخلفية.",
+                "Failed to start background startup program toggle.",
+                true,
+            );
         }
     }
 
@@ -1546,7 +1749,12 @@ impl TweakToolApp {
             }
             self.last_telemetry_refresh = std::time::Instant::now();
         }
-        if self.is_busy || self.anticheat_probing || self.winget_probing || self.daemon_stopping {
+        if self.is_busy
+            || self.anticheat_probing
+            || self.winget_probing
+            || self.startup_loading
+            || self.daemon_stopping
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         } else {
             ctx.request_repaint_after(std::time::Duration::from_secs(3));
@@ -2969,23 +3177,15 @@ impl TweakToolApp {
     }
 
     fn render_startup_tab(&mut self, ui: &mut egui::Ui) {
-        if self.startup_programs.is_none() {
-            match get_startup_programs() {
-                Ok(progs) => self.startup_programs = Some(progs),
-                Err(e) => {
-                    self.set_status(
-                        format!("فشل قراءة برامج بدء التشغيل: {}", e),
-                        format!("Failed to query startup programs: {}", e),
-                        true,
-                    );
-                    self.startup_programs = Some(Vec::new());
-                }
-            }
+        if self.startup_programs.is_none() && !self.startup_loading {
+            self.start_startup_programs_load(ui.ctx(), false);
         }
 
         let lang = self.lang;
         let is_admin = self.is_admin;
         let is_busy = self.is_busy;
+        let startup_loading = self.startup_loading;
+        let is_loaded = self.startup_programs.is_some();
         let mut selected_idx = self.startup_selected_idx;
         let mut reload = false;
         let mut toggle_target: Option<(StartupProgram, bool)> = None;
@@ -3025,9 +3225,12 @@ impl TweakToolApp {
 
                 ui.horizontal_wrapped(|ui| {
                     let refresh_btn = tr_text(lang, "🔄 تحديث القائمة", "🔄 Refresh List");
-                    if localized_button_styled(ui, &refresh_btn, !is_busy, |rt| {
-                        rt.color(egui::Color32::from_rgb(56, 189, 248))
-                    })
+                    if localized_button_styled(
+                        ui,
+                        &refresh_btn,
+                        !is_busy && !startup_loading,
+                        |rt| rt.color(egui::Color32::from_rgb(56, 189, 248)),
+                    )
                     .clicked()
                     {
                         reload = true;
@@ -3036,7 +3239,8 @@ impl TweakToolApp {
                     if let Some(idx) = selected_idx {
                         if let Some(selected) = progs.get(idx) {
                             let requires_admin = is_hklm_startup(selected);
-                            let can_toggle = !is_busy && (!requires_admin || is_admin);
+                            let can_toggle =
+                                !is_busy && !startup_loading && (!requires_admin || is_admin);
                             let disabled_tip = tr_text(
                                 lang,
                                 "تعديل برامج HKLM يتطلب تشغيل الأداة كمسؤول.",
@@ -3077,7 +3281,14 @@ impl TweakToolApp {
 
                 ui.add_space(8.0);
 
-                if progs.is_empty() {
+                if !is_loaded && startup_loading {
+                    let loading_text = tr_text(
+                        lang,
+                        "جارٍ تحميل برامج بدء التشغيل...",
+                        "Loading startup programs...",
+                    );
+                    localized_label(ui, &loading_text);
+                } else if progs.is_empty() {
                     let empty_text = tr_text(
                         lang,
                         "لا توجد برامج مسجلة في بدء التشغيل.",
@@ -3131,61 +3342,11 @@ impl TweakToolApp {
         self.startup_selected_idx = selected_idx;
 
         if reload {
-            match get_startup_programs() {
-                Ok(p) => {
-                    self.startup_programs = Some(p);
-                    self.startup_selected_idx = None;
-                    self.set_status(
-                        "تم تحديث قائمة برامج بدء التشغيل بنجاح.",
-                        "Startup programs list refreshed successfully.",
-                        false,
-                    );
-                }
-                Err(e) => {
-                    self.set_status(
-                        format!("فشل تحديث القائمة: {}", e),
-                        format!("Failed to refresh: {}", e),
-                        true,
-                    );
-                }
-            }
+            self.start_startup_programs_load(ui.ctx(), true);
         }
 
         if let Some((target, enable)) = toggle_target {
-            if is_hklm_startup(&target) && !self.is_admin {
-                self.set_status(
-                    "تعديل برامج HKLM يتطلب صلاحيات المسؤول.",
-                    "Administrator privileges are required to modify HKLM startup entries.",
-                    true,
-                );
-            } else {
-                match set_startup_program_state(&target, enable, &self.journal) {
-                    Ok(()) => {
-                        let (ar, en) = if enable {
-                            (
-                                format!("تم تفعيل برنامج بدء التشغيل: {}", target.name),
-                                format!("Enabled startup program: {}", target.name),
-                            )
-                        } else {
-                            (
-                                format!("تم تعطيل برنامج بدء التشغيل: {}", target.name),
-                                format!("Disabled startup program: {}", target.name),
-                            )
-                        };
-                        self.set_status(ar, en, false);
-                        if let Ok(p) = get_startup_programs() {
-                            self.startup_programs = Some(p);
-                        }
-                    }
-                    Err(e) => {
-                        self.set_status(
-                            format!("فشل تغيير حالة البرنامج: {}", e),
-                            format!("Failed to toggle program state: {}", e),
-                            true,
-                        );
-                    }
-                }
-            }
+            self.start_startup_program_toggle(ui.ctx(), target, enable);
         }
 
         ui.add_space(10.0);
@@ -3737,7 +3898,7 @@ mod tests {
 
     fn wait_for_worker_idle(app: &mut TweakToolApp, timeout: std::time::Duration) {
         let start = std::time::Instant::now();
-        while (app.is_busy || app.anticheat_probing || app.daemon_stopping)
+        while (app.is_busy || app.anticheat_probing || app.startup_loading || app.daemon_stopping)
             && start.elapsed() < timeout
         {
             app.poll_worker_results(None);
@@ -4267,11 +4428,13 @@ mod tests {
         // 1. Test Startup Tab
         app.active_tab = ActiveTab::Startup;
         let _ = ctx.run(base_input.clone(), |ctx| app.render_ui(ctx));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
         let out = ctx.run(base_input.clone(), |ctx| app.render_ui(ctx));
         assert!(find_text_center(&out.shapes, "Startup Programs & Auto-Run Management").is_some());
         let refresh_pos = find_text_center(&out.shapes, "Refresh List")
             .expect("Refresh List button must be present in Startup tab");
         let _ = click_at(&ctx, &mut app, size, refresh_pos);
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
         assert!(app
             .status_message
             .contains("Startup programs list refreshed successfully"));
@@ -4826,5 +4989,226 @@ mod tests {
         assert_eq!(inner.rounding, egui::Rounding::same(6.0));
         assert_eq!(inner.inner_margin, egui::Margin::symmetric(10.0, 8.0));
         assert_eq!(inner.stroke, egui::Stroke::NONE);
+    }
+
+    #[test]
+    fn test_startup_tab_deduplicates_loads_and_renders_loading_label() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Startup;
+        app.startup_programs = None;
+        app.startup_loading = true;
+        app.set_status("حالة أولية", "Initial status", false);
+
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1040.0, 900.0);
+        let base_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // Rendering multiple frames while a load is already in flight must not spawn duplicates
+        // and must show the loading label instead of the empty-list placeholder.
+        let out1 = ctx.run(base_input.clone(), |ctx| app.render_ui(ctx));
+        let out2 = ctx.run(base_input, |ctx| app.render_ui(ctx));
+        assert!(app.startup_loading);
+        assert!(app.startup_programs.is_none());
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Initial status");
+        assert!(find_text_center(&out1.shapes, "Loading startup programs...").is_some());
+        assert!(find_text_center(&out1.shapes, "No startup programs found.").is_none());
+        assert!(find_text_center(&out2.shapes, "Loading startup programs...").is_some());
+
+        // Calling start_startup_programs_load while startup_loading is true is a no-op
+        app.start_startup_programs_load(&ctx, true);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Initial status");
+    }
+
+    #[test]
+    fn test_startup_programs_loaded_message_updates_state_and_clamps_selection() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        let make_prog = |name: &str, enabled: bool| StartupProgram {
+            name: name.to_string(),
+            command: format!("C:\\Apps\\{}.exe", name),
+            command_kind: "String".to_string(),
+            location: "HKCU Run".to_string(),
+            reg_path: "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run".to_string(),
+            enabled,
+        };
+
+        // 1. Announced refresh clears selection, resets flags, and updates bilingual status
+        app.startup_loading = true;
+        app.is_busy = true;
+        app.startup_selected_idx = Some(2);
+        let _ = app.worker_tx.send(WorkerMessage::StartupProgramsLoaded {
+            result: Ok(vec![make_prog("AppA", true), make_prog("AppB", false)]),
+            announce: true,
+            clears_busy: true,
+        });
+        app.poll_worker_results(None);
+        assert!(!app.startup_loading);
+        assert!(!app.is_busy);
+        assert_eq!(app.startup_selected_idx, None);
+        assert_eq!(app.startup_programs.as_ref().map(Vec::len), Some(2));
+        assert_eq!(
+            app.status_message,
+            "Startup programs list refreshed successfully."
+        );
+        app.set_lang(AppLang::Arabic);
+        assert_eq!(
+            app.status_message,
+            "تم تحديث قائمة برامج بدء التشغيل بنجاح."
+        );
+
+        // 2. Non-announced load clamps out-of-bounds selection when list shrinks
+        app.startup_loading = true;
+        app.startup_selected_idx = Some(5);
+        let _ = app.worker_tx.send(WorkerMessage::StartupProgramsLoaded {
+            result: Ok(vec![make_prog("OnlyApp", true)]),
+            announce: false,
+            clears_busy: false,
+        });
+        app.poll_worker_results(None);
+        assert!(!app.startup_loading);
+        assert_eq!(app.startup_selected_idx, Some(0));
+
+        // 3. Initial load error populates empty Vec to avoid infinite per-frame retry loop
+        app.set_lang(AppLang::English);
+        app.startup_programs = None;
+        app.startup_loading = true;
+        let _ = app.worker_tx.send(WorkerMessage::StartupProgramsLoaded {
+            result: Err("registry access denied".to_string()),
+            announce: false,
+            clears_busy: false,
+        });
+        app.poll_worker_results(None);
+        assert!(!app.startup_loading);
+        assert_eq!(app.startup_programs, Some(Vec::new()));
+        assert!(app.status_is_error);
+        assert!(app
+            .status_message
+            .contains("Failed to query startup programs: registry access denied"));
+    }
+
+    #[test]
+    fn test_startup_program_toggled_message_and_hklm_admin_gate() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        let hkcu_prog = StartupProgram {
+            name: "UserApp".to_string(),
+            command: "C:\\Users\\Test\\app.exe".to_string(),
+            command_kind: "String".to_string(),
+            location: "HKCU Run".to_string(),
+            reg_path: "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run".to_string(),
+            enabled: false,
+        };
+        let hklm_prog = StartupProgram {
+            name: "SystemTool".to_string(),
+            command: "C:\\Program Files\\Tool\\tool.exe".to_string(),
+            command_kind: "String".to_string(),
+            location: "HKLM Run".to_string(),
+            reg_path: "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run".to_string(),
+            enabled: true,
+        };
+
+        // HKLM toggle without admin privileges is blocked synchronously without spawning worker
+        let ctx = egui::Context::default();
+        app.is_admin = false;
+        app.start_startup_program_toggle(&ctx, hklm_prog, false);
+        assert!(!app.is_busy);
+        assert!(!app.startup_loading);
+        assert!(app.status_is_error);
+        assert!(app
+            .status_message
+            .contains("Administrator privileges are required"));
+
+        // Toggle success updates list, clamps selection if list shrank, and sets status
+        app.is_busy = true;
+        app.startup_loading = true;
+        app.startup_selected_idx = Some(3);
+        let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
+            name: "UserApp".to_string(),
+            enable: false,
+            result: Ok(Some(vec![hkcu_prog])),
+        });
+        app.poll_worker_results(None);
+        assert!(!app.is_busy);
+        assert!(!app.startup_loading);
+        assert!(!app.status_is_error);
+        assert_eq!(app.startup_selected_idx, Some(0));
+        assert_eq!(app.status_message, "Disabled startup program: UserApp");
+
+        // Toggle success with empty reloaded list clears selection
+        app.is_busy = true;
+        app.startup_loading = true;
+        app.startup_selected_idx = Some(0);
+        let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
+            name: "UserApp".to_string(),
+            enable: true,
+            result: Ok(Some(Vec::new())),
+        });
+        app.poll_worker_results(None);
+        assert_eq!(app.startup_selected_idx, None);
+        assert_eq!(app.status_message, "Enabled startup program: UserApp");
+
+        // Toggle error clears busy/loading and reports error
+        app.is_busy = true;
+        app.startup_loading = true;
+        let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
+            name: "UserApp".to_string(),
+            enable: true,
+            result: Err("lock timeout".to_string()),
+        });
+        app.poll_worker_results(None);
+        assert!(!app.is_busy);
+        assert!(!app.startup_loading);
+        assert!(app.status_is_error);
+        assert!(app
+            .status_message
+            .contains("Failed to toggle program state: lock timeout"));
+    }
+
+    #[test]
+    fn test_startup_tab_async_initial_load_and_refresh_complete_via_worker() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Startup;
+        assert!(app.startup_programs.is_none());
+        assert!(!app.startup_loading);
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        // First render dispatches background load without blocking the UI thread
+        let _ = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        assert!(app.startup_programs.is_some());
+        assert!(!app.startup_loading);
+        assert!(!app.is_busy);
+
+        // Explicit async refresh sets busy/loading and completes via worker channel
+        app.start_startup_programs_load(&ctx, true);
+        assert!(app.startup_loading);
+        assert!(app.is_busy);
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        assert!(!app.startup_loading);
+        assert!(!app.is_busy);
+        assert!(app
+            .status_message
+            .contains("Startup programs list refreshed successfully"));
     }
 }
