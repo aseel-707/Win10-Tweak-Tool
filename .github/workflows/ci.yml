@@ -153,3 +153,5 @@ jobs:
 
           $r = Invoke-Exe @('--safe', '--plan', '--clean-caches', '--json')
           Assert-Smoke ($r.Code -eq 2) '--plan rejects mutating action (exit 2)' $r.Out
+
+          exit 0
