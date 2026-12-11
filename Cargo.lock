@@ -3435,6 +3435,8 @@ version = "5.3.0"
 dependencies = [
  "ar-reshaper",
  "eframe",
+ "serde",
+ "serde_json",
  "sysinfo",
  "unicode-bidi",
  "win-tweak-core",

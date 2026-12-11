@@ -402,7 +402,7 @@ pub fn is_elevated() -> bool {
     })
 }
 
-pub fn relaunch_as_admin() -> bool {
+fn relaunch_as_admin_inner(args: Option<&str>) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -415,12 +415,17 @@ pub fn relaunch_as_admin() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let exe_wide: Vec<u16> = OsStr::new(&exe).encode_wide().chain(Some(0)).collect();
+    let args_wide: Option<Vec<u16>> =
+        args.map(|a| OsStr::new(a).encode_wide().chain(Some(0)).collect());
+    let params = args_wide
+        .as_ref()
+        .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
     let res = unsafe {
         ShellExecuteW(
             HWND::default(),
             w!("runas"),
             PCWSTR(exe_wide.as_ptr()),
-            PCWSTR::null(),
+            params,
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
@@ -428,4 +433,12 @@ pub fn relaunch_as_admin() -> bool {
 
     // ShellExecuteW returns an HINSTANCE > 32 on success
     (res.0 as usize) > 32
+}
+
+pub fn relaunch_as_admin() -> bool {
+    relaunch_as_admin_inner(None)
+}
+
+pub fn relaunch_as_admin_with_args(args: &str) -> bool {
+    relaunch_as_admin_inner((!args.is_empty()).then_some(args))
 }

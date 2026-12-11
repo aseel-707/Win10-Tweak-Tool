@@ -1,3 +1,4 @@
 fn main() -> eframe::Result<()> {
-    win_tweak_gui::run_gui()
+    let restore_session = std::env::args().any(|a| a == "--restore-session");
+    win_tweak_gui::run_gui(restore_session)
 }
