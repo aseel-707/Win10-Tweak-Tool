@@ -42,6 +42,27 @@ The project is a single Cargo workspace:
 
 ---
 
+## Download & Verify (GitHub Releases)
+
+Prebuilt Windows executables are published automatically on [GitHub Releases](https://github.com/aseel-707/Win10-Tweak-Tool/releases/latest) for every tagged release:
+- `win-tweak-tool-x86_64-pc-windows-msvc.exe` (recommended all-in-one executable with embedded icon and manifest)
+- `win-tweak-cli-x86_64-pc-windows-msvc.exe` (standalone CLI)
+- `win-tweak-gui-x86_64-pc-windows-msvc.exe` (standalone GUI)
+- `SHA256SUMS.txt` (SHA-256 checksums for all release binaries)
+
+Verify the downloaded binary before running it:
+
+```powershell
+# 1. Verify the SHA-256 checksum against SHA256SUMS.txt
+Get-FileHash .\win-tweak-tool-x86_64-pc-windows-msvc.exe -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
+
+# 2. Verify GitHub Actions build provenance attestation (requires GitHub CLI)
+gh attestation verify .\win-tweak-tool-x86_64-pc-windows-msvc.exe --repo aseel-707/Win10-Tweak-Tool
+```
+
+---
+
 ## Build Instructions
 
 Requires **Rust 1.89.0+** (from the locked `Cargo.lock` dependency metadata; GNU or MSVC toolchain):
@@ -53,12 +74,12 @@ cargo build --release --locked --workspace
 # Run the isolated unit and integration test suites
 cargo test --workspace --locked
 
-# One-command release: fmt + clippy + tests + build + SHA-256 + read-only smoke tests
-# (add -CopyToRoot to copy the executable to the project root)
+# Local release dry run: fmt + clippy + tests + workspace build + SHA-256 + read-only smoke tests
+# Stages binaries and .sha256 checksums into dist/ without modifying the repository root
 powershell -ExecutionPolicy Bypass -File scripts\release.ps1
 ```
 
-Build output in `target\release\`:
+Local build output in `target\release\` (and staged into `dist\` by `scripts\release.ps1`):
 - `win-tweak-tool.exe` (recommended all-in-one executable with embedded icon and manifest)
 - `win-tweak-cli.exe` (standalone CLI)
 - `win-tweak-gui.exe` (standalone GUI)

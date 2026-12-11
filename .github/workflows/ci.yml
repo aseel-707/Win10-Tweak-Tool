@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.89 with rustfmt
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.89 with clippy
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+          components: clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.89
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  build-and-smoke:
+    name: build-and-smoke
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.89
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure Windows SDK rc.exe is on PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue)) {
+            $rc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe' -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if (-not $rc) {
+              throw 'Windows SDK rc.exe not found under C:\Program Files (x86)\Windows Kits\10\bin'
+            }
+            $sdkDir = Split-Path -Parent $rc.FullName
+            Write-Host "Adding Windows SDK bin directory to PATH: $sdkDir"
+            Add-Content -Path $env:GITHUB_PATH -Value $sdkDir
+          }
+
+      - name: Build release binary
+        run: cargo build --release --locked -p win-tweak-tool
+
+      - name: Run read-only CLI smoke checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $exe = Join-Path $PWD 'target\release\win-tweak-tool.exe'
+          if (-not (Test-Path $exe)) {
+            throw "Release binary not found: $exe"
+          }
+
+          $expectedVersion = (Select-String -Path 'crates\win-tweak-tool\Cargo.toml' -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+
+          function Invoke-Exe([string[]]$ExeArgs) {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+              $out = & $exe @ExeArgs 2>&1 | Out-String
+              return @{ Out = $out; Code = $LASTEXITCODE }
+            } finally {
+              $ErrorActionPreference = $prevEap
+            }
+          }
+
+          function Assert-Smoke([bool]$Ok, [string]$What, [string]$Detail) {
+            if (-not $Ok) { throw "Smoke test failed: $What`n$Detail" }
+            Write-Host "  ok  $What"
+          }
+
+          $r = Invoke-Exe @('--help')
+          Assert-Smoke ($r.Code -eq 0) '--help' $r.Out
+
+          $r = Invoke-Exe @('--version')
+          Assert-Smoke ($r.Code -eq 0 -and $r.Out -match [regex]::Escape($expectedVersion)) "--version = $expectedVersion" $r.Out
+
+          $r = Invoke-Exe @('--check', '--json')
+          Assert-Smoke ($r.Code -eq 0 -and ($r.Out | ConvertFrom-Json).Success -eq $true) '--check --json' $r.Out
+
+          $r = Invoke-Exe @('--hardware-diag', '--json')
+          Assert-Smoke ($r.Code -eq 0) '--hardware-diag --json' $r.Out
+
+          $r = Invoke-Exe @('--safe', '--plan', '--json')
+          Assert-Smoke ($r.Code -eq 0 -and $r.Out -match '"ReadOnly":\s*true') '--safe --plan --json is read-only' $r.Out
+
+          $r = Invoke-Exe @('--safe', '--plan', '--clean-caches', '--json')
+          Assert-Smoke ($r.Code -eq 2) '--plan rejects mutating action (exit 2)' $r.Out
+
+          exit 0

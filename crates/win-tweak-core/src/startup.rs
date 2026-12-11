@@ -205,22 +205,57 @@ pub(crate) fn move_file_no_overwrite(src: &Path, dst: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{addr_of_mut, copy_nonoverlapping};
     use windows::core::PCWSTR;
+    use windows::Wdk::Storage::FileSystem::{FileRenameInformation, NtSetInformationFile};
     use windows::Win32::Foundation::{BOOLEAN, HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
     let mut src_wide: Vec<u16> = src.as_os_str().encode_wide().collect();
-    let dst_wide: Vec<u16> = dst.as_os_str().encode_wide().collect();
-    if src_wide.is_empty() || dst_wide.is_empty() || src_wide.contains(&0) || dst_wide.contains(&0)
-    {
+    if src_wide.is_empty() || src_wide.contains(&0) {
         return Err(TweakError::Safety(
             "Startup file path must be non-empty and must not contain NUL bytes".to_string(),
         ));
     }
     src_wide.push(0);
+
+    // When renaming within the same directory (all startup file toggles and rollbacks),
+    // call NtSetInformationFile(FileRenameInformation) directly with RootDirectory = NULL and
+    // the bare destination file name. Unlike Win32 SetFileInformationByHandle(FileRenameInfo)
+    // (which resolves bare names against the process CWD and invokes IopOpenLinkOrRenameTarget
+    // on full paths), a native NT simple rename operates in-place within the file's parent
+    // directory without reopening the parent directory or conflicting with lock_local_directory.
+    let same_dir = src.parent().is_some() && src.parent() == dst.parent();
+    let dst_wide: Vec<u16> = if same_dir {
+        let dst_name = dst.file_name().ok_or_else(|| {
+            TweakError::Safety("Destination startup file path must include a file name".to_string())
+        })?;
+        let wide: Vec<u16> = dst_name.encode_wide().collect();
+        if wide.is_empty()
+            || wide.contains(&0)
+            || wide.contains(&(b'\\' as u16))
+            || wide.contains(&(b'/' as u16))
+            || wide.contains(&(b':' as u16))
+            || wide.as_slice() == [b'.' as u16]
+            || wide.as_slice() == [b'.' as u16, b'.' as u16]
+        {
+            return Err(TweakError::Safety(
+                "Destination startup file name is invalid for same-directory rename".to_string(),
+            ));
+        }
+        wide
+    } else {
+        let wide: Vec<u16> = dst.as_os_str().encode_wide().collect();
+        if wide.is_empty() || wide.contains(&0) {
+            return Err(TweakError::Safety(
+                "Startup file path must be non-empty and must not contain NUL bytes".to_string(),
+            ));
+        }
+        wide
+    };
 
     // Open the source file without following reparse points and without FILE_SHARE_DELETE
     // so another process cannot rename or delete it while we inspect and rename via handle.
@@ -305,19 +340,38 @@ pub(crate) fn move_file_no_overwrite(src: &Path, dst: &Path) -> Result<()> {
         copy_nonoverlapping(dst_wide.as_ptr(), name_ptr, dst_wide.len());
         *name_ptr.add(dst_wide.len()) = 0;
 
-        SetFileInformationByHandle(
-            handle.0,
-            FileRenameInfo,
-            rename_ptr as *const c_void,
-            info_size_u32,
-        )
+        if same_dir {
+            let mut iosb = IO_STATUS_BLOCK::default();
+            let status = NtSetInformationFile(
+                handle.0,
+                &mut iosb,
+                rename_ptr as *const c_void,
+                info_size_u32,
+                FileRenameInformation,
+            );
+            if status.is_ok() {
+                Ok(())
+            } else {
+                Err(TweakError::System(format!(
+                    "Failed to rename startup file without overwrite: NTSTATUS(0x{:08X})",
+                    status.0 as u32
+                )))
+            }
+        } else {
+            SetFileInformationByHandle(
+                handle.0,
+                FileRenameInfo,
+                rename_ptr as *const c_void,
+                info_size_u32,
+            )
+            .map_err(|e| {
+                TweakError::System(format!(
+                    "Failed to rename startup file without overwrite: {}",
+                    e
+                ))
+            })
+        }
     }
-    .map_err(|e| {
-        TweakError::System(format!(
-            "Failed to rename startup file without overwrite: {}",
-            e
-        ))
-    })
 }
 
 #[cfg(not(windows))]
@@ -534,5 +588,31 @@ mod tests {
         );
         assert_eq!(fs::read(&src).unwrap(), b"disabled_payload");
         assert_eq!(fs::read(&dst).unwrap(), b"existing_payload");
+    }
+
+    #[test]
+    fn test_lock_local_directory_allows_child_move_file_no_overwrite() {
+        let tmp = tempdir().unwrap();
+        let programs = tmp
+            .path()
+            .join("AppData\\Microsoft\\Windows\\Start Menu\\Programs");
+        let startup = programs.join("Startup");
+        fs::create_dir_all(&startup).unwrap();
+
+        let src = startup.join("MockApp.lnk");
+        let dst = startup.join("MockApp.lnk.disabled");
+        fs::write(&src, b"mock shortcut").unwrap();
+
+        let guard = crate::cleaner::lock_local_directory(&startup).unwrap();
+
+        move_file_no_overwrite(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert!(dst.exists());
+
+        move_file_no_overwrite(&dst, &src).unwrap();
+        assert!(src.exists());
+        assert!(!dst.exists());
+
+        drop(guard);
     }
 }

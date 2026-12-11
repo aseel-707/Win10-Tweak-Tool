@@ -9,7 +9,7 @@ use crate::registry::{
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -218,6 +218,183 @@ enum TrackedNewerSnapshot {
 
 struct RestoreFlagGuard<'a>(&'a Mutex<bool>);
 
+fn add_owner(owners: &mut Vec<String>, current_key: Option<&str>) -> bool {
+    let Some(key) = current_key else {
+        return false;
+    };
+    if owners.iter().any(|owner| owner == key) {
+        return false;
+    }
+    owners.push(key.to_string());
+    true
+}
+
+fn initial_owners(current_key: Option<&str>) -> Vec<String> {
+    current_key
+        .map(|key| vec![key.to_string()])
+        .unwrap_or_default()
+}
+
+fn has_selected_owner(owners: &[String], selected_keys: &HashSet<&str>) -> bool {
+    owners.iter().any(|o| selected_keys.contains(o.as_str()))
+}
+
+fn has_unrestored_owner(owners: &[String], restored_keys: &HashSet<&str>) -> bool {
+    owners.iter().any(|o| !restored_keys.contains(o.as_str()))
+}
+
+fn check_collection_overlaps<'a, 'b, T, I, FOwners, FFind, FLabel>(
+    entries: I,
+    selected_keys: &HashSet<&str>,
+    newer_restored_keys: &HashSet<&str>,
+    newer_filename: &str,
+    owners: FOwners,
+    find_newer: FFind,
+    label: FLabel,
+) -> Result<()>
+where
+    T: 'a + 'b,
+    I: IntoIterator<Item = &'a T>,
+    FOwners: Fn(&T) -> &[String],
+    FFind: Fn(&T) -> Option<&'b T>,
+    FLabel: Fn(&T) -> String,
+{
+    for entry in entries {
+        if has_selected_owner(owners(entry), selected_keys) {
+            if let Some(newer_entry) = find_newer(entry) {
+                if has_unrestored_owner(owners(newer_entry), newer_restored_keys) {
+                    return Err(TweakError::Journal(format!(
+                        "Restore newer dependent options first: {} ({}).",
+                        newer_filename,
+                        label(entry)
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_newer_snapshot_overlaps(
+    snapshot: &Snapshot,
+    newer_snap: &Snapshot,
+    selected_keys: &HashSet<&str>,
+    newer_restored_keys: &HashSet<&str>,
+    newer_filename: &str,
+) -> Result<()> {
+    // 1. Check registry overlaps
+    check_collection_overlaps(
+        snapshot.registry.values(),
+        selected_keys,
+        newer_restored_keys,
+        newer_filename,
+        |entry| &entry.owners,
+        |entry| newer_snap.find_registry_entry(&entry.path, &entry.name),
+        |_| "Registry".to_string(),
+    )?;
+
+    // 2. Check service overlaps
+    check_collection_overlaps(
+        snapshot.services.values(),
+        selected_keys,
+        newer_restored_keys,
+        newer_filename,
+        |entry| &entry.owners,
+        |entry| newer_snap.find_service_entry(&entry.name),
+        |entry| format!("Service {}", entry.name),
+    )?;
+
+    // 3. Check BCD overlaps
+    check_collection_overlaps(
+        snapshot.bcd.values(),
+        selected_keys,
+        newer_restored_keys,
+        newer_filename,
+        |entry| &entry.owners,
+        |entry| newer_snap.find_bcd_entry(&entry.name),
+        |entry| format!("BCD {}", entry.name),
+    )?;
+
+    // 4. Check DNS overlaps
+    check_collection_overlaps(
+        snapshot.dns.values(),
+        selected_keys,
+        newer_restored_keys,
+        newer_filename,
+        |entry| &entry.owners,
+        |entry| {
+            newer_snap.dns.values().find(|newer| {
+                newer
+                    .interface_alias
+                    .eq_ignore_ascii_case(&entry.interface_alias)
+                    || (!entry.interface_guid.is_empty()
+                        && newer
+                            .interface_guid
+                            .eq_ignore_ascii_case(&entry.interface_guid))
+            })
+        },
+        |entry| format!("DNS {}", entry.interface_alias),
+    )?;
+
+    // 5. Check AppX overlaps
+    check_collection_overlaps(
+        snapshot.appx.values(),
+        selected_keys,
+        newer_restored_keys,
+        newer_filename,
+        |entry| &entry.owners,
+        |entry| newer_snap.find_appx_entry(&entry.package_name),
+        |entry| format!("AppX {}", entry.package_name),
+    )?;
+
+    // 6. Check TCP global settings overlaps
+    if let (Some(tcp_entry), Some(newer_tcp)) = (&snapshot.tcp, &newer_snap.tcp) {
+        if has_selected_owner(&tcp_entry.owners, selected_keys)
+            && has_unrestored_owner(&newer_tcp.owners, newer_restored_keys)
+        {
+            return Err(TweakError::Journal(format!(
+                "Restore newer dependent options first: {} (TCP Global Settings).",
+                newer_filename
+            )));
+        }
+    }
+
+    // 7. Check Power overlaps
+    if let (Some(power_snap), Some(newer_power)) = (&snapshot.power, &newer_snap.power) {
+        let has_selected = has_selected_owner(&power_snap.owners, selected_keys)
+            || power_snap
+                .settings
+                .values()
+                .any(|s| has_selected_owner(&s.owners, selected_keys));
+        if has_selected {
+            let has_unrestored = has_unrestored_owner(&newer_power.owners, newer_restored_keys)
+                || newer_power
+                    .settings
+                    .values()
+                    .any(|s| has_unrestored_owner(&s.owners, newer_restored_keys));
+            if has_unrestored {
+                return Err(TweakError::Journal(format!(
+                    "Restore newer dependent options first: {} (Power policy changes).",
+                    newer_filename
+                )));
+            }
+        }
+    }
+
+    // 8. Check DoH overlaps
+    check_collection_overlaps(
+        snapshot.doh.values(),
+        selected_keys,
+        newer_restored_keys,
+        newer_filename,
+        |entry| &entry.owners,
+        |entry| newer_snap.find_doh_entry(&entry.server_address),
+        |entry| format!("DoH {}", entry.server_address),
+    )?;
+
+    Ok(())
+}
+
 impl<'a> Drop for RestoreFlagGuard<'a> {
     fn drop(&mut self) {
         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = false;
@@ -273,6 +450,7 @@ pub struct Journal {
     is_restoring: Mutex<bool>,
     dry_run: Mutex<bool>,
     recorded_diffs: Mutex<IndexMap<String, crate::models::RegistryDiffItem>>,
+    applied_tcp_params: Mutex<HashMap<String, String>>,
 }
 
 impl Default for Journal {
@@ -310,6 +488,7 @@ impl Journal {
             is_restoring: Mutex::new(false),
             dry_run: Mutex::new(dry_run),
             recorded_diffs: Mutex::new(IndexMap::new()),
+            applied_tcp_params: Mutex::new(HashMap::new()),
         }
     }
 
@@ -446,6 +625,10 @@ impl Journal {
 
         self.baseline_pending
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.applied_tcp_params
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         *self.active_lock.lock().unwrap_or_else(|p| p.into_inner()) = Some(lock);
         *active = Some(ActiveSnapshot {
             path: path.clone(),
@@ -478,6 +661,10 @@ impl Journal {
             drop(finished.wal_file);
             self.baseline_pending
                 .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.applied_tcp_params
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
             let remove_res = Self::remove_wal_if_exists(&wal_path);
             self.active_lock
                 .lock()
@@ -488,11 +675,14 @@ impl Journal {
         Ok(())
     }
 
-    pub fn save_registry_original_state(&self, path: &str, name: &str) -> Result<()> {
-        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
-            return Ok(());
-        }
+    fn should_skip_capture(&self) -> bool {
+        *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run()
+    }
 
+    fn with_active_snapshot_mut<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Snapshot, Option<&str>) -> Result<(Vec<WalRecord>, T)>,
+    {
         let mut active_lock = self
             .active_snapshot
             .lock()
@@ -510,97 +700,69 @@ impl Journal {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
 
-        let record = if let Some(entry) = active_state.snapshot.find_registry_entry_mut(path, name)
-        {
-            if let Some(k) = &current_key_val {
-                if !entry.owners.contains(k) {
-                    entry.owners.push(k.clone());
+        let (records, result) = f(&mut active_state.snapshot, current_key_val.as_deref())?;
+        self.persist_wal_records(active_state, records)?;
+        Ok(result)
+    }
+
+    pub fn save_registry_original_state(&self, path: &str, name: &str) -> Result<()> {
+        if self.should_skip_capture() {
+            return Ok(());
+        }
+
+        self.with_active_snapshot_mut(|snapshot, current_key| {
+            let record = if let Some(entry) = snapshot.find_registry_entry_mut(path, name) {
+                if add_owner(&mut entry.owners, current_key) {
                     Some(WalRecord::AddRegistryOwner {
                         path: path.to_string(),
                         name: name.to_string(),
-                        owner: k.clone(),
+                        owner: current_key.unwrap().to_string(),
                     })
                 } else {
                     None
                 }
             } else {
-                None
-            }
-        } else {
-            let (key_existed, raw_opt) = reg_get_raw_with_key_status(path, name)?;
+                let (key_existed, raw_opt) = reg_get_raw_with_key_status(path, name)?;
 
-            let (exists, kind, value) = match raw_opt {
-                Some((k, v)) => (true, Some(k), Some(v)),
-                None => (false, None, None),
+                let (exists, kind, value) = match raw_opt {
+                    Some((k, v)) => (true, Some(k), Some(v)),
+                    None => (false, None, None),
+                };
+
+                let entry = RegistrySnapshotEntry {
+                    path: path.to_string(),
+                    name: name.to_string(),
+                    key_existed,
+                    exists,
+                    kind,
+                    value,
+                    owners: initial_owners(current_key),
+                };
+
+                let id = canonical_registry_id(path, name);
+                snapshot.registry.insert(id.clone(), entry.clone());
+                Some(WalRecord::Registry { id, entry })
             };
 
-            let owners = if let Some(k) = current_key_val {
-                vec![k]
-            } else {
-                Vec::new()
-            };
-
-            let entry = RegistrySnapshotEntry {
-                path: path.to_string(),
-                name: name.to_string(),
-                key_existed,
-                exists,
-                kind,
-                value,
-                owners,
-            };
-
-            let id = canonical_registry_id(path, name);
-            active_state
-                .snapshot
-                .registry
-                .insert(id.clone(), entry.clone());
-            Some(WalRecord::Registry { id, entry })
-        };
-
-        self.persist_wal_records(active_state, record.into_iter().collect())?;
-        Ok(())
+            Ok((record.into_iter().collect(), ()))
+        })
     }
 
     pub fn record_file_move(&self, source: &str, destination: &str) -> Result<()> {
-        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+        if self.should_skip_capture() {
             return Ok(());
         }
 
-        let mut active_lock = self
-            .active_snapshot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let active_state = active_lock.as_mut().ok_or_else(|| {
-            TweakError::Journal(
-                "A saved configuration transaction is required before changing settings."
-                    .to_string(),
-            )
-        })?;
-
-        let current_key_val = self
-            .current_key
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let owners = if let Some(k) = current_key_val {
-            vec![k]
-        } else {
-            Vec::new()
-        };
-
-        let entry = crate::models::FileMoveSnapshotEntry {
-            source: source.to_string(),
-            destination: destination.to_string(),
-            owners,
-        };
-        let key = source.to_string();
-        active_state
-            .snapshot
-            .file_moves
-            .insert(key.clone(), entry.clone());
-        self.persist_wal_records(active_state, vec![WalRecord::FileMove { key, entry }])?;
-        Ok(())
+        self.with_active_snapshot_mut(|snapshot, current_key| {
+            let entry = crate::models::FileMoveSnapshotEntry {
+                source: source.to_string(),
+                destination: destination.to_string(),
+                owners: initial_owners(current_key),
+            };
+            let key = source.to_string();
+            snapshot.file_moves.insert(key.clone(), entry.clone());
+            Ok((vec![WalRecord::FileMove { key, entry }], ()))
+        })
     }
 
     pub fn set_reg(&self, path: &str, name: &str, value: &Value, kind: &str) -> Result<()> {
@@ -772,7 +934,7 @@ impl Journal {
     }
 
     pub fn save_service_original_state(&self, name: &str) -> Result<()> {
-        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+        if self.should_skip_capture() {
             return Ok(());
         }
         if !crate::is_valid_service_name(name) {
@@ -782,107 +944,72 @@ impl Journal {
             )));
         }
 
-        let mut active_lock = self
-            .active_snapshot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let active_state = active_lock.as_mut().ok_or_else(|| {
-            TweakError::Journal(
-                "A saved configuration transaction is required before changing settings."
-                    .to_string(),
-            )
-        })?;
-
-        let current_key_val = self
-            .current_key
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-
-        let record = if let Some(entry) = active_state.snapshot.find_service_entry_mut(name) {
-            if let Some(k) = &current_key_val {
-                if !entry.owners.contains(k) {
-                    entry.owners.push(k.clone());
+        self.with_active_snapshot_mut(|snapshot, current_key| {
+            let record = if let Some(entry) = snapshot.find_service_entry_mut(name) {
+                if add_owner(&mut entry.owners, current_key) {
                     Some(WalRecord::AddServiceOwner {
                         name: name.to_string(),
-                        owner: k.clone(),
+                        owner: current_key.unwrap().to_string(),
                     })
                 } else {
                     None
                 }
             } else {
-                None
-            }
-        } else {
-            let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", name);
-            let (exists, start_value) = reg_get_raw_with_key_status(&reg_path, "Start")?;
-            let entry = if !exists {
-                let owners = if let Some(k) = current_key_val {
-                    vec![k]
+                let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", name);
+                let (exists, start_value) = reg_get_raw_with_key_status(&reg_path, "Start")?;
+                let entry = if !exists {
+                    ServiceSnapshotEntry {
+                        name: name.to_string(),
+                        start_mode: "Unknown".to_string(),
+                        status: "NotFound".to_string(),
+                        has_delayed_auto_start: false,
+                        delayed_auto_start: 0,
+                        owners: initial_owners(current_key),
+                    }
                 } else {
-                    Vec::new()
-                };
-                ServiceSnapshotEntry {
-                    name: name.to_string(),
-                    start_mode: "Unknown".to_string(),
-                    status: "NotFound".to_string(),
-                    has_delayed_auto_start: false,
-                    delayed_auto_start: 0,
-                    owners,
-                }
-            } else {
-                let dword = |field: &str, value: Option<(String, Value)>| -> Result<u32> {
-                    value
-                        .filter(|(kind, _)| kind == "DWord")
-                        .and_then(|(_, val)| val.as_u64())
-                        .and_then(|v| u32::try_from(v).ok())
-                        .ok_or_else(|| {
-                            TweakError::Service(format!(
-                                "Missing or invalid {name} {field} baseline"
-                            ))
-                        })
-                };
-                let start_mode = dword("Start", start_value)?.to_string();
-                if Self::parse_allowed_service_startup_mode(&start_mode, "").is_none() {
-                    return Err(TweakError::Service(format!(
-                        "Unsupported startup mode {start_mode} for {name}"
-                    )));
-                }
-                let delayed = reg_get_raw(&reg_path, "DelayedAutoStart")?;
-                let has_delayed = delayed.is_some();
-                let delayed_val = if has_delayed {
-                    dword("DelayedAutoStart", delayed)?
-                } else {
-                    0
-                };
-                let runtime_status = crate::services::query_service_status(name)?;
-                crate::services::service_was_running(name, &runtime_status)?;
+                    let dword = |field: &str, value: Option<(String, Value)>| -> Result<u32> {
+                        value
+                            .filter(|(kind, _)| kind == "DWord")
+                            .and_then(|(_, val)| val.as_u64())
+                            .and_then(|v| u32::try_from(v).ok())
+                            .ok_or_else(|| {
+                                TweakError::Service(format!(
+                                    "Missing or invalid {name} {field} baseline"
+                                ))
+                            })
+                    };
+                    let start_mode = dword("Start", start_value)?.to_string();
+                    if Self::parse_allowed_service_startup_mode(&start_mode, "").is_none() {
+                        return Err(TweakError::Service(format!(
+                            "Unsupported startup mode {start_mode} for {name}"
+                        )));
+                    }
+                    let delayed = reg_get_raw(&reg_path, "DelayedAutoStart")?;
+                    let has_delayed = delayed.is_some();
+                    let delayed_val = if has_delayed {
+                        dword("DelayedAutoStart", delayed)?
+                    } else {
+                        0
+                    };
+                    let runtime_status = crate::services::query_service_status(name)?;
+                    crate::services::service_was_running(name, &runtime_status)?;
 
-                let owners = if let Some(k) = current_key_val {
-                    vec![k]
-                } else {
-                    Vec::new()
+                    ServiceSnapshotEntry {
+                        name: name.to_string(),
+                        start_mode,
+                        status: runtime_status,
+                        has_delayed_auto_start: has_delayed,
+                        delayed_auto_start: delayed_val,
+                        owners: initial_owners(current_key),
+                    }
                 };
-
-                ServiceSnapshotEntry {
-                    name: name.to_string(),
-                    start_mode,
-                    status: runtime_status,
-                    has_delayed_auto_start: has_delayed,
-                    delayed_auto_start: delayed_val,
-                    owners,
-                }
+                let key = name.to_string();
+                snapshot.services.insert(key.clone(), entry.clone());
+                Some(WalRecord::Service { key, entry })
             };
-            let key = name.to_string();
-            active_state
-                .snapshot
-                .services
-                .insert(key.clone(), entry.clone());
-            Some(WalRecord::Service { key, entry })
-        };
 
-        self.persist_wal_records(active_state, record.into_iter().collect())?;
-        Ok(())
+            Ok((record.into_iter().collect(), ()))
+        })
     }
 
     pub fn set_service_startup(&self, name: &str, startup_type: u32) -> Result<()> {
@@ -894,113 +1021,85 @@ impl Journal {
     }
 
     fn capture_power_setting(&self, subgroup: &str, setting: &str) -> Result<String> {
-        let mut active_lock = self
-            .active_snapshot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let active_state = active_lock.as_mut().ok_or_else(|| {
-            TweakError::Journal(
-                "A saved configuration transaction is required before changing settings."
-                    .to_string(),
-            )
-        })?;
+        self.with_active_snapshot_mut(|snapshot, current_key| {
+            let key_id = format!("{}/{}", subgroup, setting).to_ascii_lowercase();
 
-        let current_key_val = self
-            .current_key
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let key_id = format!("{}/{}", subgroup, setting).to_ascii_lowercase();
+            let existing_setting = snapshot
+                .power
+                .as_ref()
+                .map(|p| p.settings.contains_key(&key_id))
+                .unwrap_or(false);
 
-        let existing_setting = active_state
-            .snapshot
-            .power
-            .as_ref()
-            .map(|p| p.settings.contains_key(&key_id))
-            .unwrap_or(false);
-
-        let scheme_to_init = if active_state.snapshot.power.is_none() {
-            Some(crate::power::get_active_power_scheme()?)
-        } else {
-            None
-        };
-
-        let new_setting_entry = if !existing_setting {
-            let active_scheme = match (&active_state.snapshot.power, &scheme_to_init) {
-                (Some(p), _) if !p.scheme.is_empty() => p.scheme.clone(),
-                (_, Some(s)) => s.clone(),
-                _ => crate::power::get_active_power_scheme()?,
-            };
-            let (ac, dc) =
-                crate::power::get_power_setting_value(&active_scheme, subgroup, setting)?;
-            if ac.is_none() {
-                return Err(TweakError::Power(format!(
-                    "Cannot change {setting} without its original AC value"
-                )));
-            }
-            let owners = if let Some(k) = &current_key_val {
-                vec![k.clone()]
+            let scheme_to_init = if snapshot.power.is_none() {
+                Some(crate::power::get_active_power_scheme()?)
             } else {
-                Vec::new()
+                None
             };
-            Some(crate::models::PowerSettingEntry {
-                scheme_guid: active_scheme,
-                subgroup_guid: subgroup.to_string(),
-                setting_guid: setting.to_string(),
-                ac_value_index: ac,
-                dc_value_index: dc,
-                exists: ac.is_some() || dc.is_some(),
-                owners,
-            })
-        } else {
-            None
-        };
 
-        let mut records = Vec::new();
-        let power_snap = match active_state.snapshot.power {
-            Some(ref mut power) => power,
-            None => {
-                let scheme = scheme_to_init.unwrap();
-                records.push(WalRecord::PowerInit {
-                    scheme: scheme.clone(),
-                });
-                active_state
-                    .snapshot
-                    .power
-                    .insert(crate::models::PowerSnapshot {
+            let new_setting_entry = if !existing_setting {
+                let active_scheme = match (&snapshot.power, &scheme_to_init) {
+                    (Some(p), _) if !p.scheme.is_empty() => p.scheme.clone(),
+                    (_, Some(s)) => s.clone(),
+                    _ => crate::power::get_active_power_scheme()?,
+                };
+                let (ac, dc) =
+                    crate::power::get_power_setting_value(&active_scheme, subgroup, setting)?;
+                if ac.is_none() {
+                    return Err(TweakError::Power(format!(
+                        "Cannot change {setting} without its original AC value"
+                    )));
+                }
+                Some(crate::models::PowerSettingEntry {
+                    scheme_guid: active_scheme,
+                    subgroup_guid: subgroup.to_string(),
+                    setting_guid: setting.to_string(),
+                    ac_value_index: ac,
+                    dc_value_index: dc,
+                    exists: ac.is_some() || dc.is_some(),
+                    owners: initial_owners(current_key),
+                })
+            } else {
+                None
+            };
+
+            let mut records = Vec::new();
+            let power_snap = match snapshot.power {
+                Some(ref mut power) => power,
+                None => {
+                    let scheme = scheme_to_init.unwrap();
+                    records.push(WalRecord::PowerInit {
+                        scheme: scheme.clone(),
+                    });
+                    snapshot.power.insert(crate::models::PowerSnapshot {
                         scheme,
                         owners: vec![],
                         created_schemes: vec![],
                         settings: IndexMap::new(),
                     })
-            }
-        };
+                }
+            };
 
-        if let Some(k) = &current_key_val {
-            if !power_snap.owners.contains(k) {
-                power_snap.owners.push(k.clone());
-                records.push(WalRecord::AddPowerOwner { owner: k.clone() });
+            if add_owner(&mut power_snap.owners, current_key) {
+                records.push(WalRecord::AddPowerOwner {
+                    owner: current_key.unwrap().to_string(),
+                });
             }
-        }
 
-        if let Some(entry) = new_setting_entry {
-            power_snap.settings.insert(key_id.clone(), entry.clone());
-            records.push(WalRecord::PowerSetting { key: key_id, entry });
-        } else if let Some(entry) = power_snap.settings.get_mut(&key_id) {
-            if let Some(k) = &current_key_val {
-                if !entry.owners.contains(k) {
-                    entry.owners.push(k.clone());
+            if let Some(entry) = new_setting_entry {
+                power_snap.settings.insert(key_id.clone(), entry.clone());
+                records.push(WalRecord::PowerSetting { key: key_id, entry });
+            } else if let Some(entry) = power_snap.settings.get_mut(&key_id) {
+                if add_owner(&mut entry.owners, current_key) {
                     records.push(WalRecord::AddPowerSettingOwner {
                         key: key_id,
-                        owner: k.clone(),
+                        owner: current_key.unwrap().to_string(),
                     });
                 }
             }
-        }
 
-        let scheme = power_snap.scheme.clone();
-        self.persist_wal_records(active_state, records)?;
-        Ok(scheme)
+            let scheme = power_snap.scheme.clone();
+            Ok((records, scheme))
+        })
     }
 
     pub fn set_power_setting(&self, subgroup: &str, setting: &str, value: u32) -> Result<()> {
@@ -1012,7 +1111,7 @@ impl Journal {
     }
 
     pub fn save_bcd_original_state(&self, name: &str) -> Result<()> {
-        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+        if self.should_skip_capture() {
             return Ok(());
         }
         if !crate::is_valid_bcd_element(name) {
@@ -1022,91 +1121,64 @@ impl Journal {
             )));
         }
 
-        let mut active_lock = self
-            .active_snapshot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let active_state = active_lock.as_mut().ok_or_else(|| {
-            TweakError::Journal(
-                "A saved configuration transaction is required before changing settings."
-                    .to_string(),
-            )
-        })?;
-
-        let current_key_val = self
-            .current_key
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-
-        let record = if let Some(entry) = active_state.snapshot.find_bcd_entry_mut(name) {
-            if let Some(k) = &current_key_val {
-                if !entry.owners.contains(k) {
-                    entry.owners.push(k.clone());
+        self.with_active_snapshot_mut(|snapshot, current_key| {
+            let record = if let Some(entry) = snapshot.find_bcd_entry_mut(name) {
+                if add_owner(&mut entry.owners, current_key) {
                     Some(WalRecord::AddBcdOwner {
                         name: name.to_string(),
-                        owner: k.clone(),
+                        owner: current_key.unwrap().to_string(),
                     })
                 } else {
                     None
                 }
             } else {
-                None
-            }
-        } else {
-            let owners = if let Some(k) = current_key_val {
-                vec![k]
-            } else {
-                Vec::new()
-            };
+                let bcd = crate::get_system32_exe("bcdedit.exe")?;
+                let output = std::process::Command::new(bcd)
+                    .args(["/enum", "{current}"])
+                    .output()
+                    .map_err(|e| TweakError::Bcd(format!("Failed to execute bcdedit: {}", e)))?;
 
-            let bcd = crate::get_system32_exe("bcdedit.exe")?;
-            let output = std::process::Command::new(bcd)
-                .args(["/enum", "{current}"])
-                .output()
-                .map_err(|e| TweakError::Bcd(format!("Failed to execute bcdedit: {}", e)))?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    return Err(TweakError::Bcd(format!(
+                        "bcdedit /enum {{current}} failed: {}",
+                        stderr
+                    )));
+                }
 
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(TweakError::Bcd(format!(
-                    "bcdedit /enum {{current}} failed: {}",
-                    stderr
-                )));
-            }
-
-            let text = String::from_utf8_lossy(&output.stdout);
-            let mut found = false;
-            let mut found_val = None;
-            for line in text.lines() {
-                let trimmed = line.trim();
-                let mut iter = trimmed.split_whitespace();
-                if let Some(first) = iter.next() {
-                    if first.eq_ignore_ascii_case(name) {
-                        found = true;
-                        let rest: Vec<&str> = iter.collect();
-                        if !rest.is_empty() {
-                            found_val = Some(rest.join(" "));
+                let text = String::from_utf8_lossy(&output.stdout);
+                let mut found = false;
+                let mut found_val = None;
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    let mut iter = trimmed.split_whitespace();
+                    if let Some(first) = iter.next() {
+                        if first.eq_ignore_ascii_case(name) {
+                            found = true;
+                            let rest: Vec<&str> = iter.collect();
+                            if !rest.is_empty() {
+                                found_val = Some(rest.join(" "));
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
-            }
-            let (exists, value) = (found, found_val);
+                let (exists, value) = (found, found_val);
 
-            let entry = BcdSnapshotEntry {
-                name: name.to_string(),
-                exists,
-                value,
-                owners,
+                let entry = BcdSnapshotEntry {
+                    name: name.to_string(),
+                    exists,
+                    value,
+                    owners: initial_owners(current_key),
+                };
+
+                let key = name.to_string();
+                snapshot.bcd.insert(key.clone(), entry.clone());
+                Some(WalRecord::Bcd { key, entry })
             };
 
-            let key = name.to_string();
-            active_state.snapshot.bcd.insert(key.clone(), entry.clone());
-            Some(WalRecord::Bcd { key, entry })
-        };
-
-        self.persist_wal_records(active_state, record.into_iter().collect())?;
-        Ok(())
+            Ok((record.into_iter().collect(), ()))
+        })
     }
 
     pub fn set_bcd(&self, name: &str, value: &str) -> Result<()> {
@@ -1130,64 +1202,67 @@ impl Journal {
     }
 
     pub fn save_tcp_global_original_state(&self) -> Result<()> {
-        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+        if self.should_skip_capture() {
             return Ok(());
         }
 
-        let mut active_lock = self
-            .active_snapshot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let active_state = active_lock.as_mut().ok_or_else(|| {
-            TweakError::Journal(
-                "A saved configuration transaction is required before changing settings."
-                    .to_string(),
-            )
-        })?;
-
-        let current_key_val = self
-            .current_key
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-
-        let record = if let Some(entry) = active_state.snapshot.tcp.as_mut() {
-            if let Some(k) = &current_key_val {
-                if !entry.owners.contains(k) {
-                    entry.owners.push(k.clone());
-                    Some(WalRecord::AddTcpOwner { owner: k.clone() })
+        self.with_active_snapshot_mut(|snapshot, current_key| {
+            let record = if let Some(entry) = snapshot.tcp.as_mut() {
+                if add_owner(&mut entry.owners, current_key) {
+                    Some(WalRecord::AddTcpOwner {
+                        owner: current_key.unwrap().to_string(),
+                    })
                 } else {
                     None
                 }
             } else {
-                None
-            }
-        } else {
-            let settings = crate::network::query_tcp_global_settings();
-            let owners = if let Some(k) = current_key_val {
-                vec![k]
-            } else {
-                Vec::new()
+                let settings = crate::network::query_tcp_global_settings();
+
+                let entry = crate::models::TcpGlobalSnapshotEntry {
+                    autotuninglevel: settings.autotuninglevel,
+                    ecncapability: settings.ecncapability,
+                    rss: settings.rss,
+                    congestionprovider: settings.congestionprovider,
+                    owners: initial_owners(current_key),
+                };
+
+                snapshot.tcp = Some(entry.clone());
+                Some(WalRecord::Tcp { entry })
             };
 
-            let entry = crate::models::TcpGlobalSnapshotEntry {
-                autotuninglevel: settings.autotuninglevel,
-                ecncapability: settings.ecncapability,
-                rss: settings.rss,
-                congestionprovider: settings.congestionprovider,
-                owners,
-            };
+            Ok((record.into_iter().collect(), ()))
+        })
+    }
 
-            active_state.snapshot.tcp = Some(entry.clone());
-            Some(WalRecord::Tcp { entry })
-        };
+    /// Returns only the `(param, value)` pairs not yet applied with the same value in the active transaction.
+    pub(crate) fn filter_pending_tcp_params<'a>(
+        &self,
+        params: &[(&'a str, &'a str)],
+    ) -> Vec<(&'a str, &'a str)> {
+        let applied = self
+            .applied_tcp_params
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        params
+            .iter()
+            .copied()
+            .filter(|(k, v)| applied.get(*k).map(String::as_str) != Some(*v))
+            .collect()
+    }
 
-        self.persist_wal_records(active_state, record.into_iter().collect())?;
-        Ok(())
+    /// Records TCP parameters as applied within the active transaction.
+    pub(crate) fn record_applied_tcp_params(&self, params: &[(&str, &str)]) {
+        let mut applied = self
+            .applied_tcp_params
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for (k, v) in params {
+            applied.insert((*k).to_string(), (*v).to_string());
+        }
     }
 
     pub fn save_dns_original_state(&self, interface_alias: &str) -> Result<()> {
-        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+        if self.should_skip_capture() {
             return Ok(());
         }
         self.capture_dns_state(
@@ -1197,76 +1272,48 @@ impl Journal {
     }
 
     pub(crate) fn capture_dns_state(&self, interface_alias: &str, guid: uuid::Uuid) -> Result<()> {
-        let mut active_lock = self
-            .active_snapshot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let active_state = active_lock.as_mut().ok_or_else(|| {
-            TweakError::Journal(
-                "A saved configuration transaction is required before changing settings."
-                    .to_string(),
-            )
-        })?;
-
-        let current_key_val = self
-            .current_key
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-
-        let record = if let Some(entry) = active_state.snapshot.find_dns_entry_mut(interface_alias)
-        {
-            if entry.interface_guid != guid.to_string() {
-                return Err(TweakError::Network(format!(
-                    "Adapter identity changed for {interface_alias}"
-                )));
-            }
-            if let Some(k) = &current_key_val {
-                if !entry.owners.contains(k) {
-                    entry.owners.push(k.clone());
+        self.with_active_snapshot_mut(|snapshot, current_key| {
+            let record = if let Some(entry) = snapshot.find_dns_entry_mut(interface_alias) {
+                if entry.interface_guid != guid.to_string() {
+                    return Err(TweakError::Network(format!(
+                        "Adapter identity changed for {interface_alias}"
+                    )));
+                }
+                if add_owner(&mut entry.owners, current_key) {
                     Some(WalRecord::AddDnsOwner {
                         interface_alias: interface_alias.to_string(),
-                        owner: k.clone(),
+                        owner: current_key.unwrap().to_string(),
                     })
                 } else {
                     None
                 }
             } else {
-                None
-            }
-        } else {
-            let owners = if let Some(k) = current_key_val {
-                vec![k]
-            } else {
-                Vec::new()
+                let reg_path = format!(
+                    r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{{{guid}}}"
+                );
+                let (exists, configured) = reg_get_raw_with_key_status(&reg_path, "NameServer")?;
+                if !exists {
+                    return Err(TweakError::Network(format!(
+                        "No IPv4 configuration for adapter {guid}"
+                    )));
+                }
+                let server_addresses = crate::network::configured_ipv4_servers(configured)?;
+                let entry = crate::models::DnsSnapshotEntry {
+                    interface_alias: interface_alias.to_string(),
+                    interface_guid: guid.to_string(),
+                    address_family: "IPv4".into(),
+                    automatic: server_addresses.is_empty(),
+                    server_addresses,
+                    owners: initial_owners(current_key),
+                };
+
+                let key = interface_alias.to_string();
+                snapshot.dns.insert(key.clone(), entry.clone());
+                Some(WalRecord::Dns { key, entry })
             };
 
-            let reg_path = format!(
-                r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{{{guid}}}"
-            );
-            let (exists, configured) = reg_get_raw_with_key_status(&reg_path, "NameServer")?;
-            if !exists {
-                return Err(TweakError::Network(format!(
-                    "No IPv4 configuration for adapter {guid}"
-                )));
-            }
-            let server_addresses = crate::network::configured_ipv4_servers(configured)?;
-            let entry = crate::models::DnsSnapshotEntry {
-                interface_alias: interface_alias.to_string(),
-                interface_guid: guid.to_string(),
-                address_family: "IPv4".into(),
-                automatic: server_addresses.is_empty(),
-                server_addresses,
-                owners,
-            };
-
-            let key = interface_alias.to_string();
-            active_state.snapshot.dns.insert(key.clone(), entry.clone());
-            Some(WalRecord::Dns { key, entry })
-        };
-
-        self.persist_wal_records(active_state, record.into_iter().collect())?;
-        Ok(())
+            Ok((record.into_iter().collect(), ()))
+        })
     }
 
     pub fn save_appx_original_state(
@@ -1276,66 +1323,36 @@ impl Journal {
         is_provisioned: bool,
         manifest_path: Option<String>,
     ) -> Result<()> {
-        if *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run() {
+        if self.should_skip_capture() {
             return Ok(());
         }
 
-        let mut active_lock = self
-            .active_snapshot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let active_state = active_lock.as_mut().ok_or_else(|| {
-            TweakError::Journal(
-                "A saved configuration transaction is required before changing settings."
-                    .to_string(),
-            )
-        })?;
-
-        let current_key_val = self
-            .current_key
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-
-        let record = if let Some(entry) = active_state.snapshot.find_appx_entry_mut(package_name) {
-            if let Some(k) = &current_key_val {
-                if !entry.owners.contains(k) {
-                    entry.owners.push(k.clone());
+        self.with_active_snapshot_mut(|snapshot, current_key| {
+            let record = if let Some(entry) = snapshot.find_appx_entry_mut(package_name) {
+                if add_owner(&mut entry.owners, current_key) {
                     Some(WalRecord::AddAppxOwner {
                         package_name: package_name.to_string(),
-                        owner: k.clone(),
+                        owner: current_key.unwrap().to_string(),
                     })
                 } else {
                     None
                 }
             } else {
-                None
-            }
-        } else {
-            let owners = if let Some(k) = current_key_val {
-                vec![k]
-            } else {
-                Vec::new()
+                let entry = crate::models::AppxSnapshotEntry {
+                    package_name: package_name.to_string(),
+                    package_family_name: package_family.to_string(),
+                    is_provisioned,
+                    manifest_path,
+                    owners: initial_owners(current_key),
+                };
+
+                let key = package_name.to_string();
+                snapshot.appx.insert(key.clone(), entry.clone());
+                Some(WalRecord::Appx { key, entry })
             };
 
-            let entry = crate::models::AppxSnapshotEntry {
-                package_name: package_name.to_string(),
-                package_family_name: package_family.to_string(),
-                is_provisioned,
-                manifest_path,
-                owners,
-            };
-
-            let key = package_name.to_string();
-            active_state
-                .snapshot
-                .appx
-                .insert(key.clone(), entry.clone());
-            Some(WalRecord::Appx { key, entry })
-        };
-
-        self.persist_wal_records(active_state, record.into_iter().collect())?;
-        Ok(())
+            Ok((record.into_iter().collect(), ()))
+        })
     }
 
     // Callers hold active_snapshot while editing and persisting the same baseline.
@@ -1854,202 +1871,13 @@ impl Journal {
             .map(String::as_str)
             .collect();
 
-        // 1. Check registry overlaps
-        for reg_entry in snapshot.registry.values() {
-            let has_selected_owner = reg_entry
-                .owners
-                .iter()
-                .any(|o| selected_keys.contains(o.as_str()));
-            if has_selected_owner {
-                if let Some(newer_entry) =
-                    newer_snap.find_registry_entry(&reg_entry.path, &reg_entry.name)
-                {
-                    let has_unrestored = newer_entry
-                        .owners
-                        .iter()
-                        .any(|o| !newer_restored_keys.contains(o.as_str()));
-                    if has_unrestored {
-                        return Err(TweakError::Journal(format!(
-                            "Restore newer dependent options first: {} (Registry).",
-                            f_name
-                        )));
-                    }
-                }
-            }
-        }
-
-        // 2. Check service overlaps
-        for svc_entry in snapshot.services.values() {
-            let has_selected_owner = svc_entry
-                .owners
-                .iter()
-                .any(|o| selected_keys.contains(o.as_str()));
-            if has_selected_owner {
-                if let Some(newer_entry) = newer_snap.find_service_entry(&svc_entry.name) {
-                    let has_unrestored = newer_entry
-                        .owners
-                        .iter()
-                        .any(|o| !newer_restored_keys.contains(o.as_str()));
-                    if has_unrestored {
-                        return Err(TweakError::Journal(format!(
-                            "Restore newer dependent options first: {} (Service {}).",
-                            f_name, svc_entry.name
-                        )));
-                    }
-                }
-            }
-        }
-
-        // 3. Check BCD overlaps
-        for bcd_entry in snapshot.bcd.values() {
-            let has_selected_owner = bcd_entry
-                .owners
-                .iter()
-                .any(|o| selected_keys.contains(o.as_str()));
-            if has_selected_owner {
-                if let Some(newer_entry) = newer_snap.find_bcd_entry(&bcd_entry.name) {
-                    let has_unrestored = newer_entry
-                        .owners
-                        .iter()
-                        .any(|o| !newer_restored_keys.contains(o.as_str()));
-                    if has_unrestored {
-                        return Err(TweakError::Journal(format!(
-                            "Restore newer dependent options first: {} (BCD {}).",
-                            f_name, bcd_entry.name
-                        )));
-                    }
-                }
-            }
-        }
-
-        // 4. Check DNS overlaps
-        for dns_entry in snapshot.dns.values() {
-            let has_selected_owner = dns_entry
-                .owners
-                .iter()
-                .any(|o| selected_keys.contains(o.as_str()));
-            if has_selected_owner {
-                if let Some(newer_entry) = newer_snap.dns.values().find(|newer| {
-                    newer
-                        .interface_alias
-                        .eq_ignore_ascii_case(&dns_entry.interface_alias)
-                        || (!dns_entry.interface_guid.is_empty()
-                            && newer
-                                .interface_guid
-                                .eq_ignore_ascii_case(&dns_entry.interface_guid))
-                }) {
-                    let has_unrestored = newer_entry
-                        .owners
-                        .iter()
-                        .any(|o| !newer_restored_keys.contains(o.as_str()));
-                    if has_unrestored {
-                        return Err(TweakError::Journal(format!(
-                            "Restore newer dependent options first: {} (DNS {}).",
-                            f_name, dns_entry.interface_alias
-                        )));
-                    }
-                }
-            }
-        }
-
-        // 5. Check AppX overlaps
-        for appx_entry in snapshot.appx.values() {
-            let has_selected_owner = appx_entry
-                .owners
-                .iter()
-                .any(|o| selected_keys.contains(o.as_str()));
-            if has_selected_owner {
-                if let Some(newer_entry) = newer_snap.find_appx_entry(&appx_entry.package_name) {
-                    let has_unrestored = newer_entry
-                        .owners
-                        .iter()
-                        .any(|o| !newer_restored_keys.contains(o.as_str()));
-                    if has_unrestored {
-                        return Err(TweakError::Journal(format!(
-                            "Restore newer dependent options first: {} (AppX {}).",
-                            f_name, appx_entry.package_name
-                        )));
-                    }
-                }
-            }
-        }
-
-        // 6. Check TCP global settings overlaps
-        if let Some(tcp_entry) = &snapshot.tcp {
-            let has_selected_owner = tcp_entry
-                .owners
-                .iter()
-                .any(|o| selected_keys.contains(o.as_str()));
-            if has_selected_owner {
-                if let Some(newer_tcp) = &newer_snap.tcp {
-                    let has_unrestored = newer_tcp
-                        .owners
-                        .iter()
-                        .any(|o| !newer_restored_keys.contains(o.as_str()));
-                    if has_unrestored {
-                        return Err(TweakError::Journal(format!(
-                            "Restore newer dependent options first: {} (TCP Global Settings).",
-                            f_name
-                        )));
-                    }
-                }
-            }
-        }
-
-        // 7. Check Power overlaps
-        if let Some(power_snap) = &snapshot.power {
-            if let Some(newer_power) = &newer_snap.power {
-                let has_selected_owner = power_snap
-                    .owners
-                    .iter()
-                    .any(|o| selected_keys.contains(o.as_str()))
-                    || power_snap
-                        .settings
-                        .values()
-                        .any(|s| s.owners.iter().any(|o| selected_keys.contains(o.as_str())));
-                if has_selected_owner {
-                    let has_unrestored = newer_power
-                        .owners
-                        .iter()
-                        .any(|o| !newer_restored_keys.contains(o.as_str()))
-                        || newer_power.settings.values().any(|s| {
-                            s.owners
-                                .iter()
-                                .any(|o| !newer_restored_keys.contains(o.as_str()))
-                        });
-                    if has_unrestored {
-                        return Err(TweakError::Journal(format!(
-                            "Restore newer dependent options first: {} (Power policy changes).",
-                            f_name
-                        )));
-                    }
-                }
-            }
-        }
-
-        // 8. Check DoH overlaps
-        for doh_entry in snapshot.doh.values() {
-            let has_selected_owner = doh_entry
-                .owners
-                .iter()
-                .any(|o| selected_keys.contains(o.as_str()));
-            if has_selected_owner {
-                if let Some(newer_doh) = newer_snap.find_doh_entry(&doh_entry.server_address) {
-                    let has_unrestored = newer_doh
-                        .owners
-                        .iter()
-                        .any(|o| !newer_restored_keys.contains(o.as_str()));
-                    if has_unrestored {
-                        return Err(TweakError::Journal(format!(
-                            "Restore newer dependent options first: {} (DoH {}).",
-                            f_name, doh_entry.server_address
-                        )));
-                    }
-                }
-            }
-        }
-
-        Ok(())
+        check_newer_snapshot_overlaps(
+            snapshot,
+            newer_snap,
+            selected_keys,
+            &newer_restored_keys,
+            f_name,
+        )
     }
 
     fn restore_snapshot_unlocked(
@@ -2310,24 +2138,49 @@ impl Journal {
             }
         }
 
-        // Restore DNS entries
+        // Restore DNS entries in a single batched netsh invocation
         let mut dns_entries: Vec<crate::models::DnsSnapshotEntry> =
             snapshot.dns.values().cloned().collect();
         dns_entries.reverse();
 
+        let mut pending_dns_restore: Vec<(
+            crate::models::DnsSnapshotEntry,
+            crate::network::DnsBatchTarget,
+        )> = Vec::new();
         for entry in dns_entries {
             if !should_restore(&entry.owners) {
                 continue;
             }
 
-            if let Err(e) = crate::network::restore_dns_entry(&entry) {
-                for o in &entry.owners {
-                    failed_keys.insert(o.clone());
+            match crate::network::resolve_dns_entry_target(&entry) {
+                Ok(target) => pending_dns_restore.push((entry, target)),
+                Err(e) => {
+                    for o in &entry.owners {
+                        failed_keys.insert(o.clone());
+                    }
+                    errors.push(format!(
+                        "DNS restore error for {}: {}",
+                        entry.interface_alias, e
+                    ));
                 }
-                errors.push(format!(
-                    "DNS restore error for {}: {}",
-                    entry.interface_alias, e
-                ));
+            }
+        }
+
+        if !pending_dns_restore.is_empty() {
+            let targets: Vec<crate::network::DnsBatchTarget> = pending_dns_restore
+                .iter()
+                .map(|(_, target)| target.clone())
+                .collect();
+            if let Err(e) = crate::network::apply_ipv4_dns_batch(&targets) {
+                for (entry, _) in &pending_dns_restore {
+                    for o in &entry.owners {
+                        failed_keys.insert(o.clone());
+                    }
+                    errors.push(format!(
+                        "DNS restore error for {}: {}",
+                        entry.interface_alias, e
+                    ));
+                }
             }
         }
 
