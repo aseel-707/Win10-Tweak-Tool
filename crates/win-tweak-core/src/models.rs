@@ -169,6 +169,123 @@ pub struct ProfileDiffReport {
     pub uncovered_operations: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub enum TweakLiveStatus {
+    Active,
+    Partial,
+    Inactive,
+    ActionOnly,
+    Blocked,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub enum TweakScope {
+    Hkcu,
+    Hklm,
+    HklmAndHkcu,
+    System,
+}
+
+impl TweakScope {
+    pub fn as_label(self) -> &'static str {
+        match self {
+            TweakScope::Hkcu => "HKCU",
+            TweakScope::Hklm => "HKLM",
+            TweakScope::HklmAndHkcu => "HKLM+HKCU",
+            TweakScope::System => "System",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub enum WriteBlockCause {
+    GroupPolicy,
+    DefenderTamperProtection,
+    InsufficientPrivileges,
+    RevertedByOs,
+}
+
+impl WriteBlockCause {
+    pub fn short_label_en(self) -> &'static str {
+        match self {
+            WriteBlockCause::GroupPolicy => "GPO",
+            WriteBlockCause::DefenderTamperProtection => "Defender",
+            WriteBlockCause::InsufficientPrivileges => "Admin",
+            WriteBlockCause::RevertedByOs => "OS",
+        }
+    }
+
+    pub fn short_label_ar(self) -> &'static str {
+        match self {
+            WriteBlockCause::GroupPolicy => "GPO",
+            WriteBlockCause::DefenderTamperProtection => "Defender",
+            WriteBlockCause::InsufficientPrivileges => "صلاحيات",
+            WriteBlockCause::RevertedByOs => "النظام",
+        }
+    }
+
+    pub fn description_en(self) -> &'static str {
+        match self {
+            WriteBlockCause::GroupPolicy => "Group Policy",
+            WriteBlockCause::DefenderTamperProtection => "Defender Tamper Protection",
+            WriteBlockCause::InsufficientPrivileges => "Insufficient Privileges",
+            WriteBlockCause::RevertedByOs => "Windows OS Revert",
+        }
+    }
+
+    pub fn description_ar(self) -> &'static str {
+        match self {
+            WriteBlockCause::GroupPolicy => "سياسة المجموعة (Group Policy)",
+            WriteBlockCause::DefenderTamperProtection => "حماية العبث في Defender",
+            WriteBlockCause::InsufficientPrivileges => "صلاحيات غير كافية",
+            WriteBlockCause::RevertedByOs => "إعادة تعيين تلقائية من ويندوز",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct TweakProbeEntry {
+    pub scope: String,
+    pub target: String,
+    pub current: Option<String>,
+    pub expected: String,
+    pub matched: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct TweakLiveState {
+    pub key: String,
+    pub status: TweakLiveStatus,
+    pub scope: TweakScope,
+    pub total_checks: usize,
+    pub matched_checks: usize,
+    pub mismatched_checks: usize,
+    #[serde(default)]
+    pub block_cause: Option<WriteBlockCause>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<TweakProbeEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "PascalCase")]
+pub struct LiveStateReport {
+    pub states: IndexMap<String, TweakLiveState>,
+    pub active_count: usize,
+    pub partial_count: usize,
+    pub inactive_count: usize,
+    pub action_only_count: usize,
+    pub blocked_count: usize,
+    pub error_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Snapshot {

@@ -15,6 +15,7 @@ pub mod operations;
 pub mod plan;
 pub mod power;
 pub mod presets;
+pub mod probe;
 pub mod registry;
 pub mod restore_point;
 pub mod services;
@@ -57,6 +58,7 @@ pub use presets::{
     diff_keys, diff_profile, export_profile, import_profile, import_profile_with_info,
     ImportedProfileInfo,
 };
+pub use probe::{is_action_only_tweak, probe_all_tweaks, probe_tweak, probe_tweaks};
 pub use restore_point::{create_system_restore_point, RestorePointResult};
 pub use startup::{get_startup_programs, set_startup_program_state, StartupProgram};
 

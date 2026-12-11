@@ -5,7 +5,8 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, WIN32_ERROR,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    WIN32_ERROR,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
@@ -493,6 +494,120 @@ fn value_to_string_for_reg(value: &Value) -> Cow<'_, str> {
     }
 }
 
+pub fn reg_values_equivalent(cur_kind: &str, prop_kind: &str, cur: &Value, prop: &Value) -> bool {
+    if !cur_kind.eq_ignore_ascii_case(prop_kind) {
+        return false;
+    }
+    if cur == prop {
+        return true;
+    }
+    if prop_kind.eq_ignore_ascii_case("DWord") {
+        let parse_u32 = |v: &Value| -> Option<u32> {
+            if let Some(n) = v.as_u64() {
+                Some(n as u32)
+            } else if let Some(n) = v.as_i64() {
+                Some(n as u32)
+            } else if let Some(b) = v.as_bool() {
+                Some(if b { 1 } else { 0 })
+            } else if let Some(s) = v.as_str() {
+                if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else if let Ok(signed) = s.parse::<i64>() {
+                    Some(signed as u32)
+                } else {
+                    s.parse::<u32>().ok()
+                }
+            } else {
+                None
+            }
+        };
+        match (parse_u32(cur), parse_u32(prop)) {
+            (Some(c), Some(p)) => c == p,
+            _ => false,
+        }
+    } else if prop_kind.eq_ignore_ascii_case("QWord") {
+        let parse_u64 = |v: &Value| -> Option<u64> {
+            if let Some(n) = v.as_u64() {
+                Some(n)
+            } else if let Some(n) = v.as_i64() {
+                Some(n as u64)
+            } else if let Some(b) = v.as_bool() {
+                Some(if b { 1 } else { 0 })
+            } else if let Some(s) = v.as_str() {
+                if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    u64::from_str_radix(hex, 16).ok()
+                } else if let Ok(signed) = s.parse::<i64>() {
+                    Some(signed as u64)
+                } else {
+                    s.parse::<u64>().ok()
+                }
+            } else {
+                None
+            }
+        };
+        match (parse_u64(cur), parse_u64(prop)) {
+            (Some(c), Some(p)) => c == p,
+            _ => false,
+        }
+    } else if prop_kind.eq_ignore_ascii_case("String")
+        || prop_kind.eq_ignore_ascii_case("ExpandString")
+    {
+        let coerce_str = |v: &Value| -> Option<String> {
+            if let Some(s) = v.as_str() {
+                Some(s.to_string())
+            } else if let Some(n) = v.as_i64() {
+                Some(n.to_string())
+            } else if let Some(n) = v.as_u64() {
+                Some(n.to_string())
+            } else {
+                v.as_bool().map(|b| b.to_string())
+            }
+        };
+        match (cur.as_str(), coerce_str(prop)) {
+            (Some(c), Some(p)) => c == p,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Classifies a registry or service write failure or post-write read-back mismatch
+/// into a structured `WriteBlockCause` (Group Policy, Defender Tamper Protection,
+/// insufficient privileges, or generic OS revert).
+pub fn classify_write_block(
+    target_path: &str,
+    win32_code: Option<u32>,
+    is_mismatch: bool,
+    elevated: bool,
+) -> crate::models::WriteBlockCause {
+    use crate::models::WriteBlockCause;
+    let lower = target_path.to_ascii_lowercase().replace('/', "\\");
+    if lower.contains("\\windows defender")
+        || lower.contains("\\windefend")
+        || lower.contains("\\wdnis")
+        || lower.contains("\\real-time protection")
+        || lower.contains("\\exploit guard")
+        || lower.contains("\\deviceguard")
+    {
+        return WriteBlockCause::DefenderTamperProtection;
+    }
+    if lower.contains("\\policies\\") {
+        if !is_mismatch && win32_code == Some(ERROR_ACCESS_DENIED.0) && !elevated {
+            return WriteBlockCause::InsufficientPrivileges;
+        }
+        return WriteBlockCause::GroupPolicy;
+    }
+    if win32_code == Some(ERROR_ACCESS_DENIED.0) {
+        return WriteBlockCause::InsufficientPrivileges;
+    }
+    if is_mismatch {
+        WriteBlockCause::RevertedByOs
+    } else {
+        WriteBlockCause::InsufficientPrivileges
+    }
+}
+
 pub fn reg_set_raw(path: &str, name: &str, value: &Value, kind: &str) -> Result<()> {
     if name.contains('\0') {
         return Err(TweakError::Safety(
@@ -502,12 +617,26 @@ pub fn reg_set_raw(path: &str, name: &str, value: &Value, kind: &str) -> Result<
     let (root, subpath) = parse_registry_path(path)?;
     validate_mutable_registry_subpath(path, &subpath)?;
     let (vtype, bytes) = encode_reg_value(path, name, value, kind)?;
+    let target = format!("{path}\\{name}");
     let key = OwnedRegKey::create(root, &subpath, KEY_WRITE | KEY_READ).map_err(|e| {
-        TweakError::Registry(format!(
-            "Failed to create/open key {}: {}",
-            path,
-            win32_to_io_error(e)
-        ))
+        if e == ERROR_ACCESS_DENIED {
+            let cause = classify_write_block(path, Some(e.0), false, crate::is_elevated());
+            TweakError::WriteBlocked {
+                cause,
+                target: target.clone(),
+                detail: format!(
+                    "Access denied opening/creating key {} ({})",
+                    path,
+                    cause.description_en()
+                ),
+            }
+        } else {
+            TweakError::Registry(format!(
+                "Failed to create/open key {}: {}",
+                path,
+                win32_to_io_error(e)
+            ))
+        }
     })?;
 
     let name_wide = to_wide_nul(name);
@@ -521,12 +650,59 @@ pub fn reg_set_raw(path: &str, name: &str, value: &Value, kind: &str) -> Result<
         )
     };
     if err != ERROR_SUCCESS {
+        if err == ERROR_ACCESS_DENIED {
+            let cause = classify_write_block(path, Some(err.0), false, crate::is_elevated());
+            return Err(TweakError::WriteBlocked {
+                cause,
+                target,
+                detail: format!(
+                    "Access denied writing {} ({})",
+                    name,
+                    cause.description_en()
+                ),
+            });
+        }
         return Err(TweakError::Registry(format!(
             "Failed to set registry value {}\\{}: {}",
             path,
             name,
             win32_to_io_error(err)
         )));
+    }
+
+    // Post-write read-back verification to detect silent reverts by Group Policy,
+    // Defender Tamper Protection, or Windows OS policies.
+    match query_raw_value(key.raw(), name) {
+        Ok((read_vtype, read_bytes)) => {
+            let (read_kind, read_val) = reg_value_to_kind_and_value(read_vtype, &read_bytes);
+            if !reg_values_equivalent(&read_kind, kind, &read_val, value) {
+                let cause = classify_write_block(path, None, true, crate::is_elevated());
+                return Err(TweakError::WriteBlocked {
+                    cause,
+                    target,
+                    detail: format!(
+                        "{} reverted by {} (expected {}, read back {})",
+                        name,
+                        cause.description_en(),
+                        value,
+                        read_val
+                    ),
+                });
+            }
+        }
+        Err(read_err) => {
+            let cause = classify_write_block(path, Some(read_err.0), true, crate::is_elevated());
+            return Err(TweakError::WriteBlocked {
+                cause,
+                target,
+                detail: format!(
+                    "{} could not be read back after write ({}): {}",
+                    name,
+                    cause.description_en(),
+                    win32_to_io_error(read_err)
+                ),
+            });
+        }
     }
 
     Ok(())

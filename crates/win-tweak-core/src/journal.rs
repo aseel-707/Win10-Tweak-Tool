@@ -599,77 +599,7 @@ impl Journal {
     }
 
     fn values_equivalent(cur_kind: &str, prop_kind: &str, cur: &Value, prop: &Value) -> bool {
-        if !cur_kind.eq_ignore_ascii_case(prop_kind) {
-            return false;
-        }
-        if cur == prop {
-            return true;
-        }
-        if prop_kind.eq_ignore_ascii_case("DWord") {
-            let parse_u32 = |v: &Value| -> Option<u32> {
-                if let Some(n) = v.as_u64() {
-                    Some(n as u32)
-                } else if let Some(n) = v.as_i64() {
-                    Some(n as u32)
-                } else if let Some(b) = v.as_bool() {
-                    Some(if b { 1 } else { 0 })
-                } else if let Some(s) = v.as_str() {
-                    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                        u32::from_str_radix(hex, 16).ok()
-                    } else {
-                        s.parse::<u32>().ok()
-                    }
-                } else {
-                    None
-                }
-            };
-            match (parse_u32(cur), parse_u32(prop)) {
-                (Some(c), Some(p)) => c == p,
-                _ => false,
-            }
-        } else if prop_kind.eq_ignore_ascii_case("QWord") {
-            let parse_u64 = |v: &Value| -> Option<u64> {
-                if let Some(n) = v.as_u64() {
-                    Some(n)
-                } else if let Some(n) = v.as_i64() {
-                    Some(n as u64)
-                } else if let Some(b) = v.as_bool() {
-                    Some(if b { 1 } else { 0 })
-                } else if let Some(s) = v.as_str() {
-                    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                        u64::from_str_radix(hex, 16).ok()
-                    } else {
-                        s.parse::<u64>().ok()
-                    }
-                } else {
-                    None
-                }
-            };
-            match (parse_u64(cur), parse_u64(prop)) {
-                (Some(c), Some(p)) => c == p,
-                _ => false,
-            }
-        } else if prop_kind.eq_ignore_ascii_case("String")
-            || prop_kind.eq_ignore_ascii_case("ExpandString")
-        {
-            let coerce_str = |v: &Value| -> Option<String> {
-                if let Some(s) = v.as_str() {
-                    Some(s.to_string())
-                } else if let Some(n) = v.as_i64() {
-                    Some(n.to_string())
-                } else if let Some(n) = v.as_u64() {
-                    Some(n.to_string())
-                } else {
-                    v.as_bool().map(|b| b.to_string())
-                }
-            };
-            match (cur.as_str(), coerce_str(prop)) {
-                (Some(c), Some(p)) => c == p,
-                _ => false,
-            }
-        } else {
-            false
-        }
+        crate::registry::reg_values_equivalent(cur_kind, prop_kind, cur, prop)
     }
 
     pub fn save_service_original_state(&self, name: &str) -> Result<()> {

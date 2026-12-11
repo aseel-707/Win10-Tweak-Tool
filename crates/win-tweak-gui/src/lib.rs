@@ -8,7 +8,7 @@ pub mod widgets;
 use bidi::{shape_arabic, shape_arabic_wrapped, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use sysinfo::System;
@@ -37,10 +37,11 @@ use win_tweak_core::presets::presets_map;
 use win_tweak_core::recommend_preset;
 use win_tweak_core::{
     audit_anticheat_compliance, get_current_process_memory_mb, get_startup_programs,
-    query_timer_resolution, restore_daemon_boosted_processes, run_daemon_single_cycle,
-    set_startup_program_state, trim_all_background_working_sets, AntiCheatComplianceReport,
-    ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState, DpcLatencyReport, HardwareProfile,
-    PresetRecommendation, StartupProgram, TimerResolutionInfo,
+    probe_all_tweaks, query_timer_resolution, restore_daemon_boosted_processes,
+    run_daemon_single_cycle, set_startup_program_state, trim_all_background_working_sets,
+    AntiCheatComplianceReport, ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState,
+    DpcLatencyReport, HardwareProfile, LiveStateReport, PresetRecommendation, StartupProgram,
+    TimerResolutionInfo, TweakLiveState, TweakLiveStatus, WriteBlockCause,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
@@ -63,6 +64,32 @@ impl AppLang {
         match self {
             AppLang::Arabic => "ar",
             AppLang::English => "en",
+        }
+    }
+}
+
+#[derive(PartialEq, Clone, Copy, Debug, Default)]
+pub enum LiveStateFilter {
+    #[default]
+    All,
+    Active,
+    Inactive,
+    Blocked,
+}
+
+impl LiveStateFilter {
+    pub fn matches(self, status: Option<TweakLiveStatus>) -> bool {
+        match self {
+            LiveStateFilter::All => true,
+            LiveStateFilter::Active => matches!(
+                status,
+                Some(TweakLiveStatus::Active | TweakLiveStatus::Partial)
+            ),
+            LiveStateFilter::Inactive => matches!(status, Some(TweakLiveStatus::Inactive)),
+            LiveStateFilter::Blocked => matches!(
+                status,
+                Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error)
+            ),
         }
     }
 }
@@ -459,6 +486,11 @@ enum WorkerMessage {
         enable: bool,
         result: std::result::Result<Option<Vec<StartupProgram>>, String>,
     },
+    LiveStateProbed {
+        report: LiveStateReport,
+        announce: bool,
+        clears_busy: bool,
+    },
 }
 
 fn tr_text(lang: AppLang, ar: &str, en: &str) -> LocalizedText {
@@ -549,6 +581,10 @@ pub struct TweakToolApp {
     startup_loading: bool,
     startup_selected_idx: Option<usize>,
     apps_selected: HashSet<String>,
+    live_states: HashMap<String, TweakLiveState>,
+    live_state_probing: bool,
+    live_state_filter: LiveStateFilter,
+    last_apply_blocks: HashMap<String, (WriteBlockCause, String)>,
     worker_tx: mpsc::Sender<WorkerMessage>,
     worker_rx: mpsc::Receiver<WorkerMessage>,
 }
@@ -657,6 +693,19 @@ impl Default for TweakToolApp {
             })
             .is_ok();
 
+        let live_tx = worker_tx.clone();
+        let live_state_probing = std::thread::Builder::new()
+            .name("win-tweak-init-live-state".to_string())
+            .spawn(move || {
+                let report = probe_all_tweaks();
+                let _ = live_tx.send(WorkerMessage::LiveStateProbed {
+                    report,
+                    announce: false,
+                    clears_busy: false,
+                });
+            })
+            .is_ok();
+
         Self {
             journal,
             is_admin,
@@ -690,6 +739,10 @@ impl Default for TweakToolApp {
             startup_loading: false,
             startup_selected_idx: None,
             apps_selected: HashSet::new(),
+            live_states: HashMap::new(),
+            live_state_probing,
+            live_state_filter: LiveStateFilter::All,
+            last_apply_blocks: HashMap::new(),
             worker_tx,
             worker_rx,
         }
@@ -779,6 +832,57 @@ impl TweakToolApp {
         self.is_busy = busy;
     }
 
+    /// Sets the live state filter chip selection.
+    pub fn set_live_state_filter(&mut self, filter: LiveStateFilter) {
+        self.live_state_filter = filter;
+    }
+
+    /// Returns the effective live status for a tweak key, factoring in any recent
+    /// post-write read-back block recorded on apply.
+    fn effective_live_status(&self, key: &str) -> Option<TweakLiveStatus> {
+        if self.last_apply_blocks.contains_key(key) {
+            return Some(TweakLiveStatus::Blocked);
+        }
+        self.live_states.get(key).map(|s| s.status)
+    }
+
+    fn start_live_state_probe(&mut self, ctx: Option<&egui::Context>, announce: bool) {
+        if self.live_state_probing || (announce && self.is_busy) {
+            return;
+        }
+        self.live_state_probing = true;
+        if announce {
+            self.is_busy = true;
+            self.set_status(
+                "جارٍ فحص حالة تعديلات النظام الحالية...",
+                "Scanning live Windows tweak state...",
+                false,
+            );
+        }
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.cloned();
+        if std::thread::Builder::new()
+            .name("win-tweak-live-state-probe".to_string())
+            .spawn(move || {
+                let report = probe_all_tweaks();
+                let _ = tx.send(WorkerMessage::LiveStateProbed {
+                    report,
+                    announce,
+                    clears_busy: announce,
+                });
+                if let Some(c) = ctx_clone {
+                    c.request_repaint();
+                }
+            })
+            .is_err()
+        {
+            self.live_state_probing = false;
+            if announce {
+                self.is_busy = false;
+            }
+        }
+    }
+
     pub fn refresh_anticheat_audit(&mut self) {
         self.anticheat_report = Some(audit_anticheat_compliance());
         self.timer_info = Some(query_timer_resolution());
@@ -826,6 +930,14 @@ impl TweakToolApp {
                             if let Some(p) = res.snapshot_path {
                                 self.last_snapshot = Some(p.display().to_string());
                             }
+                            for item in &res.results {
+                                if item.success {
+                                    self.last_apply_blocks.remove(&item.key);
+                                } else if let Some(cause) = item.block_cause {
+                                    self.last_apply_blocks
+                                        .insert(item.key.clone(), (cause, item.message.clone()));
+                                }
+                            }
                             if res.success {
                                 if enable_auto_booster || enable_auto_ram {
                                     if enable_auto_booster {
@@ -836,17 +948,37 @@ impl TweakToolApp {
                                     }
                                     if let Err(e) = self.daemon.start(ctx.cloned()) {
                                         self.set_status(format!("حُفظت لقطة الاسترجاع، وتعذّر تشغيل المراقب:\n{e}"), format!("Rollback snapshot saved, but the daemon failed to start:\n{e}"), true);
+                                        self.start_live_state_probe(ctx, false);
                                         continue;
                                     }
                                 }
                                 let count = res.results.len();
+                                let verified = res.verified_count;
                                 self.set_status(
-                                    format!("تم تطبيق {} خياراً بنجاح وحفظ لقطة الاسترجاع.", count),
                                     format!(
-                                        "Applied {} tweak(s) successfully and saved rollback snapshot.",
-                                        count
+                                        "تم تطبيق والتحقق من {} من {} خياراً بنجاح وحفظ لقطة الاسترجاع.",
+                                        verified, count
+                                    ),
+                                    format!(
+                                        "Verified {} of {} applied tweak(s) and saved rollback snapshot.",
+                                        verified, count
                                     ),
                                     false,
+                                );
+                            } else if res.blocked_count > 0 {
+                                let verified = res.verified_count;
+                                let total = res.results.len();
+                                let blocked = res.blocked_count;
+                                self.set_status(
+                                    format!(
+                                        "تم التحقق من {} من {} تعديلات. تم حظر {} بواسطة سياسة النظام:\n{}",
+                                        verified, total, blocked, res.message
+                                    ),
+                                    format!(
+                                        "Verified {} of {} writes. {} blocked:\n{}",
+                                        verified, total, blocked, res.message
+                                    ),
+                                    true,
                                 );
                             } else {
                                 self.set_status(
@@ -855,6 +987,7 @@ impl TweakToolApp {
                                     true,
                                 );
                             }
+                            self.start_live_state_probe(ctx, false);
                         }
                         Err(e) => {
                             self.set_status(
@@ -871,6 +1004,7 @@ impl TweakToolApp {
                     self.timer_info = Some(timer);
                     match result {
                         Ok(count) => {
+                            self.last_apply_blocks.clear();
                             self.set_status(
                                 format!(
                                     "تم استرجاع {} خياراً مسجلاً بنجاح إلى حالتها الأصلية.",
@@ -882,6 +1016,7 @@ impl TweakToolApp {
                                 ),
                                 false,
                             );
+                            self.start_live_state_probe(ctx, false);
                         }
                         Err(e) => {
                             self.set_status(
@@ -1109,6 +1244,34 @@ impl TweakToolApp {
                                 true,
                             );
                         }
+                    }
+                }
+                WorkerMessage::LiveStateProbed {
+                    report,
+                    announce,
+                    clears_busy,
+                } => {
+                    self.live_state_probing = false;
+                    if clears_busy {
+                        self.is_busy = false;
+                    }
+                    let active = report.active_count;
+                    let partial = report.partial_count;
+                    let inactive = report.inactive_count;
+                    let blocked = report.blocked_count + self.last_apply_blocks.len();
+                    self.live_states = report.states.into_iter().collect();
+                    if announce {
+                        self.set_status(
+                            format!(
+                                "تم تحديث حالة النظام: {} نشط، {} جزئي، {} غير نشط، {} محظور.",
+                                active, partial, inactive, blocked
+                            ),
+                            format!(
+                                "System state refreshed: {} active, {} partial, {} inactive, {} blocked.",
+                                active, partial, inactive, blocked
+                            ),
+                            false,
+                        );
                     }
                 }
             }
@@ -1751,6 +1914,7 @@ impl TweakToolApp {
         }
         if self.is_busy
             || self.anticheat_probing
+            || self.live_state_probing
             || self.winget_probing
             || self.startup_loading
             || self.daemon_stopping
@@ -2282,6 +2446,9 @@ impl TweakToolApp {
                 });
 
                 ui.add_space(6.0);
+                if self.active_tab != ActiveTab::Restore {
+                    self.render_live_state_toolbar(ui);
+                }
                 ui.separator();
                 ui.add_space(6.0);
 
@@ -2313,16 +2480,19 @@ impl TweakToolApp {
             let matches: Vec<_> = catalog
                 .iter()
                 .filter(|t| {
-                    t.key.to_lowercase().contains(&query)
+                    (t.key.to_lowercase().contains(&query)
                         || t.name_en.to_lowercase().contains(&query)
-                        || t.name_ar.contains(&query)
+                        || t.name_ar.contains(&query))
+                        && self
+                            .live_state_filter
+                            .matches(self.effective_live_status(t.key))
                 })
                 .collect();
 
             if matches.is_empty() {
                 let no_results = self.tr_fmt(
-                    "لم يتم العثور على أي تعديل يطابق بحثك.",
-                    "No tweaks matching your search.",
+                    "لم يتم العثور على أي تعديل يطابق بحثك أو الفلتر المحدد.",
+                    "No tweaks matching your search or selected status filter.",
                 );
                 localized_label(ui, &no_results);
                 return;
@@ -2370,10 +2540,174 @@ impl TweakToolApp {
 
         // 4. Normal Category Tab Mode
         let target_keys = self.active_tab.keys();
+        let mut rendered_any = false;
         for key in target_keys {
             if let Some(def) = find_tweak(key) {
+                if !self
+                    .live_state_filter
+                    .matches(self.effective_live_status(def.key))
+                {
+                    continue;
+                }
+                rendered_any = true;
                 self.render_tweak_card(ui, def);
             }
+        }
+        if !target_keys.is_empty() && !rendered_any {
+            let empty_filter = self.tr_fmt(
+                "لا توجد تعديلات تطابق فلتر الحالة المحدد في هذا القسم.",
+                "No tweaks match the selected status filter in this category.",
+            );
+            localized_colored_label(ui, egui::Color32::from_rgb(148, 163, 184), &empty_filter);
+        }
+    }
+
+    fn render_live_state_toolbar(&mut self, ui: &mut egui::Ui) {
+        let mut refresh_clicked = false;
+        let can_refresh = !self.live_state_probing && !self.is_busy;
+
+        // Compute counts for the currently visible scope (search or active tab)
+        let scope_keys: Vec<&'static str> = if !self.search_query.trim().is_empty() {
+            let query = self.search_query.trim().to_lowercase();
+            catalog_slice()
+                .iter()
+                .filter(|t| {
+                    t.key.to_lowercase().contains(&query)
+                        || t.name_en.to_lowercase().contains(&query)
+                        || t.name_ar.contains(&query)
+                })
+                .map(|t| t.key)
+                .collect()
+        } else {
+            self.active_tab.keys().to_vec()
+        };
+
+        let mut active_cnt = 0usize;
+        let mut partial_cnt = 0usize;
+        let mut blocked_cnt = 0usize;
+        for &k in &scope_keys {
+            match self.effective_live_status(k) {
+                Some(TweakLiveStatus::Active) => active_cnt += 1,
+                Some(TweakLiveStatus::Partial) => partial_cnt += 1,
+                Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error) => blocked_cnt += 1,
+                _ => {}
+            }
+        }
+        let total_cnt = scope_keys.len();
+
+        let toolbar_name = raw_text(
+            self.lang,
+            "شريط حالة النظام والفلترة",
+            "Live System State & Filter Toolbar",
+        );
+        a11y::landmark_region(
+            ui,
+            "a11y_live_state_toolbar",
+            Role::Toolbar,
+            toolbar_name,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.live_state_probing && self.live_states.is_empty() {
+                        ui.spinner();
+                        let scanning =
+                            self.tr_fmt("جارٍ فحص حالة النظام...", "Scanning system state...");
+                        localized_colored_label(
+                            ui,
+                            egui::Color32::from_rgb(148, 163, 184),
+                            &scanning,
+                        );
+                    } else {
+                        let summary_text = self.tr_lazy(
+                            || {
+                                format!(
+                                    "حالة النظام: {} نشط، {} جزئي، {} محظور",
+                                    active_cnt, partial_cnt, blocked_cnt
+                                )
+                            },
+                            || {
+                                format!(
+                                    "System State: {} Active, {} Partial, {} Blocked",
+                                    active_cnt, partial_cnt, blocked_cnt
+                                )
+                            },
+                        );
+                        localized_colored_label(
+                            ui,
+                            egui::Color32::from_rgb(187, 202, 191),
+                            &summary_text,
+                        );
+                    }
+
+                    ui.add_space(6.0);
+
+                    let all_lbl = self.tr_lazy(
+                        || format!("الكل ({})", total_cnt),
+                        || format!("All ({})", total_cnt),
+                    );
+                    if localized_selectable_label(
+                        ui,
+                        self.live_state_filter == LiveStateFilter::All,
+                        &all_lbl,
+                    )
+                    .clicked()
+                    {
+                        self.live_state_filter = LiveStateFilter::All;
+                    }
+
+                    let active_lbl = self.tr_fmt("نشط", "Active");
+                    if localized_selectable_label(
+                        ui,
+                        self.live_state_filter == LiveStateFilter::Active,
+                        &active_lbl,
+                    )
+                    .clicked()
+                    {
+                        self.live_state_filter = LiveStateFilter::Active;
+                    }
+
+                    let inactive_lbl = self.tr_fmt("غير نشط", "Inactive");
+                    if localized_selectable_label(
+                        ui,
+                        self.live_state_filter == LiveStateFilter::Inactive,
+                        &inactive_lbl,
+                    )
+                    .clicked()
+                    {
+                        self.live_state_filter = LiveStateFilter::Inactive;
+                    }
+
+                    let blocked_lbl = self.tr_fmt("محظور", "Blocked");
+                    if localized_selectable_label(
+                        ui,
+                        self.live_state_filter == LiveStateFilter::Blocked,
+                        &blocked_lbl,
+                    )
+                    .clicked()
+                    {
+                        self.live_state_filter = LiveStateFilter::Blocked;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let refresh_lbl = if self.live_state_probing {
+                            self.tr_fmt("⏳ جارٍ التحديث...", "⏳ Scanning...")
+                        } else {
+                            self.tr_fmt("🔄 تحديث الحالة", "🔄 Refresh State")
+                        };
+                        if localized_button_styled(ui, &refresh_lbl, can_refresh, |rt| {
+                            rt.color(egui::Color32::from_rgb(56, 189, 248))
+                        })
+                        .clicked()
+                        {
+                            refresh_clicked = true;
+                        }
+                    });
+                });
+            },
+        );
+        ui.add_space(4.0);
+
+        if refresh_clicked {
+            self.start_live_state_probe(Some(ui.ctx()), true);
         }
     }
 
@@ -2995,6 +3329,80 @@ impl TweakToolApp {
         }
     }
 
+    fn format_live_badge(
+        lang: AppLang,
+        state: Option<&TweakLiveState>,
+        apply_block: Option<&(WriteBlockCause, String)>,
+        probing: bool,
+    ) -> (LocalizedText, egui::Color32) {
+        if let Some((cause, _)) = apply_block {
+            let lbl = tr_text_lazy(
+                lang,
+                || format!("محظور ({})", cause.short_label_ar()),
+                || format!("Blocked ({})", cause.short_label_en()),
+            );
+            return (lbl, egui::Color32::from_rgb(239, 68, 68));
+        }
+
+        let Some(st) = state else {
+            let lbl = if probing {
+                tr_text(lang, "جارٍ الفحص...", "Scanning...")
+            } else {
+                tr_text(lang, "غير مفحوص", "Not Scanned")
+            };
+            return (lbl, egui::Color32::from_rgb(148, 163, 184));
+        };
+
+        let scope = st.scope.as_label();
+        match st.status {
+            TweakLiveStatus::Active => (
+                tr_text_lazy(
+                    lang,
+                    || format!("نشط ({})", scope),
+                    || format!("Active ({})", scope),
+                ),
+                egui::Color32::from_rgb(16, 185, 129),
+            ),
+            TweakLiveStatus::Partial => (
+                tr_text_lazy(
+                    lang,
+                    || format!("جزئي ({}/{})", st.matched_checks, st.total_checks),
+                    || format!("Partial ({}/{} keys)", st.matched_checks, st.total_checks),
+                ),
+                egui::Color32::from_rgb(245, 158, 11),
+            ),
+            TweakLiveStatus::Inactive => (
+                tr_text_lazy(
+                    lang,
+                    || format!("غير نشط ({})", scope),
+                    || format!("Inactive ({})", scope),
+                ),
+                egui::Color32::from_rgb(148, 163, 184),
+            ),
+            TweakLiveStatus::ActionOnly => (
+                tr_text(lang, "إجراء فوري", "Action Only"),
+                egui::Color32::from_rgb(56, 189, 248),
+            ),
+            TweakLiveStatus::Blocked => {
+                let cause = st
+                    .block_cause
+                    .unwrap_or(WriteBlockCause::InsufficientPrivileges);
+                (
+                    tr_text_lazy(
+                        lang,
+                        || format!("محظور ({})", cause.short_label_ar()),
+                        || format!("Blocked ({})", cause.short_label_en()),
+                    ),
+                    egui::Color32::from_rgb(239, 68, 68),
+                )
+            }
+            TweakLiveStatus::Error => (
+                tr_text(lang, "خطأ فحص", "Probe Error"),
+                egui::Color32::from_rgb(239, 68, 68),
+            ),
+        }
+    }
+
     fn render_tweak_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -3007,7 +3415,17 @@ impl TweakToolApp {
             self.selected_keys.contains(def.key)
         };
 
-        let raw_title = raw_text(self.lang, def.name_ar, def.name_en);
+        let lang = self.lang;
+        let live_state = self.live_states.get(def.key).cloned();
+        let apply_block = self.last_apply_blocks.get(def.key).cloned();
+        let (live_badge, live_color) = Self::format_live_badge(
+            lang,
+            live_state.as_ref(),
+            apply_block.as_ref(),
+            self.live_state_probing,
+        );
+
+        let raw_title = raw_text(lang, def.name_ar, def.name_en);
         let unsupp_label = self.tr_fmt("[غير متاح]", "[Unsupported]");
         let rev_label = if !def.reversible {
             self.tr_fmt("[غير قابل للتراجع]", "[Irreversible]")
@@ -3016,7 +3434,8 @@ impl TweakToolApp {
         };
         let gui_label = self.tr_fmt("[واجهة فقط]", "[GUI Only]");
 
-        let mut badge_parts: Vec<&str> = Vec::with_capacity(3);
+        let mut badge_parts: Vec<&str> = Vec::with_capacity(4);
+        badge_parts.push(live_badge.logical());
         if is_unsupported {
             badge_parts.push(unsupp_label.logical());
         }
@@ -3026,13 +3445,26 @@ impl TweakToolApp {
         }
         let badge_description = badge_parts.join(" ");
 
+        let blocked_banner_detail: Option<String> = if let Some((_, ref msg)) = apply_block {
+            Some(msg.clone())
+        } else if let Some(ref st) = live_state {
+            if st.status == TweakLiveStatus::Blocked {
+                st.detail.clone()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         a11y::tweak_card_group(ui, ("a11y_tweak_card", def.key), raw_title, |ui| {
-            let badge_reserve = if is_unsupported { 110.0 } else { 0.0 }
+            let badge_reserve = 145.0
+                + if is_unsupported { 110.0 } else { 0.0 }
                 + if !def.reversible { 125.0 } else { 95.0 }
                 + if def.gui_only { 85.0 } else { 0.0 }
                 + 36.0;
-            let max_chars = ((ui.available_width() - badge_reserve) / 8.0).max(26.0) as usize;
-            let title = if self.lang == AppLang::Arabic {
+            let max_chars = ((ui.available_width() - badge_reserve) / 8.0).max(24.0) as usize;
+            let title = if lang == AppLang::Arabic {
                 LocalizedText::shaped_wrapped(def.name_ar, max_chars)
             } else {
                 LocalizedText::new(wrap_plain_words(def.name_en, max_chars), def.name_en)
@@ -3070,7 +3502,7 @@ impl TweakToolApp {
                     }
                 }
 
-                // Metadata Badges on the right
+                // Metadata & Live State Badges on the right
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if is_unsupported {
                         localized_colored_label(
@@ -3094,8 +3526,83 @@ impl TweakToolApp {
                             &gui_label,
                         );
                     }
+
+                    let live_resp = localized_label_styled(ui, &live_badge, false, |rt| {
+                        rt.color(live_color).monospace().strong()
+                    });
+                    if let Some(ref st) = live_state {
+                        live_resp.on_hover_ui(|ui| {
+                            let hdr = tr_text_lazy(
+                                lang,
+                                || {
+                                    format!(
+                                        "تفاصيل الفحص ({} | {}/{})",
+                                        st.scope.as_label(),
+                                        st.matched_checks,
+                                        st.total_checks
+                                    )
+                                },
+                                || {
+                                    format!(
+                                        "Live Probe Details ({} | {}/{})",
+                                        st.scope.as_label(),
+                                        st.matched_checks,
+                                        st.total_checks
+                                    )
+                                },
+                            );
+                            localized_strong(ui, &hdr);
+                            if let Some(ref detail) = st.detail {
+                                let d = tr_text(lang, detail, detail);
+                                localized_label(ui, &d);
+                            }
+                            for entry in &st.entries {
+                                let mark = if entry.matched { "✓" } else { "✗" };
+                                let cur = entry.current.as_deref().unwrap_or("<missing>");
+                                let line = format!(
+                                    "{} [{}] {} = {} (target: {})",
+                                    mark, entry.scope, entry.target, cur, entry.expected
+                                );
+                                let color = if entry.matched {
+                                    egui::Color32::from_rgb(16, 185, 129)
+                                } else {
+                                    egui::Color32::from_rgb(245, 158, 11)
+                                };
+                                ui.colored_label(
+                                    color,
+                                    egui::RichText::new(line).monospace().small(),
+                                );
+                            }
+                        });
+                    }
                 });
             });
+
+            if let Some(detail) = blocked_banner_detail {
+                ui.add_space(4.0);
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgba_unmultiplied(147, 0, 10, 64))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied(239, 68, 68, 110),
+                    ))
+                    .rounding(egui::Rounding::same(4.0))
+                    .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                    .show(ui, |ui| {
+                        let alert_max = ((ui.available_width() - 16.0) / 7.5).max(32.0) as usize;
+                        let alert_text = tr_text_wrapped(
+                            lang,
+                            &format!("⚠ {}", detail),
+                            &format!("⚠ {}", detail),
+                            alert_max,
+                        );
+                        localized_label_styled(ui, &alert_text, true, |rt| {
+                            rt.small()
+                                .monospace()
+                                .color(egui::Color32::from_rgb(255, 180, 171))
+                        });
+                    });
+            }
         });
 
         ui.add_space(4.0);
@@ -3898,7 +4405,11 @@ mod tests {
 
     fn wait_for_worker_idle(app: &mut TweakToolApp, timeout: std::time::Duration) {
         let start = std::time::Instant::now();
-        while (app.is_busy || app.anticheat_probing || app.startup_loading || app.daemon_stopping)
+        while (app.is_busy
+            || app.anticheat_probing
+            || app.live_state_probing
+            || app.startup_loading
+            || app.daemon_stopping)
             && start.elapsed() < timeout
         {
             app.poll_worker_results(None);
@@ -5210,5 +5721,68 @@ mod tests {
         assert!(app
             .status_message
             .contains("Startup programs list refreshed successfully"));
+    }
+
+    #[test]
+    fn test_live_state_badges_filters_blocked_banner_and_selection_independence() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(10));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Security;
+
+        // Startup worker must populate live state for all 71 catalog tweaks
+        assert_eq!(app.live_states.len(), catalog_slice().len());
+
+        // Inject a GPO read-back block on "telemetry" while keeping selected_keys independent
+        let prev_selected = app.selected_keys.clone();
+        app.last_apply_blocks.insert(
+            "telemetry".to_string(),
+            (
+                WriteBlockCause::GroupPolicy,
+                "Post-write read-back failed: AllowTelemetry reverted by Group Policy".to_string(),
+            ),
+        );
+        assert_eq!(app.selected_keys, prev_selected);
+        assert_eq!(
+            app.effective_live_status("telemetry"),
+            Some(TweakLiveStatus::Blocked)
+        );
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // Filter to Blocked -> only telemetry renders, with Blocked (GPO) badge & inline alert
+        app.set_live_state_filter(LiveStateFilter::Blocked);
+        let out_en = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out_en.shapes, "Blocked (GPO)").is_some());
+        assert!(find_text_center(
+            &out_en.shapes,
+            "⚠ Post-write read-back failed: AllowTelemetry reverted by Group Policy"
+        )
+        .is_some());
+
+        // Switch to Arabic and verify AccessKit exposes logical names without presentation forms
+        app.set_lang(AppLang::Arabic);
+        let out_ar = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        let update = out_ar
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        for (_, node) in &update.nodes {
+            if let Some(name) = node.name() {
+                assert!(
+                    !contains_presentation_forms(name),
+                    "Live state Arabic UI leaked Presentation Forms into AccessKit: {:?}",
+                    name
+                );
+            }
+        }
     }
 }
