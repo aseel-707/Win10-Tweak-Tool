@@ -2606,7 +2606,7 @@ impl TweakToolApp {
             Role::Toolbar,
             toolbar_name,
             |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     if self.live_state_probing && self.live_states.is_empty() {
                         ui.spinner();
                         let scanning =
@@ -2638,8 +2638,25 @@ impl TweakToolApp {
                         );
                     }
 
-                    ui.add_space(6.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let refresh_lbl = if self.live_state_probing {
+                            self.tr_fmt("⏳ جارٍ التحديث...", "⏳ Scanning...")
+                        } else {
+                            self.tr_fmt("🔄 تحديث الحالة", "🔄 Refresh State")
+                        };
+                        if localized_button_styled(ui, &refresh_lbl, can_refresh, |rt| {
+                            rt.color(egui::Color32::from_rgb(56, 189, 248))
+                        })
+                        .clicked()
+                        {
+                            refresh_clicked = true;
+                        }
+                    });
+                });
 
+                ui.add_space(4.0);
+
+                ui.horizontal_wrapped(|ui| {
                     let all_lbl = self.tr_lazy(
                         || format!("الكل ({})", total_cnt),
                         || format!("All ({})", total_cnt),
@@ -2686,21 +2703,6 @@ impl TweakToolApp {
                     {
                         self.live_state_filter = LiveStateFilter::Blocked;
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let refresh_lbl = if self.live_state_probing {
-                            self.tr_fmt("⏳ جارٍ التحديث...", "⏳ Scanning...")
-                        } else {
-                            self.tr_fmt("🔄 تحديث الحالة", "🔄 Refresh State")
-                        };
-                        if localized_button_styled(ui, &refresh_lbl, can_refresh, |rt| {
-                            rt.color(egui::Color32::from_rgb(56, 189, 248))
-                        })
-                        .clicked()
-                        {
-                            refresh_clicked = true;
-                        }
-                    });
                 });
             },
         );
