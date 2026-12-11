@@ -96,6 +96,18 @@ pub fn localized_checkbox_enabled(
     checked: &mut bool,
     text: &LocalizedText,
 ) -> egui::Response {
+    localized_checkbox_with_description(ui, enabled, checked, text, None)
+}
+
+/// Renders an optionally enabled checkbox displaying `text.visual` while
+/// exposing `text.logical` and optional `description` to AccessKit and clipboard actions.
+pub fn localized_checkbox_with_description(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    checked: &mut bool,
+    text: &LocalizedText,
+    description: Option<&str>,
+) -> egui::Response {
     let response = if enabled {
         ui.checkbox(checked, text.visual())
     } else {
@@ -109,6 +121,32 @@ pub fn localized_checkbox_enabled(
         Some(*checked),
         text.logical(),
     );
+    if let Some(desc) = description {
+        if !desc.is_empty() {
+            ui.ctx().accesskit_node_builder(response.id, |builder| {
+                builder.set_description(desc.to_owned());
+            });
+        }
+    }
+    response
+}
+
+/// Renders a category navigation tab with `Role::Tab`, explicit `selected` state,
+/// `text.visual` for rendering, and `text.logical` for AccessKit and clipboard copy.
+pub fn localized_tab(ui: &mut egui::Ui, selected: bool, text: &LocalizedText) -> egui::Response {
+    let response = ui.selectable_label(selected, text.visual());
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::SelectableLabel,
+        true,
+        Some(selected),
+        text.logical(),
+    );
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_role(egui::accesskit::Role::Tab);
+        builder.set_selected(selected);
+    });
     response
 }
 
