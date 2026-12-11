@@ -6131,6 +6131,10 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             ..Default::default()
         };
+        // Warmup frames so egui::Window anchored at CENTER_CENTER stabilizes after
+        // resizing from 800x520 (Arabic) back to 1280x800 (English).
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let changes_only_pos =
             find_text_center(&out.shapes, "Changes Only").expect("Changes Only toggle visible");
@@ -6138,6 +6142,8 @@ mod tests {
         assert!(app.profile_diff_modal.as_ref().unwrap().changes_only);
 
         // Click "Load Into Selection" -> replaces selected_keys, skips retired keys, reports skipped count
+        // Warmup frame so egui::Window / ScrollArea height stabilizes after filtering.
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let out = ctx.run(input, |ctx| app.render_ui(ctx));
         let load_pos = find_text_center(&out.shapes, "Load Into Selection")
             .expect("Load Into Selection button visible");
