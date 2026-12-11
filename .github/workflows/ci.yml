@@ -71,7 +71,24 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logFile = Join-Path $env:RUNNER_TEMP 'cargo-test.log'
+          & cargo test --workspace --locked 2>&1 | Tee-Object -FilePath $logFile
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -ne 0) {
+            $lines = Get-Content -Path $logFile | ForEach-Object { [regex]::Replace($_, '\x1b\[[0-9;]*m', '') }
+            $failMatch = $lines | Select-String -Pattern '^failures:$' | Select-Object -First 1
+            if ($failMatch) {
+              $start = $failMatch.LineNumber - 1
+              $end = [Math]::Min($lines.Count - 1, $start + 35)
+              $snippet = ($lines[$start..$end] -join "`n").Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
+              Write-Host "::error title=cargo test failed::$snippet"
+            }
+            exit $exitCode
+          }
 
   build-and-smoke:
     name: build-and-smoke
