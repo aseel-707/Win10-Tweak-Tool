@@ -2,8 +2,9 @@ use crate::error::{Result, TweakError};
 use crate::journal::Journal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,24 +183,94 @@ pub fn benchmark_dns_providers(timeout_ms: u64) -> Vec<DnsBenchmarkResult> {
     results
 }
 
-/// Discovers active network interface aliases (e.g. Ethernet, Wi-Fi)
-pub fn get_active_network_interfaces() -> Vec<String> {
-    active_interfaces().unwrap_or_default()
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveInterface {
+    pub alias: String,
+    pub guid: uuid::Uuid,
+    pub index: u32,
 }
 
-fn active_interfaces() -> Result<Vec<String>> {
-    let ps = crate::get_system32_exe("powershell.exe")?;
-    let script = r#"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $adapters = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object Status -eq 'Up' | Select-Object -ExpandProperty Name); ConvertTo-Json -InputObject $adapters -Compress"#;
-    let out = Command::new(ps)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()?;
-    if !out.status.success() {
-        return Err(TweakError::Network(format!(
-            "Cannot enumerate network adapters: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )));
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DnsBatchTarget {
+    pub index: u32,
+    pub automatic: bool,
+    pub servers: Vec<String>,
+}
+
+const IF_FLAG_HARDWARE_INTERFACE: u8 = 0x01;
+const IF_FLAG_FILTER_INTERFACE: u8 = 0x02;
+
+fn is_active_hardware_interface(
+    oper_status: windows::Win32::NetworkManagement::Ndis::IF_OPER_STATUS,
+    flags_bitfield: u8,
+    access_type: windows::Win32::NetworkManagement::Ndis::NET_IF_ACCESS_TYPE,
+    alias: &str,
+) -> bool {
+    use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_IF_ACCESS_LOOPBACK};
+    oper_status == IfOperStatusUp
+        && (flags_bitfield & IF_FLAG_HARDWARE_INTERFACE) != 0
+        && (flags_bitfield & IF_FLAG_FILTER_INTERFACE) == 0
+        && access_type != NET_IF_ACCESS_LOOPBACK
+        && !alias.is_empty()
+}
+
+fn utf16_nul_to_string(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+/// Discovers active network interface aliases (e.g. Ethernet, Wi-Fi)
+pub fn get_active_network_interfaces() -> Vec<String> {
+    active_interfaces()
+        .map(|ifaces| ifaces.into_iter().map(|i| i.alias).collect())
+        .unwrap_or_default()
+}
+
+fn active_interfaces() -> Result<Vec<ActiveInterface>> {
+    use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+
+    struct MibTableGuard(*mut MIB_IF_TABLE2);
+    impl Drop for MibTableGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { FreeMibTable(self.0 as *const core::ffi::c_void) };
+            }
+        }
     }
-    Ok(serde_json::from_slice(&out.stdout)?)
+
+    let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    let status = unsafe { GetIfTable2(&mut table_ptr) };
+    status
+        .ok()
+        .map_err(|e| TweakError::Network(format!("Cannot enumerate network adapters: {e}")))?;
+
+    let _guard = MibTableGuard(table_ptr);
+    if table_ptr.is_null() {
+        return Ok(Vec::new());
+    }
+
+    let rows = unsafe {
+        let count = (*table_ptr).NumEntries as usize;
+        std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count)
+    };
+
+    let mut result = Vec::new();
+    for row in rows {
+        let alias = utf16_nul_to_string(&row.Alias);
+        if is_active_hardware_interface(
+            row.OperStatus,
+            row.InterfaceAndOperStatusFlags._bitfield,
+            row.AccessType,
+            &alias,
+        ) {
+            result.push(ActiveInterface {
+                alias,
+                guid: uuid::Uuid::from_u128(row.InterfaceGuid.to_u128()),
+                index: row.InterfaceIndex,
+            });
+        }
+    }
+    Ok(result)
 }
 
 pub(crate) fn adapter_guid(alias: &str) -> Result<uuid::Uuid> {
@@ -330,91 +401,165 @@ fn run_netsh_checked(args: &[&str]) -> Result<()> {
     }
 }
 
-/// Queries live Windows TCP global and supplemental congestion settings via netsh with PowerShell CIM fallback for localized OS UIs
-pub fn query_tcp_global_settings() -> TcpGlobalSettings {
+fn run_netsh_script_checked(lines: &[String]) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    if lines.iter().any(|line| {
+        line.is_empty() || line.contains('\0') || line.contains('\r') || line.contains('\n')
+    }) {
+        return Err(TweakError::Safety(
+            "Invalid netsh script command line".into(),
+        ));
+    }
+
+    let netsh = crate::get_system32_exe("netsh.exe")?;
+    let mut child = Command::new(netsh)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| TweakError::Network(format!("Failed to spawn netsh batch script: {e}")))?;
+
+    let mut script = lines.join("\r\n");
+    script.push_str("\r\n");
+
+    let mut write_err: Option<std::io::Error> = None;
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(script.as_bytes()) {
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                write_err = Some(e);
+            }
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| TweakError::Network(format!("Failed waiting for netsh batch script: {e}")))?;
+
+    if output.status.success() && write_err.is_none() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else if let Some(e) = write_err {
+            e.to_string()
+        } else {
+            String::new()
+        };
+        Err(TweakError::Network(format!(
+            "netsh batch script ({} commands) failed ({}): {}",
+            lines.len(),
+            output.status,
+            detail
+        )))
+    }
+}
+
+fn is_english_ui_language_id(lang_id: u16) -> bool {
+    (lang_id & 0x3FF) == 0x09
+}
+
+fn is_english_ui_language() -> bool {
+    let lang_id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+    is_english_ui_language_id(lang_id)
+}
+
+fn parse_ps_cim_tcp_json(
+    bytes: &[u8],
+    autotuninglevel: &mut Option<String>,
+    ecncapability: &mut Option<String>,
+    rss: &mut Option<String>,
+    congestionprovider: &mut Option<String>,
+) {
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        if autotuninglevel.is_none() {
+            if let Some(s) = v.get("AutoTuning").and_then(|x| x.as_str()) {
+                let lower = s.trim().to_ascii_lowercase();
+                if is_valid_autotuning_token(&lower) {
+                    *autotuninglevel = Some(lower);
+                }
+            }
+        }
+        if ecncapability.is_none() {
+            if let Some(s) = v.get("Ecn").and_then(|x| x.as_str()) {
+                let lower = s.trim().to_ascii_lowercase();
+                if is_valid_toggle_token(&lower) {
+                    *ecncapability = Some(lower);
+                }
+            }
+        }
+        if rss.is_none() {
+            if let Some(s) = v.get("Rss").and_then(|x| x.as_str()) {
+                let lower = s.trim().to_ascii_lowercase();
+                if is_valid_toggle_token(&lower) {
+                    *rss = Some(lower);
+                }
+            }
+        }
+        if congestionprovider.is_none() {
+            if let Some(s) = v.get("Congestion").and_then(|x| x.as_str()) {
+                let lower = s.trim().to_ascii_lowercase();
+                if is_valid_congestion_token(&lower) {
+                    *congestionprovider = Some(lower);
+                }
+            }
+        }
+    }
+}
+
+fn query_tcp_global_settings_with<FG, FS, FP>(
+    is_english_ui: bool,
+    run_netsh_global: FG,
+    run_netsh_supplemental: FS,
+    run_ps_cim: FP,
+) -> TcpGlobalSettings
+where
+    FG: FnOnce() -> Option<String> + Send,
+    FS: FnOnce() -> Option<String> + Send,
+    FP: FnOnce() -> Option<Vec<u8>>,
+{
     let mut autotuninglevel: Option<String> = None;
     let mut ecncapability: Option<String> = None;
     let mut rss: Option<String> = None;
     let mut congestionprovider: Option<String> = None;
 
-    if let Ok(netsh) = crate::get_system32_exe("netsh.exe") {
-        if let Ok(out) = Command::new(&netsh)
-            .args(["int", "tcp", "show", "global"])
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let (at, ecn, r) = parse_netsh_tcp_global_output(&text);
-                autotuninglevel = at;
-                ecncapability = ecn;
-                rss = r;
-            }
-        }
+    if is_english_ui {
+        let (global_out, supp_out) = std::thread::scope(|s| {
+            let h_global = s.spawn(run_netsh_global);
+            let h_supp = s.spawn(run_netsh_supplemental);
+            (h_global.join().ok().flatten(), h_supp.join().ok().flatten())
+        });
 
-        if let Ok(out) = Command::new(&netsh)
-            .args(["int", "tcp", "show", "supplemental"])
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                congestionprovider = parse_netsh_tcp_supplemental_output(&text);
-            }
+        if let Some(text) = global_out {
+            let (at, ecn, r) = parse_netsh_tcp_global_output(&text);
+            autotuninglevel = at;
+            ecncapability = ecn;
+            rss = r;
+        }
+        if let Some(text) = supp_out {
+            congestionprovider = parse_netsh_tcp_supplemental_output(&text);
         }
     }
 
-    // Locale-independent PowerShell CIM fallback if netsh fields were translated or unavailable
+    // Locale-independent PowerShell CIM fallback (or direct path on non-English UI locales)
     if autotuninglevel.is_none()
         || ecncapability.is_none()
         || rss.is_none()
         || congestionprovider.is_none()
     {
-        if let Ok(ps) = crate::get_system32_exe("powershell.exe") {
-            if let Ok(out) = Command::new(ps)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "$tcp = Get-NetTCPSetting -SettingName Internet -ErrorAction SilentlyContinue; $off = Get-NetOffloadGlobalSetting -ErrorAction SilentlyContinue; [PSCustomObject]@{ AutoTuning = [string]$tcp.AutoTuningLevelLocal; Ecn = [string]$tcp.EcnCapability; Rss = [string]$off.ReceiveSideScaling; Congestion = [string]$tcp.CongestionProvider } | ConvertTo-Json -Compress",
-                ])
-                .output()
-            {
-                if out.status.success() {
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                        if autotuninglevel.is_none() {
-                            if let Some(s) = v.get("AutoTuning").and_then(|x| x.as_str()) {
-                                let lower = s.trim().to_ascii_lowercase();
-                                if is_valid_autotuning_token(&lower) {
-                                    autotuninglevel = Some(lower);
-                                }
-                            }
-                        }
-                        if ecncapability.is_none() {
-                            if let Some(s) = v.get("Ecn").and_then(|x| x.as_str()) {
-                                let lower = s.trim().to_ascii_lowercase();
-                                if is_valid_toggle_token(&lower) {
-                                    ecncapability = Some(lower);
-                                }
-                            }
-                        }
-                        if rss.is_none() {
-                            if let Some(s) = v.get("Rss").and_then(|x| x.as_str()) {
-                                let lower = s.trim().to_ascii_lowercase();
-                                if is_valid_toggle_token(&lower) {
-                                    rss = Some(lower);
-                                }
-                            }
-                        }
-                        if congestionprovider.is_none() {
-                            if let Some(s) = v.get("Congestion").and_then(|x| x.as_str()) {
-                                let lower = s.trim().to_ascii_lowercase();
-                                if is_valid_congestion_token(&lower) {
-                                    congestionprovider = Some(lower);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(bytes) = run_ps_cim() {
+            parse_ps_cim_tcp_json(
+                &bytes,
+                &mut autotuninglevel,
+                &mut ecncapability,
+                &mut rss,
+                &mut congestionprovider,
+            );
         }
     }
 
@@ -426,39 +571,95 @@ pub fn query_tcp_global_settings() -> TcpGlobalSettings {
     }
 }
 
-/// Restores Windows TCP global parameters from a Journal snapshot entry
-pub fn restore_tcp_global_settings(settings: &crate::models::TcpGlobalSnapshotEntry) -> Result<()> {
-    let at = settings.autotuninglevel.trim().to_ascii_lowercase();
+/// Queries live Windows TCP global and supplemental congestion settings via parallel netsh on English UIs,
+/// or directly via PowerShell CIM on non-English OS UIs
+pub fn query_tcp_global_settings() -> TcpGlobalSettings {
+    let netsh_path = crate::get_system32_exe("netsh.exe").ok();
+    let netsh_global = netsh_path.clone();
+    let netsh_supp = netsh_path;
+
+    query_tcp_global_settings_with(
+        is_english_ui_language(),
+        move || {
+            let netsh = netsh_global?;
+            let out = Command::new(netsh)
+                .args(["int", "tcp", "show", "global"])
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        },
+        move || {
+            let netsh = netsh_supp?;
+            let out = Command::new(netsh)
+                .args(["int", "tcp", "show", "supplemental"])
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        },
+        || {
+            let ps = crate::get_system32_exe("powershell.exe").ok()?;
+            let out = Command::new(ps)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$tcp = Get-NetTCPSetting -SettingName Internet -ErrorAction SilentlyContinue; $off = Get-NetOffloadGlobalSetting -ErrorAction SilentlyContinue; [PSCustomObject]@{ AutoTuning = [string]$tcp.AutoTuningLevelLocal; Ecn = [string]$tcp.EcnCapability; Rss = [string]$off.ReceiveSideScaling; Congestion = [string]$tcp.CongestionProvider } | ConvertTo-Json -Compress",
+                ])
+                .output()
+                .ok()?;
+            out.status.success().then_some(out.stdout)
+        },
+    )
+}
+
+fn build_tcp_global_set_args(autotuninglevel: &str, ecncapability: &str, rss: &str) -> Vec<String> {
+    let mut args = Vec::with_capacity(3);
+
+    let at = autotuninglevel.trim().to_ascii_lowercase();
     if is_valid_autotuning_token(&at) {
-        run_netsh_checked(&[
-            "int",
-            "tcp",
-            "set",
-            "global",
-            &format!("autotuninglevel={}", at),
-        ])?;
+        args.push(format!("autotuninglevel={at}"));
     }
 
-    let ecn = settings.ecncapability.trim().to_ascii_lowercase();
+    let ecn = ecncapability.trim().to_ascii_lowercase();
     if is_valid_toggle_token(&ecn) {
-        run_netsh_checked(&[
-            "int",
-            "tcp",
-            "set",
-            "global",
-            &format!("ecncapability={}", ecn),
-        ])?;
+        args.push(format!("ecncapability={ecn}"));
     }
 
-    let rss = settings.rss.trim().to_ascii_lowercase();
-    if is_valid_toggle_token(&rss) {
-        run_netsh_checked(&["int", "tcp", "set", "global", &format!("rss={}", rss)])?;
+    let rss_val = rss.trim().to_ascii_lowercase();
+    if is_valid_toggle_token(&rss_val) {
+        args.push(format!("rss={rss_val}"));
+    }
+
+    args
+}
+
+fn restore_tcp_global_settings_with<F>(
+    settings: &crate::models::TcpGlobalSnapshotEntry,
+    mut run_netsh: F,
+) -> Result<()>
+where
+    F: FnMut(&[&str]) -> Result<()>,
+{
+    let global_params = build_tcp_global_set_args(
+        &settings.autotuninglevel,
+        &settings.ecncapability,
+        &settings.rss,
+    );
+    if !global_params.is_empty() {
+        let mut cmd_args: Vec<&str> = Vec::with_capacity(4 + global_params.len());
+        cmd_args.extend_from_slice(&["int", "tcp", "set", "global"]);
+        cmd_args.extend(global_params.iter().map(String::as_str));
+        run_netsh(&cmd_args)?;
     }
 
     let cp = settings.congestionprovider.trim().to_ascii_lowercase();
     if is_valid_congestion_token(&cp) {
         let arg = format!("congestionprovider={}", cp);
-        if run_netsh_checked(&[
+        if run_netsh(&[
             "int",
             "tcp",
             "set",
@@ -469,7 +670,7 @@ pub fn restore_tcp_global_settings(settings: &crate::models::TcpGlobalSnapshotEn
         .is_err()
         {
             if cp == "cubic" {
-                run_netsh_checked(&[
+                run_netsh(&[
                     "int",
                     "tcp",
                     "set",
@@ -487,6 +688,85 @@ pub fn restore_tcp_global_settings(settings: &crate::models::TcpGlobalSnapshotEn
     }
 
     Ok(())
+}
+
+/// Restores Windows TCP global parameters from a Journal snapshot entry in coalesced netsh calls
+pub fn restore_tcp_global_settings(settings: &crate::models::TcpGlobalSnapshotEntry) -> Result<()> {
+    restore_tcp_global_settings_with(settings, run_netsh_checked)
+}
+
+fn apply_tcp_global_params_with<F>(
+    journal: &Journal,
+    params: &[(&str, &str)],
+    mut run_netsh: F,
+) -> Result<bool>
+where
+    F: FnMut(&[&str]) -> Result<()>,
+{
+    let pending = journal.filter_pending_tcp_params(params);
+    if pending.is_empty() {
+        return Ok(false);
+    }
+
+    let owned_args: Vec<String> = pending.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut cmd_args: Vec<&str> = Vec::with_capacity(4 + owned_args.len());
+    cmd_args.extend_from_slice(&["int", "tcp", "set", "global"]);
+    cmd_args.extend(owned_args.iter().map(String::as_str));
+
+    run_netsh(&cmd_args)?;
+    journal.record_applied_tcp_params(&pending);
+    Ok(true)
+}
+
+fn apply_tcp_supplemental_congestion_with<F>(
+    journal: &Journal,
+    preferred: &str,
+    fallback: Option<&str>,
+    mut run_netsh: F,
+) -> Result<bool>
+where
+    F: FnMut(&[&str]) -> Result<()>,
+{
+    const SUPPLEMENTAL_KEY: &str = "supplemental.congestionprovider";
+    if journal
+        .filter_pending_tcp_params(&[(SUPPLEMENTAL_KEY, preferred)])
+        .is_empty()
+    {
+        return Ok(false);
+    }
+
+    let preferred_arg = format!("congestionprovider={preferred}");
+    if run_netsh(&[
+        "int",
+        "tcp",
+        "set",
+        "supplemental",
+        "template=internet",
+        &preferred_arg,
+    ])
+    .is_ok()
+    {
+        journal.record_applied_tcp_params(&[(SUPPLEMENTAL_KEY, preferred)]);
+        return Ok(true);
+    }
+
+    if let Some(fb) = fallback {
+        let fb_arg = format!("congestionprovider={fb}");
+        run_netsh(&[
+            "int",
+            "tcp",
+            "set",
+            "supplemental",
+            "template=internet",
+            &fb_arg,
+        ])?;
+        journal.record_applied_tcp_params(&[(SUPPLEMENTAL_KEY, preferred)]);
+        return Ok(true);
+    }
+
+    Err(TweakError::Network(format!(
+        "Failed to set TCP congestion provider '{preferred}'"
+    )))
 }
 
 /// Enables global Receive-Side Scaling (RSS) using checked `netsh` execution,
@@ -524,34 +804,20 @@ pub fn apply_network_latency_tuning(journal: &Journal) -> Result<()> {
     // Save current netsh TCP state for atomic rollback
     journal.save_tcp_global_original_state()?;
 
-    // Netsh global TCP settings. ECN is deliberately NOT forced on: many home routers and
-    // ISP middleboxes mishandle ECN-marked packets, causing stalled or dropped connections.
-    run_netsh_checked(&["int", "tcp", "set", "global", "autotuninglevel=normal"])?;
-    enable_rss_checked()?;
+    // Netsh global TCP settings coalesced into a single invocation. ECN is deliberately NOT
+    // forced on: many home routers and ISP middleboxes mishandle ECN-marked packets,
+    // causing stalled or dropped connections.
+    apply_tcp_global_params_with(
+        journal,
+        &[("autotuninglevel", "normal"), ("rss", "enabled")],
+        run_netsh_checked,
+    )?;
 
     // Congestion provider: CUBIC (Windows default), fallback to "default".
     // BBR/BBR2 is deliberately NOT used: on Windows 11 it breaks loopback (localhost) TCP,
     // which freezes apps whose UI talks to a local process (Steam client, game launchers,
     // Electron/CEF apps, dev servers).
-    if run_netsh_checked(&[
-        "int",
-        "tcp",
-        "set",
-        "supplemental",
-        "template=internet",
-        "congestionprovider=cubic",
-    ])
-    .is_err()
-    {
-        run_netsh_checked(&[
-            "int",
-            "tcp",
-            "set",
-            "supplemental",
-            "template=internet",
-            "congestionprovider=default",
-        ])?;
-    }
+    apply_tcp_supplemental_congestion_with(journal, "cubic", Some("default"), run_netsh_checked)?;
 
     Ok(())
 }
@@ -582,8 +848,11 @@ pub fn apply_tcp_latency_engine(journal: &Journal) -> Result<()> {
     journal.save_tcp_global_original_state()?;
 
     // ECN intentionally not forced (see apply_network_latency_tuning).
-    run_netsh_checked(&["int", "tcp", "set", "global", "autotuninglevel=normal"])?;
-    enable_rss_checked()?;
+    apply_tcp_global_params_with(
+        journal,
+        &[("autotuninglevel", "normal"), ("rss", "enabled")],
+        run_netsh_checked,
+    )?;
 
     Ok(())
 }
@@ -610,8 +879,8 @@ pub fn apply_gaming_nic_tuning(journal: &Journal) -> Result<()> {
 
     journal.save_tcp_global_original_state()?;
 
-    // Enable Receive Side Scaling (RSS) via checked netsh execution
-    enable_rss_checked()?;
+    // Enable Receive Side Scaling (RSS) via checked, transaction-deduplicated netsh execution
+    apply_tcp_global_params_with(journal, &[("rss", "enabled")], run_netsh_checked)?;
 
     Ok(())
 }
@@ -632,16 +901,20 @@ pub fn apply_dns_provider(provider_id: &str, journal: &Journal) -> Result<()> {
             "No active network adapters found".into(),
         ));
     }
-    let servers = [
+    let servers = vec![
         provider.primary_ipv4.to_string(),
         provider.secondary_ipv4.to_string(),
     ];
-    for alias in interfaces {
-        let guid = adapter_guid(&alias)?;
-        journal.capture_dns_state(&alias, guid)?;
-        set_ipv4_dns(guid, false, &servers)?;
+    let mut targets = Vec::with_capacity(interfaces.len());
+    for iface in interfaces {
+        journal.capture_dns_state(&iface.alias, iface.guid)?;
+        targets.push(DnsBatchTarget {
+            index: iface.index,
+            automatic: false,
+            servers: servers.clone(),
+        });
     }
-    Ok(())
+    apply_ipv4_dns_batch(&targets)
 }
 
 fn validate_ipv4_dns(automatic: bool, servers: &[String]) -> Result<()> {
@@ -688,11 +961,10 @@ pub(crate) fn verify_existing_adapter_guid(guid: uuid::Uuid) -> Result<()> {
     Ok(())
 }
 
-fn set_ipv4_dns(guid: uuid::Uuid, automatic: bool, servers: &[String]) -> Result<()> {
+fn interface_index_from_guid(guid: uuid::Uuid) -> Result<u32> {
     use windows::Win32::NetworkManagement::IpHelper::{
         ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToIndex,
     };
-    validate_ipv4_dns(automatic, servers)?;
     let mut luid = Default::default();
     let mut index = 0;
     unsafe {
@@ -701,40 +973,58 @@ fn set_ipv4_dns(guid: uuid::Uuid, automatic: bool, servers: &[String]) -> Result
             .and_then(|_| ConvertInterfaceLuidToIndex(&luid, &mut index).ok())
     }
     .map_err(|e| TweakError::Network(format!("Cannot locate saved network adapter {guid}: {e}")))?;
+    Ok(index)
+}
+
+fn build_ipv4_dns_netsh_lines(
+    index: u32,
+    automatic: bool,
+    servers: &[String],
+) -> Result<Vec<String>> {
+    validate_ipv4_dns(automatic, servers)?;
     let name = format!("name={index}");
     if automatic {
-        return run_netsh_checked(&[
-            "interface",
-            "ipv4",
-            "set",
-            "dnsservers",
-            &name,
-            "source=dhcp",
-        ]);
+        return Ok(vec![format!(
+            "interface ipv4 set dnsservers {name} source=dhcp"
+        )]);
     }
-    run_netsh_checked(&[
-        "interface",
-        "ipv4",
-        "set",
-        "dnsservers",
-        &name,
-        "source=static",
-        &format!("address={}", servers[0]),
-        "validate=no",
-    ])?;
+
+    let mut lines = Vec::with_capacity(servers.len());
+    lines.push(format!(
+        "interface ipv4 set dnsservers {name} source=static address={} validate=no",
+        servers[0]
+    ));
     for (i, ip) in servers.iter().enumerate().skip(1) {
-        run_netsh_checked(&[
-            "interface",
-            "ipv4",
-            "add",
-            "dnsservers",
-            &name,
-            &format!("address={ip}"),
-            &format!("index={}", i + 1),
-            "validate=no",
-        ])?;
+        lines.push(format!(
+            "interface ipv4 add dnsservers {name} address={ip} index={} validate=no",
+            i + 1
+        ));
     }
-    Ok(())
+    Ok(lines)
+}
+
+fn build_ipv4_dns_netsh_script_lines(targets: &[DnsBatchTarget]) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    for target in targets {
+        lines.extend(build_ipv4_dns_netsh_lines(
+            target.index,
+            target.automatic,
+            &target.servers,
+        )?);
+    }
+    Ok(lines)
+}
+
+pub(crate) fn apply_ipv4_dns_batch(targets: &[DnsBatchTarget]) -> Result<()> {
+    let lines = build_ipv4_dns_netsh_script_lines(targets)?;
+    run_netsh_script_checked(&lines)
+}
+
+fn set_ipv4_dns(guid: uuid::Uuid, automatic: bool, servers: &[String]) -> Result<()> {
+    validate_ipv4_dns(automatic, servers)?;
+    let index = interface_index_from_guid(guid)?;
+    let lines = build_ipv4_dns_netsh_lines(index, automatic, servers)?;
+    run_netsh_script_checked(&lines)
 }
 
 pub fn restore_dns_interface(alias: &str, automatic: bool, servers: &[String]) -> Result<()> {
@@ -804,11 +1094,24 @@ pub(crate) fn validate_doh_entry(entry: &crate::models::DohSnapshotEntry) -> Res
     Ok(())
 }
 
-pub(crate) fn restore_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Result<()> {
+pub(crate) fn resolve_dns_entry_target(
+    entry: &crate::models::DnsSnapshotEntry,
+) -> Result<DnsBatchTarget> {
     validate_dns_entry(entry)?;
     let guid = uuid::Uuid::parse_str(&entry.interface_guid)
         .map_err(|e| TweakError::Network(e.to_string()))?;
-    set_ipv4_dns(guid, entry.automatic, &entry.server_addresses)
+    let index = interface_index_from_guid(guid)?;
+    Ok(DnsBatchTarget {
+        index,
+        automatic: entry.automatic,
+        servers: entry.server_addresses.clone(),
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn restore_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Result<()> {
+    let target = resolve_dns_entry_target(entry)?;
+    apply_ipv4_dns_batch(&[target])
 }
 
 /// Restores DNS over HTTPS (DoH) configuration for a given server address
@@ -865,6 +1168,8 @@ pub fn restore_doh_server(entry: &crate::models::DohSnapshotEntry) -> Result<()>
 #[cfg(test)]
 mod dns_baseline_tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     #[test]
     fn only_explicit_static_ipv4_configuration_is_saved_as_static() {
         assert!(configured_ipv4_servers(None).unwrap().is_empty());
@@ -873,5 +1178,362 @@ mod dns_baseline_tests {
         assert_eq!(parse("1.1.1.1, 8.8.8.8").unwrap(), ["1.1.1.1", "8.8.8.8"]);
         assert!(parse("invalid").is_err());
         assert!(validate_ipv4_dns(false, &[]).is_err());
+    }
+
+    #[test]
+    fn active_hardware_interface_filter_matches_operational_physical_adapters() {
+        use windows::Win32::NetworkManagement::Ndis::{
+            IfOperStatusDown, IfOperStatusUp, NET_IF_ACCESS_BROADCAST, NET_IF_ACCESS_LOOPBACK,
+        };
+
+        // Operational physical NIC -> included
+        assert!(is_active_hardware_interface(
+            IfOperStatusUp,
+            IF_FLAG_HARDWARE_INTERFACE,
+            NET_IF_ACCESS_BROADCAST,
+            "Ethernet"
+        ));
+        // Down physical NIC -> excluded
+        assert!(!is_active_hardware_interface(
+            IfOperStatusDown,
+            IF_FLAG_HARDWARE_INTERFACE,
+            NET_IF_ACCESS_BROADCAST,
+            "Ethernet"
+        ));
+        // Software / virtual interface (no hardware flag) -> excluded
+        assert!(!is_active_hardware_interface(
+            IfOperStatusUp,
+            0,
+            NET_IF_ACCESS_BROADCAST,
+            "vEthernet (Default Switch)"
+        ));
+        // Filter interface -> excluded
+        assert!(!is_active_hardware_interface(
+            IfOperStatusUp,
+            IF_FLAG_HARDWARE_INTERFACE | IF_FLAG_FILTER_INTERFACE,
+            NET_IF_ACCESS_BROADCAST,
+            "Ethernet-WFP Native MAC Layer LightWeight Filter"
+        ));
+        // Loopback -> excluded
+        assert!(!is_active_hardware_interface(
+            IfOperStatusUp,
+            IF_FLAG_HARDWARE_INTERFACE,
+            NET_IF_ACCESS_LOOPBACK,
+            "Loopback Pseudo-Interface 1"
+        ));
+        // Empty alias -> excluded
+        assert!(!is_active_hardware_interface(
+            IfOperStatusUp,
+            IF_FLAG_HARDWARE_INTERFACE,
+            NET_IF_ACCESS_BROADCAST,
+            ""
+        ));
+
+        let raw = ['E' as u16, 't' as u16, 'h' as u16, 0, 'X' as u16];
+        assert_eq!(utf16_nul_to_string(&raw), "Eth");
+    }
+
+    #[test]
+    fn query_tcp_global_settings_parallel_english_and_direct_cim_non_english() {
+        assert!(is_english_ui_language_id(0x0409)); // en-US
+        assert!(is_english_ui_language_id(0x0809)); // en-GB
+        assert!(!is_english_ui_language_id(0x0401)); // ar-SA
+        assert!(!is_english_ui_language_id(0x0407)); // de-DE
+
+        // English UI: runs both netsh queries in parallel, skips PowerShell CIM fallback (2 netsh, 0 PS)
+        let netsh_calls = AtomicUsize::new(0);
+        let ps_calls = AtomicUsize::new(0);
+        let en = query_tcp_global_settings_with(
+            true,
+            || {
+                netsh_calls.fetch_add(1, Ordering::SeqCst);
+                Some(
+                    "Receive-Side Scaling State          : enabled\r\n\
+                     Receive Window Auto-Tuning Level    : normal\r\n\
+                     ECN Capability                      : disabled\r\n"
+                        .to_string(),
+                )
+            },
+            || {
+                netsh_calls.fetch_add(1, Ordering::SeqCst);
+                Some("Congestion Control Provider         : cubic\r\n".to_string())
+            },
+            || {
+                ps_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        );
+        assert_eq!(netsh_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ps_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            en,
+            TcpGlobalSettings {
+                autotuninglevel: "normal".into(),
+                ecncapability: "disabled".into(),
+                rss: "enabled".into(),
+                congestionprovider: "cubic".into(),
+            }
+        );
+
+        // Non-English UI: bypasses both netsh calls and queries CIM directly (0 netsh, 1 PS)
+        let netsh_calls = AtomicUsize::new(0);
+        let ps_calls = AtomicUsize::new(0);
+        let ar = query_tcp_global_settings_with(
+            false,
+            || {
+                netsh_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+            || {
+                netsh_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+            || {
+                ps_calls.fetch_add(1, Ordering::SeqCst);
+                Some(
+                    br#"{"AutoTuning":"Restricted","Ecn":"Enabled","Rss":"Disabled","Congestion":"ctcp"}"#
+                        .to_vec(),
+                )
+            },
+        );
+        assert_eq!(netsh_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ps_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ar,
+            TcpGlobalSettings {
+                autotuninglevel: "restricted".into(),
+                ecncapability: "enabled".into(),
+                rss: "disabled".into(),
+                congestionprovider: "ctcp".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn restore_tcp_global_settings_coalesces_global_params_and_preserves_cubic_fallback() {
+        let entry = crate::models::TcpGlobalSnapshotEntry {
+            autotuninglevel: "normal".into(),
+            ecncapability: "disabled".into(),
+            rss: "enabled".into(),
+            congestionprovider: "cubic".into(),
+            owners: vec!["network".into()],
+        };
+
+        // Normal case: 1 coalesced global call + 1 supplemental call (2 total vs 4 previously)
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        restore_tcp_global_settings_with(&entry, |args| {
+            calls.push(args.iter().map(|s| s.to_string()).collect());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            vec![
+                "int",
+                "tcp",
+                "set",
+                "global",
+                "autotuninglevel=normal",
+                "ecncapability=disabled",
+                "rss=enabled"
+            ]
+        );
+        assert_eq!(
+            calls[1],
+            vec![
+                "int",
+                "tcp",
+                "set",
+                "supplemental",
+                "template=internet",
+                "congestionprovider=cubic"
+            ]
+        );
+
+        // Cubic fallback to default
+        let mut fallback_calls: Vec<Vec<String>> = Vec::new();
+        restore_tcp_global_settings_with(&entry, |args| {
+            fallback_calls.push(args.iter().map(|s| s.to_string()).collect());
+            if args.contains(&"congestionprovider=cubic") {
+                Err(TweakError::Network("cubic unsupported".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(fallback_calls.len(), 3);
+        assert_eq!(
+            fallback_calls[2],
+            vec![
+                "int",
+                "tcp",
+                "set",
+                "supplemental",
+                "template=internet",
+                "congestionprovider=default"
+            ]
+        );
+
+        // Empty entry performs 0 calls
+        let empty = crate::models::TcpGlobalSnapshotEntry {
+            autotuninglevel: String::new(),
+            ecncapability: String::new(),
+            rss: String::new(),
+            congestionprovider: String::new(),
+            owners: vec![],
+        };
+        let mut empty_calls = 0usize;
+        restore_tcp_global_settings_with(&empty, |_| {
+            empty_calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(empty_calls, 0);
+    }
+
+    #[test]
+    fn journal_deduplicates_tcp_writes_across_gaming_and_max_preset_tweaks() {
+        let presets = crate::presets::presets_map();
+        for preset_name in ["Gaming", "Max"] {
+            let keys = &presets[preset_name].keys;
+            let network_tweaks: Vec<&str> = keys
+                .iter()
+                .map(String::as_str)
+                .filter(|k| matches!(*k, "network" | "gaming_nic" | "tcp_latency"))
+                .collect();
+            assert_eq!(
+                network_tweaks,
+                vec!["network", "gaming_nic", "tcp_latency"],
+                "Preset {preset_name} should apply network before gaming_nic and tcp_latency"
+            );
+
+            let tmp = tempfile::tempdir().unwrap();
+            let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+            journal.start_snapshot(&[preset_name.to_string()]).unwrap();
+
+            let mut global_calls: Vec<Vec<String>> = Vec::new();
+            let mut supp_calls: Vec<Vec<String>> = Vec::new();
+
+            for tweak in network_tweaks {
+                match tweak {
+                    "network" => {
+                        apply_tcp_global_params_with(
+                            &journal,
+                            &[("autotuninglevel", "normal"), ("rss", "enabled")],
+                            |args| {
+                                global_calls.push(args.iter().map(|s| s.to_string()).collect());
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                        apply_tcp_supplemental_congestion_with(
+                            &journal,
+                            "cubic",
+                            Some("default"),
+                            |args| {
+                                supp_calls.push(args.iter().map(|s| s.to_string()).collect());
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                    }
+                    "gaming_nic" => {
+                        apply_tcp_global_params_with(&journal, &[("rss", "enabled")], |args| {
+                            global_calls.push(args.iter().map(|s| s.to_string()).collect());
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                    "tcp_latency" => {
+                        apply_tcp_global_params_with(
+                            &journal,
+                            &[("autotuninglevel", "normal"), ("rss", "enabled")],
+                            |args| {
+                                global_calls.push(args.iter().map(|s| s.to_string()).collect());
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            // Before optimization: 5 global netsh calls + 1 supplemental = 6.
+            // After optimization: 1 coalesced global call + 1 supplemental = 2.
+            assert_eq!(global_calls.len(), 1);
+            assert_eq!(
+                global_calls[0],
+                vec![
+                    "int",
+                    "tcp",
+                    "set",
+                    "global",
+                    "autotuninglevel=normal",
+                    "rss=enabled"
+                ]
+            );
+            assert_eq!(supp_calls.len(), 1);
+
+            journal.complete_snapshot("Completed", &[]).unwrap();
+
+            // Starting a new transaction clears the deduplication cache
+            journal.start_snapshot(&["network".to_string()]).unwrap();
+            let applied_again = apply_tcp_global_params_with(
+                &journal,
+                &[("autotuninglevel", "normal"), ("rss", "enabled")],
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert!(applied_again);
+            journal.complete_snapshot("Completed", &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn batched_ipv4_dns_script_generation_handles_multi_adapter_and_dhcp() {
+        let targets = vec![
+            DnsBatchTarget {
+                index: 12,
+                automatic: false,
+                servers: vec!["1.1.1.1".into(), "1.0.0.1".into()],
+            },
+            DnsBatchTarget {
+                index: 19,
+                automatic: true,
+                servers: vec![],
+            },
+            DnsBatchTarget {
+                index: 24,
+                automatic: false,
+                servers: vec!["8.8.8.8".into(), "8.8.4.4".into(), "9.9.9.9".into()],
+            },
+        ];
+
+        // 3 adapters (previously 2 + 1 + 3 = 6 netsh processes) -> 1 batched script with 6 lines
+        let lines = build_ipv4_dns_netsh_script_lines(&targets).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                "interface ipv4 set dnsservers name=12 source=static address=1.1.1.1 validate=no",
+                "interface ipv4 add dnsservers name=12 address=1.0.0.1 index=2 validate=no",
+                "interface ipv4 set dnsservers name=19 source=dhcp",
+                "interface ipv4 set dnsservers name=24 source=static address=8.8.8.8 validate=no",
+                "interface ipv4 add dnsservers name=24 address=8.8.4.4 index=2 validate=no",
+                "interface ipv4 add dnsservers name=24 address=9.9.9.9 index=3 validate=no",
+            ]
+        );
+
+        // Invalid IPv4 address must be rejected before generating any script line
+        let bad_target = vec![DnsBatchTarget {
+            index: 12,
+            automatic: false,
+            servers: vec!["1.1.1.1\r\nexit".into()],
+        }];
+        assert!(matches!(
+            build_ipv4_dns_netsh_script_lines(&bad_target),
+            Err(TweakError::Safety(_))
+        ));
     }
 }
