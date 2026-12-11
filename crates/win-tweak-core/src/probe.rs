@@ -275,6 +275,27 @@ fn service_start_label(start: u32) -> String {
     }
 }
 
+fn build_power_probe_entry(
+    label: &str,
+    ac: Option<u32>,
+    dc: Option<u32>,
+    expected: u32,
+) -> TweakProbeEntry {
+    let matched = ac == Some(expected) && dc == Some(expected);
+    let fmt_opt = |v: Option<u32>| v.map_or_else(|| "<none>".to_string(), |n| n.to_string());
+    let current = match (ac, dc) {
+        (None, None) => None,
+        _ => Some(format!("AC={}, DC={}", fmt_opt(ac), fmt_opt(dc))),
+    };
+    TweakProbeEntry {
+        scope: "Power".to_string(),
+        target: label.to_string(),
+        current,
+        expected: format!("AC={expected}, DC={expected}"),
+        matched,
+    }
+}
+
 fn probe_power_tweak(
     key: &str,
     checks: &[(&str, &str, u32)],
@@ -300,15 +321,8 @@ fn probe_power_tweak(
     let mut entries = Vec::with_capacity(checks.len());
     for &(label, setting_guid, expected) in checks {
         match get_power_setting_value(&scheme, SUB_PROCESSOR, setting_guid) {
-            Ok((ac, _dc)) => {
-                let matched = ac == Some(expected);
-                entries.push(TweakProbeEntry {
-                    scope: "Power".to_string(),
-                    target: label.to_string(),
-                    current: ac.map(|v| v.to_string()),
-                    expected: expected.to_string(),
-                    matched,
-                });
+            Ok((ac, dc)) => {
+                entries.push(build_power_probe_entry(label, ac, dc, expected));
             }
             Err(e) => {
                 return TweakLiveState {
@@ -377,6 +391,45 @@ fn probe_bcd_timerres(cache: &mut ProbeCache) -> TweakLiveState {
     }
 }
 
+fn dns_servers_match_provider(
+    servers: &[String],
+    primary_ipv4: &str,
+    secondary_ipv4: &str,
+) -> bool {
+    let primary_matches = servers.first().map(String::as_str) == Some(primary_ipv4);
+    if secondary_ipv4.is_empty() {
+        primary_matches
+    } else {
+        primary_matches && servers.get(1).map(String::as_str) == Some(secondary_ipv4)
+    }
+}
+
+fn build_dns_probe_entry(
+    alias: String,
+    servers: &[String],
+    primary_ipv4: &str,
+    secondary_ipv4: &str,
+) -> TweakProbeEntry {
+    let expected = if secondary_ipv4.is_empty() {
+        primary_ipv4.to_string()
+    } else {
+        format!("{primary_ipv4}, {secondary_ipv4}")
+    };
+    let matched = dns_servers_match_provider(servers, primary_ipv4, secondary_ipv4);
+    let current = if servers.is_empty() {
+        Some("DHCP (Automatic)".to_string())
+    } else {
+        Some(servers.join(", "))
+    };
+    TweakProbeEntry {
+        scope: "DNS".to_string(),
+        target: alias,
+        current,
+        expected,
+        matched,
+    }
+}
+
 fn probe_dns_provider(provider_id: &str, cache: &mut ProbeCache) -> TweakLiveState {
     let Some(provider) = DNS_PROVIDERS.iter().find(|p| p.id == provider_id) else {
         return TweakLiveState {
@@ -423,24 +476,14 @@ fn probe_dns_provider(provider_id: &str, cache: &mut ProbeCache) -> TweakLiveSta
         };
     }
 
-    let expected_str = format!("{}, {}", provider.primary_ipv4, provider.secondary_ipv4);
     let mut entries = Vec::with_capacity(adapters.len());
     for (alias, servers) in adapters {
-        let matched = servers.first().map(String::as_str) == Some(provider.primary_ipv4)
-            && (servers.len() < 2
-                || servers.get(1).map(String::as_str) == Some(provider.secondary_ipv4));
-        let current = if servers.is_empty() {
-            Some("DHCP (Automatic)".to_string())
-        } else {
-            Some(servers.join(", "))
-        };
-        entries.push(TweakProbeEntry {
-            scope: "DNS".to_string(),
-            target: alias,
-            current,
-            expected: expected_str.clone(),
-            matched,
-        });
+        entries.push(build_dns_probe_entry(
+            alias,
+            &servers,
+            provider.primary_ipv4,
+            provider.secondary_ipv4,
+        ));
     }
 
     build_state_from_entries(provider_id, entries, true, None)
@@ -773,6 +816,104 @@ mod tests {
             ),
             WriteBlockCause::RevertedByOs
         );
+    }
+
+    #[test]
+    fn test_power_probe_requires_both_ac_and_dc() {
+        let both_match = build_power_probe_entry("CPMINCORES", Some(100), Some(100), 100);
+        assert!(both_match.matched);
+        assert_eq!(both_match.current.as_deref(), Some("AC=100, DC=100"));
+        assert_eq!(both_match.expected, "AC=100, DC=100");
+
+        let ac_matches_dc_differs = build_power_probe_entry("CPMINCORES", Some(100), Some(50), 100);
+        assert!(!ac_matches_dc_differs.matched);
+        assert_eq!(
+            ac_matches_dc_differs.current.as_deref(),
+            Some("AC=100, DC=50")
+        );
+
+        let ac_matches_dc_missing = build_power_probe_entry("CPMINCORES", Some(100), None, 100);
+        assert!(!ac_matches_dc_missing.matched);
+        assert_eq!(
+            ac_matches_dc_missing.current.as_deref(),
+            Some("AC=100, DC=<none>")
+        );
+
+        let dc_matches_ac_differs = build_power_probe_entry("CPMAXCORES", Some(50), Some(100), 100);
+        assert!(!dc_matches_ac_differs.matched);
+        assert_eq!(
+            dc_matches_ac_differs.current.as_deref(),
+            Some("AC=50, DC=100")
+        );
+
+        let dc_matches_ac_missing = build_power_probe_entry("CPMAXCORES", None, Some(100), 100);
+        assert!(!dc_matches_ac_missing.matched);
+        assert_eq!(
+            dc_matches_ac_missing.current.as_deref(),
+            Some("AC=<none>, DC=100")
+        );
+
+        let both_missing = build_power_probe_entry("CPMAXCORES", None, None, 100);
+        assert!(!both_missing.matched);
+        assert_eq!(both_missing.current, None);
+
+        let partial_state = build_state_from_entries(
+            "cpu_unpark",
+            vec![both_match, ac_matches_dc_differs],
+            true,
+            None,
+        );
+        assert_eq!(partial_state.status, TweakLiveStatus::Partial);
+        assert_eq!(partial_state.matched_checks, 1);
+        assert_eq!(partial_state.total_checks, 2);
+    }
+
+    #[test]
+    fn test_dns_probe_requires_secondary_server_when_specified() {
+        let both_match = build_dns_probe_entry(
+            "Ethernet".to_string(),
+            &["1.1.1.1".to_string(), "1.0.0.1".to_string()],
+            "1.1.1.1",
+            "1.0.0.1",
+        );
+        assert!(both_match.matched);
+        assert_eq!(both_match.current.as_deref(), Some("1.1.1.1, 1.0.0.1"));
+        assert_eq!(both_match.expected, "1.1.1.1, 1.0.0.1");
+
+        let missing_secondary = build_dns_probe_entry(
+            "Wi-Fi".to_string(),
+            &["1.1.1.1".to_string()],
+            "1.1.1.1",
+            "1.0.0.1",
+        );
+        assert!(!missing_secondary.matched);
+        assert_eq!(missing_secondary.current.as_deref(), Some("1.1.1.1"));
+
+        let wrong_secondary = build_dns_probe_entry(
+            "Wi-Fi".to_string(),
+            &["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+            "1.1.1.1",
+            "1.0.0.1",
+        );
+        assert!(!wrong_secondary.matched);
+
+        let wrong_primary = build_dns_probe_entry(
+            "Wi-Fi".to_string(),
+            &["8.8.8.8".to_string(), "1.0.0.1".to_string()],
+            "1.1.1.1",
+            "1.0.0.1",
+        );
+        assert!(!wrong_primary.matched);
+
+        let dhcp = build_dns_probe_entry("Wi-Fi".to_string(), &[], "1.1.1.1", "1.0.0.1");
+        assert!(!dhcp.matched);
+        assert_eq!(dhcp.current.as_deref(), Some("DHCP (Automatic)"));
+
+        let partial_state =
+            build_state_from_entries("dns_cf", vec![both_match, missing_secondary], true, None);
+        assert_eq!(partial_state.status, TweakLiveStatus::Partial);
+        assert_eq!(partial_state.matched_checks, 1);
+        assert_eq!(partial_state.total_checks, 2);
     }
 
     #[test]
