@@ -2603,7 +2603,7 @@ impl TweakToolApp {
         a11y::landmark_region(
             ui,
             "a11y_live_state_toolbar",
-            Role::Toolbar,
+            Role::Region,
             toolbar_name,
             |ui| {
                 ui.horizontal(|ui| {
