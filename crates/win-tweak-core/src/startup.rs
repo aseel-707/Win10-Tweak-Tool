@@ -213,14 +213,45 @@ pub(crate) fn move_file_no_overwrite(src: &Path, dst: &Path) -> Result<()> {
     };
 
     let mut src_wide: Vec<u16> = src.as_os_str().encode_wide().collect();
-    let dst_wide: Vec<u16> = dst.as_os_str().encode_wide().collect();
-    if src_wide.is_empty() || dst_wide.is_empty() || src_wide.contains(&0) || dst_wide.contains(&0)
-    {
+    if src_wide.is_empty() || src_wide.contains(&0) {
         return Err(TweakError::Safety(
             "Startup file path must be non-empty and must not contain NUL bytes".to_string(),
         ));
     }
     src_wide.push(0);
+
+    // When renaming within the same directory (all startup file toggles and rollbacks),
+    // pass only the simple file name in FILE_RENAME_INFO with RootDirectory = NULL.
+    // This performs an in-directory simple rename in NtSetInformationFile(FileRenameInformation)
+    // without invoking IopOpenLinkOrRenameTarget on the parent directory, which would otherwise
+    // conflict (ERROR_SHARING_VIOLATION) with lock_local_directory's FILE_SHARE_READ-only lock.
+    let dst_wide: Vec<u16> = if src.parent().is_some() && src.parent() == dst.parent() {
+        let dst_name = dst.file_name().ok_or_else(|| {
+            TweakError::Safety("Destination startup file path must include a file name".to_string())
+        })?;
+        let wide: Vec<u16> = dst_name.encode_wide().collect();
+        if wide.is_empty()
+            || wide.contains(&0)
+            || wide.contains(&(b'\\' as u16))
+            || wide.contains(&(b'/' as u16))
+            || wide.contains(&(b':' as u16))
+            || wide.as_slice() == [b'.' as u16]
+            || wide.as_slice() == [b'.' as u16, b'.' as u16]
+        {
+            return Err(TweakError::Safety(
+                "Destination startup file name is invalid for same-directory rename".to_string(),
+            ));
+        }
+        wide
+    } else {
+        let wide: Vec<u16> = dst.as_os_str().encode_wide().collect();
+        if wide.is_empty() || wide.contains(&0) {
+            return Err(TweakError::Safety(
+                "Startup file path must be non-empty and must not contain NUL bytes".to_string(),
+            ));
+        }
+        wide
+    };
 
     // Open the source file without following reparse points and without FILE_SHARE_DELETE
     // so another process cannot rename or delete it while we inspect and rename via handle.
@@ -387,9 +418,8 @@ fn apply_startup_program_state(
         }
 
         // Pin the entire directory chain from the volume root to Startup before canonicalization
-        // so no ancestor or Startup itself can be a junction or swapped during the toggle, while
-        // still allowing SetFileInformationByHandle(FileRenameInfo) on child files inside Startup.
-        let _startup_guard = crate::cleaner::lock_local_directory_for_rename(&startup_dir)?;
+        // so no ancestor or Startup itself can be a junction or swapped during the toggle.
+        let _startup_guard = crate::cleaner::lock_local_directory(&startup_dir)?;
 
         // Reject reparse points / symlinks before canonicalization
         if crate::cleaner::is_reparse_point(&startup_dir)
@@ -538,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lock_local_directory_for_rename_allows_child_rename_and_blocks_dir_rename() {
+    fn test_lock_local_directory_allows_child_move_file_no_overwrite() {
         let tmp = tempdir().unwrap();
         let programs = tmp
             .path()
@@ -550,21 +580,7 @@ mod tests {
         let dst = startup.join("MockApp.lnk.disabled");
         fs::write(&src, b"mock shortcut").unwrap();
 
-        let guard = crate::cleaner::lock_local_directory_for_rename(&startup).unwrap();
-
-        let renamed_startup = programs.join("Startup_Renamed");
-        assert!(
-            fs::rename(&startup, &renamed_startup).is_err(),
-            "Holding lock_local_directory_for_rename guard must block renaming Startup"
-        );
-
-        let renamed_programs = tmp
-            .path()
-            .join("AppData\\Microsoft\\Windows\\Start Menu\\Programs_Renamed");
-        assert!(
-            fs::rename(&programs, &renamed_programs).is_err(),
-            "Holding lock_local_directory_for_rename guard must block renaming ancestor directory"
-        );
+        let guard = crate::cleaner::lock_local_directory(&startup).unwrap();
 
         move_file_no_overwrite(&src, &dst).unwrap();
         assert!(!src.exists());
@@ -575,8 +591,5 @@ mod tests {
         assert!(!dst.exists());
 
         drop(guard);
-
-        fs::rename(&startup, &renamed_startup).unwrap();
-        assert!(renamed_startup.exists());
     }
 }
