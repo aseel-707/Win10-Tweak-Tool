@@ -1891,17 +1891,15 @@ impl Journal {
                         errors.push(format!("BCD restore error for {}: {}", entry.name, e));
                     }
                 }
-            } else {
-                if let Err(e) = crate::bcd::delete_bcd_value(&entry.name) {
-                    let err_str = e.to_string();
-                    if !err_str.contains("not found")
-                        && !err_str.contains("The specified entry type is invalid")
-                    {
-                        for o in &entry.owners {
-                            failed_keys.insert(o.clone());
-                        }
-                        errors.push(format!("BCD delete error for {}: {}", entry.name, e));
+            } else if let Err(e) = crate::bcd::delete_bcd_value(&entry.name) {
+                let err_str = e.to_string();
+                if !err_str.contains("not found")
+                    && !err_str.contains("The specified entry type is invalid")
+                {
+                    for o in &entry.owners {
+                        failed_keys.insert(o.clone());
                     }
+                    errors.push(format!("BCD delete error for {}: {}", entry.name, e));
                 }
             }
         }

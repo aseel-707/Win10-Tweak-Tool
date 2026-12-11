@@ -9,3 +9,6 @@ description = "Windows 10 & 11 Tweak Tool - Unified Native Executable"
 win-tweak-core = { path = "../win-tweak-core" }
 win-tweak-cli = { path = "../win-tweak-cli" }
 win-tweak-gui = { path = "../win-tweak-gui" }
+
+[lints]
+workspace = true
