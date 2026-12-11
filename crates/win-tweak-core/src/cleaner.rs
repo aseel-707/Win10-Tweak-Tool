@@ -129,6 +129,55 @@ fn path_to_wide_checked(path: &Path) -> Result<Vec<u16>> {
     Ok(wide)
 }
 
+fn open_handle_with_info(
+    path: &Path,
+    desired_access: u32,
+    share_mode: FILE_SHARE_MODE,
+    extra_flags: FILE_FLAGS_AND_ATTRIBUTES,
+    context: &str,
+) -> Result<(SafeHandle, BY_HANDLE_FILE_INFORMATION)> {
+    let wide = path_to_wide_checked(path)?;
+
+    let handle_raw = unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            desired_access,
+            share_mode,
+            None,
+            OPEN_EXISTING,
+            extra_flags | FILE_FLAG_OPEN_REPARSE_POINT, // DO NOT FOLLOW REPARSE POINTS!
+            None,
+        )
+    };
+
+    let handle = match handle_raw {
+        Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => SafeHandle(h),
+        Err(e) => {
+            return Err(TweakError::Safety(format!(
+                "Failed to open handle for {} {:?}: {}",
+                context, path, e
+            )));
+        }
+        _ => {
+            return Err(TweakError::Safety(format!(
+                "Invalid handle returned for {} {:?}",
+                context, path
+            )));
+        }
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
+    if let Err(e) = ok {
+        return Err(TweakError::Safety(format!(
+            "Failed to query information by handle for {} {:?}: {}",
+            context, path, e
+        )));
+    }
+
+    Ok((handle, info))
+}
+
 fn child_name_to_wide_checked(child_name: &OsStr) -> Result<Vec<u16>> {
     let mut wide: Vec<u16> = Vec::new();
     for unit in child_name.encode_wide() {
@@ -1052,43 +1101,13 @@ pub fn verify_ancestor_chain_handles(path: &Path, canonical_root: &Path) -> Resu
     };
 
     while let Some(anc) = curr {
-        let wide = path_to_wide_checked(anc)?;
-        let handle_raw = unsafe {
-            CreateFileW(
-                PCWSTR::from_raw(wide.as_ptr()),
-                0x0080, // FILE_READ_ATTRIBUTES
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                None,
-            )
-        };
-
-        let handle = match handle_raw {
-            Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => SafeHandle(h),
-            Err(e) => {
-                return Err(TweakError::Safety(format!(
-                    "Failed to open ancestor directory handle for {:?}: {}",
-                    anc, e
-                )));
-            }
-            _ => {
-                return Err(TweakError::Safety(format!(
-                    "Invalid handle for ancestor directory {:?}",
-                    anc
-                )));
-            }
-        };
-
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
-        if let Err(e) = ok {
-            return Err(TweakError::Safety(format!(
-                "Failed to query ancestor directory information for {:?}: {}",
-                anc, e
-            )));
-        }
+        let (_handle, info) = open_handle_with_info(
+            anc,
+            0x0080, // FILE_READ_ATTRIBUTES
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            "ancestor directory",
+        )?;
 
         if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
             return Err(TweakError::Safety(format!(
@@ -1115,43 +1134,13 @@ pub fn verify_ancestor_chain_handles(path: &Path, canonical_root: &Path) -> Resu
 
 /// Opens an existing directory verifying on the kernel handle that it is not a reparse point.
 pub fn open_verified_dir_handle(path: &Path) -> Result<SafeHandle> {
-    let wide = path_to_wide_checked(path)?;
-    let handle_raw = unsafe {
-        CreateFileW(
-            PCWSTR::from_raw(wide.as_ptr()),
-            0x0001 | 0x0080, // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
-            FILE_SHARE_READ,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
-        )
-    };
-
-    let handle = match handle_raw {
-        Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => SafeHandle(h),
-        Err(e) => {
-            return Err(TweakError::Safety(format!(
-                "Failed to open directory handle for {:?}: {}",
-                path, e
-            )));
-        }
-        _ => {
-            return Err(TweakError::Safety(format!(
-                "Invalid handle returned for directory {:?}",
-                path
-            )));
-        }
-    };
-
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
-    if let Err(e) = ok {
-        return Err(TweakError::Safety(format!(
-            "Failed to query directory information for {:?}: {}",
-            path, e
-        )));
-    }
+    let (handle, info) = open_handle_with_info(
+        path,
+        0x0001 | 0x0080, // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+        FILE_SHARE_READ,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        "directory",
+    )?;
 
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
         return Err(TweakError::Safety(format!(
