@@ -1,10 +1,12 @@
 //! Win-Tweak-GUI: Native Windows 10 & 11 Tweak Tool GUI (egui/eframe)
 //! 100% Rust implementation with Arabic typography shaping and BiDi support.
 
+pub mod a11y;
 pub mod bidi;
 
 use bidi::{shape_arabic, shape_arabic_wrapped};
 use eframe::egui;
+use eframe::egui::accesskit::Role;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -474,19 +476,55 @@ fn tr_text(lang: AppLang, ar: &str, en: &str) -> String {
     }
 }
 
-fn tr_text_lazy(lang: AppLang, ar: impl FnOnce() -> String, en: impl FnOnce() -> String) -> String {
-    if lang == AppLang::Arabic {
-        shape_arabic(&ar())
-    } else {
-        en()
-    }
-}
-
 fn tr_text_wrapped(lang: AppLang, ar: &str, en: &str, max_chars: usize) -> String {
     if lang == AppLang::Arabic {
         shape_arabic_wrapped(ar, max_chars)
     } else {
         en.to_string()
+    }
+}
+
+fn raw_text<'a>(lang: AppLang, ar: &'a str, en: &'a str) -> &'a str {
+    if lang == AppLang::Arabic {
+        ar
+    } else {
+        en
+    }
+}
+
+fn tr_pair<'a>(lang: AppLang, ar: &'a str, en: &'a str) -> (String, &'a str) {
+    if lang == AppLang::Arabic {
+        (shape_arabic(ar), ar)
+    } else {
+        (en.to_string(), en)
+    }
+}
+
+fn tr_pair_lazy(
+    lang: AppLang,
+    ar: impl FnOnce() -> String,
+    en: impl FnOnce() -> String,
+) -> (String, String) {
+    if lang == AppLang::Arabic {
+        let raw = ar();
+        let shaped = shape_arabic(&raw);
+        (shaped, raw)
+    } else {
+        let raw = en();
+        (raw.clone(), raw)
+    }
+}
+
+fn tr_pair_wrapped<'a>(
+    lang: AppLang,
+    ar: &'a str,
+    en: &'a str,
+    max_chars: usize,
+) -> (String, &'a str) {
+    if lang == AppLang::Arabic {
+        (shape_arabic_wrapped(ar, max_chars), ar)
+    } else {
+        (en.to_string(), en)
     }
 }
 
@@ -508,6 +546,7 @@ pub struct TweakToolApp {
     status_message: String,
     status_bilingual: Option<(String, String)>,
     status_is_error: bool,
+    status_a11y: a11y::StatusLiveState,
     last_snapshot: Option<String>,
     last_telemetry_refresh: std::time::Instant,
     cpu_banner: String,
@@ -645,8 +684,9 @@ impl Default for TweakToolApp {
             search_query: String::new(),
             system: sys,
             status_message: default_ar.clone(),
-            status_bilingual: Some((default_ar, default_en)),
+            status_bilingual: Some((default_ar.clone(), default_en)),
             status_is_error: false,
+            status_a11y: a11y::StatusLiveState::new(default_ar, false),
             last_snapshot: None,
             last_telemetry_refresh: std::time::Instant::now(),
             cpu_banner,
@@ -688,11 +728,6 @@ impl TweakToolApp {
         tr_text(self.lang, ar, en)
     }
 
-    /// Lazily formats only the active language string, avoiding dual `format!()` allocations
-    fn tr_lazy(&self, ar: impl FnOnce() -> String, en: impl FnOnce() -> String) -> String {
-        tr_text_lazy(self.lang, ar, en)
-    }
-
     /// Selects, wraps raw Arabic at word boundaries before shaping, or returns English for native wrapping
     pub fn tr_wrapped(&self, ar: &str, en: &str, max_chars: usize) -> String {
         tr_text_wrapped(self.lang, ar, en, max_chars)
@@ -727,6 +762,31 @@ impl TweakToolApp {
         self.status_message = msg.into();
         self.status_bilingual = None;
         self.status_is_error = is_error;
+    }
+
+    /// Returns the monotonic live-region announcement revision counter.
+    pub fn status_revision(&self) -> u64 {
+        self.status_a11y.revision()
+    }
+
+    /// Sets the active category tab.
+    pub fn set_active_tab(&mut self, tab: ActiveTab) {
+        self.active_tab = tab;
+    }
+
+    /// Returns the active category tab.
+    pub fn active_tab(&self) -> ActiveTab {
+        self.active_tab
+    }
+
+    /// Sets the search query filter text.
+    pub fn set_search_query(&mut self, query: impl Into<String>) {
+        self.search_query = query.into();
+    }
+
+    /// Sets whether a background worker operation is currently marked busy.
+    pub fn set_is_busy(&mut self, busy: bool) {
+        self.is_busy = busy;
     }
 
     pub fn refresh_anticheat_audit(&mut self) {
@@ -1524,347 +1584,415 @@ impl TweakToolApp {
 
         // ---------------- TOP PANEL: Header, Controls & Telemetry ----------------
         egui::TopBottomPanel::top("top_header").show(ctx, |ui| {
-            ui.add_space(6.0);
-            let header_title = self.tr_fmt(
-                "🚀 أداة تحسين ويندوز 10 و 11 (نسخة Rust الأصلية)",
-                "🚀 Windows 10 & 11 Tweak Tool (Native Rust Edition)",
+            let banner_name = raw_text(
+                self.lang,
+                "رأس التطبيق وأدوات التحكم والقياس",
+                "Application Header, Controls & Telemetry",
             );
-            let render_header_controls = |ui: &mut egui::Ui, this: &mut Self| {
-                // Language Toggle
-                let lang_btn_label = if this.lang == AppLang::Arabic {
-                    "English"
-                } else {
-                    "العربية"
-                };
-                if ui.button(lang_btn_label).clicked() {
-                    let next = match this.lang {
-                        AppLang::Arabic => AppLang::English,
-                        AppLang::English => AppLang::Arabic,
+            a11y::landmark_region(ui, "a11y_landmark_banner", Role::Banner, banner_name, |ui| {
+                ui.add_space(6.0);
+                let (header_title, header_title_raw) = tr_pair(
+                    self.lang,
+                    "🚀 أداة تحسين ويندوز 10 و 11 (نسخة Rust الأصلية)",
+                    "🚀 Windows 10 & 11 Tweak Tool (Native Rust Edition)",
+                );
+                let render_header_controls = |ui: &mut egui::Ui, this: &mut Self| {
+                    // Language Toggle
+                    let (lang_btn_label, lang_btn_raw) = if this.lang == AppLang::Arabic {
+                        ("English", "التبديل إلى اللغة الإنجليزية (English)")
+                    } else {
+                        ("العربية", "Switch to Arabic (العربية)")
                     };
-                    this.set_lang(next);
-                    save_lang_pref(next);
-                }
+                    if a11y::accessible_button(ui, lang_btn_label, lang_btn_raw).clicked() {
+                        let next = match this.lang {
+                            AppLang::Arabic => AppLang::English,
+                            AppLang::English => AppLang::Arabic,
+                        };
+                        this.set_lang(next);
+                        save_lang_pref(next);
+                    }
 
-                // Theme selector
-                egui::ComboBox::from_id_salt("theme_selector")
-                    .selected_text(match this.theme {
-                        AppTheme::DarkObsidian => "Dark Obsidian",
-                        AppTheme::MidnightOled => "Midnight OLED",
-                        AppTheme::CyberNeon => "Cyber Neon",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut this.theme,
-                            AppTheme::DarkObsidian,
-                            "Dark Obsidian",
+                    // Theme selector
+                    let theme_name = raw_text(this.lang, "سمة التطبيق", "Application Theme");
+                    let theme_resp = egui::ComboBox::from_id_salt("theme_selector")
+                        .selected_text(match this.theme {
+                            AppTheme::DarkObsidian => "Dark Obsidian",
+                            AppTheme::MidnightOled => "Midnight OLED",
+                            AppTheme::CyberNeon => "Cyber Neon",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut this.theme,
+                                AppTheme::DarkObsidian,
+                                "Dark Obsidian",
+                            );
+                            ui.selectable_value(
+                                &mut this.theme,
+                                AppTheme::MidnightOled,
+                                "Midnight OLED",
+                            );
+                            ui.selectable_value(&mut this.theme, AppTheme::CyberNeon, "Cyber Neon");
+                        });
+                    a11y::set_accessible_name(ui.ctx(), theme_resp.response.id, theme_name);
+
+                    // Admin / Privilege Indicator
+                    if this.is_admin {
+                        let (badge, badge_raw) = tr_pair(
+                            this.lang,
+                            "🛡️ كامل الصلاحيات (مسؤول)",
+                            "🛡️ Administrator",
                         );
-                        ui.selectable_value(
-                            &mut this.theme,
-                            AppTheme::MidnightOled,
-                            "Midnight OLED",
+                        a11y::accessible_colored_label(
+                            ui,
+                            egui::Color32::from_rgb(16, 185, 129),
+                            badge,
+                            badge_raw,
                         );
-                        ui.selectable_value(&mut this.theme, AppTheme::CyberNeon, "Cyber Neon");
-                    });
+                    } else {
+                        let (badge, badge_raw) =
+                            tr_pair(this.lang, "⚠️ قراءة فقط", "⚠️ Read Only");
+                        a11y::accessible_colored_label(
+                            ui,
+                            egui::Color32::from_rgb(239, 68, 68),
+                            badge,
+                            badge_raw,
+                        );
 
-                // Admin / Privilege Indicator
-                if this.is_admin {
-                    let badge = this.tr_fmt("🛡️ كامل الصلاحيات (مسؤول)", "🛡️ Administrator");
-                    ui.colored_label(egui::Color32::from_rgb(16, 185, 129), badge);
-                } else {
-                    let badge = this.tr_fmt("⚠️ قراءة فقط", "⚠️ Read Only");
-                    ui.colored_label(egui::Color32::from_rgb(239, 68, 68), badge);
-
-                    let elevate_btn = this.tr_fmt("🛡️ الترقية لمسؤول", "🛡️ Run as Admin");
-                    if ui
-                        .button(
+                        let (elevate_btn, elevate_btn_raw) =
+                            tr_pair(this.lang, "🛡️ الترقية لمسؤول", "🛡️ Run as Admin");
+                        if a11y::accessible_button(
+                            ui,
                             egui::RichText::new(elevate_btn)
                                 .color(egui::Color32::from_rgb(245, 158, 11)),
+                            elevate_btn_raw,
                         )
                         .clicked()
-                    {
-                        this.relaunch_as_admin();
+                        {
+                            this.relaunch_as_admin();
+                        }
                     }
-                }
-            };
+                };
 
-            if ui.available_width() < 920.0 {
-                ui.heading(header_title);
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    render_header_controls(ui, self);
-                });
-            } else {
-                split_header_row(
-                    ui,
-                    "top_header_row",
-                    |ui| {
-                        ui.heading(header_title);
-                    },
-                    |ui| {
+                if ui.available_width() < 920.0 {
+                    a11y::accessible_heading(ui, header_title, header_title_raw);
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
                         render_header_controls(ui, self);
+                    });
+                } else {
+                    split_header_row(
+                        ui,
+                        "top_header_row",
+                        |ui| {
+                            a11y::accessible_heading(ui, header_title, header_title_raw);
+                        },
+                        |ui| {
+                            render_header_controls(ui, self);
+                        },
+                    );
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // Telemetry & Quick Presets Bar
+                let total_ram_gb = self.system.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                let used_ram_gb = self.system.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                let ram_percent = if total_ram_gb > 0.0 {
+                    (used_ram_gb / total_ram_gb) * 100.0
+                } else {
+                    0.0
+                };
+                let cpu_usage = self.system.global_cpu_usage();
+
+                let (ram_str, ram_raw) = tr_pair_lazy(
+                    self.lang,
+                    || {
+                        format!(
+                            "🧠 الذاكرة: {:.1} / {:.1} جيجابايت ({:.0}%)",
+                            used_ram_gb, total_ram_gb, ram_percent
+                        )
+                    },
+                    || {
+                        format!(
+                            "🧠 RAM: {:.1} / {:.1} GB ({:.0}%)",
+                            used_ram_gb, total_ram_gb, ram_percent
+                        )
                     },
                 );
-            }
+                let (cpu_str, cpu_raw) = tr_pair_lazy(
+                    self.lang,
+                    || format!("⚡ المعالج: {:.1}%", cpu_usage),
+                    || format!("⚡ CPU: {:.1}%", cpu_usage),
+                );
+                let count = self.selected_keys.len();
+                let (count_str, count_raw) = tr_pair_lazy(
+                    self.lang,
+                    || format!("📦 المحدد: {} خيار", count),
+                    || format!("📦 Selected: {} tweaks", count),
+                );
 
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
+                let render_telemetry = |ui: &mut egui::Ui| {
+                    a11y::accessible_label(ui, &ram_str, &ram_raw);
+                    ui.label(" | ");
+                    a11y::accessible_label(ui, &cpu_str, &cpu_raw);
+                    ui.label(" | ");
+                    a11y::accessible_label(ui, &count_str, &count_raw);
+                };
 
-            // Telemetry & Quick Presets Bar
-            let total_ram_gb = self.system.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
-            let used_ram_gb = self.system.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
-            let ram_percent = if total_ram_gb > 0.0 {
-                (used_ram_gb / total_ram_gb) * 100.0
-            } else {
-                0.0
-            };
-            let cpu_usage = self.system.global_cpu_usage();
+                let render_presets = |ui: &mut egui::Ui, this: &mut Self| {
+                    let presets = presets_map();
+                    for name in [
+                        "Max",
+                        "Privacy",
+                        "Performance",
+                        "Gaming",
+                        "Balanced",
+                        "Safe",
+                    ] {
+                        if let Some(p) = presets.get(name) {
+                            let (label, label_raw) = if this.lang == AppLang::Arabic {
+                                (shape_arabic(&p.name_ar), p.name_ar.as_str())
+                            } else {
+                                (p.name_en.clone(), p.name_en.as_str())
+                            };
+                            if a11y::accessible_button(ui, &label, label_raw).clicked() {
+                                this.selected_keys = p.keys.iter().cloned().collect();
+                                this.set_status(
+                                    format!("تم اختيار تجهيز: {}", p.name_ar),
+                                    format!("Selected preset: {}", p.name_en),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                };
 
-            let ram_str = self.tr_lazy(
-                || {
-                    format!(
-                        "🧠 الذاكرة: {:.1} / {:.1} جيجابايت ({:.0}%)",
-                        used_ram_gb, total_ram_gb, ram_percent
+                if ui.available_width() < 860.0 {
+                    ui.horizontal_wrapped(render_telemetry);
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| render_presets(ui, self));
+                } else {
+                    split_header_row(
+                        ui,
+                        "telemetry_presets_row",
+                        render_telemetry,
+                        |ui| render_presets(ui, self),
+                    );
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // Hardware Architecture & Auto-Tuning Banner
+                ui.horizontal_wrapped(|ui| {
+                    let (hw_label, hw_raw) = tr_pair_lazy(
+                        self.lang,
+                        || format!("🖥️ العتاد: {}", self.cpu_banner),
+                        || format!("🖥️ CPU: {}", self.cpu_banner),
+                    );
+                    a11y::accessible_colored_label(
+                        ui,
+                        egui::Color32::from_rgb(56, 189, 248),
+                        hw_label,
+                        hw_raw,
+                    );
+
+                    ui.label(" | ");
+
+                    // One-click Auto-Tune Preset Recommendation
+                    let (rec_btn_text, rec_btn_raw) = tr_pair_lazy(
+                        self.lang,
+                        || {
+                            format!(
+                                "⚡ التجهيز الموصى به: {} (تطبيق سريع)",
+                                self.recommendation.name_ar
+                            )
+                        },
+                        || {
+                            format!(
+                                "⚡ Recommended Preset: {} (Auto-Select)",
+                                self.recommendation.name_en
+                            )
+                        },
+                    );
+
+                    if a11y::accessible_button(
+                        ui,
+                        egui::RichText::new(rec_btn_text)
+                            .color(egui::Color32::from_rgb(16, 185, 129))
+                            .strong(),
+                        rec_btn_raw,
                     )
-                },
-                || {
-                    format!(
-                        "🧠 RAM: {:.1} / {:.1} GB ({:.0}%)",
-                        used_ram_gb, total_ram_gb, ram_percent
-                    )
-                },
-            );
-            let cpu_str = self.tr_lazy(
-                || format!("⚡ المعالج: {:.1}%", cpu_usage),
-                || format!("⚡ CPU: {:.1}%", cpu_usage),
-            );
-            let count = self.selected_keys.len();
-            let count_str = self.tr_lazy(
-                || format!("📦 المحدد: {} خيار", count),
-                || format!("📦 Selected: {} tweaks", count),
-            );
-
-            let render_telemetry = |ui: &mut egui::Ui| {
-                ui.label(&ram_str);
-                ui.label(" | ");
-                ui.label(&cpu_str);
-                ui.label(" | ");
-                ui.label(&count_str);
-            };
-
-            let render_presets = |ui: &mut egui::Ui, this: &mut Self| {
-                let presets = presets_map();
-                for name in [
-                    "Max",
-                    "Privacy",
-                    "Performance",
-                    "Gaming",
-                    "Balanced",
-                    "Safe",
-                ] {
-                    if let Some(p) = presets.get(name) {
-                        let label = if this.lang == AppLang::Arabic {
-                            shape_arabic(&p.name_ar)
-                        } else {
-                            p.name_en.clone()
-                        };
-                        if ui.button(&label).clicked() {
-                            this.selected_keys = p.keys.iter().cloned().collect();
-                            this.set_status(
-                                format!("تم اختيار تجهيز: {}", p.name_ar),
-                                format!("Selected preset: {}", p.name_en),
+                    .clicked()
+                    {
+                        let presets = presets_map();
+                        if let Some(p) = presets.get(&self.recommendation.preset_id) {
+                            self.selected_keys = p.keys.iter().cloned().collect();
+                            self.set_status(
+                                format!("تم اختيار التجهيز الموصى به: {}", p.name_ar),
+                                format!("Selected recommended preset: {}", p.name_en),
                                 false,
                             );
                         }
                     }
-                }
-            };
-
-            if ui.available_width() < 860.0 {
-                ui.horizontal_wrapped(render_telemetry);
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| render_presets(ui, self));
-            } else {
-                split_header_row(
-                    ui,
-                    "telemetry_presets_row",
-                    render_telemetry,
-                    |ui| render_presets(ui, self),
-                );
-            }
-
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
-
-            // Hardware Architecture & Auto-Tuning Banner
-            ui.horizontal_wrapped(|ui| {
-                let hw_label = self.tr_lazy(
-                    || format!("🖥️ العتاد: {}", self.cpu_banner),
-                    || format!("🖥️ CPU: {}", self.cpu_banner),
-                );
-                ui.colored_label(egui::Color32::from_rgb(56, 189, 248), hw_label);
-
-                ui.label(" | ");
-
-                // One-click Auto-Tune Preset Recommendation
-                let rec_btn_text = self.tr_lazy(
-                    || {
-                        format!(
-                            "⚡ التجهيز الموصى به: {} (تطبيق سريع)",
-                            self.recommendation.name_ar
-                        )
-                    },
-                    || {
-                        format!(
-                            "⚡ Recommended Preset: {} (Auto-Select)",
-                            self.recommendation.name_en
-                        )
-                    },
-                );
-
-                if ui
-                    .button(
-                        egui::RichText::new(rec_btn_text)
-                            .color(egui::Color32::from_rgb(16, 185, 129))
-                            .strong(),
-                    )
-                    .clicked()
-                {
-                    let presets = presets_map();
-                    if let Some(p) = presets.get(&self.recommendation.preset_id) {
-                        self.selected_keys = p.keys.iter().cloned().collect();
-                        self.set_status(
-                            format!("تم اختيار التجهيز الموصى به: {}", p.name_ar),
-                            format!("Selected recommended preset: {}", p.name_en),
-                            false,
-                        );
-                    }
-                }
+                });
+                ui.add_space(6.0);
             });
-            ui.add_space(6.0);
         });
 
         // ---------------- BOTTOM PANEL: Action Bar & Live Status ----------------
         egui::TopBottomPanel::bottom("bottom_actions").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                // Apply Button
-                let sel_len = self.selected_keys.len();
-                let apply_label = self.tr_lazy(
-                    || format!("🚀 تطبيق التعديلات المختارة ({})", sel_len),
-                    || format!("🚀 Apply Selected ({})", sel_len),
-                );
-                let can_apply = self.is_admin && !self.selected_keys.is_empty() && !self.is_busy;
-                let apply_btn = ui.add_enabled(can_apply, egui::Button::new(apply_label));
-                if apply_btn.clicked() {
-                    self.apply_selected(ctx);
-                }
+            let toolbar_name = raw_text(
+                self.lang,
+                "شريط الإجراءات والحالة",
+                "Action Toolbar & Status",
+            );
+            a11y::landmark_region(
+                ui,
+                "a11y_landmark_toolbar",
+                Role::Toolbar,
+                toolbar_name,
+                |ui| {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        // Apply Button
+                        let sel_len = self.selected_keys.len();
+                        let (apply_label, apply_raw) = tr_pair_lazy(
+                            self.lang,
+                            || format!("🚀 تطبيق التعديلات المختارة ({})", sel_len),
+                            || format!("🚀 Apply Selected ({})", sel_len),
+                        );
+                        let can_apply =
+                            self.is_admin && !self.selected_keys.is_empty() && !self.is_busy;
+                        let apply_btn =
+                            a11y::accessible_enabled_button(ui, can_apply, apply_label, apply_raw);
+                        if apply_btn.clicked() {
+                            self.apply_selected(ctx);
+                        }
 
-                // If not admin, show prominent Run as Admin button right next to Apply
-                if !self.is_admin {
-                    let elevate_label = self.tr_fmt(
-                        "🛡️ تشغيل كمسؤول لتطبيق التعديلات",
-                        "🛡️ Run as Admin to Apply",
-                    );
-                    if ui
-                        .button(
-                            egui::RichText::new(elevate_label)
-                                .color(egui::Color32::from_rgb(245, 158, 11)),
+                        // If not admin, show prominent Run as Admin button right next to Apply
+                        if !self.is_admin {
+                            let (elevate_label, elevate_raw) = tr_pair(
+                                self.lang,
+                                "🛡️ تشغيل كمسؤول لتطبيق التعديلات",
+                                "🛡️ Run as Admin to Apply",
+                            );
+                            if a11y::accessible_button(
+                                ui,
+                                egui::RichText::new(elevate_label)
+                                    .color(egui::Color32::from_rgb(245, 158, 11)),
+                                elevate_raw,
+                            )
+                            .clicked()
+                            {
+                                self.relaunch_as_admin();
+                            }
+                        }
+
+                        // Plan Preview Button
+                        let (plan_label, plan_raw) =
+                            tr_pair(self.lang, "📋 معاينة الخطة", "📋 Preview Plan");
+                        if a11y::accessible_button(ui, plan_label, plan_raw).clicked() {
+                            self.preview_plan();
+                        }
+
+                        // Rollback / Restore Button
+                        let (rollback_label, rollback_raw) = tr_pair(
+                            self.lang,
+                            "⏮️ استرجاع الإعدادات (Rollback)",
+                            "⏮️ Restore Defaults (Rollback)",
+                        );
+                        let restore_btn = a11y::accessible_enabled_button(
+                            ui,
+                            self.is_admin && !self.is_busy,
+                            rollback_label,
+                            rollback_raw,
+                        );
+                        if restore_btn.clicked() {
+                            self.restore_defaults(ctx);
+                        }
+
+                        // Quick Flush RAM
+                        let (flush_label, flush_raw) =
+                            tr_pair(self.lang, "🧹 تفريغ الرام (Flush RAM)", "🧹 Flush RAM");
+                        if a11y::accessible_enabled_button(
+                            ui,
+                            !self.is_busy,
+                            flush_label,
+                            flush_raw,
                         )
                         .clicked()
-                    {
-                        self.relaunch_as_admin();
-                    }
-                }
+                        {
+                            let trimmed = trim_all_background_working_sets();
+                            let (ws, _priv_b) = get_current_process_memory_mb();
+                            self.set_status(
+                                format!(
+                                    "تم تحرير ذاكرة العمل لـ {} عملية بنجاح ({:.2} MB). لم يتم تفريغ Standby list.",
+                                    trimmed, ws
+                                ),
+                                format!(
+                                    "Trimmed working sets of {} processes successfully ({:.2} MB). Standby list was not purged.",
+                                    trimmed, ws
+                                ),
+                                false,
+                            );
+                        }
 
-                // Plan Preview Button
-                let plan_label = self.tr_fmt("📋 معاينة الخطة", "📋 Preview Plan");
-                if ui.button(plan_label).clicked() {
-                    self.preview_plan();
-                }
+                        // Quick Disk Health
+                        let (disk_label, disk_raw) =
+                            tr_pair(self.lang, "💾 صحة القرص (Disk Health)", "💾 Disk Health");
+                        if a11y::accessible_enabled_button(ui, !self.is_busy, disk_label, disk_raw)
+                            .clicked()
+                        {
+                            self.start_disk_health_check(ctx);
+                        }
 
-                // Rollback / Restore Button
-                let rollback_label = self.tr_fmt(
-                    "⏮️ استرجاع الإعدادات (Rollback)",
-                    "⏮️ Restore Defaults (Rollback)",
-                );
-                let restore_btn = ui.add_enabled(
-                    self.is_admin && !self.is_busy,
-                    egui::Button::new(rollback_label),
-                );
-                if restore_btn.clicked() {
-                    self.restore_defaults(ctx);
-                }
+                        // Quick HTML Report
+                        let (html_label, html_raw) =
+                            tr_pair(self.lang, "📊 تقرير HTML", "📊 HTML Report");
+                        if a11y::accessible_enabled_button(ui, !self.is_busy, html_label, html_raw)
+                            .clicked()
+                        {
+                            self.start_report_export(ctx, true);
+                        }
 
-                // Quick Flush RAM
-                let flush_label = self.tr_fmt("🧹 تفريغ الرام (Flush RAM)", "🧹 Flush RAM");
-                if ui
-                    .add_enabled(!self.is_busy, egui::Button::new(flush_label))
-                    .clicked()
-                {
-                    let trimmed = trim_all_background_working_sets();
-                    let (ws, _priv_b) = get_current_process_memory_mb();
-                    self.set_status(
-                        format!(
-                            "تم تحرير ذاكرة العمل لـ {} عملية بنجاح ({:.2} MB). لم يتم تفريغ Standby list.",
-                            trimmed, ws
-                        ),
-                        format!(
-                            "Trimmed working sets of {} processes successfully ({:.2} MB). Standby list was not purged.",
-                            trimmed, ws
-                        ),
-                        false,
+                        // Quick Text Report
+                        let (txt_label, txt_raw) =
+                            tr_pair(self.lang, "📄 تقرير نصي", "📄 Text Report");
+                        if a11y::accessible_enabled_button(ui, !self.is_busy, txt_label, txt_raw)
+                            .clicked()
+                        {
+                            self.start_report_export(ctx, false);
+                        }
+                    });
+
+                    ui.add_space(4.0);
+
+                    // Dedicated full-width Status Message Strip — shaped ONCE here from raw unshaped `status_message`
+                    let color = if self.status_is_error {
+                        egui::Color32::from_rgb(239, 68, 68)
+                    } else {
+                        egui::Color32::from_rgb(16, 185, 129)
+                    };
+                    let status_max_chars = ((ui.available_width() - 16.0) / 8.0).max(32.0) as usize;
+                    let shaped_status =
+                        shape_arabic_wrapped(&self.status_message, status_max_chars);
+                    a11y::accessible_status_region(
+                        ui,
+                        "a11y_status_region",
+                        &mut self.status_a11y,
+                        &self.status_message,
+                        shaped_status,
+                        self.status_is_error,
+                        self.is_busy,
+                        color,
                     );
-                }
-
-                // Quick Disk Health
-                let disk_label = self.tr_fmt("💾 صحة القرص (Disk Health)", "💾 Disk Health");
-                if ui
-                    .add_enabled(!self.is_busy, egui::Button::new(disk_label))
-                    .clicked()
-                {
-                    self.start_disk_health_check(ctx);
-                }
-
-                // Quick HTML Report
-                let html_label = self.tr_fmt("📊 تقرير HTML", "📊 HTML Report");
-                if ui
-                    .add_enabled(!self.is_busy, egui::Button::new(html_label))
-                    .clicked()
-                {
-                    self.start_report_export(ctx, true);
-                }
-
-                // Quick Text Report
-                let txt_label = self.tr_fmt("📄 تقرير نصي", "📄 Text Report");
-                if ui
-                    .add_enabled(!self.is_busy, egui::Button::new(txt_label))
-                    .clicked()
-                {
-                    self.start_report_export(ctx, false);
-                }
-            });
-
-            ui.add_space(4.0);
-
-            // Dedicated full-width Status Message Strip — shaped ONCE here from raw unshaped `status_message`
-            let color = if self.status_is_error {
-                egui::Color32::from_rgb(239, 68, 68)
-            } else {
-                egui::Color32::from_rgb(16, 185, 129)
-            };
-            let status_max_chars = ((ui.available_width() - 16.0) / 8.0).max(32.0) as usize;
-            let shaped_status = shape_arabic_wrapped(&self.status_message, status_max_chars);
-            if self.is_busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.add(egui::Label::new(egui::RichText::new(shaped_status).color(color)).wrap());
-                });
-            } else {
-                ui.add(egui::Label::new(egui::RichText::new(shaped_status).color(color)).wrap());
-            }
-            ui.add_space(6.0);
+                    ui.add_space(6.0);
+                },
+            );
         });
 
         // ---------------- LEFT SIDEBAR: 12 Category Tabs ----------------
@@ -1873,138 +2001,183 @@ impl TweakToolApp {
             .default_width(235.0)
             .width_range(180.0..=360.0)
             .show(ctx, |ui| {
-                ui.add_space(8.0);
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                let nav_name = raw_text(self.lang, "التنقل بين الفئات", "Category Navigation");
+                let tablist_name = raw_text(self.lang, "قائمة فئات التعديلات", "Tweak Categories");
+                a11y::landmark_region(
+                    ui,
+                    "a11y_landmark_navigation",
+                    Role::Navigation,
+                    nav_name,
+                    |ui| {
+                        a11y::landmark_region(
+                            ui,
+                            "a11y_landmark_tablist",
+                            Role::TabList,
+                            tablist_name,
+                            |ui| {
+                                ui.add_space(8.0);
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let mut tab_ids = [egui::Id::NULL; ActiveTab::ALL.len()];
-                        let mut tab_rects = [egui::Rect::NOTHING; ActiveTab::ALL.len()];
-                        let mut focused_tab_idx: Option<usize> = None;
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let mut tab_ids = [egui::Id::NULL; ActiveTab::ALL.len()];
+                                        let mut tab_rects =
+                                            [egui::Rect::NOTHING; ActiveTab::ALL.len()];
+                                        let mut focused_tab_idx: Option<usize> = None;
 
-                        for (idx, tab) in ActiveTab::ALL.iter().copied().enumerate() {
-                            let is_active = self.active_tab == tab;
-                            let raw_title = tab.title(self.lang);
+                                        for (idx, tab) in ActiveTab::ALL.iter().copied().enumerate()
+                                        {
+                                            let is_active = self.active_tab == tab;
+                                            let raw_title = tab.title(self.lang);
 
-                            // Show selected count badge for category
-                            let tab_keys = tab.keys();
-                            let selected_in_tab = tab_keys
-                                .iter()
-                                .filter(|k| self.selected_keys.contains(**k))
-                                .count();
+                                            // Show selected count badge for category
+                                            let tab_keys = tab.keys();
+                                            let selected_in_tab = tab_keys
+                                                .iter()
+                                                .filter(|k| self.selected_keys.contains(**k))
+                                                .count();
 
-                            let label_text = if self.lang == AppLang::Arabic {
-                                if !tab_keys.is_empty() && selected_in_tab > 0 {
-                                    shape_arabic(&format!("{} ({})", raw_title, selected_in_tab))
-                                } else {
-                                    shape_arabic(raw_title)
-                                }
-                            } else if !tab_keys.is_empty() && selected_in_tab > 0 {
-                                format!("{} ({})", raw_title, selected_in_tab)
-                            } else {
-                                raw_title.to_string()
-                            };
+                                            let logical_label =
+                                                if !tab_keys.is_empty() && selected_in_tab > 0 {
+                                                    format!("{} ({})", raw_title, selected_in_tab)
+                                                } else {
+                                                    raw_title.to_string()
+                                                };
+                                            let visual_label = if self.lang == AppLang::Arabic {
+                                                shape_arabic(&logical_label)
+                                            } else {
+                                                logical_label.clone()
+                                            };
 
-                            let resp = ui.selectable_label(is_active, label_text);
-                            tab_ids[idx] = resp.id;
-                            tab_rects[idx] = resp.rect;
+                                            let resp = a11y::accessible_tab(
+                                                ui,
+                                                is_active,
+                                                visual_label,
+                                                logical_label,
+                                            );
+                                            tab_ids[idx] = resp.id;
+                                            tab_rects[idx] = resp.rect;
 
-                            if resp.has_focus() {
-                                focused_tab_idx = Some(idx);
-                                ui.memory_mut(|mem| {
-                                    mem.set_focus_lock_filter(
-                                        resp.id,
-                                        egui::EventFilter {
-                                            vertical_arrows: true,
-                                            ..Default::default()
-                                        },
-                                    );
-                                });
-                            }
+                                            if resp.has_focus() {
+                                                focused_tab_idx = Some(idx);
+                                                ui.memory_mut(|mem| {
+                                                    mem.set_focus_lock_filter(
+                                                        resp.id,
+                                                        egui::EventFilter {
+                                                            vertical_arrows: true,
+                                                            ..Default::default()
+                                                        },
+                                                    );
+                                                });
+                                            }
 
-                            if resp.clicked() {
-                                self.active_tab = tab;
-                                self.search_query.clear();
-                            }
-                            ui.add_space(2.0);
-                        }
+                                            if resp.clicked() {
+                                                self.active_tab = tab;
+                                                self.search_query.clear();
+                                            }
+                                            ui.add_space(2.0);
+                                        }
 
-                        if let Some(focused_idx) = focused_tab_idx {
-                            let nav_key = ui.input_mut(|input| {
-                                [
-                                    egui::Key::ArrowUp,
-                                    egui::Key::ArrowDown,
-                                    egui::Key::Home,
-                                    egui::Key::End,
-                                ]
-                                .into_iter()
-                                .find(|&key| input.consume_key(egui::Modifiers::NONE, key))
-                            });
+                                        if let Some(focused_idx) = focused_tab_idx {
+                                            let nav_key = ui.input_mut(|input| {
+                                                [
+                                                    egui::Key::ArrowUp,
+                                                    egui::Key::ArrowDown,
+                                                    egui::Key::Home,
+                                                    egui::Key::End,
+                                                ]
+                                                .into_iter()
+                                                .find(|&key| {
+                                                    input.consume_key(egui::Modifiers::NONE, key)
+                                                })
+                                            });
 
-                            if let Some(next_idx) = nav_key
-                                .and_then(|key| ActiveTab::navigate_index(focused_idx, key))
-                            {
-                                self.active_tab = ActiveTab::ALL[next_idx];
-                                self.search_query.clear();
-                                ui.memory_mut(|mem| mem.request_focus(tab_ids[next_idx]));
-                                ui.scroll_to_rect(tab_rects[next_idx], None);
-                                ui.ctx().request_repaint();
-                            }
-                        }
-                    });
+                                            if let Some(next_idx) = nav_key.and_then(|key| {
+                                                ActiveTab::navigate_index(focused_idx, key)
+                                            }) {
+                                                self.active_tab = ActiveTab::ALL[next_idx];
+                                                self.search_query.clear();
+                                                ui.memory_mut(|mem| {
+                                                    mem.request_focus(tab_ids[next_idx]);
+                                                });
+                                                ui.scroll_to_rect(tab_rects[next_idx], None);
+                                                ui.ctx().request_repaint();
+                                            }
+                                        }
+                                    });
+                            },
+                        );
+                    },
+                );
             });
 
         // ---------------- CENTRAL PANEL: Search & Tweak Cards ----------------
         egui::CentralPanel::default().show(ctx, |ui| {
-            // Top Toolbar: Search Bar + Select All / Deselect All
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                let search_hint = self.tr_fmt("🔍 ابحث في التعديلات...", "🔍 Search tweaks...");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text(search_hint)
-                        .desired_width(220.0),
-                );
+            let main_name = raw_text(self.lang, "المحتوى الرئيسي والتعديلات", "Main Tweak Content");
+            a11y::landmark_region(ui, "a11y_landmark_main", Role::Main, main_name, |ui| {
+                // Top Toolbar: Search Bar + Select All / Deselect All
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let (search_hint, search_hint_raw) =
+                        tr_pair(self.lang, "🔍 ابحث في التعديلات...", "🔍 Search tweaks...");
+                    let search_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .hint_text(search_hint)
+                            .desired_width(220.0),
+                    );
+                    a11y::set_accessible_name(ui.ctx(), search_resp.id, search_hint_raw);
 
-                if !self.search_query.is_empty() && ui.button("✖").clicked() {
-                    self.search_query.clear();
-                }
-
-                if self.active_tab != ActiveTab::Restore && self.search_query.is_empty() {
-                    let tab_keys = self.active_tab.keys();
-
-                    let sel_all_text = self.tr_fmt("تحديد الكل", "Select All");
-                    if ui.button(sel_all_text).clicked() {
-                        self.select_all_in_tab(self.active_tab);
-                    }
-
-                    let desel_all_text = self.tr_fmt("إلغاء التحديد", "Deselect All");
-                    if ui.button(desel_all_text).clicked() {
-                        for k in tab_keys {
-                            self.selected_keys.remove(*k);
+                    if !self.search_query.is_empty() {
+                        let clear_name = raw_text(self.lang, "مسح البحث", "Clear search");
+                        if a11y::accessible_button(ui, "✖", clear_name).clicked() {
+                            self.search_query.clear();
                         }
                     }
 
-                    let selected_in_tab = tab_keys
-                        .iter()
-                        .filter(|k| self.selected_keys.contains(**k))
-                        .count();
-                    let tab_len = tab_keys.len();
-                    let stats_badge = self.tr_lazy(
-                        || format!("({} من {} خيار)", selected_in_tab, tab_len),
-                        || format!("({} of {} tweaks)", selected_in_tab, tab_len),
-                    );
-                    ui.colored_label(egui::Color32::from_rgb(148, 163, 184), stats_badge);
-                }
-            });
+                    if self.active_tab != ActiveTab::Restore && self.search_query.is_empty() {
+                        let tab_keys = self.active_tab.keys();
 
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
+                        let (sel_all_text, sel_all_raw) =
+                            tr_pair(self.lang, "تحديد الكل", "Select All");
+                        if a11y::accessible_button(ui, sel_all_text, sel_all_raw).clicked() {
+                            self.select_all_in_tab(self.active_tab);
+                        }
 
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                self.render_content(ui);
+                        let (desel_all_text, desel_all_raw) =
+                            tr_pair(self.lang, "إلغاء التحديد", "Deselect All");
+                        if a11y::accessible_button(ui, desel_all_text, desel_all_raw).clicked() {
+                            for k in tab_keys {
+                                self.selected_keys.remove(*k);
+                            }
+                        }
+
+                        let selected_in_tab = tab_keys
+                            .iter()
+                            .filter(|k| self.selected_keys.contains(**k))
+                            .count();
+                        let tab_len = tab_keys.len();
+                        let (stats_badge, stats_raw) = tr_pair_lazy(
+                            self.lang,
+                            || format!("({} من {} خيار)", selected_in_tab, tab_len),
+                            || format!("({} of {} tweaks)", selected_in_tab, tab_len),
+                        );
+                        a11y::accessible_colored_label(
+                            ui,
+                            egui::Color32::from_rgb(148, 163, 184),
+                            stats_badge,
+                            stats_raw,
+                        );
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.render_content(ui);
+                });
             });
         });
     }
@@ -2037,11 +2210,12 @@ impl TweakToolApp {
                 .collect();
 
             if matches.is_empty() {
-                let no_results = self.tr_fmt(
+                let (no_results, no_results_raw) = tr_pair(
+                    self.lang,
                     "لم يتم العثور على أي تعديل يطابق بحثك.",
                     "No tweaks matching your search.",
                 );
-                ui.label(no_results);
+                a11y::accessible_label(ui, no_results, no_results_raw);
                 return;
             }
 
@@ -2108,21 +2282,26 @@ impl TweakToolApp {
                 .fill(egui::Color32::from_rgb(18, 24, 38))
                 .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                 .show(ui, |ui| {
-                    let title = tr_text(
+                    let (title, title_raw) = tr_pair(
                         lang,
                         "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
                         "🛡️ Anti-Cheat Compliance Audit",
                     );
-                    ui.strong(title);
+                    a11y::accessible_strong(ui, title, title_raw);
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        let loading = tr_text(
+                        let (loading, loading_raw) = tr_pair(
                             lang,
                             "جارٍ فحص حالة الإقلاع الآمن ومكافحة الغش في الخلفية...",
                             "Scanning SecureBoot and Anti-Cheat compliance in background...",
                         );
-                        ui.colored_label(egui::Color32::from_rgb(148, 163, 184), loading);
+                        a11y::accessible_colored_label(
+                            ui,
+                            egui::Color32::from_rgb(148, 163, 184),
+                            loading,
+                            loading_raw,
+                        );
                     });
                 });
             ui.add_space(8.0);
@@ -2136,7 +2315,7 @@ impl TweakToolApp {
             .inner_margin(egui::Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
                 let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
-                let title = tr_text(
+                let (title, title_raw) = tr_pair(
                     lang,
                     "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
                     "🛡️ Anti-Cheat Compliance Audit",
@@ -2148,36 +2327,46 @@ impl TweakToolApp {
                 } else {
                     egui::Color32::from_rgb(239, 68, 68)
                 };
-                let status_badge = if report.is_fully_compliant {
-                    tr_text(lang, "[PASS - آمن للعب]", "[PASS - SAFE]")
+                let (status_badge, status_badge_raw) = if report.is_fully_compliant {
+                    tr_pair(lang, "[PASS - آمن للعب]", "[PASS - SAFE]")
                 } else if report.is_safe_to_play {
-                    tr_text(lang, "[WARN - آمن مع توصيات]", "[WARN - SAFE]")
+                    tr_pair(lang, "[WARN - آمن مع توصيات]", "[WARN - SAFE]")
                 } else {
-                    tr_text(lang, "[FAIL - تعارض حرج]", "[FAIL - CRITICAL]")
+                    tr_pair(lang, "[FAIL - تعارض حرج]", "[FAIL - CRITICAL]")
                 };
                 let score = report.compliance_score;
-                let score_label = tr_text_lazy(
+                let (score_label, score_raw) = tr_pair_lazy(
                     lang,
                     || format!("النتيجة: {}/100", score),
                     || format!("Score: {}/100", score),
                 );
-                let btn_text = tr_text(lang, "🔄 فحص التوافق الآن", "🔄 Run Audit");
+                let (btn_text, btn_raw) =
+                    tr_pair(lang, "🔄 فحص التوافق الآن", "🔄 Run Audit");
 
                 if ui.available_width() < 640.0 {
-                    ui.strong(title);
+                    a11y::accessible_strong(ui, title, title_raw);
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(score_color, egui::RichText::new(&score_label).strong());
-                        ui.colored_label(score_color, egui::RichText::new(&status_badge).strong());
-                        if ui
-                            .add_enabled(
-                                can_audit,
-                                egui::Button::new(
-                                    egui::RichText::new(&btn_text)
-                                        .color(egui::Color32::from_rgb(56, 189, 248)),
-                                ),
-                            )
-                            .clicked()
+                        a11y::accessible_colored_label(
+                            ui,
+                            score_color,
+                            egui::RichText::new(&score_label).strong(),
+                            &score_raw,
+                        );
+                        a11y::accessible_colored_label(
+                            ui,
+                            score_color,
+                            egui::RichText::new(&status_badge).strong(),
+                            status_badge_raw,
+                        );
+                        if a11y::accessible_enabled_button(
+                            ui,
+                            can_audit,
+                            egui::RichText::new(&btn_text)
+                                .color(egui::Color32::from_rgb(56, 189, 248)),
+                            btn_raw,
+                        )
+                        .clicked()
                         {
                             refresh_clicked = true;
                         }
@@ -2187,26 +2376,29 @@ impl TweakToolApp {
                         ui,
                         "anticheat_header_row",
                         |ui| {
-                            ui.strong(title);
+                            a11y::accessible_strong(ui, title, title_raw);
                         },
                         |ui| {
-                            ui.colored_label(
+                            a11y::accessible_colored_label(
+                                ui,
                                 score_color,
                                 egui::RichText::new(&score_label).strong(),
+                                &score_raw,
                             );
-                            ui.colored_label(
+                            a11y::accessible_colored_label(
+                                ui,
                                 score_color,
                                 egui::RichText::new(&status_badge).strong(),
+                                status_badge_raw,
                             );
-                            if ui
-                                .add_enabled(
-                                    can_audit,
-                                    egui::Button::new(
-                                        egui::RichText::new(&btn_text)
-                                            .color(egui::Color32::from_rgb(56, 189, 248)),
-                                    ),
-                                )
-                                .clicked()
+                            if a11y::accessible_enabled_button(
+                                ui,
+                                can_audit,
+                                egui::RichText::new(&btn_text)
+                                    .color(egui::Color32::from_rgb(56, 189, 248)),
+                                btn_raw,
+                            )
+                            .clicked()
                             {
                                 refresh_clicked = true;
                             }
@@ -2222,7 +2414,7 @@ impl TweakToolApp {
                         } else {
                             egui::Color32::from_rgb(148, 163, 184)
                         };
-                        let timer_str = tr_text_lazy(
+                        let (timer_str, timer_raw) = tr_pair_lazy(
                             lang,
                             || {
                                 format!(
@@ -2241,19 +2433,26 @@ impl TweakToolApp {
                                 )
                             },
                         );
-                        ui.colored_label(timer_color, egui::RichText::new(timer_str).small());
+                        a11y::accessible_colored_label(
+                            ui,
+                            timer_color,
+                            egui::RichText::new(timer_str).small(),
+                            timer_raw,
+                        );
                         ui.label(" | ");
                     }
 
-                    let engines_str = tr_text(
+                    let (engines_str, engines_raw) = tr_pair(
                         lang,
                         "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
                         "Targets: Vanguard • EAC • BattlEye • Ricochet",
                     );
-                    ui.label(
+                    a11y::accessible_label(
+                        ui,
                         egui::RichText::new(engines_str)
                             .small()
                             .color(egui::Color32::from_rgb(148, 163, 184)),
+                        engines_raw,
                     );
                 });
 
@@ -2287,31 +2486,31 @@ impl TweakToolApp {
                                 }
                             };
 
-                            let check_title = match item.id.as_str() {
+                            let (check_title, check_title_raw) = match item.id.as_str() {
                                 "secure_boot" => {
-                                    tr_text(lang, "الإقلاع الآمن (SecureBoot)", "UEFI SecureBoot")
+                                    tr_pair(lang, "الإقلاع الآمن (SecureBoot)", "UEFI SecureBoot")
                                 }
-                                "testsigning" => tr_text(
+                                "testsigning" => tr_pair(
                                     lang,
                                     "وضع توقيع الاختبار (Testsigning)",
                                     "Testsigning Mode",
                                 ),
-                                "dse_integrity" => tr_text(
+                                "dse_integrity" => tr_pair(
                                     lang,
                                     "فرض توقيع التعريفات (DSE)",
                                     "Driver Signature Enforcement (DSE)",
                                 ),
-                                "kernel_dma" => tr_text(
+                                "kernel_dma" => tr_pair(
                                     lang,
                                     "حماية الذاكرة المباشرة (Kernel DMA)",
                                     "Kernel DMA Protection",
                                 ),
-                                "core_isolation_hvci" => tr_text(
+                                "core_isolation_hvci" => tr_pair(
                                     lang,
                                     "عزل النواة (HVCI / VBS)",
                                     "Hypervisor-Protected Code Integrity (HVCI)",
                                 ),
-                                _ => shape_arabic(&item.name),
+                                _ => (shape_arabic(&item.name), item.name.as_str()),
                             };
 
                             if ui.available_width() < 580.0 {
@@ -2320,7 +2519,8 @@ impl TweakToolApp {
                                         badge_color,
                                         egui::RichText::new(badge_str).monospace().strong(),
                                     );
-                                    ui.strong(check_title).on_hover_text(&item.requirement);
+                                    a11y::accessible_strong(ui, check_title, check_title_raw)
+                                        .on_hover_text(&item.requirement);
                                 });
                                 ui.colored_label(
                                     badge_color,
@@ -2332,7 +2532,8 @@ impl TweakToolApp {
                                         badge_color,
                                         egui::RichText::new(badge_str).monospace().strong(),
                                     );
-                                    ui.strong(check_title).on_hover_text(&item.requirement);
+                                    a11y::accessible_strong(ui, check_title, check_title_raw)
+                                        .on_hover_text(&item.requirement);
 
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -2348,19 +2549,18 @@ impl TweakToolApp {
                                 });
                             }
 
-                            let details = tr_text_wrapped(
+                            let (details, details_raw) = tr_pair_wrapped(
                                 lang,
                                 &item.details_ar,
                                 &item.details_en,
                                 inner_max_chars,
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(details)
-                                        .small()
-                                        .color(egui::Color32::from_rgb(148, 163, 184)),
-                                )
-                                .wrap(),
+                            a11y::accessible_wrapped_label(
+                                ui,
+                                egui::RichText::new(details)
+                                    .small()
+                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                                details_raw,
                             );
                         }
                     });
@@ -2373,15 +2573,16 @@ impl TweakToolApp {
                 } else {
                     egui::Color32::from_rgb(239, 68, 68)
                 };
-                let summary = tr_text_wrapped(
+                let (summary, summary_raw) = tr_pair_wrapped(
                     lang,
                     &report.summary_ar,
                     &report.summary_en,
                     outer_max_chars,
                 );
-                ui.add(
-                    egui::Label::new(egui::RichText::new(summary).small().color(summary_color))
-                        .wrap(),
+                a11y::accessible_wrapped_label(
+                    ui,
+                    egui::RichText::new(summary).small().color(summary_color),
+                    summary_raw,
                 );
             });
         ui.add_space(8.0);
@@ -2405,54 +2606,56 @@ impl TweakToolApp {
             .inner_margin(egui::Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
                 let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
-                let title = self.tr_fmt(
+                let (title, title_raw) = tr_pair(
+                    self.lang,
                     "⚡ محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
                     "⚡ Auto-Boost Background Optimizer",
                 );
-                let (btn_label, btn_color) = if is_stopping {
+                let ((btn_label, btn_raw), btn_color) = if is_stopping {
                     (
-                        self.tr_fmt("⏳ جارٍ الإيقاف...", "⏳ Stopping..."),
+                        tr_pair(self.lang, "⏳ جارٍ الإيقاف...", "⏳ Stopping..."),
                         egui::Color32::from_rgb(245, 158, 11),
                     )
                 } else if is_running {
                     (
-                        self.tr_fmt("⏹ إيقاف واستعادة الحالة", "⏹ Stop & Restore"),
+                        tr_pair(self.lang, "⏹ إيقاف واستعادة الحالة", "⏹ Stop & Restore"),
                         egui::Color32::from_rgb(239, 68, 68),
                     )
                 } else {
                     (
-                        self.tr_fmt("▶ تشغيل المحسّن التلقائي", "▶ Start Auto-Boost"),
+                        tr_pair(self.lang, "▶ تشغيل المحسّن التلقائي", "▶ Start Auto-Boost"),
                         egui::Color32::from_rgb(16, 185, 129),
                     )
                 };
-                let (state_badge, state_color) = if is_running {
+                let ((state_badge, state_raw), state_color) = if is_running {
                     (
-                        self.tr_fmt("[RUNNING - نشط]", "[RUNNING]"),
+                        tr_pair(self.lang, "[RUNNING - نشط]", "[RUNNING]"),
                         egui::Color32::from_rgb(16, 185, 129),
                     )
                 } else {
                     (
-                        self.tr_fmt("[STOPPED - متوقف]", "[STOPPED]"),
+                        tr_pair(self.lang, "[STOPPED - متوقف]", "[STOPPED]"),
                         egui::Color32::from_rgb(148, 163, 184),
                     )
                 };
 
                 if ui.available_width() < 640.0 {
-                    ui.strong(title);
+                    a11y::accessible_strong(ui, title, title_raw);
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(
+                        a11y::accessible_colored_label(
+                            ui,
                             state_color,
                             egui::RichText::new(&state_badge).monospace().strong(),
+                            state_raw,
                         );
-                        if ui
-                            .add_enabled(
-                                !is_stopping,
-                                egui::Button::new(
-                                    egui::RichText::new(&btn_label).color(btn_color).strong(),
-                                ),
-                            )
-                            .clicked()
+                        if a11y::accessible_enabled_button(
+                            ui,
+                            !is_stopping,
+                            egui::RichText::new(&btn_label).color(btn_color).strong(),
+                            btn_raw,
+                        )
+                        .clicked()
                         {
                             toggle_clicked = true;
                         }
@@ -2462,21 +2665,22 @@ impl TweakToolApp {
                         ui,
                         "auto_boost_header_row",
                         |ui| {
-                            ui.strong(title);
+                            a11y::accessible_strong(ui, title, title_raw);
                         },
                         |ui| {
-                            ui.colored_label(
+                            a11y::accessible_colored_label(
+                                ui,
                                 state_color,
                                 egui::RichText::new(&state_badge).monospace().strong(),
+                                state_raw,
                             );
-                            if ui
-                                .add_enabled(
-                                    !is_stopping,
-                                    egui::Button::new(
-                                        egui::RichText::new(&btn_label).color(btn_color).strong(),
-                                    ),
-                                )
-                                .clicked()
+                            if a11y::accessible_enabled_button(
+                                ui,
+                                !is_stopping,
+                                egui::RichText::new(&btn_label).color(btn_color).strong(),
+                                btn_raw,
+                            )
+                            .clicked()
                             {
                                 toggle_clicked = true;
                             }
@@ -2486,7 +2690,8 @@ impl TweakToolApp {
 
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    let ram_text = self.tr_lazy(
+                    let (ram_text, ram_raw) = tr_pair_lazy(
+                        self.lang,
                         || format!("🧠 الذاكرة: {:.1} MB WS | {:.1} MB Private", ws_mb, priv_mb),
                         || {
                             format!(
@@ -2495,58 +2700,93 @@ impl TweakToolApp {
                             )
                         },
                     );
-                    ui.label(egui::RichText::new(ram_text).small());
+                    a11y::accessible_label(ui, egui::RichText::new(ram_text).small(), ram_raw);
                     ui.label(" | ");
 
-                    let games_text = self.tr_lazy(
+                    let (games_text, games_raw) = tr_pair_lazy(
+                        self.lang,
                         || format!("🎮 ألعاب مراقبة: {}", monitored_count),
                         || format!("🎮 Monitored: {} titles", monitored_count),
                     );
-                    ui.label(egui::RichText::new(games_text).small());
+                    a11y::accessible_label(ui, egui::RichText::new(games_text).small(), games_raw);
                     ui.label(" | ");
 
                     let timer_res_ms = self.daemon.config.timer_resolution_ms;
-                    let (timer_text, timer_color) = if snap.timer_locked {
+                    let ((timer_text, timer_raw), timer_color) = if snap.timer_locked {
                         (
-                            self.tr_lazy(
+                            tr_pair_lazy(
+                                self.lang,
                                 || format!("⏱️ المؤقت: {:.2}ms (مثبت)", timer_res_ms),
                                 || format!("⏱️ Timer: {:.2}ms (LOCKED)", timer_res_ms),
                             ),
                             egui::Color32::from_rgb(16, 185, 129),
                         )
                     } else {
-                        (
-                            self.tr_fmt("⏱️ المؤقت: افتراضي", "⏱️ Timer: Default"),
-                            egui::Color32::from_rgb(148, 163, 184),
-                        )
+                        let (vis, raw) =
+                            tr_pair(self.lang, "⏱️ المؤقت: افتراضي", "⏱️ Timer: Default");
+                        ((vis, raw.to_string()), egui::Color32::from_rgb(148, 163, 184))
                     };
-                    ui.colored_label(timer_color, egui::RichText::new(timer_text).small());
+                    a11y::accessible_colored_label(
+                        ui,
+                        timer_color,
+                        egui::RichText::new(timer_text).small(),
+                        timer_raw,
+                    );
                     ui.label(" | ");
 
                     let cycles = snap.cycles_completed;
-                    let cycles_text = self.tr_lazy(
+                    let (cycles_text, cycles_raw) = tr_pair_lazy(
+                        self.lang,
                         || format!("🔄 الدورات: {}", cycles),
                         || format!("🔄 Cycles: {}", cycles),
                     );
-                    ui.label(
+                    a11y::accessible_label(
+                        ui,
                         egui::RichText::new(cycles_text)
                             .small()
                             .color(egui::Color32::from_rgb(148, 163, 184)),
+                        cycles_raw,
                     );
                 });
 
                 ui.add_space(4.0);
                 ui.add_enabled_ui(!is_running && !is_stopping, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        let prio_label =
-                            self.tr_fmt("رفع أولوية اللعبة (High)", "Boost Game Priority (High)");
-                        ui.checkbox(&mut self.daemon.config.boost_priority, prio_label);
+                        let (prio_label, prio_raw) = tr_pair(
+                            self.lang,
+                            "رفع أولوية اللعبة (High)",
+                            "Boost Game Priority (High)",
+                        );
+                        a11y::accessible_checkbox(
+                            ui,
+                            &mut self.daemon.config.boost_priority,
+                            true,
+                            prio_label,
+                            prio_raw,
+                            None,
+                        );
 
-                        let trim_label = self.tr_fmt("تحرير ذاكرة الخلفية", "Trim Background RAM");
-                        ui.checkbox(&mut self.daemon.config.trim_working_sets, trim_label);
+                        let (trim_label, trim_raw) =
+                            tr_pair(self.lang, "تحرير ذاكرة الخلفية", "Trim Background RAM");
+                        a11y::accessible_checkbox(
+                            ui,
+                            &mut self.daemon.config.trim_working_sets,
+                            true,
+                            trim_label,
+                            trim_raw,
+                            None,
+                        );
 
-                        let timer_label = self.tr_fmt("تثبيت المؤقت (0.5ms)", "Lock 0.5ms Timer");
-                        ui.checkbox(&mut self.daemon.config.lock_timer_resolution, timer_label);
+                        let (timer_label, timer_raw) =
+                            tr_pair(self.lang, "تثبيت المؤقت (0.5ms)", "Lock 0.5ms Timer");
+                        a11y::accessible_checkbox(
+                            ui,
+                            &mut self.daemon.config.lock_timer_resolution,
+                            true,
+                            timer_label,
+                            timer_raw,
+                            None,
+                        );
                     });
                 });
 
@@ -2554,11 +2794,16 @@ impl TweakToolApp {
                     ui.add_space(4.0);
                     let active_list = snap.active_games.join(", ");
                     ui.horizontal_wrapped(|ui| {
-                        let prefix =
-                            self.tr_fmt("🚀 ألعاب معززة حالياً:", "🚀 Active Boosted Games:");
-                        ui.colored_label(
+                        let (prefix, prefix_raw) = tr_pair(
+                            self.lang,
+                            "🚀 ألعاب معززة حالياً:",
+                            "🚀 Active Boosted Games:",
+                        );
+                        a11y::accessible_colored_label(
+                            ui,
                             egui::Color32::from_rgb(16, 185, 129),
                             egui::RichText::new(prefix).small().strong(),
+                            prefix_raw,
                         );
                         ui.add(
                             egui::Label::new(
@@ -2574,14 +2819,14 @@ impl TweakToolApp {
 
                 if let (Some(ar_ev), Some(en_ev)) = (&snap.last_event_ar, &snap.last_event_en) {
                     ui.add_space(4.0);
-                    let ev_text = self.tr_wrapped(ar_ev, en_ev, outer_max_chars);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(ev_text)
-                                .small()
-                                .color(egui::Color32::from_rgb(148, 163, 184)),
-                        )
-                        .wrap(),
+                    let (ev_text, ev_raw) =
+                        tr_pair_wrapped(self.lang, ar_ev, en_ev, outer_max_chars);
+                    a11y::accessible_wrapped_label(
+                        ui,
+                        egui::RichText::new(ev_text)
+                            .small()
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                        ev_raw,
                     );
                 }
             });
@@ -2622,25 +2867,24 @@ impl TweakToolApp {
             .inner_margin(egui::Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
                 let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
-                let title = tr_text(
+                let (title, title_raw) = tr_pair(
                     lang,
                     "⚡ فحص استجابة النظام وتأخير النواة (DPC Latency Monitor)",
                     "⚡ System Responsiveness & DPC Latency Monitor",
                 );
-                let btn_text = tr_text(lang, "⚡ بدء القياس الآن", "⚡ Run Test Now");
+                let (btn_text, btn_raw) = tr_pair(lang, "⚡ بدء القياس الآن", "⚡ Run Test Now");
 
                 if ui.available_width() < 600.0 {
-                    ui.strong(title);
+                    a11y::accessible_strong(ui, title, title_raw);
                     ui.add_space(4.0);
-                    if ui
-                        .add_enabled(
-                            can_run,
-                            egui::Button::new(
-                                egui::RichText::new(btn_text)
-                                    .color(egui::Color32::from_rgb(56, 189, 248)),
-                            ),
-                        )
-                        .clicked()
+                    if a11y::accessible_enabled_button(
+                        ui,
+                        can_run,
+                        egui::RichText::new(btn_text)
+                            .color(egui::Color32::from_rgb(56, 189, 248)),
+                        btn_raw,
+                    )
+                    .clicked()
                     {
                         run_clicked = true;
                     }
@@ -2649,18 +2893,17 @@ impl TweakToolApp {
                         ui,
                         "dpc_latency_header_row",
                         |ui| {
-                            ui.strong(title);
+                            a11y::accessible_strong(ui, title, title_raw);
                         },
                         |ui| {
-                            if ui
-                                .add_enabled(
-                                    can_run,
-                                    egui::Button::new(
-                                        egui::RichText::new(btn_text)
-                                            .color(egui::Color32::from_rgb(56, 189, 248)),
-                                    ),
-                                )
-                                .clicked()
+                            if a11y::accessible_enabled_button(
+                                ui,
+                                can_run,
+                                egui::RichText::new(btn_text)
+                                    .color(egui::Color32::from_rgb(56, 189, 248)),
+                                btn_raw,
+                            )
+                            .clicked()
                             {
                                 run_clicked = true;
                             }
@@ -2679,7 +2922,7 @@ impl TweakToolApp {
                             egui::Color32::from_rgb(239, 68, 68)
                         };
 
-                        let score_text = tr_text_lazy(
+                        let (score_text, score_raw) = tr_pair_lazy(
                             lang,
                             || {
                                 format!(
@@ -2694,7 +2937,7 @@ impl TweakToolApp {
                                 )
                             },
                         );
-                        ui.colored_label(score_color, score_text);
+                        a11y::accessible_colored_label(ui, score_color, score_text, score_raw);
 
                         ui.label(" | ");
 
@@ -2707,19 +2950,18 @@ impl TweakToolApp {
                         ui.label(avg_text);
                     });
 
-                    let msg = tr_text_wrapped(
+                    let (msg, msg_raw) = tr_pair_wrapped(
                         lang,
                         &report.message_ar,
                         &report.message_en,
                         outer_max_chars,
                     );
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(msg)
-                                .small()
-                                .color(egui::Color32::from_rgb(148, 163, 184)),
-                        )
-                        .wrap(),
+                    a11y::accessible_wrapped_label(
+                        ui,
+                        egui::RichText::new(msg)
+                            .small()
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                        msg_raw,
                     );
                 }
             });
@@ -2740,25 +2982,25 @@ impl TweakToolApp {
             .fill(egui::Color32::from_rgb(18, 24, 38))
             .inner_margin(egui::Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
-                let title = tr_text(
+                let (title, title_raw) = tr_pair(
                     lang,
                     "🌐 اختبار سرعة استجابة سيرفرات DNS (DNS Latency Benchmark)",
                     "🌐 DNS Latency & Ping Benchmark",
                 );
-                let btn_text = tr_text(lang, "🌐 فحص واختيار الأسرع", "🌐 Benchmark All DNS");
+                let (btn_text, btn_raw) =
+                    tr_pair(lang, "🌐 فحص واختيار الأسرع", "🌐 Benchmark All DNS");
 
                 if ui.available_width() < 620.0 {
-                    ui.strong(title);
+                    a11y::accessible_strong(ui, title, title_raw);
                     ui.add_space(4.0);
-                    if ui
-                        .add_enabled(
-                            can_bench,
-                            egui::Button::new(
-                                egui::RichText::new(btn_text)
-                                    .color(egui::Color32::from_rgb(56, 189, 248)),
-                            ),
-                        )
-                        .clicked()
+                    if a11y::accessible_enabled_button(
+                        ui,
+                        can_bench,
+                        egui::RichText::new(btn_text)
+                            .color(egui::Color32::from_rgb(56, 189, 248)),
+                        btn_raw,
+                    )
+                    .clicked()
                     {
                         bench_clicked = true;
                     }
@@ -2767,18 +3009,17 @@ impl TweakToolApp {
                         ui,
                         "dns_bench_header_row",
                         |ui| {
-                            ui.strong(title);
+                            a11y::accessible_strong(ui, title, title_raw);
                         },
                         |ui| {
-                            if ui
-                                .add_enabled(
-                                    can_bench,
-                                    egui::Button::new(
-                                        egui::RichText::new(btn_text)
-                                            .color(egui::Color32::from_rgb(56, 189, 248)),
-                                    ),
-                                )
-                                .clicked()
+                            if a11y::accessible_enabled_button(
+                                ui,
+                                can_bench,
+                                egui::RichText::new(btn_text)
+                                    .color(egui::Color32::from_rgb(56, 189, 248)),
+                                btn_raw,
+                            )
+                            .clicked()
                             {
                                 bench_clicked = true;
                             }
@@ -2829,88 +3070,135 @@ impl TweakToolApp {
             self.selected_keys.contains(def.key)
         };
 
-        egui::Frame::group(ui.style())
-            .rounding(egui::Rounding::same(6.0))
-            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-            .show(ui, |ui| {
-                let badge_reserve = if is_unsupported { 110.0 } else { 0.0 }
-                    + if !def.reversible { 125.0 } else { 95.0 }
-                    + if def.gui_only { 85.0 } else { 0.0 }
-                    + 36.0;
-                let max_chars = ((ui.available_width() - badge_reserve) / 8.0).max(26.0) as usize;
-                let title = if self.lang == AppLang::Arabic {
-                    shape_arabic_wrapped(def.name_ar, max_chars)
-                } else {
-                    wrap_plain_words(def.name_en, max_chars)
-                };
+        let raw_title = raw_text(self.lang, def.name_ar, def.name_en);
+        let mut badge_parts: Vec<&str> = Vec::with_capacity(3);
+        let (unsupp_vis, unsupp_raw) = tr_pair(self.lang, "[غير متاح]", "[Unsupported]");
+        let (rev_vis, rev_raw) = if !def.reversible {
+            tr_pair(self.lang, "[غير قابل للتراجع]", "[Irreversible]")
+        } else {
+            tr_pair(self.lang, "[قابل للتراجع]", "[Reversible]")
+        };
+        let (gui_vis, gui_raw) = tr_pair(self.lang, "[واجهة فقط]", "[GUI Only]");
 
-                ui.horizontal(|ui| {
+        if is_unsupported {
+            badge_parts.push(unsupp_raw);
+        }
+        badge_parts.push(rev_raw);
+        if def.gui_only {
+            badge_parts.push(gui_raw);
+        }
+        let badge_description = badge_parts.join(" ");
+
+        a11y::tweak_card_group(ui, ("a11y_tweak_card", def.key), raw_title, |ui| {
+            let badge_reserve = if is_unsupported { 110.0 } else { 0.0 }
+                + if !def.reversible { 125.0 } else { 95.0 }
+                + if def.gui_only { 85.0 } else { 0.0 }
+                + 36.0;
+            let max_chars = ((ui.available_width() - badge_reserve) / 8.0).max(26.0) as usize;
+            let title = if self.lang == AppLang::Arabic {
+                shape_arabic_wrapped(def.name_ar, max_chars)
+            } else {
+                wrap_plain_words(def.name_en, max_chars)
+            };
+
+            ui.horizontal(|ui| {
+                if is_unsupported {
+                    let tooltip = self.tr_fmt(
+                        "غير متاح حالياً لحماية استقرار برامج تشغيل العتاد وبطاقة الشاشة.",
+                        "Currently unavailable to protect hardware and graphics driver stability.",
+                    );
+                    a11y::accessible_checkbox(
+                        ui,
+                        &mut checked,
+                        false,
+                        title,
+                        raw_title,
+                        Some(&badge_description),
+                    )
+                    .on_hover_text(tooltip);
+                } else if a11y::accessible_checkbox(
+                    ui,
+                    &mut checked,
+                    true,
+                    title,
+                    raw_title,
+                    Some(&badge_description),
+                )
+                .changed()
+                {
+                    if checked {
+                        self.select_key(def.key);
+                    } else {
+                        self.selected_keys.remove(def.key);
+                    }
+                }
+
+                // Metadata Badges on the right
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if is_unsupported {
-                        let tooltip = self.tr_fmt(
-                            "غير متاح حالياً لحماية استقرار برامج تشغيل العتاد وبطاقة الشاشة.",
-                            "Currently unavailable to protect hardware and graphics driver stability.",
+                        a11y::accessible_colored_label(
+                            ui,
+                            egui::Color32::from_rgb(239, 68, 68),
+                            unsupp_vis,
+                            unsupp_raw,
                         );
-                        ui.add_enabled(false, egui::Checkbox::new(&mut checked, title)).on_hover_text(tooltip);
-                    } else if ui.checkbox(&mut checked, title).changed() {
-                        if checked {
-                            self.select_key(def.key);
-                        } else {
-                            self.selected_keys.remove(def.key);
-                        }
                     }
 
-                    // Metadata Badges on the right
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if is_unsupported {
-                            let unsupp_label = self.tr_fmt("[غير متاح]", "[Unsupported]");
-                            ui.colored_label(egui::Color32::from_rgb(239, 68, 68), unsupp_label);
-                        }
+                    let rev_color = if !def.reversible {
+                        egui::Color32::from_rgb(245, 158, 11)
+                    } else {
+                        egui::Color32::from_rgb(16, 185, 129)
+                    };
+                    a11y::accessible_colored_label(ui, rev_color, rev_vis, rev_raw);
 
-                        if !def.reversible {
-                            let rev_label = self.tr_fmt("[غير قابل للتراجع]", "[Irreversible]");
-                            ui.colored_label(egui::Color32::from_rgb(245, 158, 11), rev_label);
-                        } else {
-                            let rev_label = self.tr_fmt("[قابل للتراجع]", "[Reversible]");
-                            ui.colored_label(egui::Color32::from_rgb(16, 185, 129), rev_label);
-                        }
-
-                        if def.gui_only {
-                            let gui_label = self.tr_fmt("[واجهة فقط]", "[GUI Only]");
-                            ui.colored_label(egui::Color32::from_rgb(56, 189, 248), gui_label);
-                        }
-                    });
+                    if def.gui_only {
+                        a11y::accessible_colored_label(
+                            ui,
+                            egui::Color32::from_rgb(56, 189, 248),
+                            gui_vis,
+                            gui_raw,
+                        );
+                    }
                 });
             });
+        });
 
         ui.add_space(4.0);
     }
 
     fn render_snapshots_view(&mut self, ui: &mut egui::Ui) {
         let max_chars = ((ui.available_width() - 16.0) / 8.5).max(32.0) as usize;
-        let heading = self.tr_fmt(
+        let (heading, heading_raw) = tr_pair(
+            self.lang,
             "💾 نظام اللقطات والاسترجاع الآمن (Snapshots & Rollback)",
             "💾 Safe Snapshots & System Rollback",
         );
-        ui.heading(heading);
+        a11y::accessible_heading(ui, heading, heading_raw);
         ui.add_space(8.0);
 
-        let desc = self.tr_wrapped(
+        let (desc, desc_raw) = tr_pair_wrapped(
+            self.lang,
             "تقوم الأداة بإنشاء لقطة احتياطية تلقائياً لكل مفتاح سجل أو خدمة قبل تعديلها،\nمما يضمن إمكانية استرجاع النظام بالكامل إلى حالته السابقة بنقرة زر واحدة وبدون فقدان أي بيانات.",
             "The tool automatically takes a backup snapshot of every registry key and service state before mutating it,\nallowing 100% reversible rollbacks without any data loss.",
             max_chars,
         );
-        ui.add(egui::Label::new(desc).wrap());
+        a11y::accessible_wrapped_label(ui, desc, desc_raw);
 
         ui.add_space(12.0);
 
         if let Some(snap) = self.last_snapshot.as_deref() {
-            let prefix = tr_text(
+            let (prefix, prefix_raw) = tr_pair(
                 self.lang,
                 "📁 آخر لقطة تم حفظها:",
                 "📁 Last Saved Snapshot:",
             );
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(egui::Color32::from_rgb(56, 189, 248), prefix);
+                a11y::accessible_colored_label(
+                    ui,
+                    egui::Color32::from_rgb(56, 189, 248),
+                    prefix,
+                    prefix_raw,
+                );
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(snap)
@@ -2921,16 +3209,16 @@ impl TweakToolApp {
                 );
             });
         } else {
-            let ready_label = self.tr_wrapped(
+            let (ready_label, ready_raw) = tr_pair_wrapped(
+                self.lang,
                 "لم يتم تطبيق تعديلات في هذه الجلسة بعد. النظام في حالته المستقرة.",
                 "No mutations have been applied in this session yet. System is in baseline state.",
                 max_chars,
             );
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(ready_label).color(egui::Color32::from_rgb(148, 163, 184)),
-                )
-                .wrap(),
+            a11y::accessible_wrapped_label(
+                ui,
+                egui::RichText::new(ready_label).color(egui::Color32::from_rgb(148, 163, 184)),
+                ready_raw,
             );
         }
 
@@ -2941,12 +3229,12 @@ impl TweakToolApp {
         let mut rp_clicked = false;
 
         ui.horizontal_wrapped(|ui| {
-            let restore_btn_text = self.tr_fmt(
+            let (restore_btn_text, restore_btn_raw) = tr_pair(
+                self.lang,
                 "⏮️ استرجاع جميع التعديلات المحفوظة الآن",
                 "⏮️ Restore All Recorded Settings Now",
             );
-            if ui
-                .add_enabled(can_mutate, egui::Button::new(restore_btn_text))
+            if a11y::accessible_enabled_button(ui, can_mutate, restore_btn_text, restore_btn_raw)
                 .clicked()
             {
                 restore_clicked = true;
@@ -2954,14 +3242,12 @@ impl TweakToolApp {
 
             ui.add_space(10.0);
 
-            let rp_btn_text = self.tr_fmt(
+            let (rp_btn_text, rp_btn_raw) = tr_pair(
+                self.lang,
                 "🛡️ إنشاء نقطة استعادة ويندوز (Restore Point)",
                 "🛡️ Create System Restore Point",
             );
-            if ui
-                .add_enabled(can_mutate, egui::Button::new(rp_btn_text))
-                .clicked()
-            {
+            if a11y::accessible_enabled_button(ui, can_mutate, rp_btn_text, rp_btn_raw).clicked() {
                 rp_clicked = true;
             }
         });
@@ -3006,15 +3292,15 @@ impl TweakToolApp {
                 .fill(egui::Color32::from_rgb(18, 24, 38))
                 .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                 .show(ui, |ui| {
-                    let title = tr_text(
+                    let (title, title_raw) = tr_pair(
                         lang,
                         "🚀 إدارة برامج بدء التشغيل (Startup Programs)",
                         "🚀 Startup Programs & Auto-Run Management",
                     );
-                    ui.strong(egui::RichText::new(title).size(16.0));
+                    a11y::accessible_strong(ui, egui::RichText::new(title).size(16.0), title_raw);
                     ui.add_space(4.0);
 
-                    let summary = tr_text_lazy(
+                    let (summary, summary_raw) = tr_pair_lazy(
                         lang,
                         || {
                             format!(
@@ -3029,20 +3315,25 @@ impl TweakToolApp {
                             )
                         },
                     );
-                    ui.colored_label(egui::Color32::from_rgb(148, 163, 184), summary);
+                    a11y::accessible_colored_label(
+                        ui,
+                        egui::Color32::from_rgb(148, 163, 184),
+                        summary,
+                        summary_raw,
+                    );
                     ui.add_space(6.0);
 
                     ui.horizontal_wrapped(|ui| {
-                        let refresh_btn = tr_text(lang, "🔄 تحديث القائمة", "🔄 Refresh List");
-                        if ui
-                            .add_enabled(
-                                !is_busy,
-                                egui::Button::new(
-                                    egui::RichText::new(refresh_btn)
-                                        .color(egui::Color32::from_rgb(56, 189, 248)),
-                                ),
-                            )
-                            .clicked()
+                        let (refresh_btn, refresh_raw) =
+                            tr_pair(lang, "🔄 تحديث القائمة", "🔄 Refresh List");
+                        if a11y::accessible_enabled_button(
+                            ui,
+                            !is_busy,
+                            egui::RichText::new(refresh_btn)
+                                .color(egui::Color32::from_rgb(56, 189, 248)),
+                            refresh_raw,
+                        )
+                        .clicked()
                         {
                             reload = true;
                         }
@@ -3057,14 +3348,14 @@ impl TweakToolApp {
                                     "Modifying HKLM startup entries requires Administrator privileges.",
                                 );
                                 if selected.enabled {
-                                    let disable_btn =
-                                        tr_text(lang, "🛑 تعطيل المحدد", "🛑 Disable Selected");
-                                    let resp = ui.add_enabled(
+                                    let (disable_btn, disable_raw) =
+                                        tr_pair(lang, "🛑 تعطيل المحدد", "🛑 Disable Selected");
+                                    let resp = a11y::accessible_enabled_button(
+                                        ui,
                                         can_toggle,
-                                        egui::Button::new(
-                                            egui::RichText::new(disable_btn)
-                                                .color(egui::Color32::from_rgb(239, 68, 68)),
-                                        ),
+                                        egui::RichText::new(disable_btn)
+                                            .color(egui::Color32::from_rgb(239, 68, 68)),
+                                        disable_raw,
                                     );
                                     if resp.clicked() {
                                         toggle_target = Some((selected.clone(), false));
@@ -3072,14 +3363,14 @@ impl TweakToolApp {
                                         resp.on_disabled_hover_text(disabled_tip);
                                     }
                                 } else {
-                                    let enable_btn =
-                                        tr_text(lang, "✅ تفعيل المحدد", "✅ Enable Selected");
-                                    let resp = ui.add_enabled(
+                                    let (enable_btn, enable_raw) =
+                                        tr_pair(lang, "✅ تفعيل المحدد", "✅ Enable Selected");
+                                    let resp = a11y::accessible_enabled_button(
+                                        ui,
                                         can_toggle,
-                                        egui::Button::new(
-                                            egui::RichText::new(enable_btn)
-                                                .color(egui::Color32::from_rgb(16, 185, 129)),
-                                        ),
+                                        egui::RichText::new(enable_btn)
+                                            .color(egui::Color32::from_rgb(16, 185, 129)),
+                                        enable_raw,
                                     );
                                     if resp.clicked() {
                                         toggle_target = Some((selected.clone(), true));
@@ -3094,12 +3385,12 @@ impl TweakToolApp {
                     ui.add_space(8.0);
 
                     if progs.is_empty() {
-                        let empty_text = tr_text(
+                        let (empty_text, empty_raw) = tr_pair(
                             lang,
                             "لا توجد برامج مسجلة في بدء التشغيل.",
                             "No startup programs found.",
                         );
-                        ui.label(empty_text);
+                        a11y::accessible_label(ui, empty_text, empty_raw);
                     } else {
                         egui::ScrollArea::vertical()
                             .max_height(250.0)
@@ -3119,22 +3410,31 @@ impl TweakToolApp {
                                     let shaped_row = if lang == AppLang::Arabic {
                                         shape_arabic(&row_text)
                                     } else {
-                                        row_text
+                                        row_text.clone()
                                     };
 
-                                    if ui.selectable_label(is_selected, shaped_row).clicked() {
+                                    if a11y::accessible_selectable_label(
+                                        ui,
+                                        is_selected,
+                                        shaped_row,
+                                        row_text,
+                                    )
+                                    .clicked()
+                                    {
                                         selected_idx = if is_selected { None } else { Some(idx) };
                                     }
                                     if is_selected {
                                         ui.indent("details", |ui| {
-                                            let cmd_label = tr_text_lazy(
+                                            let (cmd_label, cmd_raw) = tr_pair_lazy(
                                                 lang,
                                                 || format!("المسار: {}", prog.command),
                                                 || format!("Command: {}", prog.command),
                                             );
-                                            ui.colored_label(
+                                            a11y::accessible_colored_label(
+                                                ui,
                                                 egui::Color32::from_rgb(148, 163, 184),
                                                 cmd_label,
+                                                cmd_raw,
                                             );
                                         });
                                     }
@@ -3227,66 +3527,90 @@ impl TweakToolApp {
             .fill(egui::Color32::from_rgb(18, 24, 38))
             .inner_margin(egui::Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
-                let title = self.tr_fmt(
+                let (title, title_raw) = tr_pair(
+                    self.lang,
                     "📦 إدارة وتثبيت حزم التطبيقات والمكتبات البرمجية",
                     "📦 Application & Runtime Management",
                 );
-                ui.strong(egui::RichText::new(title).size(16.0));
+                a11y::accessible_strong(ui, egui::RichText::new(title).size(16.0), title_raw);
                 ui.add_space(4.0);
 
-                let (winget_status, winget_color) = match self.winget_available {
+                let ((winget_status, winget_raw), winget_color) = match self.winget_available {
                     Some(true) => (
-                        self.tr_fmt(
+                        tr_pair(
+                            self.lang,
                             "حالة WinGet: متوفر وجاهز للاستخدام",
                             "WinGet Status: Available & Ready",
                         ),
                         egui::Color32::from_rgb(16, 185, 129),
                     ),
                     Some(false) => (
-                        self.tr_fmt(
+                        tr_pair(
+                            self.lang,
                             "حالة WinGet: غير متوفر في المسار الافتراضي",
                             "WinGet Status: Not Found",
                         ),
                         egui::Color32::from_rgb(239, 68, 68),
                     ),
                     None => (
-                        self.tr_fmt(
+                        tr_pair(
+                            self.lang,
                             "حالة WinGet: جارٍ التحقق في الخلفية...",
                             "WinGet Status: Checking in background...",
                         ),
                         egui::Color32::from_rgb(148, 163, 184),
                     ),
                 };
-                ui.colored_label(winget_color, egui::RichText::new(winget_status).small());
+                a11y::accessible_colored_label(
+                    ui,
+                    winget_color,
+                    egui::RichText::new(winget_status).small(),
+                    winget_raw,
+                );
                 ui.add_space(8.0);
 
                 // Section 1: Runtimes
-                let runtimes_header = self.tr_fmt(
+                let (runtimes_header, runtimes_raw) = tr_pair(
+                    self.lang,
                     "🧱 حزم التشغيل الأساسية (Essential Runtimes):",
                     "🧱 Essential Runtimes:",
                 );
-                ui.heading(egui::RichText::new(runtimes_header).size(14.0));
+                a11y::accessible_heading(
+                    ui,
+                    egui::RichText::new(runtimes_header).size(14.0),
+                    runtimes_raw,
+                );
                 ui.add_space(4.0);
 
                 ui.horizontal_wrapped(|ui| {
-                    let vcredist_btn = self.tr_fmt(
+                    let (vcredist_btn, vcredist_raw) = tr_pair(
+                        self.lang,
                         "📦 تثبيت حزم Visual C++ All-in-One",
                         "📦 Install Visual C++ All-in-One",
                     );
-                    if ui
-                        .add_enabled(can_admin_action, egui::Button::new(vcredist_btn))
-                        .clicked()
+                    if a11y::accessible_enabled_button(
+                        ui,
+                        can_admin_action,
+                        vcredist_btn,
+                        vcredist_raw,
+                    )
+                    .clicked()
                     {
                         pending_action = Some(AppAction::InstallVcRedist);
                     }
 
-                    let directx_btn = self.tr_fmt(
+                    let (directx_btn, directx_raw) = tr_pair(
+                        self.lang,
                         "🎮 تثبيت حزم DirectX End-User Runtime",
                         "🎮 Install DirectX End-User Runtimes",
                     );
-                    if ui
-                        .add_enabled(can_admin_action, egui::Button::new(directx_btn))
-                        .clicked()
+                    if a11y::accessible_enabled_button(
+                        ui,
+                        can_admin_action,
+                        directx_btn,
+                        directx_raw,
+                    )
+                    .clicked()
                     {
                         pending_action = Some(AppAction::InstallDirectX);
                     }
@@ -3295,11 +3619,12 @@ impl TweakToolApp {
                 ui.add_space(12.0);
 
                 // Section 2: Popular WinGet Apps Checklist
-                let apps_header = self.tr_fmt(
+                let (apps_header, apps_raw) = tr_pair(
+                    self.lang,
                     "📥 حزم وتطبيقات ويندوز الشائعة (WinGet):",
                     "📥 Popular Applications (WinGet):",
                 );
-                ui.heading(egui::RichText::new(apps_header).size(14.0));
+                a11y::accessible_heading(ui, egui::RichText::new(apps_header).size(14.0), apps_raw);
                 ui.add_space(4.0);
 
                 let available_apps = [
@@ -3347,11 +3672,14 @@ impl TweakToolApp {
 
                 for (app_id, desc_ar, desc_en) in &available_apps {
                     let mut selected = self.apps_selected.contains(*app_id);
-                    let label = self.tr_lazy(
+                    let (label, label_raw) = tr_pair_lazy(
+                        self.lang,
                         || format!("{} - {}", app_id, desc_ar),
                         || format!("{} - {}", app_id, desc_en),
                     );
-                    if ui.checkbox(&mut selected, label).changed() {
+                    if a11y::accessible_checkbox(ui, &mut selected, true, label, label_raw, None)
+                        .changed()
+                    {
                         if selected {
                             self.apps_selected.insert((*app_id).to_string());
                         } else {
@@ -3363,30 +3691,37 @@ impl TweakToolApp {
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     let sel_count = self.apps_selected.len();
-                    let install_sel_text = self.tr_lazy(
+                    let (install_sel_text, install_sel_raw) = tr_pair_lazy(
+                        self.lang,
                         || format!("📥 تثبيت التطبيقات المحددة ({})", sel_count),
                         || format!("📥 Install Selected ({})", sel_count),
                     );
                     let can_install =
                         can_admin_action && winget_ok && !self.apps_selected.is_empty();
-                    if ui
-                        .add_enabled(can_install, egui::Button::new(install_sel_text))
-                        .clicked()
+                    if a11y::accessible_enabled_button(
+                        ui,
+                        can_install,
+                        install_sel_text,
+                        install_sel_raw,
+                    )
+                    .clicked()
                     {
                         let ids: Vec<String> = self.apps_selected.iter().cloned().collect();
                         pending_action = Some(AppAction::InstallSelected(ids));
                     }
 
-                    let upgrade_all_text = self.tr_fmt(
+                    let (upgrade_all_text, upgrade_all_raw) = tr_pair(
+                        self.lang,
                         "🔄 ترقية جميع البرامج المثبتة (Upgrade All)",
                         "🔄 Upgrade All Installed Apps",
                     );
-                    if ui
-                        .add_enabled(
-                            can_admin_action && winget_ok,
-                            egui::Button::new(upgrade_all_text),
-                        )
-                        .clicked()
+                    if a11y::accessible_enabled_button(
+                        ui,
+                        can_admin_action && winget_ok,
+                        upgrade_all_text,
+                        upgrade_all_raw,
+                    )
+                    .clicked()
                     {
                         pending_action = Some(AppAction::UpgradeAll);
                     }
@@ -3471,24 +3806,25 @@ impl TweakToolApp {
             .fill(egui::Color32::from_rgb(18, 24, 38))
             .inner_margin(egui::Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
-                let title = self.tr_fmt(
+                let (title, title_raw) = tr_pair(
+                    self.lang,
                     "🔧 أدوات الصيانة وإصلاح مشاكل النظام (System Repair)",
                     "🔧 System Repair & Maintenance Tools",
                 );
-                ui.strong(egui::RichText::new(title).size(16.0));
+                a11y::accessible_strong(ui, egui::RichText::new(title).size(16.0), title_raw);
                 ui.add_space(4.0);
 
                 let outer_max_chars = ((ui.available_width() - 16.0) / 8.5).max(30.0) as usize;
-                let desc = self.tr_wrapped(
+                let (desc, desc_raw) = tr_pair_wrapped(
+                    self.lang,
                     "أدوات إصلاح سريعة وشاملة للمكونات الحيوية في ويندوز مع التحقق الدقيق واستعادة الخدمات عند أي تعثر.",
                     "Quick and safe repair operations for vital Windows subsystems with service state preservation.",
                     outer_max_chars,
                 );
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(desc).color(egui::Color32::from_rgb(148, 163, 184)),
-                    )
-                    .wrap(),
+                a11y::accessible_wrapped_label(
+                    ui,
+                    egui::RichText::new(desc).color(egui::Color32::from_rgb(148, 163, 184)),
+                    desc_raw,
                 );
                 ui.add_space(10.0);
 
@@ -3536,30 +3872,29 @@ impl TweakToolApp {
                         .rounding(egui::Rounding::same(6.0))
                         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                         .show(ui, |ui| {
-                            let btn_label = self.tr_fmt(btn_ar, btn_en);
-                            if ui
-                                .add_enabled(
-                                    can_repair,
-                                    egui::Button::new(
-                                        egui::RichText::new(btn_label)
-                                            .color(egui::Color32::from_rgb(56, 189, 248)),
-                                    ),
-                                )
-                                .clicked()
+                            let (btn_label, btn_raw) = tr_pair(self.lang, btn_ar, btn_en);
+                            if a11y::accessible_enabled_button(
+                                ui,
+                                can_repair,
+                                egui::RichText::new(btn_label)
+                                    .color(egui::Color32::from_rgb(56, 189, 248)),
+                                btn_raw,
+                            )
+                            .clicked()
                             {
                                 clicked_action = Some(action_id);
                             }
                             ui.add_space(2.0);
                             let inner_max_chars =
                                 ((ui.available_width() - 12.0) / 8.5).max(28.0) as usize;
-                            let desc_text = self.tr_wrapped(desc_ar, desc_en, inner_max_chars);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(desc_text)
-                                        .small()
-                                        .color(egui::Color32::from_rgb(148, 163, 184)),
-                                )
-                                .wrap(),
+                            let (desc_text, desc_raw) =
+                                tr_pair_wrapped(self.lang, desc_ar, desc_en, inner_max_chars);
+                            a11y::accessible_wrapped_label(
+                                ui,
+                                egui::RichText::new(desc_text)
+                                    .small()
+                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                                desc_raw,
                             );
                         });
                     ui.add_space(4.0);
