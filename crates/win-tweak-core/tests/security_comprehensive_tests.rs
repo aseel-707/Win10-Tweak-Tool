@@ -12,7 +12,8 @@ use win_tweak_core::cleaner::{
     verify_ancestor_chain_handles,
 };
 use win_tweak_core::debloat::{
-    is_safe_to_remove, restore_appx_package, PROTECTED_APPX_PATTERNS, SAFE_DEBLOAT_PATTERNS,
+    is_safe_to_remove, restore_appx_package, restore_appx_packages, PROTECTED_APPX_PATTERNS,
+    SAFE_DEBLOAT_PATTERNS,
 };
 use win_tweak_core::error::TweakError;
 use win_tweak_core::get_system32_exe;
@@ -844,6 +845,58 @@ fn test_restore_provisioned_appx_returns_explicit_irreversible_error() {
         "Expected irreversible error message, got: {}",
         msg
     );
+}
+
+#[test]
+fn test_restore_appx_packages_batch_prevalidates_without_spawning() {
+    assert!(restore_appx_packages(&[]).is_empty());
+
+    let tmp = tempdir().unwrap();
+    let fake_manifest = tmp.path().join("AppxManifest.xml");
+    fs::write(&fake_manifest, "<Package/>").unwrap();
+
+    let entries = vec![
+        AppxSnapshotEntry {
+            package_name: "Microsoft.BingNews".to_string(),
+            package_family_name: "Microsoft.BingNews_8wekyb3d8bbwe".to_string(),
+            manifest_path: None,
+            is_provisioned: true,
+            owners: vec!["provisioned_app".to_string()],
+        },
+        AppxSnapshotEntry {
+            package_name: "Microsoft.BingWeather".to_string(),
+            package_family_name: "Microsoft.BingWeather_8wekyb3d8bbwe".to_string(),
+            manifest_path: Some(fake_manifest.to_string_lossy().to_string()),
+            is_provisioned: false,
+            owners: vec!["debloat".to_string()],
+        },
+        AppxSnapshotEntry {
+            package_name: "Microsoft.People".to_string(),
+            package_family_name: "Pkg\u{2019}; calc #".to_string(),
+            manifest_path: None,
+            is_provisioned: false,
+            owners: vec!["debloat".to_string()],
+        },
+        AppxSnapshotEntry {
+            package_name: "Microsoft.Todos".to_string(),
+            package_family_name: String::new(),
+            manifest_path: None,
+            is_provisioned: false,
+            owners: vec!["debloat".to_string()],
+        },
+    ];
+
+    let results = restore_appx_packages(&entries);
+    assert_eq!(results.len(), 4);
+    assert!(matches!(results[0], Err(TweakError::Debloat(_))));
+    assert!(results[0]
+        .as_ref()
+        .unwrap_err()
+        .to_string()
+        .contains("irreversible"));
+    assert!(matches!(results[1], Err(TweakError::Safety(_))));
+    assert!(matches!(results[2], Err(TweakError::Safety(_))));
+    assert!(matches!(results[3], Err(TweakError::Debloat(_))));
 }
 
 #[test]

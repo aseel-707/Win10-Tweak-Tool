@@ -2090,17 +2090,18 @@ impl Journal {
             }
         }
 
-        // Restore AppX entries
-        let mut appx_entries: Vec<crate::models::AppxSnapshotEntry> =
-            snapshot.appx.values().cloned().collect();
+        // Restore AppX entries in a single batched PowerShell invocation
+        let mut appx_entries: Vec<crate::models::AppxSnapshotEntry> = snapshot
+            .appx
+            .values()
+            .filter(|entry| should_restore(&entry.owners))
+            .cloned()
+            .collect();
         appx_entries.reverse();
 
-        for entry in appx_entries {
-            if !should_restore(&entry.owners) {
-                continue;
-            }
-
-            if let Err(e) = crate::debloat::restore_appx_package(&entry) {
+        let appx_results = crate::debloat::restore_appx_packages(&appx_entries);
+        for (entry, res) in appx_entries.into_iter().zip(appx_results) {
+            if let Err(e) = res {
                 for o in &entry.owners {
                     failed_keys.insert(o.clone());
                 }
