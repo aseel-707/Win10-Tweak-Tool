@@ -8,6 +8,7 @@ use crate::registry::{
 };
 use indexmap::IndexMap;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,18 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+
+enum TrackedNewerSnapshot {
+    Loaded {
+        filename: String,
+        snapshot: Box<Snapshot>,
+    },
+    Corrupt {
+        filename: String,
+        error: String,
+    },
+}
+
 struct RestoreFlagGuard<'a>(&'a Mutex<bool>);
 
 impl<'a> Drop for RestoreFlagGuard<'a> {
@@ -1413,7 +1426,228 @@ impl Journal {
         } else {
             None
         };
-        self.restore_snapshot_unlocked(snapshot_path, None, keys, startup_dir_override)
+        self.restore_snapshot_unlocked(snapshot_path, None, keys, startup_dir_override, None)
+            .map(|_| ())
+    }
+
+    fn check_newer_snapshot_overlap(
+        snapshot: &Snapshot,
+        newer_snap: &Snapshot,
+        f_name: &str,
+        keys: &[String],
+        selected_keys: &HashSet<&str>,
+    ) -> Result<()> {
+        if newer_snap.status == "Restored" {
+            return Ok(());
+        }
+        if keys.is_empty() || newer_snap.version != 3 {
+            return Err(TweakError::Journal(format!(
+                "Restore newer snapshot first: {f_name}"
+            )));
+        }
+
+        let newer_restored_keys: HashSet<&str> = newer_snap
+            .restored_keys
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        // 1. Check registry overlaps
+        for reg_entry in snapshot.registry.values() {
+            let has_selected_owner = reg_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_entry) =
+                    newer_snap.find_registry_entry(&reg_entry.path, &reg_entry.name)
+                {
+                    let has_unrestored = newer_entry
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (Registry).",
+                            f_name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 2. Check service overlaps
+        for svc_entry in snapshot.services.values() {
+            let has_selected_owner = svc_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_entry) = newer_snap.find_service_entry(&svc_entry.name) {
+                    let has_unrestored = newer_entry
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (Service {}).",
+                            f_name, svc_entry.name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 3. Check BCD overlaps
+        for bcd_entry in snapshot.bcd.values() {
+            let has_selected_owner = bcd_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_entry) = newer_snap.find_bcd_entry(&bcd_entry.name) {
+                    let has_unrestored = newer_entry
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (BCD {}).",
+                            f_name, bcd_entry.name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 4. Check DNS overlaps
+        for dns_entry in snapshot.dns.values() {
+            let has_selected_owner = dns_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_entry) = newer_snap.dns.values().find(|newer| {
+                    newer
+                        .interface_alias
+                        .eq_ignore_ascii_case(&dns_entry.interface_alias)
+                        || (!dns_entry.interface_guid.is_empty()
+                            && newer
+                                .interface_guid
+                                .eq_ignore_ascii_case(&dns_entry.interface_guid))
+                }) {
+                    let has_unrestored = newer_entry
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (DNS {}).",
+                            f_name, dns_entry.interface_alias
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 5. Check AppX overlaps
+        for appx_entry in snapshot.appx.values() {
+            let has_selected_owner = appx_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_entry) = newer_snap.find_appx_entry(&appx_entry.package_name) {
+                    let has_unrestored = newer_entry
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (AppX {}).",
+                            f_name, appx_entry.package_name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 6. Check TCP global settings overlaps
+        if let Some(tcp_entry) = &snapshot.tcp {
+            let has_selected_owner = tcp_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_tcp) = &newer_snap.tcp {
+                    let has_unrestored = newer_tcp
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (TCP Global Settings).",
+                            f_name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 7. Check Power overlaps
+        if let Some(power_snap) = &snapshot.power {
+            if let Some(newer_power) = &newer_snap.power {
+                let has_selected_owner = power_snap
+                    .owners
+                    .iter()
+                    .any(|o| selected_keys.contains(o.as_str()))
+                    || power_snap
+                        .settings
+                        .values()
+                        .any(|s| s.owners.iter().any(|o| selected_keys.contains(o.as_str())));
+                if has_selected_owner {
+                    let has_unrestored = newer_power
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()))
+                        || newer_power.settings.values().any(|s| {
+                            s.owners
+                                .iter()
+                                .any(|o| !newer_restored_keys.contains(o.as_str()))
+                        });
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (Power policy changes).",
+                            f_name
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 8. Check DoH overlaps
+        for doh_entry in snapshot.doh.values() {
+            let has_selected_owner = doh_entry
+                .owners
+                .iter()
+                .any(|o| selected_keys.contains(o.as_str()));
+            if has_selected_owner {
+                if let Some(newer_doh) = newer_snap.find_doh_entry(&doh_entry.server_address) {
+                    let has_unrestored = newer_doh
+                        .owners
+                        .iter()
+                        .any(|o| !newer_restored_keys.contains(o.as_str()));
+                    if has_unrestored {
+                        return Err(TweakError::Journal(format!(
+                            "Restore newer dependent options first: {} (DoH {}).",
+                            f_name, doh_entry.server_address
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn restore_snapshot_unlocked(
@@ -1422,7 +1656,8 @@ impl Journal {
         preloaded: Option<Snapshot>,
         keys: &[String],
         startup_dir_override: Option<&Path>,
-    ) -> Result<()> {
+        newer_snapshots: Option<&[TrackedNewerSnapshot]>,
+    ) -> Result<Snapshot> {
         if self.is_active() {
             return Err(TweakError::Journal(
                 "Finish the active transaction before restoring.".to_string(),
@@ -1443,8 +1678,39 @@ impl Journal {
             .file_name()
             .and_then(|f| f.to_str())
             .unwrap_or_default();
+        let selected_keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
 
-        {
+        if let Some(tracked_newer) = newer_snapshots {
+            for newer in tracked_newer {
+                match newer {
+                    TrackedNewerSnapshot::Corrupt {
+                        filename: f_name,
+                        error,
+                    } => {
+                        if f_name.as_str() > filename {
+                            return Err(TweakError::Journal(format!(
+                                "Cannot evaluate rollback safety because newer snapshot {} is corrupt: {}",
+                                f_name, error
+                            )));
+                        }
+                    }
+                    TrackedNewerSnapshot::Loaded {
+                        filename: f_name,
+                        snapshot: newer_snap,
+                    } => {
+                        if f_name.as_str() > filename {
+                            Self::check_newer_snapshot_overlap(
+                                &snapshot,
+                                newer_snap,
+                                f_name,
+                                keys,
+                                &selected_keys,
+                            )?;
+                        }
+                    }
+                }
+            }
+        } else {
             for item in fs::read_dir(&self.snapshot_dir)? {
                 let file_p = item?.path();
                 let f_name = file_p
@@ -1454,229 +1720,45 @@ impl Journal {
                 if f_name.starts_with("snapshot_") && f_name.ends_with(".json") && f_name > filename
                 {
                     let newer_snap = Self::read_json_snapshot(&file_p).map_err(|e| {
-                            TweakError::Journal(format!(
-                                "Cannot evaluate rollback safety because newer snapshot {} is corrupt: {}",
-                                f_name, e
-                            ))
-                        })?;
-                    if newer_snap.status != "Restored"
-                        && (keys.is_empty() || newer_snap.version != 3)
-                    {
-                        return Err(TweakError::Journal(format!(
-                            "Restore newer snapshot first: {f_name}"
-                        )));
-                    }
-                    if newer_snap.version == 3 {
-                        // 1. Check registry overlaps
-                        for reg_entry in snapshot.registry.values() {
-                            let has_selected_owner =
-                                reg_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_entry) =
-                                    newer_snap.find_registry_entry(&reg_entry.path, &reg_entry.name)
-                                {
-                                    let has_unrestored = newer_entry
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                            "Restore newer dependent options first: {} (Registry).",
-                                            f_name
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 2. Check service overlaps
-                        for svc_entry in snapshot.services.values() {
-                            let has_selected_owner =
-                                svc_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_entry) =
-                                    newer_snap.find_service_entry(&svc_entry.name)
-                                {
-                                    let has_unrestored = newer_entry
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                                "Restore newer dependent options first: {} (Service {}).",
-                                                f_name, svc_entry.name
-                                            )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 3. Check BCD overlaps
-                        for bcd_entry in snapshot.bcd.values() {
-                            let has_selected_owner =
-                                bcd_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_entry) =
-                                    newer_snap.find_bcd_entry(&bcd_entry.name)
-                                {
-                                    let has_unrestored = newer_entry
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                            "Restore newer dependent options first: {} (BCD {}).",
-                                            f_name, bcd_entry.name
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 4. Check DNS overlaps
-                        for dns_entry in snapshot.dns.values() {
-                            let has_selected_owner =
-                                dns_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_entry) = newer_snap.dns.values().find(|newer| {
-                                    newer
-                                        .interface_alias
-                                        .eq_ignore_ascii_case(&dns_entry.interface_alias)
-                                        || (!dns_entry.interface_guid.is_empty()
-                                            && newer
-                                                .interface_guid
-                                                .eq_ignore_ascii_case(&dns_entry.interface_guid))
-                                }) {
-                                    let has_unrestored = newer_entry
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                            "Restore newer dependent options first: {} (DNS {}).",
-                                            f_name, dns_entry.interface_alias
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 5. Check AppX overlaps
-                        for appx_entry in snapshot.appx.values() {
-                            let has_selected_owner =
-                                appx_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_entry) =
-                                    newer_snap.find_appx_entry(&appx_entry.package_name)
-                                {
-                                    let has_unrestored = newer_entry
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                            "Restore newer dependent options first: {} (AppX {}).",
-                                            f_name, appx_entry.package_name
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 6. Check TCP global settings overlaps
-                        if let Some(tcp_entry) = &snapshot.tcp {
-                            let has_selected_owner =
-                                tcp_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_tcp) = &newer_snap.tcp {
-                                    let has_unrestored = newer_tcp
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                                "Restore newer dependent options first: {} (TCP Global Settings).",
-                                                f_name
-                                            )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 7. Check Power overlaps
-                        if let Some(power_snap) = &snapshot.power {
-                            if let Some(newer_power) = &newer_snap.power {
-                                let has_selected_owner =
-                                    power_snap.owners.iter().any(|o| keys.contains(o))
-                                        || power_snap
-                                            .settings
-                                            .values()
-                                            .any(|s| s.owners.iter().any(|o| keys.contains(o)));
-                                if has_selected_owner {
-                                    let has_unrestored = newer_power
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o))
-                                        || newer_power.settings.values().any(|s| {
-                                            s.owners
-                                                .iter()
-                                                .any(|o| !newer_snap.restored_keys.contains(o))
-                                        });
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                                "Restore newer dependent options first: {} (Power policy changes).",
-                                                f_name
-                                            )));
-                                    }
-                                }
-                            }
-                        }
-
-                        // 8. Check DoH overlaps
-                        for doh_entry in snapshot.doh.values() {
-                            let has_selected_owner =
-                                doh_entry.owners.iter().any(|o| keys.contains(o));
-                            if has_selected_owner {
-                                if let Some(newer_doh) =
-                                    newer_snap.find_doh_entry(&doh_entry.server_address)
-                                {
-                                    let has_unrestored = newer_doh
-                                        .owners
-                                        .iter()
-                                        .any(|o| !newer_snap.restored_keys.contains(o));
-                                    if has_unrestored {
-                                        return Err(TweakError::Journal(format!(
-                                            "Restore newer dependent options first: {} (DoH {}).",
-                                            f_name, doh_entry.server_address
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-                    }
+                        TweakError::Journal(format!(
+                            "Cannot evaluate rollback safety because newer snapshot {} is corrupt: {}",
+                            f_name, e
+                        ))
+                    })?;
+                    Self::check_newer_snapshot_overlap(
+                        &snapshot,
+                        &newer_snap,
+                        f_name,
+                        keys,
+                        &selected_keys,
+                    )?;
                 }
             }
         }
 
         if self.is_dry_run() {
-            return Ok(());
+            return Ok(snapshot);
         }
 
         *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) = true;
         let _restore_guard = RestoreFlagGuard(&self.is_restoring);
         let mut errors = Vec::new();
-        let mut failed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut failed_keys: HashSet<String> = HashSet::new();
 
+        let restored_keys_set: HashSet<&str> =
+            snapshot.restored_keys.iter().map(String::as_str).collect();
         let should_restore = |owners: &[String]| {
             if owners.is_empty() {
-                return keys.is_empty();
+                return selected_keys.is_empty();
             }
             let pending = || {
                 owners
                     .iter()
-                    .filter(|o| !snapshot.restored_keys.contains(o))
+                    .filter(|o| !restored_keys_set.contains(o.as_str()))
             };
-            pending().next().is_some() && (keys.is_empty() || pending().all(|o| keys.contains(o)))
+            pending().next().is_some()
+                && (selected_keys.is_empty()
+                    || pending().all(|o| selected_keys.contains(o.as_str())))
         };
 
         // Restore registry entries in reverse order
@@ -2093,7 +2175,7 @@ impl Journal {
             return Err(TweakError::Journal(errors.join("; ")));
         }
 
-        Ok(())
+        Ok(snapshot)
     }
 
     pub fn revert(&self, keys: &[String]) -> Result<usize> {
@@ -2131,15 +2213,35 @@ impl Journal {
 
         files.sort_by(|a, b| b.0.cmp(&a.0)); // Descending order
 
-        for (_, path) in files {
+        let mut newer_snapshots: Vec<TrackedNewerSnapshot> = Vec::new();
+
+        for (name, path) in files {
             let snap = match Self::read_json_snapshot(&path) {
                 Ok(s) => s,
-                Err(_) => continue,
+                Err(e) => {
+                    newer_snapshots.push(TrackedNewerSnapshot::Corrupt {
+                        filename: name,
+                        error: e.to_string(),
+                    });
+                    continue;
+                }
             };
             if snap.version < 2 || snap.version > 3 {
+                if snap.status != "Restored" {
+                    newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                        filename: name,
+                        snapshot: Box::new(snap),
+                    });
+                }
                 continue;
             }
             if snap.version != 3 && !keys.is_empty() {
+                if snap.status != "Restored" {
+                    newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                        filename: name,
+                        snapshot: Box::new(snap),
+                    });
+                }
                 continue;
             }
             let pending: Vec<String> = snap
@@ -2159,12 +2261,30 @@ impl Journal {
             };
 
             if selected.is_empty() {
+                if snap.status != "Restored" {
+                    newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                        filename: name,
+                        snapshot: Box::new(snap),
+                    });
+                }
                 continue;
             }
 
             let restore_keys: &[String] = if keys.is_empty() { &[] } else { &selected };
 
-            self.restore_snapshot_unlocked(&path, Some(snap), restore_keys, startup_dir_override)?;
+            let updated_snap = self.restore_snapshot_unlocked(
+                &path,
+                Some(snap),
+                restore_keys,
+                startup_dir_override,
+                Some(&newer_snapshots),
+            )?;
+            if updated_snap.status != "Restored" {
+                newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                    filename: name,
+                    snapshot: Box::new(updated_snap),
+                });
+            }
             restored_count += selected.len();
 
             remaining.retain(|k| !selected.contains(k));
