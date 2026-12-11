@@ -3,11 +3,16 @@
 
 pub mod a11y;
 pub mod bidi;
+mod review_modal;
 pub mod widgets;
 
 use bidi::{shape_arabic, shape_arabic_wrapped, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
+use review_modal::{
+    render_active_modal, render_pending_restart_banner, ActiveModal, ModalAction,
+    PlanReviewModalState, RestoreConfirmModalState,
+};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -29,11 +34,12 @@ use win_tweak_core::maintenance::{
     test_disk_health, test_winget_available, upgrade_all_winget_apps, DiskHealthInfo,
 };
 use win_tweak_core::measure_system_responsiveness;
+use win_tweak_core::models::ProfileDiffReport;
 use win_tweak_core::network::benchmark_dns_providers;
 use win_tweak_core::network::DnsBenchmarkResult;
 use win_tweak_core::operations::{invoke_tweak_batch, BatchResult};
-use win_tweak_core::plan::get_tweak_plan;
-use win_tweak_core::presets::presets_map;
+use win_tweak_core::plan::{get_tweak_plan, TweakPlan};
+use win_tweak_core::presets::{diff_keys, presets_map};
 use win_tweak_core::recommend_preset;
 use win_tweak_core::{
     audit_anticheat_compliance, get_current_process_memory_mb, get_startup_programs,
@@ -424,10 +430,17 @@ enum WorkerMessage {
         announce: bool,
         clears_busy: bool,
     },
+    PlanPreviewReady {
+        request_id: u64,
+        plan: TweakPlan,
+        diff: std::result::Result<ProfileDiffReport, String>,
+    },
     ApplyComplete {
         result: std::result::Result<BatchResult, String>,
+        error_ar: Option<String>,
         enable_auto_booster: bool,
         enable_auto_ram: bool,
+        restore_point_notice: Option<(String, String)>,
     },
     RestoreComplete {
         result: std::result::Result<usize, String>,
@@ -549,6 +562,9 @@ pub struct TweakToolApp {
     startup_loading: bool,
     startup_selected_idx: Option<usize>,
     apps_selected: HashSet<String>,
+    active_modal: Option<ActiveModal>,
+    next_plan_request_id: u64,
+    pending_restart_keys: Vec<String>,
     worker_tx: mpsc::Sender<WorkerMessage>,
     worker_rx: mpsc::Receiver<WorkerMessage>,
 }
@@ -690,6 +706,9 @@ impl Default for TweakToolApp {
             startup_loading: false,
             startup_selected_idx: None,
             apps_selected: HashSet::new(),
+            active_modal: None,
+            next_plan_request_id: 0,
+            pending_restart_keys: Vec::new(),
             worker_tx,
             worker_rx,
         }
@@ -814,10 +833,46 @@ impl TweakToolApp {
                         );
                     }
                 }
+                WorkerMessage::PlanPreviewReady {
+                    request_id,
+                    plan,
+                    diff,
+                } => {
+                    let status_update = if let Some(ActiveModal::PlanReview(ref mut modal)) =
+                        self.active_modal
+                    {
+                        if modal.request_id == request_id {
+                            let summary = (plan.success, plan.items.len(), plan.message.clone());
+                            modal.apply_result(plan, diff);
+                            Some(summary)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((success, count, message)) = status_update {
+                        if success {
+                            self.set_status(
+                                format!("الخطة جاهزة: {} خيار مدعوم جاهز للتطبيق.", count),
+                                format!("Plan ready: {} supported tweak(s) ready to apply.", count),
+                                false,
+                            );
+                        } else {
+                            self.set_status(
+                                format!("تعذر تجهيز الخطة: {}", message),
+                                message,
+                                true,
+                            );
+                        }
+                    }
+                }
                 WorkerMessage::ApplyComplete {
                     result,
+                    error_ar,
                     enable_auto_booster,
                     enable_auto_ram,
+                    restore_point_notice,
                 } => {
                     self.is_busy = false;
                     self.daemon_stopping = false;
@@ -825,6 +880,26 @@ impl TweakToolApp {
                         Ok(res) => {
                             if let Some(p) = res.snapshot_path {
                                 self.last_snapshot = Some(p.display().to_string());
+                            }
+                            let succeeded_keys: Vec<String> = res
+                                .results
+                                .iter()
+                                .filter(|item| item.success)
+                                .map(|item| item.key.clone())
+                                .collect();
+                            if !succeeded_keys.is_empty() {
+                                let catalog = catalog_slice();
+                                let catalog_keys: Vec<&str> =
+                                    catalog.iter().map(|t| t.key).collect();
+                                let applied_plan =
+                                    get_tweak_plan(&succeeded_keys, &catalog_keys, true);
+                                for item in applied_plan.items {
+                                    if item.requires_restart
+                                        && !self.pending_restart_keys.contains(&item.key)
+                                    {
+                                        self.pending_restart_keys.push(item.key);
+                                    }
+                                }
                             }
                             if res.success {
                                 if enable_auto_booster || enable_auto_ram {
@@ -840,14 +915,29 @@ impl TweakToolApp {
                                     }
                                 }
                                 let count = res.results.len();
-                                self.set_status(
-                                    format!("تم تطبيق {} خياراً بنجاح وحفظ لقطة الاسترجاع.", count),
-                                    format!(
-                                        "Applied {} tweak(s) successfully and saved rollback snapshot.",
-                                        count
+                                let (ar_msg, en_msg) = match restore_point_notice {
+                                    Some((rp_ar, rp_en)) => (
+                                        format!(
+                                            "تم تطبيق {} خياراً بنجاح وحفظ لقطة الاسترجاع. ({})",
+                                            count, rp_ar
+                                        ),
+                                        format!(
+                                            "Applied {} tweak(s) successfully and saved rollback snapshot. ({})",
+                                            count, rp_en
+                                        ),
                                     ),
-                                    false,
-                                );
+                                    None => (
+                                        format!(
+                                            "تم تطبيق {} خياراً بنجاح وحفظ لقطة الاسترجاع.",
+                                            count
+                                        ),
+                                        format!(
+                                            "Applied {} tweak(s) successfully and saved rollback snapshot.",
+                                            count
+                                        ),
+                                    ),
+                                };
+                                self.set_status(ar_msg, en_msg, false);
                             } else {
                                 self.set_status(
                                     format!("تعذر إتمام التطبيق:\n{}", res.message),
@@ -857,11 +947,9 @@ impl TweakToolApp {
                             }
                         }
                         Err(e) => {
-                            self.set_status(
-                                format!("خطأ أثناء التطبيق:\n{}", e),
-                                format!("Error while applying:\n{}", e),
-                                true,
-                            );
+                            let ar_msg =
+                                error_ar.unwrap_or_else(|| format!("خطأ أثناء التطبيق:\n{}", e));
+                            self.set_status(ar_msg, format!("Error while applying:\n{}", e), true);
                         }
                     }
                 }
@@ -1591,12 +1679,7 @@ impl TweakToolApp {
         }
     }
 
-    fn apply_selected(&mut self, ctx: &egui::Context) {
-        if self.is_busy {
-            return;
-        }
-        self.is_busy = true;
-
+    fn ordered_selected_keys(&self) -> Vec<String> {
         let catalog = catalog_slice();
         let mut ordered_keys: Vec<String> = Vec::with_capacity(self.selected_keys.len());
         for tweak in catalog {
@@ -1609,6 +1692,74 @@ impl TweakToolApp {
                 ordered_keys.push(key.clone());
             }
         }
+        ordered_keys
+    }
+
+    fn is_plan_review_loading(&self) -> bool {
+        matches!(
+            self.active_modal,
+            Some(ActiveModal::PlanReview(ref m)) if m.loading
+        )
+    }
+
+    fn open_plan_review(&mut self, ctx: &egui::Context, confirm_mode: bool) {
+        let ordered_keys = self.ordered_selected_keys();
+        self.next_plan_request_id = self.next_plan_request_id.wrapping_add(1);
+        let request_id = self.next_plan_request_id;
+
+        self.active_modal = Some(ActiveModal::PlanReview(Box::new(
+            PlanReviewModalState::loading(request_id, confirm_mode, ordered_keys.clone()),
+        )));
+
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        if std::thread::Builder::new()
+            .name("win-tweak-plan-preview".to_string())
+            .spawn(move || {
+                let catalog = catalog_slice();
+                let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
+                let plan = get_tweak_plan(&ordered_keys, &catalog_keys, true);
+                let diff = if plan.success {
+                    diff_keys(&ordered_keys, true).map_err(|e| e.to_string())
+                } else {
+                    Err(plan.message.clone())
+                };
+                let _ = tx.send(WorkerMessage::PlanPreviewReady {
+                    request_id,
+                    plan,
+                    diff,
+                });
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.active_modal = None;
+            self.set_status(
+                "تعذر تشغيل مهمة فحص الخطة في الخلفية.",
+                "Failed to spawn background plan review worker.",
+                true,
+            );
+        }
+    }
+
+    fn open_restore_confirm(&mut self) {
+        self.active_modal = Some(ActiveModal::RestoreConfirm(RestoreConfirmModalState {
+            last_snapshot: self.last_snapshot.clone(),
+            daemon_running: self.daemon.is_running(),
+        }));
+    }
+
+    fn apply_selected_keys(
+        &mut self,
+        ctx: &egui::Context,
+        ordered_keys: Vec<String>,
+        create_restore_point: bool,
+    ) {
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
 
         let enable_auto_booster = ordered_keys.iter().any(|k| k == "autoBooster");
         let enable_auto_ram = ordered_keys.iter().any(|k| k == "autoRamClean");
@@ -1625,11 +1776,19 @@ impl TweakToolApp {
         };
         let daemon_snap = Arc::clone(&self.daemon.snapshot);
 
-        self.set_status(
-            "جارٍ تطبيق التعديلات المختارة وحفظ لقطة الاسترجاع...",
-            "Applying selected tweaks and saving rollback snapshot...",
-            false,
-        );
+        if create_restore_point {
+            self.set_status(
+                "جارٍ إنشاء نقطة استعادة النظام ثم تطبيق التعديلات المختارة...",
+                "Creating Windows System Restore Point and applying selected tweaks...",
+                false,
+            );
+        } else {
+            self.set_status(
+                "جارٍ تطبيق التعديلات المختارة وحفظ لقطة الاسترجاع...",
+                "Applying selected tweaks and saving rollback snapshot...",
+                false,
+            );
+        }
 
         let journal = Arc::clone(&self.journal);
         let tx = self.worker_tx.clone();
@@ -1645,12 +1804,60 @@ impl TweakToolApp {
                     s.active_games.clear();
                     s.timer_locked = false;
                 }
+
+                let mut restore_point_notice = None;
+                if create_restore_point {
+                    match create_system_restore_point("Win10-Tweak-Tool Pre-Apply Restore Point") {
+                        Ok(RestorePointResult::Created) => {}
+                        Ok(RestorePointResult::Throttled) => {
+                            restore_point_notice = Some((
+                                RestorePointResult::Throttled.message_ar().to_string(),
+                                RestorePointResult::Throttled.message_en().to_string(),
+                            ));
+                        }
+                        Ok(
+                            other @ (RestorePointResult::SkippedDisabled
+                            | RestorePointResult::Failed),
+                        ) => {
+                            let _ = tx.send(WorkerMessage::ApplyComplete {
+                                result: Err(other.message_en().to_string()),
+                                error_ar: Some(other.message_ar().to_string()),
+                                enable_auto_booster,
+                                enable_auto_ram,
+                                restore_point_notice: None,
+                            });
+                            ctx_clone.request_repaint();
+                            return;
+                        }
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            let _ = tx.send(WorkerMessage::ApplyComplete {
+                                result: Err(format!(
+                                    "Failed to create System Restore Point: {}",
+                                    err_str
+                                )),
+                                error_ar: Some(format!(
+                                    "فشل إنشاء نقطة استعادة النظام قبل التطبيق: {}",
+                                    err_str
+                                )),
+                                enable_auto_booster,
+                                enable_auto_ram,
+                                restore_point_notice: None,
+                            });
+                            ctx_clone.request_repaint();
+                            return;
+                        }
+                    }
+                }
+
                 let result =
                     invoke_tweak_batch(&ordered_keys, true, &journal).map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::ApplyComplete {
                     result,
+                    error_ar: None,
                     enable_auto_booster,
                     enable_auto_ram,
+                    restore_point_notice,
                 });
                 ctx_clone.request_repaint();
             })
@@ -1661,19 +1868,10 @@ impl TweakToolApp {
         }
     }
 
+    #[allow(dead_code)]
     fn preview_plan(&mut self) {
         let catalog = catalog_slice();
-        let mut ordered_keys: Vec<String> = Vec::with_capacity(self.selected_keys.len());
-        for tweak in catalog {
-            if self.selected_keys.contains(tweak.key) {
-                ordered_keys.push(tweak.key.to_string());
-            }
-        }
-        for key in &self.selected_keys {
-            if !ordered_keys.contains(key) {
-                ordered_keys.push(key.clone());
-            }
-        }
+        let ordered_keys = self.ordered_selected_keys();
         let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
         let plan = get_tweak_plan(&ordered_keys, &catalog_keys, true);
 
@@ -1754,6 +1952,7 @@ impl TweakToolApp {
             || self.winget_probing
             || self.startup_loading
             || self.daemon_stopping
+            || self.is_plan_review_loading()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         } else {
@@ -2039,7 +2238,7 @@ impl TweakToolApp {
                         let apply_btn =
                             localized_button_styled(ui, &apply_label, can_apply, |rt| rt);
                         if apply_btn.clicked() {
-                            self.apply_selected(ctx);
+                            self.open_plan_review(ctx, true);
                         }
 
                         // If not admin, show prominent Run as Admin button right next to Apply
@@ -2060,7 +2259,7 @@ impl TweakToolApp {
                         // Plan Preview Button
                         let plan_label = self.tr_fmt("📋 معاينة الخطة", "📋 Preview Plan");
                         if localized_button(ui, &plan_label).clicked() {
-                            self.preview_plan();
+                            self.open_plan_review(ctx, false);
                         }
 
                         // Rollback / Restore Button
@@ -2075,7 +2274,7 @@ impl TweakToolApp {
                             |rt| rt,
                         );
                         if restore_btn.clicked() {
-                            self.restore_defaults(ctx);
+                            self.open_restore_confirm();
                         }
 
                         // Quick Flush RAM
@@ -2233,6 +2432,12 @@ impl TweakToolApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             let main_name = raw_text(self.lang, "المحتوى الرئيسي والتعديلات", "Main Tweak Content");
             a11y::landmark_region(ui, "a11y_landmark_main", Role::Main, main_name, |ui| {
+                render_pending_restart_banner(
+                    ui,
+                    self.lang,
+                    self.theme,
+                    &mut self.pending_restart_keys,
+                );
                 // Top Toolbar: Search Bar + Select All / Deselect All
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -2290,6 +2495,38 @@ impl TweakToolApp {
                 });
             });
         });
+
+        // ---------------- MODAL OVERLAYS: Plan Review & Rollback Confirm ----------------
+        let modal_action = if let Some(ref mut modal) = self.active_modal {
+            render_active_modal(
+                ctx,
+                modal,
+                self.lang,
+                self.theme,
+                self.is_admin,
+                self.is_busy,
+            )
+        } else {
+            ModalAction::None
+        };
+
+        match modal_action {
+            ModalAction::None => {}
+            ModalAction::Close => {
+                self.active_modal = None;
+            }
+            ModalAction::ConfirmApply {
+                keys,
+                create_restore_point,
+            } => {
+                self.active_modal = None;
+                self.apply_selected_keys(ctx, keys, create_restore_point);
+            }
+            ModalAction::ConfirmRestore => {
+                self.active_modal = None;
+                self.restore_defaults(ctx);
+            }
+        }
     }
 }
 
@@ -3170,7 +3407,7 @@ impl TweakToolApp {
         });
 
         if restore_clicked {
-            self.restore_defaults(ui.ctx());
+            self.open_restore_confirm();
         } else if rp_clicked {
             self.start_restore_point(ui.ctx());
         }
@@ -5210,5 +5447,321 @@ mod tests {
         assert!(app
             .status_message
             .contains("Startup programs list refreshed successfully"));
+    }
+
+    #[test]
+    fn test_plan_review_modal_loading_ready_and_stale_request_ignored() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_admin = true;
+        app.selected_keys = ["telemetry", "fast_startup", "debloat"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // Build a deterministic plan + diff payload
+        let catalog = catalog_slice();
+        let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
+        let keys = app.ordered_selected_keys();
+        let plan = get_tweak_plan(&keys, &catalog_keys, true);
+        let diff_report = ProfileDiffReport {
+            profile_path: None,
+            total_options: keys.len(),
+            checksum_verified: None,
+            expected_checksum: None,
+            calculated_checksum: None,
+            items: vec![
+                win_tweak_core::models::RegistryDiffItem {
+                    tweak_key: "telemetry".to_string(),
+                    path: "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection"
+                        .to_string(),
+                    name: "AllowTelemetry".to_string(),
+                    kind: "DWord".to_string(),
+                    current_value: Some(1.into()),
+                    proposed_value: 0.into(),
+                    will_change: true,
+                },
+                win_tweak_core::models::RegistryDiffItem {
+                    tweak_key: "fast_startup".to_string(),
+                    path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power"
+                        .to_string(),
+                    name: "HiberbootEnabled".to_string(),
+                    kind: "DWord".to_string(),
+                    current_value: Some(0.into()),
+                    proposed_value: 0.into(),
+                    will_change: false,
+                },
+            ],
+            changes_count: 1,
+            unchanged_count: 1,
+            uncovered_operations: vec![
+                "debloat: Removes user-installed bloatware packages via PowerShell AppX cmdlets"
+                    .to_string(),
+            ],
+        };
+
+        // Deterministically verify loading spinner UI and stale request_id filtering
+        let deterministic_req_id = 9001;
+        app.active_modal = Some(ActiveModal::PlanReview(Box::new(
+            PlanReviewModalState::loading(deterministic_req_id, true, keys.clone()),
+        )));
+        assert!(!app.is_busy);
+        assert!(app.is_plan_review_loading());
+
+        let loading_out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(
+            &loading_out.shapes,
+            "Analyzing execution plan and computing dry-run registry diffs..."
+        )
+        .is_some());
+
+        // Stale request_id must be ignored while modal remains in loading state
+        let _ = app.worker_tx.send(WorkerMessage::PlanPreviewReady {
+            request_id: deterministic_req_id + 1,
+            plan: plan.clone(),
+            diff: Ok(diff_report.clone()),
+        });
+        app.poll_worker_results(None);
+        assert!(app.is_plan_review_loading());
+
+        let (unsupported, irreversible, _sensitive, restart) =
+            review_modal::plan_warning_summary(&plan);
+        assert_eq!(unsupported, 0);
+        assert!(irreversible >= 1, "debloat must be marked irreversible");
+        assert!(restart >= 1, "fast_startup must require restart");
+
+        // Verify diff filtering helper
+        assert_eq!(
+            review_modal::filter_diff_items(&diff_report, true, "").len(),
+            1
+        );
+        assert_eq!(
+            review_modal::filter_diff_items(&diff_report, false, "").len(),
+            2
+        );
+        assert_eq!(
+            review_modal::filter_diff_items(&diff_report, false, "Hiberboot").len(),
+            1
+        );
+
+        let _ = app.worker_tx.send(WorkerMessage::PlanPreviewReady {
+            request_id: deterministic_req_id,
+            plan,
+            diff: Ok(diff_report),
+        });
+        app.poll_worker_results(None);
+        assert!(!app.is_plan_review_loading());
+
+        let ready_out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&ready_out.shapes, "AllowTelemetry").is_some());
+        assert!(find_text_center(&ready_out.shapes, "Confirm & Apply (3)").is_some());
+
+        // End-to-end background worker test via open_plan_review must not spawn apply batch
+        app.open_plan_review(&ctx, true);
+        assert!(!app.is_busy);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.is_plan_review_loading() && std::time::Instant::now() < deadline {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.is_plan_review_loading());
+        assert!(!app.is_busy);
+    }
+
+    #[test]
+    fn test_restore_confirm_modal_and_pending_restart_banner() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_admin = true;
+        app.last_snapshot =
+            Some("C:\\Users\\Test\\WindowsTweakTool_Backup\\snapshot_001.json".to_string());
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // Opening restore confirmation modal must not spawn restore worker
+        app.open_restore_confirm();
+        assert!(!app.is_busy);
+        let modal_out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&modal_out.shapes, "Confirm & Restore").is_some());
+        assert!(find_text_center(&modal_out.shapes, "snapshot_001.json").is_some());
+
+        // Close modal and simulate ApplyComplete with restart-requiring tweaks
+        app.active_modal = None;
+        let batch = BatchResult {
+            success: true,
+            results: vec![
+                win_tweak_core::operations::BatchResultItem {
+                    key: "fast_startup".to_string(),
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                },
+                win_tweak_core::operations::BatchResultItem {
+                    key: "telemetry".to_string(),
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                },
+            ],
+            snapshot_path: None,
+            message: "Applied 2 tweaks".to_string(),
+            title: "Done".to_string(),
+            icon: "Information".to_string(),
+        };
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Ok(batch),
+            error_ar: None,
+            enable_auto_booster: false,
+            enable_auto_ram: false,
+            restore_point_notice: None,
+        });
+        app.poll_worker_results(None);
+        assert_eq!(app.pending_restart_keys, vec!["fast_startup".to_string()]);
+
+        let banner_out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        assert!(
+            find_text_center(&banner_out.shapes, "Restart Required: 1 applied tweak(s)").is_some()
+        );
+        assert!(find_text_center(&banner_out.shapes, "Dismiss").is_some());
+    }
+
+    #[test]
+    fn test_modals_and_restart_banner_arabic_accesskit_and_all_themes() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.is_admin = true;
+        app.pending_restart_keys = vec!["fast_startup".to_string(), "gamemode".to_string()];
+
+        let catalog = catalog_slice();
+        let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
+        let keys = vec![
+            "telemetry".to_string(),
+            "fast_startup".to_string(),
+            "debloat".to_string(),
+        ];
+        let plan = get_tweak_plan(&keys, &catalog_keys, true);
+        let diff_report = ProfileDiffReport {
+            profile_path: None,
+            total_options: keys.len(),
+            checksum_verified: None,
+            expected_checksum: None,
+            calculated_checksum: None,
+            items: vec![win_tweak_core::models::RegistryDiffItem {
+                tweak_key: "telemetry".to_string(),
+                path: "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection".to_string(),
+                name: "AllowTelemetry".to_string(),
+                kind: "DWord".to_string(),
+                current_value: None,
+                proposed_value: 0.into(),
+                will_change: true,
+            }],
+            changes_count: 1,
+            unchanged_count: 0,
+            uncovered_operations: vec!["debloat: Removes user-installed bloatware".to_string()],
+        };
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        let themes = [
+            AppTheme::DarkObsidian,
+            AppTheme::MidnightOled,
+            AppTheme::CyberNeon,
+        ];
+        let langs = [AppLang::Arabic, AppLang::English];
+
+        for theme in themes {
+            app.theme = theme;
+            for lang in langs {
+                app.set_lang(lang);
+
+                // 1. Plan review modal (Diffs tab + Advisories tab)
+                let mut state = PlanReviewModalState::loading(1, true, keys.clone());
+                state.apply_result(plan.clone(), Ok(diff_report.clone()));
+                state.active_tab = review_modal::ReviewModalTab::Diffs;
+                app.active_modal = Some(ActiveModal::PlanReview(Box::new(state)));
+
+                let out_diffs = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                let update_diffs = out_diffs
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit update expected for plan review diffs tab");
+                for (_, node) in &update_diffs.nodes {
+                    if let Some(name) = node.name() {
+                        assert!(
+                            !contains_presentation_forms(name),
+                            "AccessKit node leaked Presentation Forms-B in diffs modal ({:?}, {:?}): {:?}",
+                            theme,
+                            lang,
+                            name
+                        );
+                    }
+                }
+
+                if let Some(ActiveModal::PlanReview(ref mut m)) = app.active_modal {
+                    m.active_tab = review_modal::ReviewModalTab::Advisories;
+                }
+                let out_adv = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                let update_adv = out_adv
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit update expected for plan review advisories tab");
+                for (_, node) in &update_adv.nodes {
+                    if let Some(name) = node.name() {
+                        assert!(
+                            !contains_presentation_forms(name),
+                            "AccessKit node leaked Presentation Forms-B in advisories modal ({:?}, {:?}): {:?}",
+                            theme,
+                            lang,
+                            name
+                        );
+                    }
+                }
+
+                // 2. Restore confirmation modal
+                app.open_restore_confirm();
+                let out_restore = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                let update_restore = out_restore
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit update expected for restore confirm modal");
+                for (_, node) in &update_restore.nodes {
+                    if let Some(name) = node.name() {
+                        assert!(
+                            !contains_presentation_forms(name),
+                            "AccessKit node leaked Presentation Forms-B in restore modal ({:?}, {:?}): {:?}",
+                            theme,
+                            lang,
+                            name
+                        );
+                    }
+                }
+            }
+        }
     }
 }
