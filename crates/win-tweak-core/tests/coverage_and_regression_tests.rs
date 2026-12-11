@@ -376,7 +376,9 @@ fn test_journal_file_move_rollback_collision_keeps_partially_restored() {
     let snap_path = journal_dir.join("snapshot_20261120_120000_000_collision.json");
     fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
 
-    let err = journal.restore_snapshot(&snap_path, &[]).unwrap_err();
+    let err = journal
+        .restore_snapshot_with_startup_dir(&snap_path, &[], &startup_dir)
+        .unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("already occupied") || msg.contains("Cannot restore startup file"),

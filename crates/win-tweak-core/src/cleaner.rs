@@ -845,7 +845,7 @@ fn lock_directory_chain(path: &Path, root: &Path) -> Result<Vec<SafeHandle>> {
     paths.into_iter().map(open_verified_dir_handle).collect()
 }
 
-fn lock_local_directory(path: &Path) -> Result<Vec<SafeHandle>> {
+pub(crate) fn lock_local_directory(path: &Path) -> Result<Vec<SafeHandle>> {
     let volume = path
         .ancestors()
         .last()

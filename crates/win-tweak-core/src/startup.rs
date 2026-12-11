@@ -110,19 +110,36 @@ pub fn get_startup_programs() -> Result<Vec<StartupProgram>> {
     Ok(list)
 }
 
+pub(crate) fn resolve_user_startup_dir() -> Result<PathBuf> {
+    crate::cleaner::shell_folder(windows::Win32::UI::Shell::CSIDL_STARTUP)
+}
+
 pub fn get_user_startup_dir() -> Option<PathBuf> {
-    if let Ok(app_data) = std::env::var("APPDATA") {
-        let p = Path::new(&app_data).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup");
-        Some(p)
-    } else {
-        None
-    }
+    resolve_user_startup_dir().ok()
 }
 
 pub fn set_startup_program_state(
     item: &StartupProgram,
     enable: bool,
     journal: &Journal,
+) -> Result<()> {
+    set_startup_program_state_inner(item, enable, journal, None)
+}
+
+pub fn set_startup_program_state_with_dir(
+    item: &StartupProgram,
+    enable: bool,
+    journal: &Journal,
+    startup_dir: &Path,
+) -> Result<()> {
+    set_startup_program_state_inner(item, enable, journal, Some(startup_dir))
+}
+
+fn set_startup_program_state_inner(
+    item: &StartupProgram,
+    enable: bool,
+    journal: &Journal,
+    startup_dir_override: Option<&Path>,
 ) -> Result<()> {
     if item.enabled == enable {
         return Ok(());
@@ -137,7 +154,7 @@ pub fn set_startup_program_state(
         false
     };
 
-    let op_res = apply_startup_program_state(item, enable, journal);
+    let op_res = apply_startup_program_state(item, enable, journal, startup_dir_override);
 
     if started_tx {
         journal.set_current_key(None);
@@ -181,25 +198,118 @@ fn resolve_allowed_run_key(raw_reg_path: &str) -> Result<&'static str> {
 }
 
 #[cfg(windows)]
-fn move_file_no_overwrite(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn move_file_no_overwrite(src: &Path, dst: &Path) -> Result<()> {
+    use crate::cleaner::{SafeHandle, FILE_ATTRIBUTE_REPARSE_POINT_MASK};
+    use std::ffi::c_void;
+    use std::mem::{offset_of, size_of};
     use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{addr_of_mut, copy_nonoverlapping};
     use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::MoveFileW;
+    use windows::Win32::Foundation::{BOOLEAN, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
 
     let mut src_wide: Vec<u16> = src.as_os_str().encode_wide().collect();
-    let mut dst_wide: Vec<u16> = dst.as_os_str().encode_wide().collect();
-    if src_wide.contains(&0) || dst_wide.contains(&0) {
+    let dst_wide: Vec<u16> = dst.as_os_str().encode_wide().collect();
+    if src_wide.is_empty() || dst_wide.is_empty() || src_wide.contains(&0) || dst_wide.contains(&0)
+    {
         return Err(TweakError::Safety(
-            "Startup file path must not contain NUL bytes".to_string(),
+            "Startup file path must be non-empty and must not contain NUL bytes".to_string(),
         ));
     }
     src_wide.push(0);
-    dst_wide.push(0);
+
+    // Open the source file without following reparse points and without FILE_SHARE_DELETE
+    // so another process cannot rename or delete it while we inspect and rename via handle.
+    let handle_raw = unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(src_wide.as_ptr()),
+            0x00010000 | 0x0080, // DELETE | FILE_READ_ATTRIBUTES
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    };
+
+    let handle = match handle_raw {
+        Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => SafeHandle(h),
+        Err(e) => {
+            return Err(TweakError::System(format!(
+                "Failed to open startup file handle for rename {:?}: {}",
+                src, e
+            )));
+        }
+        _ => {
+            return Err(TweakError::Safety(format!(
+                "Invalid handle returned for startup file {:?}",
+                src
+            )));
+        }
+    };
+
+    // Verify on the open kernel handle that the source is a regular file and not a reparse point.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if let Err(e) = unsafe { GetFileInformationByHandle(handle.0, &mut info) } {
+        return Err(TweakError::Safety(format!(
+            "Failed to query startup file information by handle for {:?}: {}",
+            src, e
+        )));
+    }
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
+        return Err(TweakError::Safety(format!(
+            "Refusing to rename startup reparse point / symlink: {:?}",
+            src
+        )));
+    }
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Err(TweakError::Safety(format!(
+            "Refusing to rename directory as startup file: {:?}",
+            src
+        )));
+    }
+
+    let file_name_bytes = dst_wide
+        .len()
+        .checked_mul(size_of::<u16>())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| {
+            TweakError::Safety("Destination startup file path is too long".to_string())
+        })?;
+
+    let header_offset = offset_of!(FILE_RENAME_INFO, FileName);
+    let required_bytes = header_offset
+        .checked_add((dst_wide.len() + 1) * size_of::<u16>())
+        .ok_or_else(|| {
+            TweakError::Safety("Destination startup file path is too long".to_string())
+        })?;
+    let info_size = required_bytes.max(size_of::<FILE_RENAME_INFO>());
+    let info_size_u32 = u32::try_from(info_size)
+        .map_err(|_| TweakError::Safety("Destination startup file path is too long".to_string()))?;
+
+    // 8-byte aligned zeroed buffer satisfying align_of::<FILE_RENAME_INFO>().
+    let mut buf = vec![0u64; info_size.div_ceil(size_of::<u64>())];
+    let rename_ptr = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
 
     unsafe {
-        MoveFileW(
-            PCWSTR::from_raw(src_wide.as_ptr()),
-            PCWSTR::from_raw(dst_wide.as_ptr()),
+        (*rename_ptr).Anonymous.ReplaceIfExists = BOOLEAN(0);
+        (*rename_ptr).RootDirectory = HANDLE::default();
+        (*rename_ptr).FileNameLength = file_name_bytes;
+        let name_ptr = addr_of_mut!((*rename_ptr).FileName) as *mut u16;
+        copy_nonoverlapping(dst_wide.as_ptr(), name_ptr, dst_wide.len());
+        *name_ptr.add(dst_wide.len()) = 0;
+
+        SetFileInformationByHandle(
+            handle.0,
+            FileRenameInfo,
+            rename_ptr as *const c_void,
+            info_size_u32,
         )
     }
     .map_err(|e| {
@@ -211,7 +321,7 @@ fn move_file_no_overwrite(src: &Path, dst: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn move_file_no_overwrite(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn move_file_no_overwrite(src: &Path, dst: &Path) -> Result<()> {
     std::fs::rename(src, dst)
         .map_err(|e| TweakError::System(format!("Failed to rename startup file: {}", e)))
 }
@@ -220,6 +330,7 @@ fn apply_startup_program_state(
     item: &StartupProgram,
     enable: bool,
     journal: &Journal,
+    startup_dir_override: Option<&Path>,
 ) -> Result<()> {
     if item.location.contains("Run") {
         let active_path = resolve_allowed_run_key(&item.reg_path)?;
@@ -257,9 +368,27 @@ fn apply_startup_program_state(
             )));
         }
 
-        let startup_dir = get_user_startup_dir().ok_or_else(|| {
-            TweakError::Safety("Could not resolve user startup folder path".to_string())
-        })?;
+        let startup_dir = match startup_dir_override {
+            Some(dir) => dir.to_path_buf(),
+            None => resolve_user_startup_dir().map_err(|_| {
+                TweakError::Safety("Could not resolve user startup folder path".to_string())
+            })?,
+        };
+
+        if !startup_dir.is_absolute()
+            || startup_dir
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(TweakError::Safety(format!(
+                "Invalid user startup directory path: {:?}",
+                startup_dir
+            )));
+        }
+
+        // Pin the entire directory chain from the volume root to Startup before canonicalization
+        // so no ancestor or Startup itself can be a junction or swapped during the toggle.
+        let _startup_guard = crate::cleaner::lock_local_directory(&startup_dir)?;
 
         // Reject reparse points / symlinks before canonicalization
         if crate::cleaner::is_reparse_point(&startup_dir)
@@ -349,5 +478,61 @@ fn apply_startup_program_state(
             "Unsupported startup item location: {}",
             item.location
         )))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_lock_local_directory_blocks_renaming_startup_and_ancestors() {
+        let tmp = tempdir().unwrap();
+        let programs = tmp
+            .path()
+            .join("AppData\\Microsoft\\Windows\\Start Menu\\Programs");
+        let startup = programs.join("Startup");
+        fs::create_dir_all(&startup).unwrap();
+
+        let guard = crate::cleaner::lock_local_directory(&startup).unwrap();
+
+        let renamed_startup = programs.join("Startup_Renamed");
+        assert!(
+            fs::rename(&startup, &renamed_startup).is_err(),
+            "Holding lock_local_directory guard must block renaming Startup"
+        );
+
+        let renamed_programs = tmp
+            .path()
+            .join("AppData\\Microsoft\\Windows\\Start Menu\\Programs_Renamed");
+        assert!(
+            fs::rename(&programs, &renamed_programs).is_err(),
+            "Holding lock_local_directory guard must block renaming ancestor directory"
+        );
+
+        drop(guard);
+
+        // Once the guard is released, renaming succeeds normally.
+        fs::rename(&startup, &renamed_startup).unwrap();
+        assert!(renamed_startup.exists());
+    }
+
+    #[test]
+    fn test_move_file_no_overwrite_refuses_existing_destination() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("app.lnk.disabled");
+        let dst = tmp.path().join("app.lnk");
+        fs::write(&src, b"disabled_payload").unwrap();
+        fs::write(&dst, b"existing_payload").unwrap();
+
+        let res = move_file_no_overwrite(&src, &dst);
+        assert!(
+            res.is_err(),
+            "move_file_no_overwrite must fail when destination already exists"
+        );
+        assert_eq!(fs::read(&src).unwrap(), b"disabled_payload");
+        assert_eq!(fs::read(&dst).unwrap(), b"existing_payload");
     }
 }
