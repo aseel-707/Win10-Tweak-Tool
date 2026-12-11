@@ -24,6 +24,7 @@ pub use anticheat::{
     audit_anticheat_compliance, lock_timer_resolution, query_timer_resolution, AntiCheatCheckItem,
     AntiCheatComplianceReport, ComplianceStatus, TimerResolutionInfo, TimerResolutionLock,
 };
+pub use catalog::RiskTier;
 pub use cleaner::{
     clear_safe_directory, clear_safe_directory_with_stats, clear_spool_queue_with_stats,
     clear_spool_queue_with_stats_with_root, empty_recycle_bin, open_verified_dir_handle,

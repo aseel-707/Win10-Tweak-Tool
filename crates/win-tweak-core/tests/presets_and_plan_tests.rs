@@ -497,3 +497,139 @@ fn test_new_performance_tweaks_catalog_and_preset_wiring() {
     assert_eq!(animate.kind, "String");
     assert_eq!(animate.proposed_value, serde_json::json!("0"));
 }
+
+#[test]
+fn test_catalog_metadata_completeness_and_plan_parity() {
+    use std::collections::HashSet;
+    use win_tweak_core::catalog::RiskTier;
+
+    let catalog = get_catalog();
+    assert_eq!(catalog.len(), 71, "Catalog must contain all 71 tweaks");
+
+    let expected_restart: HashSet<&str> = [
+        "performance",
+        "gamemode",
+        "gfx_pipeline",
+        "msimode",
+        "timerres",
+        "startup",
+        "coreisolation",
+        "harden_lsa",
+        "harden_dma",
+        "gaming_nic",
+        "cpu_unpark",
+        "cpu_pcores",
+        "disk_io",
+        "memory_mgmt",
+        "fast_startup",
+        "ntfs_perf",
+        "hags_boost",
+        "visual_effects_perf",
+        "gpu_priority",
+        "tcp_latency",
+    ]
+    .into_iter()
+    .collect();
+
+    let expected_sensitive: HashSet<&str> = [
+        "coreisolation",
+        "edge_purge",
+        "harden_scripthost",
+        "harden_rdp",
+        "harden_ransomware",
+        "hags_boost",
+        "asr_rules",
+        "exploit_guard",
+        "services",
+        "aggressive",
+    ]
+    .into_iter()
+    .collect();
+
+    for def in &catalog {
+        assert!(
+            !def.description_en.trim().is_empty(),
+            "Key '{}' must have non-empty description_en",
+            def.key
+        );
+        assert!(
+            !def.description_ar.trim().is_empty(),
+            "Key '{}' must have non-empty description_ar",
+            def.key
+        );
+        assert!(
+            def.description_en.chars().count() < 140,
+            "Key '{}' description_en exceeds 140 chars ({})",
+            def.key,
+            def.description_en.chars().count()
+        );
+        assert!(
+            def.description_ar.chars().count() < 140,
+            "Key '{}' description_ar exceeds 140 chars ({})",
+            def.key,
+            def.description_ar.chars().count()
+        );
+        assert_eq!(
+            def.advisory_en.is_some(),
+            def.advisory_ar.is_some(),
+            "Key '{}' must pair advisory_en and advisory_ar",
+            def.key
+        );
+        if let (Some(a_en), Some(a_ar)) = (def.advisory_en, def.advisory_ar) {
+            assert!(!a_en.trim().is_empty());
+            assert!(!a_ar.trim().is_empty());
+        }
+        assert_eq!(
+            def.requires_restart,
+            expected_restart.contains(def.key),
+            "Key '{}' requires_restart mismatch",
+            def.key
+        );
+        assert_eq!(
+            def.risk_tier == RiskTier::Advanced,
+            expected_sensitive.contains(def.key),
+            "Key '{}' RiskTier::Advanced sensitivity mismatch",
+            def.key
+        );
+    }
+
+    // Verify build_plan derives restart, sensitivity, and targeted advisories from TweakDefinition
+    let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
+    let full_plan = win_tweak_core::plan::get_catalog_readiness(&catalog_keys);
+    for item in &full_plan.items {
+        assert_eq!(
+            item.requires_restart,
+            expected_restart.contains(item.key.as_str()),
+            "PlanItem requires_restart mismatch for '{}'",
+            item.key
+        );
+        assert_eq!(
+            item.sensitive,
+            expected_sensitive.contains(item.key.as_str()),
+            "PlanItem sensitive mismatch for '{}'",
+            item.key
+        );
+    }
+
+    let targeted_plan = get_tweak_plan(
+        &["hags_boost".to_string(), "harden_ransomware".to_string()],
+        &catalog_keys,
+        true,
+    );
+    assert!(targeted_plan.success);
+    let hags = targeted_plan
+        .items
+        .iter()
+        .find(|i| i.key == "hags_boost")
+        .unwrap();
+    assert!(hags.advisories.iter().any(|a| a.contains("black screens")));
+    let ransom = targeted_plan
+        .items
+        .iter()
+        .find(|i| i.key == "harden_ransomware")
+        .unwrap();
+    assert!(ransom
+        .advisories
+        .iter()
+        .any(|a| a.contains("Controlled Folder Access")));
+}

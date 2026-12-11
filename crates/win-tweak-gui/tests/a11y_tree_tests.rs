@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use eframe::egui;
 use eframe::egui::accesskit::{Live, Node, NodeId, Role, TreeUpdate};
 use win_tweak_gui::a11y::contains_arabic_presentation_forms;
-use win_tweak_gui::{ActiveTab, AppLang, TweakToolApp};
+use win_tweak_gui::{ActiveTab, AppLang, RiskFilter, TweakToolApp};
 
 const ALL_TABS: [ActiveTab; 12] = [
     ActiveTab::Security,
@@ -462,5 +462,170 @@ fn test_status_live_region_roles_and_busy_repaint_deduplication() {
             rev_after_error,
             "Status revision must NOT increment during unchanged error repaints"
         );
+    }
+}
+
+#[test]
+fn test_tweak_card_descriptions_risk_filter_and_plan_review_modal() {
+    let mut app = TweakToolApp::default();
+    let ctx = egui::Context::default();
+
+    for lang in [AppLang::English, AppLang::Arabic] {
+        app.close_plan_preview();
+        app.set_lang(lang);
+        app.set_active_tab(ActiveTab::Gaming);
+        app.set_risk_filter(RiskFilter::All);
+        app.set_search_query("");
+
+        let out = render_with_accesskit(&ctx, &mut app);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit TreeUpdate must be present");
+
+        let expected_risk_tokens = match lang {
+            AppLang::English => ["[Safe]", "[Caution]", "[Advanced]"],
+            AppLang::Arabic => ["[آمن]", "[حذر]", "[متقدم]"],
+        };
+        let expected_restart = match lang {
+            AppLang::English => "[Restart]",
+            AppLang::Arabic => "[إعادة تشغيل]",
+        };
+
+        let mut saw_restart = false;
+        for (_, node) in &update.nodes {
+            if node.role() == Role::CheckBox {
+                let desc = node.description().unwrap_or("");
+                if desc.contains(" — ") {
+                    assert!(
+                        expected_risk_tokens.iter().any(|tok| desc.contains(tok)),
+                        "Checkbox description {:?} must include risk tier badge ({:?})",
+                        desc,
+                        lang
+                    );
+                    if desc.contains(expected_restart) {
+                        saw_restart = true;
+                    }
+                    if lang == AppLang::Arabic {
+                        assert!(!contains_arabic_presentation_forms(desc));
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_restart,
+            "Gaming tab must include at least one restart-flagged tweak card ({:?})",
+            lang
+        );
+
+        // Risk filter narrows Gaming tab to Advanced only (hags_boost)
+        app.set_risk_filter(RiskFilter::Advanced);
+        let filtered_out = render_with_accesskit(&ctx, &mut app);
+        let filtered_update = filtered_out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit TreeUpdate must be present");
+        let filtered_groups: Vec<&str> = filtered_update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Group)
+            .filter_map(|(_, n)| n.name())
+            .collect();
+        assert_eq!(
+            filtered_groups.len(),
+            1,
+            "Gaming tab with RiskFilter::Advanced should show only HAGS ({:?}): {:?}",
+            lang,
+            filtered_groups
+        );
+
+        // Search by description text across catalog
+        app.set_risk_filter(RiskFilter::All);
+        app.set_search_query("Controlled Folder Access");
+        let search_out = render_with_accesskit(&ctx, &mut app);
+        let search_update = search_out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit TreeUpdate must be present");
+        let search_groups = search_update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Group)
+            .count();
+        assert!(
+            search_groups >= 1,
+            "Description search must match tweaks by description_en ({:?})",
+            lang
+        );
+
+        // Open Plan Review modal with targeted advisories and restart items
+        app.set_search_query("");
+        app.set_selected_keys(
+            ["gamemode", "hags_boost", "harden_ransomware"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        app.open_plan_preview();
+        assert!(app.is_plan_modal_open());
+
+        let modal_out = render_with_accesskit(&ctx, &mut app);
+        let modal_update = modal_out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit TreeUpdate must be present");
+
+        let expected_heading = match lang {
+            AppLang::English => "Review Selected Changes",
+            AppLang::Arabic => "مراجعة التعديلات المختارة",
+        };
+        let expected_cancel = match lang {
+            AppLang::English => "Cancel",
+            AppLang::Arabic => "إلغاء",
+        };
+
+        assert!(
+            modal_update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.name() == Some(expected_heading)),
+            "Plan review modal must expose heading {:?} ({:?})",
+            expected_heading,
+            lang
+        );
+        assert!(
+            modal_update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == Role::Button && n.name() == Some(expected_cancel)),
+            "Plan review modal must expose Cancel button {:?} ({:?})",
+            expected_cancel,
+            lang
+        );
+
+        if lang == AppLang::Arabic {
+            for (id, node) in &modal_update.nodes {
+                if let Some(name) = node.name() {
+                    assert!(
+                        !contains_arabic_presentation_forms(name),
+                        "Modal AccessKit node {:?} leaked presentation forms in name {:?}",
+                        id,
+                        name
+                    );
+                }
+                if let Some(desc) = node.description() {
+                    assert!(
+                        !contains_arabic_presentation_forms(desc),
+                        "Modal AccessKit node {:?} leaked presentation forms in desc {:?}",
+                        id,
+                        desc
+                    );
+                }
+            }
+        }
     }
 }
