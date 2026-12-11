@@ -2,6 +2,7 @@ use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 
 const SYSTEM_CODEINTEGRITY_INFORMATION: u32 = 103;
 const SYSTEM_DMA_GUARD_POLICY_INFORMATION: u32 = 202;
@@ -35,12 +36,6 @@ extern "system" {
         system_information_length: u32,
         return_length: *mut u32,
     ) -> i32;
-}
-
-#[link(name = "winmm")]
-extern "system" {
-    fn timeBeginPeriod(u_period: u32) -> u32;
-    fn timeEndPeriod(u_period: u32) -> u32;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
