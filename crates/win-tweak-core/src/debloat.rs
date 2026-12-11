@@ -113,16 +113,8 @@ pub fn is_safe_to_remove(package_name: &str) -> bool {
 }
 
 /// Enumerates installed UWP AppX packages on the system
-pub fn list_installed_uwp_packages() -> Vec<UwpPackageInfo> {
-    installed_packages_checked().unwrap_or_default()
-}
-
 pub fn installed_packages_checked() -> Result<Vec<UwpPackageInfo>> {
     query_packages("Get-AppxPackage -ErrorAction Stop | Select-Object Name, PackageFullName, PackageFamilyName, InstallLocation")
-}
-
-pub fn list_provisioned_packages() -> Vec<ProvisionedPackageInfo> {
-    provisioned_packages_checked().unwrap_or_default()
 }
 
 fn provisioned_packages_checked() -> Result<Vec<ProvisionedPackageInfo>> {
