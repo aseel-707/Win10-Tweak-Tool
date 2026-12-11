@@ -41,11 +41,7 @@ fn node_map(update: &TreeUpdate) -> HashMap<NodeId, &Node> {
     update.nodes.iter().map(|(id, node)| (*id, node)).collect()
 }
 
-fn collect_descendants(
-    root: NodeId,
-    nodes: &HashMap<NodeId, &Node>,
-    out: &mut HashSet<NodeId>,
-) {
+fn collect_descendants(root: NodeId, nodes: &HashMap<NodeId, &Node>, out: &mut HashSet<NodeId>) {
     if !out.insert(root) {
         return;
     }
@@ -313,7 +309,10 @@ fn test_tweak_card_groups_expose_checkbox_and_badge_descriptions() {
             }
             verified_cards += 1;
         }
-        assert!(verified_cards >= 5, "Expected multiple verified tweak cards");
+        assert!(
+            verified_cards >= 5,
+            "Expected multiple verified tweak cards"
+        );
     }
 }
 
@@ -335,14 +334,14 @@ fn test_search_input_and_clear_icon_button_have_accessible_labels() {
             .as_ref()
             .expect("AccessKit TreeUpdate must be present");
 
-        let has_clear_btn = update.nodes.iter().any(|(_, n)| {
-            n.role() == Role::Button && n.name() == Some(expected_clear)
-        });
+        let has_clear_btn = update
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == Role::Button && n.name() == Some(expected_clear));
         assert!(
             has_clear_btn,
             "Clear search icon button must expose accessible name {:?} in {:?}",
-            expected_clear,
-            lang
+            expected_clear, lang
         );
 
         let has_raw_x_btn = update
@@ -413,7 +412,10 @@ fn test_status_live_region_roles_and_busy_repaint_deduplication() {
             .iter()
             .find(|(_, n)| n.role() == Role::Status)
             .expect("Status node must remain present");
-        assert_eq!(sid, status_id_1, "Status node ID must stay stable across repaints");
+        assert_eq!(
+            sid, status_id_1,
+            "Status node ID must stay stable across repaints"
+        );
         assert_eq!(snode.live(), Some(Live::Polite));
         assert_eq!(snode.name(), Some(polite_ar));
     }
