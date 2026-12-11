@@ -816,6 +816,18 @@ impl Journal {
         if self.is_dry_run() {
             return Ok(());
         }
+        if !crate::is_valid_bcd_element(name) {
+            return Err(TweakError::Safety(format!(
+                "Invalid or disallowed BCD element name: {:?}",
+                name
+            )));
+        }
+        if !crate::is_valid_bcd_setting(name, value) {
+            return Err(TweakError::Safety(format!(
+                "Invalid BCD element value for '{}': '{}'",
+                name, value
+            )));
+        }
         self.save_bcd_original_state(name)?;
         crate::bcd::set_bcd_value(name, value)
     }
@@ -1177,7 +1189,7 @@ impl Journal {
                 return Err(TweakError::Journal("Missing BCD baseline value".into()));
             }
             if let Some(val) = &bcd_entry.value {
-                if !crate::is_valid_bcd_value(val) {
+                if !crate::is_valid_bcd_setting(&bcd_entry.name, val) {
                     return Err(TweakError::Journal(format!(
                         "Invalid BCD value {:?} for element {:?}",
                         val, bcd_entry.name
