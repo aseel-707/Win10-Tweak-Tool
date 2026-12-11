@@ -1,3 +1,4 @@
+pub mod allowlist;
 pub mod anticheat;
 pub mod bcd;
 pub mod catalog;
@@ -18,6 +19,7 @@ pub mod presets;
 pub mod registry;
 pub mod restore_point;
 pub mod services;
+pub mod snapshot_security;
 pub mod startup;
 
 pub use anticheat::{

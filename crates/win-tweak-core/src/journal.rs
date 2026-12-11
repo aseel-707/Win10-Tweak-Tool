@@ -89,10 +89,7 @@ impl Default for Journal {
 
 impl Journal {
     pub fn default_dir() -> PathBuf {
-        let user_profile = std::env::var("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("C:\\"));
-        user_profile.join("WindowsTweakTool_Backup")
+        crate::snapshot_security::default_backup_dir()
     }
 
     pub fn new(custom_dir: Option<PathBuf>) -> Result<Self> {
@@ -101,7 +98,12 @@ impl Journal {
             None => Self::default_dir(),
         };
 
-        fs::create_dir_all(&dir)?;
+        if fs::symlink_metadata(&dir).is_ok() {
+            let _guards = crate::snapshot_security::verify_directory_for_journal(&dir)?;
+        } else {
+            crate::snapshot_security::create_protected_dir_all(&dir)?;
+            let _guards = crate::snapshot_security::verify_directory_for_journal(&dir)?;
+        }
         Ok(Self::at_directory(dir, false))
     }
 
@@ -186,6 +188,7 @@ impl Journal {
             ));
         }
 
+        let _dir_guards = crate::snapshot_security::verify_directory_for_journal(&self.snapshot_dir)?;
         let lock = JournalLock::acquire(&self.snapshot_dir)?;
 
         let now = chrono::Local::now();
@@ -1037,14 +1040,12 @@ impl Journal {
         }
 
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let _parent_guards = crate::snapshot_security::verify_directory_for_journal(parent)?;
         let temp_name = format!(".snapshot_{}.tmp", Uuid::new_v4().simple());
         let temp_path = parent.join(temp_name);
 
         let write_result = (|| -> Result<()> {
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp_path)?;
+            let file = crate::snapshot_security::create_protected_snapshot_temp_file(&temp_path)?;
             let mut writer = BufWriter::new(file);
             serde_json::to_writer_pretty(&mut writer, snapshot)?;
             writer.flush()?;
@@ -1068,13 +1069,7 @@ impl Journal {
     }
 
     pub fn read_json_snapshot(path: &Path) -> Result<Snapshot> {
-        if crate::cleaner::is_reparse_point(path) {
-            return Err(TweakError::Safety(format!(
-                "Refusing to read snapshot from reparse point or symlink: {:?}",
-                path
-            )));
-        }
-        let file = fs::File::open(path)?;
+        let file = crate::snapshot_security::open_verified_snapshot_file(path)?;
         let mut bytes = Vec::new();
         file.take(MAX_SNAPSHOT_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
@@ -1132,12 +1127,18 @@ impl Journal {
             ));
         }
 
-        // 1. Validate Registry entries (allowed hives + mutable subpath)
+        // 1. Validate Registry entries (allowed hives + mutable subpath + catalog allowlist)
         for reg_entry in snapshot.registry.values() {
             let (_root, subpath) = crate::registry::parse_registry_path(&reg_entry.path)?;
             crate::registry::validate_mutable_registry_subpath(&reg_entry.path, &subpath)?;
             if reg_entry.name.contains('\0') {
                 return Err(TweakError::Journal("Invalid registry value name".into()));
+            }
+            if !crate::allowlist::is_allowed_registry_target(&reg_entry.path, &reg_entry.name) {
+                return Err(TweakError::Safety(format!(
+                    "Snapshot references unauthorized registry target outside tweak catalog: {}|{}",
+                    reg_entry.path, reg_entry.name
+                )));
             }
             if reg_entry.exists {
                 let (Some(kind), Some(value)) = (&reg_entry.kind, &reg_entry.value) else {
@@ -1147,11 +1148,17 @@ impl Journal {
             }
         }
 
-        // 2. Validate Service entries (valid service name + startup_type in {2, 3, 4})
+        // 2. Validate Service entries (valid service name + catalog allowlist + startup_type in {2, 3, 4})
         for svc_entry in snapshot.services.values() {
             if !crate::is_valid_service_name(&svc_entry.name) {
                 return Err(TweakError::Journal(format!(
                     "Invalid service name in snapshot: {:?}",
+                    svc_entry.name
+                )));
+            }
+            if !crate::allowlist::is_allowed_service_name(&svc_entry.name) {
+                return Err(TweakError::Safety(format!(
+                    "Snapshot references unauthorized Windows service outside tweak catalog: {:?}",
                     svc_entry.name
                 )));
             }
@@ -1165,11 +1172,17 @@ impl Journal {
             }
         }
 
-        // 3. Validate BCD entries
+        // 3. Validate BCD entries (valid identifier + catalog allowlist)
         for bcd_entry in snapshot.bcd.values() {
             if !crate::is_valid_bcd_element(&bcd_entry.name) {
                 return Err(TweakError::Journal(format!(
                     "Invalid or disallowed BCD element in snapshot: {:?}",
+                    bcd_entry.name
+                )));
+            }
+            if !crate::allowlist::is_allowed_bcd_element(&bcd_entry.name) {
+                return Err(TweakError::Safety(format!(
+                    "Snapshot references unauthorized BCD element outside tweak catalog: {:?}",
                     bcd_entry.name
                 )));
             }
@@ -1223,22 +1236,10 @@ impl Journal {
                 .map_err(|e| TweakError::Journal(e.to_string()))?;
         }
 
-        // 6. Validate DoH entries
+        // 6. Validate DoH entries (known DNS presets only)
         for doh_entry in snapshot.doh.values() {
-            if !crate::is_valid_ip_str(&doh_entry.server_address) {
-                return Err(TweakError::Journal(format!(
-                    "Invalid DoH server IP address in snapshot: {:?}",
-                    doh_entry.server_address
-                )));
-            }
-            if (doh_entry.exists || !doh_entry.doh_template.is_empty())
-                && !crate::is_valid_doh_template(&doh_entry.doh_template)
-            {
-                return Err(TweakError::Journal(format!(
-                    "Invalid DoH template URL in snapshot: {:?}",
-                    doh_entry.doh_template
-                )));
-            }
+            crate::network::validate_doh_entry(doh_entry)
+                .map_err(|e| TweakError::Journal(e.to_string()))?;
         }
 
         // 7. Validate AppX entries
@@ -1408,6 +1409,13 @@ impl Journal {
                 "Finish the active transaction before restoring.".to_string(),
             ));
         }
+        let _dir_guards = if !self.is_dry_run() {
+            Some(crate::snapshot_security::verify_directory_for_journal(
+                &self.snapshot_dir,
+            )?)
+        } else {
+            None
+        };
         let _lock = if !self.is_dry_run() {
             Some(JournalLock::acquire(&self.snapshot_dir)?)
         } else {
@@ -2104,7 +2112,35 @@ impl Journal {
         self.revert_inner(keys, Some(startup_dir))
     }
 
+    fn has_untrusted_legacy_user_backups() -> bool {
+        let Ok(user_profile) = std::env::var("USERPROFILE") else {
+            return false;
+        };
+        let legacy_dir = PathBuf::from(user_profile).join("WindowsTweakTool_Backup");
+        if crate::cleaner::is_reparse_point(&legacy_dir) || !legacy_dir.is_dir() {
+            return false;
+        }
+        fs::read_dir(&legacy_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("snapshot_") && n.ends_with(".json"))
+            })
+    }
+
     fn revert_inner(&self, keys: &[String], startup_dir_override: Option<&Path>) -> Result<usize> {
+        let _dir_guards = if !self.is_dry_run() {
+            Some(crate::snapshot_security::verify_directory_for_journal(
+                &self.snapshot_dir,
+            )?)
+        } else {
+            None
+        };
         let _lock = if !self.is_dry_run() {
             Some(JournalLock::acquire(&self.snapshot_dir)?)
         } else {
@@ -2134,6 +2170,7 @@ impl Journal {
         for (_, path) in files {
             let snap = match Self::read_json_snapshot(&path) {
                 Ok(s) => s,
+                Err(e @ TweakError::Safety(_)) => return Err(e),
                 Err(_) => continue,
             };
             if snap.version < 2 || snap.version > 3 {
@@ -2174,11 +2211,18 @@ impl Journal {
         }
 
         if !remaining.is_empty() || restored_count == 0 {
+            let legacy_note = if Self::has_untrusted_legacy_user_backups() {
+                " Legacy snapshots in %USERPROFILE%\\WindowsTweakTool_Backup are ignored for security and require explicit administrator review or re-baselining."
+            } else {
+                ""
+            };
             let msg = if remaining.is_empty() {
-                "No unrestored journal found. No guessed defaults written.".to_string()
+                format!(
+                    "No unrestored journal found. No guessed defaults written.{legacy_note}"
+                )
             } else {
                 format!(
-                    "No unrestored journal found for: {}. No guessed defaults written.",
+                    "No unrestored journal found for: {}. No guessed defaults written.{legacy_note}",
                     remaining.join(", ")
                 )
             };
