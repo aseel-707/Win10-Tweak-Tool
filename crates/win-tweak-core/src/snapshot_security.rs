@@ -10,12 +10,15 @@ use crate::cleaner::{lock_local_directory, SafeHandle, FILE_ATTRIBUTE_REPARSE_PO
 use crate::error::{Result, TweakError};
 use std::ffi::{c_void, OsString};
 use std::fs;
+use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Component, Path, PathBuf};
+use std::ptr::{addr_of_mut, copy_nonoverlapping};
 use windows::core::{w, PCWSTR, PWSTR};
+use windows::Wdk::Storage::FileSystem::{FileRenameInformation, NtSetInformationFile};
 use windows::Win32::Foundation::{
-    LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    LocalFree, BOOLEAN, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -30,10 +33,11 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO,
+    FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 /// Protected DACL for backup directories: SYSTEM (Full, OI/CI) + Administrators (Full, OI/CI).
@@ -54,8 +58,10 @@ const NON_ADMIN_DISALLOWED_WRITE_MASK: u32 = 0x1000_0000 // GENERIC_ALL
     | 0x0000_0040 // FILE_DELETE_CHILD
     | 0x0000_0100; // FILE_WRITE_ATTRIBUTES
 
+const DELETE_ACCESS: u32 = 0x0001_0000;
 const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
 const FILE_READ_ATTRIBUTES_ACCESS: u32 = 0x0000_0080;
+const STATUS_SHARING_VIOLATION_RAW: u32 = 0xC000_0043;
 const ACCESS_ALLOWED_ACE_TYPE_U8: u8 = 0;
 const ACCESS_ALLOWED_OBJECT_ACE_TYPE_U8: u8 = 5;
 
@@ -499,29 +505,29 @@ pub(crate) fn open_verified_snapshot_file(path: &Path) -> Result<fs::File> {
     Ok(unsafe { fs::File::from_raw_handle(raw_handle) })
 }
 
-/// Creates a new temporary snapshot file with a protected Admin/SYSTEM-only DACL when elevated.
+/// Creates a new temporary snapshot file with `DELETE` access (required for in-place
+/// handle-based NT rename) and, when elevated, a protected Admin/SYSTEM-only DACL.
 pub(crate) fn create_protected_snapshot_temp_file(path: &Path) -> Result<fs::File> {
     validate_path_syntax(path)?;
-    if !crate::is_elevated() {
-        return Ok(fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?);
-    }
-
-    let sd = parse_sddl(SDDL_ADMIN_ONLY_FILE)?;
     let wide = path_to_wide_checked(path)?;
-    let sa = SECURITY_ATTRIBUTES {
+
+    let sd_guard = if crate::is_elevated() {
+        Some(parse_sddl(SDDL_ADMIN_ONLY_FILE)?)
+    } else {
+        None
+    };
+    let sa = sd_guard.as_ref().map(|sd| SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0 .0,
         bInheritHandle: false.into(),
-    };
+    });
+
     let handle_raw = unsafe {
         CreateFileW(
             PCWSTR::from_raw(wide.as_ptr()),
-            FILE_GENERIC_WRITE.0,
+            FILE_GENERIC_WRITE.0 | DELETE_ACCESS,
             FILE_SHARE_NONE,
-            Some(&sa),
+            sa.as_ref().map(|attrs| attrs as *const SECURITY_ATTRIBUTES),
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             None,
@@ -546,4 +552,107 @@ pub(crate) fn create_protected_snapshot_temp_file(path: &Path) -> Result<fs::Fil
     let raw_handle = handle.0 .0 as RawHandle;
     std::mem::forget(handle);
     Ok(unsafe { fs::File::from_raw_handle(raw_handle) })
+}
+
+/// Atomically renames an open temporary snapshot file to `dst` within the same parent directory
+/// using native NT `NtSetInformationFile(FileRenameInformation)` with `RootDirectory = NULL` and
+/// the bare destination file name (`ReplaceIfExists = true`).
+///
+/// Unlike Win32 `std::fs::rename` / `SetFileInformationByHandle(FileRenameInfo)` on a full path
+/// (which invokes `IopOpenLinkOrRenameTarget` to reopen the parent directory with `FILE_ADD_FILE`
+/// and conflicts with `lock_local_directory`'s `FILE_SHARE_READ`-only handle), a native NT simple
+/// rename operates in-place within the file's parent directory and eliminates the post-close
+/// window where antivirus minifilters can transiently lock the temp file.
+pub(crate) fn rename_open_snapshot_file(file: &fs::File, dst: &Path) -> Result<()> {
+    validate_path_syntax(dst)?;
+    let dst_name = dst.file_name().ok_or_else(|| {
+        TweakError::Safety(format!(
+            "Destination snapshot path must include a file name: {:?}",
+            dst
+        ))
+    })?;
+    let dst_wide: Vec<u16> = dst_name.encode_wide().collect();
+    if dst_wide.is_empty()
+        || dst_wide.contains(&0)
+        || dst_wide.contains(&(b'\\' as u16))
+        || dst_wide.contains(&(b'/' as u16))
+        || dst_wide.contains(&(b':' as u16))
+        || dst_wide.as_slice() == [b'.' as u16]
+        || dst_wide.as_slice() == [b'.' as u16, b'.' as u16]
+    {
+        return Err(TweakError::Safety(format!(
+            "Destination snapshot file name is invalid for same-directory rename: {:?}",
+            dst
+        )));
+    }
+
+    let file_name_bytes = dst_wide
+        .len()
+        .checked_mul(size_of::<u16>())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| {
+            TweakError::Safety(format!(
+                "Destination snapshot file name is too long: {:?}",
+                dst
+            ))
+        })?;
+
+    let header_offset = offset_of!(FILE_RENAME_INFO, FileName);
+    let required_bytes = header_offset
+        .checked_add((dst_wide.len() + 1) * size_of::<u16>())
+        .ok_or_else(|| {
+            TweakError::Safety(format!(
+                "Destination snapshot file name is too long: {:?}",
+                dst
+            ))
+        })?;
+    let info_size = required_bytes.max(size_of::<FILE_RENAME_INFO>());
+    let info_size_u32 = u32::try_from(info_size).map_err(|_| {
+        TweakError::Safety(format!(
+            "Destination snapshot file name is too long: {:?}",
+            dst
+        ))
+    })?;
+
+    // 8-byte aligned zeroed buffer satisfying align_of::<FILE_RENAME_INFO>().
+    let mut buf = vec![0u64; info_size.div_ceil(size_of::<u64>())];
+    let rename_ptr = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
+
+    unsafe {
+        (*rename_ptr).Anonymous.ReplaceIfExists = BOOLEAN(1);
+        (*rename_ptr).RootDirectory = HANDLE::default();
+        (*rename_ptr).FileNameLength = file_name_bytes;
+        let name_ptr = addr_of_mut!((*rename_ptr).FileName) as *mut u16;
+        copy_nonoverlapping(dst_wide.as_ptr(), name_ptr, dst_wide.len());
+        *name_ptr.add(dst_wide.len()) = 0;
+    }
+
+    let handle = HANDLE(file.as_raw_handle());
+    let mut last_status = 0u32;
+    for attempt in 0..5u32 {
+        let mut iosb = IO_STATUS_BLOCK::default();
+        let status = unsafe {
+            NtSetInformationFile(
+                handle,
+                &mut iosb,
+                rename_ptr as *const c_void,
+                info_size_u32,
+                FileRenameInformation,
+            )
+        };
+        if status.is_ok() {
+            return Ok(());
+        }
+        last_status = status.0 as u32;
+        if last_status == STATUS_SHARING_VIOLATION_RAW && attempt + 1 < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
+            continue;
+        }
+        break;
+    }
+
+    Err(TweakError::Io(std::io::Error::other(format!(
+        "Failed to atomically rename snapshot to {:?}: NTSTATUS(0x{:08X})",
+        dst, last_status
+    ))))
 }

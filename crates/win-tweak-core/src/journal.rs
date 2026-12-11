@@ -1066,17 +1066,13 @@ impl Journal {
                 .into_inner()
                 .map_err(|e| TweakError::Io(e.into_error()))?;
             inner_file.sync_all()?;
+            crate::snapshot_security::rename_open_snapshot_file(&inner_file, path)?;
             Ok(())
         })();
 
         if let Err(e) = write_result {
             let _ = fs::remove_file(&temp_path);
             return Err(e);
-        }
-
-        if let Err(e) = fs::rename(&temp_path, path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(TweakError::Io(e));
         }
         Ok(())
     }
