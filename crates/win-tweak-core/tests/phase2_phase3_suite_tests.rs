@@ -763,8 +763,7 @@ fn test_daemon_live_os_priority_boost_and_restore_on_running_child() {
         initial_priority != 0
             && initial_priority != HIGH_PRIORITY_CLASS
             && initial_priority != REALTIME_PRIORITY_CLASS,
-        "Child process must start at a boostable baseline priority class, got {}",
-        initial_priority
+        "Expected child to start at a boostable priority class, got {initial_priority}"
     );
 
     let config = DaemonConfig {
@@ -784,7 +783,7 @@ fn test_daemon_live_os_priority_boost_and_restore_on_running_child() {
         "Daemon must actually raise OS process priority to HIGH_PRIORITY_CLASS"
     );
 
-    // Restore while child is STILL running and confirm OS priority returns to its baseline priority class
+    // Restore while child is STILL running and confirm OS priority returns to its initial class
     let restored = restore_daemon_boosted_processes(&mut state);
     assert!(restored.iter().any(|e| matches!(
         e,
@@ -797,7 +796,7 @@ fn test_daemon_live_os_priority_boost_and_restore_on_running_child() {
     assert_eq!(
         read_os_priority(child_pid),
         initial_priority,
-        "Daemon shutdown must restore live OS process priority back to its baseline priority class"
+        "Daemon shutdown must restore live OS process priority back to initial priority class ({initial_priority})"
     );
 
     // Critical process list must protect audio & anti-cheat services explicitly
