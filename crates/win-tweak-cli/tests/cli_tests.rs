@@ -457,7 +457,6 @@ fn test_cli_snapshot_without_restore_defaults_returns_code_2() {
 
 #[test]
 fn test_cli_list_snapshots_json_includes_valid_and_corrupt_entries() {
-    use std::process::Command;
     use win_tweak_core::Snapshot;
 
     let scratch = tempdir().unwrap();
@@ -483,17 +482,12 @@ fn test_cli_list_snapshots_json_includes_valid_and_corrupt_entries() {
     )
     .unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
-        .args(["--list-snapshots", "--json"])
-        .env("USERPROFILE", scratch.path())
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(0));
-
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["Success"], true);
-    assert_eq!(report["Count"], 2);
-    let snaps = report["Snapshots"].as_array().unwrap();
+    // `--list-snapshots` reads the machine-protected `%ProgramData%\WindowsTweakTool\Backups`
+    // directory (not `%USERPROFILE%`), so exercise the same listing code on an isolated
+    // temporary directory instead of spawning the CLI against the real machine location.
+    let snapshots = win_tweak_core::Journal::list_snapshots_in_dir(&backup_dir).unwrap();
+    let snaps_value = serde_json::to_value(&snapshots).unwrap();
+    let snaps = snaps_value.as_array().unwrap();
     assert_eq!(snaps.len(), 2);
 
     // Newest first: corrupt snapshot with Error field
