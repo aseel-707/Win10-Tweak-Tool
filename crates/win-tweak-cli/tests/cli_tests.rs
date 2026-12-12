@@ -461,7 +461,7 @@ fn test_cli_list_snapshots_json_includes_valid_and_corrupt_entries() {
 
     let scratch = tempdir().unwrap();
     let backup_dir = scratch.path().join("WindowsTweakTool_Backup");
-    std::fs::create_dir_all(&backup_dir).unwrap();
+    let _journal = win_tweak_core::Journal::new(Some(backup_dir.clone())).unwrap();
 
     let v3_snap = Snapshot {
         version: 3,
@@ -523,8 +523,9 @@ fn test_cli_list_snapshots_when_backup_dir_missing_creates_nothing() {
 #[test]
 fn test_cli_resolve_snapshot_path_prefers_journal_dir_for_relative_name() {
     let tmp = tempdir().unwrap();
-    let journal = win_tweak_core::Journal::new(Some(tmp.path().to_path_buf())).unwrap();
-    let snap_file = tmp.path().join("snapshot_20261210_184210.json");
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = win_tweak_core::Journal::new(Some(snap_dir.clone())).unwrap();
+    let snap_file = snap_dir.join("snapshot_20261210_184210.json");
     std::fs::write(&snap_file, "{}").unwrap();
 
     let resolved = win_tweak_cli::resolve_snapshot_path(
