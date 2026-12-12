@@ -4,8 +4,9 @@
 //! semantic status indicators derive from [`ThemePalette`] via [`AppTheme::palette`].
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 
-#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum AppTheme {
     DarkObsidian,
     MidnightOled,
@@ -169,6 +170,11 @@ impl ThemePalette {
             .stroke(egui::Stroke::new(1.0_f32, self.inactive_border))
             .rounding(egui::Rounding::same(6.0))
             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+    }
+
+    /// Returns a translucent tint derived from a semantic palette color.
+    pub fn tint(color: egui::Color32, alpha: u8) -> egui::Color32 {
+        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
     }
 }
 
