@@ -1910,6 +1910,81 @@ fn test_winget_injection_html_escaping_profile_limits_and_crypto_ct() {
 }
 
 #[test]
+fn test_wal_rejects_reparse_point_and_oversized_wal() {
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let _seed_journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let outside_dir = tmp.path().join("outside_target");
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    // 1. Reparse point / junction at snapshot_<stamp>.json.wal must be rejected during replay
+    let replay_snap_path = snap_dir.join("snapshot_20261211_000001_reparse.json");
+    let replay_wal_path = snap_dir.join("snapshot_20261211_000001_reparse.json.wal");
+    let base_snap = Snapshot {
+        options: vec!["reparse_test".to_string()],
+        ..Default::default()
+    };
+    fs::write(
+        &replay_snap_path,
+        serde_json::to_string_pretty(&base_snap).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        create_junction(&replay_wal_path, &outside_dir),
+        "Failed to create junction at WAL path for replay security test"
+    );
+    let replay_res = Journal::read_json_snapshot(&replay_snap_path);
+    assert!(
+        matches!(replay_res, Err(TweakError::Safety(_))),
+        "Reparse point at WAL path must be rejected during replay, got {:?}",
+        replay_res
+    );
+    let _ = fs::remove_dir(&replay_wal_path);
+
+    // 2. Reparse point / junction at snapshot_<stamp>.json.wal must be rejected during WAL append
+    let journal_dir = tmp.path().join("journal_write_reparse");
+    let journal = Journal::new(Some(journal_dir.clone())).unwrap();
+    let active_snap_path = journal
+        .start_snapshot(&["write_reparse_test".to_string()])
+        .unwrap();
+    journal.set_current_key(Some("write_reparse_test".to_string()));
+    let active_wal_path = std::path::PathBuf::from(format!("{}.wal", active_snap_path.display()));
+    let moved_wal_path = journal_dir.join("moved_original.wal");
+    // Rename the open WAL out of the way so a reparse point can be planted at the exact WAL path
+    fs::rename(&active_wal_path, &moved_wal_path).unwrap();
+    assert!(
+        create_junction(&active_wal_path, &outside_dir),
+        "Failed to plant junction at active WAL path"
+    );
+    let write_res = journal
+        .save_registry_original_state(r"HKCU:\Software\WinTweakTest_WalReparseWrite", "TestVal");
+    assert!(
+        matches!(write_res, Err(TweakError::Safety(_))),
+        "Reparse point at WAL path must be rejected during write/append, got {:?}",
+        write_res
+    );
+    let _ = fs::remove_dir(&active_wal_path);
+    let _ = fs::rename(&moved_wal_path, &active_wal_path);
+    let _ = journal.complete_snapshot("Completed", &[]);
+
+    // 3. Combined base snapshot + WAL exceeding MAX_SNAPSHOT_BYTES (16 MB) must be rejected
+    let oversized_snap_path = snap_dir.join("snapshot_20261211_000002_oversized.json");
+    let oversized_wal_path = snap_dir.join("snapshot_20261211_000002_oversized.json.wal");
+    fs::write(
+        &oversized_snap_path,
+        serde_json::to_string_pretty(&base_snap).unwrap(),
+    )
+    .unwrap();
+    fs::write(&oversized_wal_path, vec![b' '; 16 * 1024 * 1024]).unwrap();
+    let oversized_res = Journal::read_json_snapshot(&oversized_snap_path);
+    assert!(
+        matches!(oversized_res, Err(TweakError::Journal(_))),
+        "Combined snapshot + WAL exceeding 16 MB must be rejected, got {:?}",
+        oversized_res
+    );
+}
+
+#[test]
 fn test_export_profile_rejects_symlinks_ancestor_junctions_and_traversal() {
     let tmp = tempdir().unwrap();
     let keys = vec!["telemetry".to_string()];

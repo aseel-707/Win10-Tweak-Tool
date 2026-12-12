@@ -18,7 +18,8 @@ use std::ptr::{addr_of_mut, copy_nonoverlapping};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Wdk::Storage::FileSystem::{FileRenameInformation, NtSetInformationFile};
 use windows::Win32::Foundation::{
-    LocalFree, BOOLEAN, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    LocalFree, BOOLEAN, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
+    HLOCAL, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -34,7 +35,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO,
-    FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
@@ -499,6 +500,131 @@ pub(crate) fn open_verified_snapshot_file(path: &Path) -> Result<fs::File> {
     if crate::is_elevated() {
         verify_handle_admin_only_security(handle.0, false, path)?;
     }
+
+    let raw_handle = handle.0 .0 as RawHandle;
+    std::mem::forget(handle);
+    Ok(unsafe { fs::File::from_raw_handle(raw_handle) })
+}
+
+/// Opens an optional WAL sidecar file safely via a single kernel handle (no TOCTOU).
+/// Returns `Ok(None)` if the WAL file does not exist; otherwise verifies parent directory
+/// security, non-reparse/non-directory attributes, and (when elevated) Admin/SYSTEM ownership
+/// and DACL on the opened handle.
+pub(crate) fn open_verified_optional_wal_file(path: &Path) -> Result<Option<fs::File>> {
+    validate_path_syntax(path)?;
+    let parent = path.parent().ok_or_else(|| {
+        TweakError::Safety(format!("WAL path has no parent directory: {:?}", path))
+    })?;
+
+    let _dir_guards = verify_directory_for_journal(parent)?;
+
+    let wide = path_to_wide_checked(path)?;
+    let handle_raw = unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            FILE_GENERIC_READ.0 | READ_CONTROL_ACCESS,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    };
+    let handle = match handle_raw {
+        Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => SafeHandle(h),
+        Err(e)
+            if e.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                || e.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
+        {
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(TweakError::Io(std::io::Error::other(format!(
+                "Failed to open WAL file {:?}: {e}",
+                path
+            ))));
+        }
+        _ => {
+            return Err(TweakError::Safety(format!(
+                "Invalid handle returned for WAL file {:?}",
+                path
+            )));
+        }
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(handle.0, &mut info) }.map_err(|e| {
+        TweakError::Safety(format!(
+            "Failed to query WAL file attributes for {:?}: {e}",
+            path
+        ))
+    })?;
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
+        return Err(TweakError::Safety(format!(
+            "Refusing to replay WAL from reparse point or symlink: {:?}",
+            path
+        )));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Err(TweakError::Safety(format!(
+            "Refusing to replay directory as WAL file: {:?}",
+            path
+        )));
+    }
+
+    if crate::is_elevated() {
+        verify_handle_admin_only_security(handle.0, false, path)?;
+    }
+
+    let raw_handle = handle.0 .0 as RawHandle;
+    std::mem::forget(handle);
+    Ok(Some(unsafe { fs::File::from_raw_handle(raw_handle) }))
+}
+
+/// Creates a new WAL sidecar file with `CREATE_NEW`, `FILE_FLAG_OPEN_REPARSE_POINT`,
+/// standard Windows share flags, and (when elevated) a protected Admin/SYSTEM-only DACL.
+pub(crate) fn create_protected_wal_file(path: &Path) -> Result<fs::File> {
+    validate_path_syntax(path)?;
+    let wide = path_to_wide_checked(path)?;
+
+    let sd_guard = if crate::is_elevated() {
+        Some(parse_sddl(SDDL_ADMIN_ONLY_FILE)?)
+    } else {
+        None
+    };
+    let sa = sd_guard.as_ref().map(|sd| SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0 .0,
+        bInheritHandle: false.into(),
+    });
+
+    let handle_raw = unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            sa.as_ref().map(|attrs| attrs as *const SECURITY_ATTRIBUTES),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    };
+    let handle = match handle_raw {
+        Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => SafeHandle(h),
+        Err(e) => {
+            return Err(TweakError::Io(std::io::Error::other(format!(
+                "Failed to create protected WAL file {:?}: {e}",
+                path
+            ))));
+        }
+        _ => {
+            return Err(TweakError::Safety(format!(
+                "Invalid handle returned when creating WAL file {:?}",
+                path
+            )));
+        }
+    };
 
     let raw_handle = handle.0 .0 as RawHandle;
     std::mem::forget(handle);

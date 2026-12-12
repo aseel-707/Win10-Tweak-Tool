@@ -239,7 +239,8 @@ fn test_performance_and_latency_benchmarks() {
 fn test_benchmark_multi_entry_journal_transaction_and_revert() {
     let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
     const ENTRY_COUNT: usize = 60;
     let opt = "bench_batch_tx".to_string();
@@ -263,6 +264,20 @@ fn test_benchmark_multi_entry_journal_transaction_and_revert() {
     journal.set_current_key(None);
     journal.complete_snapshot("Completed", &[]).unwrap();
     let tx_ms = start_tx.elapsed().as_secs_f64() * 1000.0;
+
+    assert_eq!(
+        journal.snapshot_rewrite_count(),
+        2,
+        "60-entry transaction must perform only 2 full snapshot rewrites (start_snapshot + complete_snapshot)"
+    );
+    for entry in fs::read_dir(&snap_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.ends_with(".wal") && !name.ends_with(".tmp"),
+            "Unexpected leftover sidecar/temp file after completion: {}",
+            name
+        );
+    }
 
     let start_revert = Instant::now();
     let restored = journal.revert(&[]).unwrap();
