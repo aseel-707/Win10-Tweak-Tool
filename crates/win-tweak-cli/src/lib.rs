@@ -41,9 +41,21 @@ pub struct CliArgs {
     #[arg(
         long = "restore-defaults",
         alias = "restore",
-        help = "Restore all changes recorded in transaction snapshots"
+        help = "Restore recorded changes from transaction snapshots (all, or filtered by --tweak / positional keys / --snapshot)"
     )]
     pub restore_defaults: bool,
+
+    #[arg(
+        long = "list-snapshots",
+        help = "List saved transaction snapshots and pending keys without mutating the system"
+    )]
+    pub list_snapshots: bool,
+
+    #[arg(
+        long = "snapshot",
+        help = "Target a specific snapshot file path or filename when running --restore-defaults"
+    )]
+    pub snapshot: Option<PathBuf>,
 
     #[arg(
         long = "profile",
@@ -200,6 +212,16 @@ pub struct CliArgs {
     pub cli: bool,
 }
 
+pub fn resolve_snapshot_path(journal: &Journal, requested: &std::path::Path) -> PathBuf {
+    if requested.is_relative() && !requested.exists() {
+        let candidate = journal.snapshot_dir().join(requested);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    requested.to_path_buf()
+}
+
 pub fn run_cli() -> i32 {
     let args = CliArgs::parse();
     run_cli_with_args(args)
@@ -208,6 +230,7 @@ pub fn run_cli() -> i32 {
 pub fn run_cli_with_args(args: CliArgs) -> i32 {
     if args.plan
         && (args.restore_defaults
+            || args.snapshot.is_some()
             || args.restore_point
             || args.daemon
             || args.daemon_once
@@ -218,7 +241,7 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             || args.flush_ram
             || args.export_report.is_some())
     {
-        let msg = "--plan cannot be combined with mutator actions (--restore-defaults, --restore-point, --daemon, --repair, --upgrade-apps, --clean-caches, --flush-ram, --export-report, or --export-profile)";
+        let msg = "--plan cannot be combined with mutator actions (--restore-defaults, --snapshot, --restore-point, --daemon, --repair, --upgrade-apps, --clean-caches, --flush-ram, --export-report, or --export-profile)";
         if args.json {
             println!(
                 "{}",
@@ -229,6 +252,92 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             );
         } else {
             eprintln!("Plan error: {}", msg);
+        }
+        return 2;
+    }
+
+    // List snapshots action (100% read-only, does not require elevation or create backup dir)
+    if args.list_snapshots {
+        let dir = Journal::default_dir();
+        match Journal::list_snapshots_in_dir(&dir) {
+            Ok(snapshots) => {
+                if args.json {
+                    let output = serde_json::json!({
+                        "Success": true,
+                        "Directory": dir.display().to_string(),
+                        "Count": snapshots.len(),
+                        "Snapshots": snapshots
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&output)
+                            .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
+                    );
+                } else {
+                    println!("== Saved Transaction Snapshots ({}) ==", snapshots.len());
+                    println!("Directory: {}", dir.display());
+                    if snapshots.is_empty() {
+                        println!("No saved snapshots found.");
+                    } else {
+                        for snap in &snapshots {
+                            if let Some(err) = &snap.error {
+                                println!("- {} [Corrupt] Error: {}", snap.filename, err);
+                            } else {
+                                let ver = snap
+                                    .version
+                                    .map(|v| format!("v{v}"))
+                                    .unwrap_or_else(|| "v?".to_string());
+                                let created = snap.created_at.as_deref().unwrap_or("unknown");
+                                let pending = if snap.pending_keys.is_empty() {
+                                    "none".to_string()
+                                } else {
+                                    snap.pending_keys.join(", ")
+                                };
+                                println!(
+                                    "- {} [{}] ({}, {}) | Pending ({}/{}): {}",
+                                    snap.filename,
+                                    snap.status,
+                                    ver,
+                                    created,
+                                    snap.pending_keys.len(),
+                                    snap.options.len(),
+                                    pending
+                                );
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
+            Err(e) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "Success": false,
+                            "Message": e.to_string()
+                        })
+                    );
+                } else {
+                    eprintln!("Failed to list snapshots: {}", e);
+                }
+                return 1;
+            }
+        }
+    }
+
+    if args.snapshot.is_some() && !args.restore_defaults {
+        let msg = "--snapshot must be combined with --restore-defaults.";
+        if args.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "Success": false,
+                    "Message": msg
+                })
+            );
+        } else {
+            eprintln!("Error: {}", msg);
         }
         return 2;
     }
@@ -1261,7 +1370,53 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
 
     // Restore Defaults Action
     if is_restore {
-        match journal.revert(&[]) {
+        if let Some(snapshot_arg) = &args.snapshot {
+            let resolved_path = resolve_snapshot_path(&journal, snapshot_arg);
+            match journal.restore_snapshot(&resolved_path, &selected_keys) {
+                Ok(()) => {
+                    let msg = if selected_keys.is_empty() {
+                        format!("Restored full snapshot: {}", resolved_path.display())
+                    } else {
+                        format!(
+                            "Restored {} selected option(s) from snapshot: {}",
+                            selected_keys.len(),
+                            resolved_path.display()
+                        )
+                    };
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "Success": true,
+                                "Snapshot": resolved_path.display().to_string(),
+                                "SelectedKeys": selected_keys,
+                                "Message": msg
+                            })
+                        );
+                    } else {
+                        println!("{}", msg);
+                    }
+                    return 0;
+                }
+                Err(e) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "Success": false,
+                                "Snapshot": resolved_path.display().to_string(),
+                                "Message": e.to_string()
+                            })
+                        );
+                    } else {
+                        eprintln!("Rollback error: {}", e);
+                    }
+                    return 1;
+                }
+            }
+        }
+
+        match journal.revert(&selected_keys) {
             Ok(count) => {
                 if args.json {
                     println!(
@@ -1269,6 +1424,7 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                         serde_json::json!({
                             "Success": true,
                             "RestoredCount": count,
+                            "SelectedKeys": selected_keys,
                             "Message": format!("Restored {} recorded option(s).", count)
                         })
                     );

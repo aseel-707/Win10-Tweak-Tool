@@ -404,3 +404,130 @@ fn test_format_batch_result_text_groups_applied_failed_and_skipped() {
     assert!(output.contains("(copilot): Skipped after earlier failure"));
     assert!(output.contains("snapshot_20261211_103012.json"));
 }
+
+#[test]
+fn test_cli_parse_list_snapshots_and_snapshot_flags() {
+    let list_args =
+        CliArgs::try_parse_from(["win-tweak-cli", "--list-snapshots", "--json"]).unwrap();
+    assert!(list_args.list_snapshots);
+    assert!(list_args.json);
+
+    let restore_snap_args = CliArgs::try_parse_from([
+        "win-tweak-cli",
+        "--restore-defaults",
+        "--snapshot",
+        "snapshot_20261210_184210.json",
+        "--tweak",
+        "timerres",
+        "gamemode",
+    ])
+    .unwrap();
+    assert!(restore_snap_args.restore_defaults);
+    assert_eq!(
+        restore_snap_args.snapshot,
+        Some(std::path::PathBuf::from("snapshot_20261210_184210.json"))
+    );
+    assert_eq!(restore_snap_args.tweaks, vec!["timerres"]);
+    assert_eq!(restore_snap_args.keys, vec!["gamemode"]);
+}
+
+#[test]
+fn test_cli_snapshot_without_restore_defaults_returns_code_2() {
+    let args = CliArgs::try_parse_from([
+        "win-tweak-cli",
+        "--snapshot",
+        "snapshot_20261210_184210.json",
+        "--json",
+    ])
+    .unwrap();
+    let code = win_tweak_cli::run_cli_with_args(args);
+    assert_eq!(
+        code, 2,
+        "--snapshot without --restore-defaults must return code 2"
+    );
+}
+
+#[test]
+fn test_cli_list_snapshots_json_includes_valid_and_corrupt_entries() {
+    use std::process::Command;
+    use win_tweak_core::Snapshot;
+
+    let scratch = tempdir().unwrap();
+    let backup_dir = scratch.path().join("WindowsTweakTool_Backup");
+    std::fs::create_dir_all(&backup_dir).unwrap();
+
+    let v3_snap = Snapshot {
+        version: 3,
+        created_at: "2026-12-09T21:15:04Z".to_string(),
+        status: "PartiallyRestored".to_string(),
+        options: vec!["timerres".to_string(), "gamemode".to_string()],
+        restored_keys: vec!["gamemode".to_string()],
+        ..Default::default()
+    };
+    std::fs::write(
+        backup_dir.join("snapshot_20261209_211504.json"),
+        serde_json::to_string_pretty(&v3_snap).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        backup_dir.join("snapshot_20261210_184210.json"),
+        "{ corrupt json",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+        .args(["--list-snapshots", "--json"])
+        .env("USERPROFILE", scratch.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["Success"], true);
+    assert_eq!(report["Count"], 2);
+    let snaps = report["Snapshots"].as_array().unwrap();
+    assert_eq!(snaps.len(), 2);
+
+    // Newest first: corrupt snapshot with Error field
+    assert_eq!(snaps[0]["Filename"], "snapshot_20261210_184210.json");
+    assert_eq!(snaps[0]["Status"], "Corrupt");
+    assert!(snaps[0]["Error"].as_str().is_some());
+
+    // Older: valid v3 snapshot with PendingKeys
+    assert_eq!(snaps[1]["Filename"], "snapshot_20261209_211504.json");
+    assert_eq!(snaps[1]["Status"], "PartiallyRestored");
+    assert_eq!(snaps[1]["Version"], 3);
+    assert_eq!(snaps[1]["PendingKeys"], serde_json::json!(["timerres"]));
+    assert!(snaps[1].get("Error").is_none());
+}
+
+#[test]
+fn test_cli_list_snapshots_when_backup_dir_missing_creates_nothing() {
+    use std::process::Command;
+
+    let scratch = tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+        .args(["--list-snapshots", "--json"])
+        .env("USERPROFILE", scratch.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["Success"], true);
+    assert_eq!(report["Count"], 0);
+    assert!(!scratch.path().join("WindowsTweakTool_Backup").exists());
+}
+
+#[test]
+fn test_cli_resolve_snapshot_path_prefers_journal_dir_for_relative_name() {
+    let tmp = tempdir().unwrap();
+    let journal = win_tweak_core::Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_file = tmp.path().join("snapshot_20261210_184210.json");
+    std::fs::write(&snap_file, "{}").unwrap();
+
+    let resolved = win_tweak_cli::resolve_snapshot_path(
+        &journal,
+        std::path::Path::new("snapshot_20261210_184210.json"),
+    );
+    assert_eq!(resolved, snap_file);
+}

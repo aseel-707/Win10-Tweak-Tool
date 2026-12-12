@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use sysinfo::System;
 use widgets::{
-    localized_button, localized_button_styled, localized_checkbox,
+    localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_checkbox_with_description, localized_colored_label, localized_heading,
     localized_label, localized_label_styled, localized_selectable_label, localized_strong,
-    localized_tab, localized_text_edit_singleline, localized_wrapped_label, set_root_language,
+    localized_tab, localized_text_edit_singleline, set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak};
 use win_tweak_core::get_hardware_profile;
@@ -40,7 +40,7 @@ use win_tweak_core::{
     query_timer_resolution, restore_daemon_boosted_processes, run_daemon_single_cycle,
     set_startup_program_state, trim_all_background_working_sets, AntiCheatComplianceReport,
     ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState, DpcLatencyReport, HardwareProfile,
-    PresetRecommendation, StartupProgram, TimerResolutionInfo,
+    PresetRecommendation, SnapshotSummary, StartupProgram, TimerResolutionInfo,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
@@ -416,6 +416,32 @@ impl Drop for DaemonController {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum StartupToggleOutcome {
+    Updated(Vec<StartupProgram>),
+    RefreshFailed(String),
+    ToggleFailed(String),
+}
+
+fn execute_startup_program_toggle<FToggle, FReload, E1, E2>(
+    toggle: FToggle,
+    reload: FReload,
+) -> StartupToggleOutcome
+where
+    FToggle: FnOnce() -> std::result::Result<(), E1>,
+    FReload: FnOnce() -> std::result::Result<Vec<StartupProgram>, E2>,
+    E1: std::fmt::Display,
+    E2: std::fmt::Display,
+{
+    match toggle() {
+        Ok(()) => match reload() {
+            Ok(progs) => StartupToggleOutcome::Updated(progs),
+            Err(e) => StartupToggleOutcome::RefreshFailed(e.to_string()),
+        },
+        Err(e) => StartupToggleOutcome::ToggleFailed(e.to_string()),
+    }
+}
+
 enum WorkerMessage {
     WingetProbed(bool),
     AntiCheatAudit {
@@ -457,7 +483,18 @@ enum WorkerMessage {
     StartupProgramToggled {
         name: String,
         enable: bool,
-        result: std::result::Result<Option<Vec<StartupProgram>>, String>,
+        outcome: StartupToggleOutcome,
+    },
+    SnapshotsLoaded {
+        result: std::result::Result<Vec<SnapshotSummary>, String>,
+        announce: bool,
+        clears_busy: bool,
+    },
+    SnapshotRestoreComplete {
+        snapshot_filename: String,
+        requested_keys: Vec<String>,
+        result: std::result::Result<(), String>,
+        timer: TimerResolutionInfo,
     },
 }
 
@@ -516,6 +553,62 @@ fn sub_card_frame() -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
 }
 
+fn format_snapshot_timestamp(raw: Option<&str>) -> String {
+    let Some(s) = raw else {
+        return "--".to_string();
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() >= 16 && bytes[4] == b'-' && bytes[7] == b'-' && bytes[10] == b'T' {
+        format!("{} {} UTC", &s[0..10], &s[11..16])
+    } else if s.is_empty() {
+        "--".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn snapshot_status_badge(lang: AppLang, snap: &SnapshotSummary) -> (LocalizedText, egui::Color32) {
+    if snap.is_corrupt() {
+        return (
+            tr_text(lang, "تالف", "Corrupt"),
+            egui::Color32::from_rgb(239, 68, 68),
+        );
+    }
+    match snap.status.as_str() {
+        "Applied" => (
+            tr_text(lang, "مطبّق", "Applied"),
+            egui::Color32::from_rgb(16, 185, 129),
+        ),
+        "PartiallyRestored" => (
+            tr_text(lang, "مسترجع جزئياً", "Partially Restored"),
+            egui::Color32::from_rgb(78, 222, 163),
+        ),
+        "Restored" => (
+            tr_text(lang, "مسترجع", "Restored"),
+            egui::Color32::from_rgb(148, 163, 184),
+        ),
+        "InProgress" => (
+            tr_text(lang, "قيد التنفيذ", "In Progress"),
+            egui::Color32::from_rgb(245, 158, 11),
+        ),
+        other => (
+            LocalizedText::plain(other),
+            egui::Color32::from_rgb(148, 163, 184),
+        ),
+    }
+}
+
+fn render_status_pill(ui: &mut egui::Ui, text: &LocalizedText, accent: egui::Color32) {
+    egui::Frame::none()
+        .fill(accent.gamma_multiply(0.14))
+        .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.45)))
+        .rounding(egui::Rounding::same(4.0))
+        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+        .show(ui, |ui| {
+            localized_label_styled(ui, text, false, |rt| rt.small().color(accent).strong());
+        });
+}
+
 pub struct TweakToolApp {
     journal: Arc<Journal>,
     is_admin: bool,
@@ -551,6 +644,10 @@ pub struct TweakToolApp {
     startup_programs: Option<Vec<StartupProgram>>,
     startup_loading: bool,
     startup_selected_idx: Option<usize>,
+    snapshots: Option<Vec<SnapshotSummary>>,
+    snapshots_loading: bool,
+    selected_snapshot_path: Option<std::path::PathBuf>,
+    snapshot_checked_keys: HashSet<String>,
     apps_selected: HashSet<String>,
     worker_tx: mpsc::Sender<WorkerMessage>,
     worker_rx: mpsc::Receiver<WorkerMessage>,
@@ -695,6 +792,10 @@ impl Default for TweakToolApp {
             startup_programs: None,
             startup_loading: false,
             startup_selected_idx: None,
+            snapshots: None,
+            snapshots_loading: false,
+            selected_snapshot_path: None,
+            snapshot_checked_keys: HashSet::new(),
             apps_selected: HashSet::new(),
             worker_tx,
             worker_rx,
@@ -831,6 +932,12 @@ impl TweakToolApp {
                         Ok(res) => {
                             if let Some(p) = &res.snapshot_path {
                                 self.last_snapshot = Some(p.display().to_string());
+                                self.selected_snapshot_path = Some(p.clone());
+                            }
+                            if let Some(ctx) = ctx {
+                                self.start_snapshots_load(ctx, false);
+                            } else {
+                                self.snapshots = None;
                             }
                             self.last_batch_result = Some(res.clone());
                             if res.success {
@@ -900,6 +1007,12 @@ impl TweakToolApp {
                     self.is_busy = false;
                     self.daemon_stopping = false;
                     self.timer_info = Some(timer);
+                    self.snapshot_checked_keys.clear();
+                    if let Some(ctx) = ctx {
+                        self.start_snapshots_load(ctx, false);
+                    } else {
+                        self.snapshots = None;
+                    }
                     match result {
                         Ok(count) => {
                             self.show_batch_results_modal = false;
@@ -1106,19 +1219,17 @@ impl TweakToolApp {
                 WorkerMessage::StartupProgramToggled {
                     name,
                     enable,
-                    result,
+                    outcome,
                 } => {
                     self.is_busy = false;
                     self.startup_loading = false;
-                    match result {
-                        Ok(reloaded) => {
-                            if let Some(progs) = reloaded {
-                                let new_len = progs.len();
-                                self.startup_programs = Some(progs);
-                                if let Some(idx) = self.startup_selected_idx {
-                                    if idx >= new_len {
-                                        self.startup_selected_idx = new_len.checked_sub(1);
-                                    }
+                    match outcome {
+                        StartupToggleOutcome::Updated(progs) => {
+                            let new_len = progs.len();
+                            self.startup_programs = Some(progs);
+                            if let Some(idx) = self.startup_selected_idx {
+                                if idx >= new_len {
+                                    self.startup_selected_idx = new_len.checked_sub(1);
                                 }
                             }
                             let (ar, en) = if enable {
@@ -1134,10 +1245,139 @@ impl TweakToolApp {
                             };
                             self.set_status(ar, en, false);
                         }
-                        Err(e) => {
+                        StartupToggleOutcome::RefreshFailed(e) => {
+                            let (ar, en) = if enable {
+                                (
+                                    format!(
+                                        "تم تفعيل برنامج بدء التشغيل {} لكن فشل تحديث القائمة: {}",
+                                        name, e
+                                    ),
+                                    format!(
+                                        "Enabled startup program {}, but failed to refresh list: {}",
+                                        name, e
+                                    ),
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "تم تعطيل برنامج بدء التشغيل {} لكن فشل تحديث القائمة: {}",
+                                        name, e
+                                    ),
+                                    format!(
+                                        "Disabled startup program {}, but failed to refresh list: {}",
+                                        name, e
+                                    ),
+                                )
+                            };
+                            self.set_status(ar, en, true);
+                        }
+                        StartupToggleOutcome::ToggleFailed(e) => {
                             self.set_status(
                                 format!("فشل تغيير حالة البرنامج: {}", e),
                                 format!("Failed to toggle program state: {}", e),
+                                true,
+                            );
+                        }
+                    }
+                }
+                WorkerMessage::SnapshotsLoaded {
+                    result,
+                    announce,
+                    clears_busy,
+                } => {
+                    self.snapshots_loading = false;
+                    if clears_busy {
+                        self.is_busy = false;
+                    }
+                    match result {
+                        Ok(list) => {
+                            let count = list.len();
+                            let selection_valid = self
+                                .selected_snapshot_path
+                                .as_ref()
+                                .is_some_and(|p| list.iter().any(|s| &s.path == p));
+                            if !selection_valid {
+                                self.selected_snapshot_path = list.first().map(|s| s.path.clone());
+                                self.snapshot_checked_keys.clear();
+                            } else if let Some(sel_path) = self.selected_snapshot_path.as_ref() {
+                                if let Some(sel) = list.iter().find(|s| &s.path == sel_path) {
+                                    if sel.supports_selective_restore() {
+                                        self.snapshot_checked_keys
+                                            .retain(|k| sel.pending_keys.contains(k));
+                                    } else {
+                                        self.snapshot_checked_keys.clear();
+                                    }
+                                }
+                            }
+                            self.snapshots = Some(list);
+                            if announce {
+                                self.set_status(
+                                    format!("تم تحديث سجل اللقطات ({} لقطة).", count),
+                                    format!("Snapshot timeline refreshed ({} snapshot(s)).", count),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if self.snapshots.is_none() {
+                                self.snapshots = Some(Vec::new());
+                            }
+                            self.set_status(
+                                format!("فشل قراءة سجل اللقطات: {}", e),
+                                format!("Failed to load saved snapshots: {}", e),
+                                true,
+                            );
+                        }
+                    }
+                }
+                WorkerMessage::SnapshotRestoreComplete {
+                    snapshot_filename,
+                    requested_keys,
+                    result,
+                    timer,
+                } => {
+                    self.is_busy = false;
+                    self.daemon_stopping = false;
+                    self.timer_info = Some(timer);
+                    match result {
+                        Ok(()) => {
+                            self.snapshot_checked_keys.clear();
+                            if requested_keys.is_empty() {
+                                self.set_status(
+                                    format!(
+                                        "تم استرجاع اللقطة بالكامل بنجاح: {}",
+                                        snapshot_filename
+                                    ),
+                                    format!(
+                                        "Successfully restored full snapshot: {}",
+                                        snapshot_filename
+                                    ),
+                                    false,
+                                );
+                            } else {
+                                let n = requested_keys.len();
+                                self.set_status(
+                                    format!(
+                                        "تم استرجاع {} تعديلاً محدداً من اللقطة {} بنجاح.",
+                                        n, snapshot_filename
+                                    ),
+                                    format!(
+                                        "Successfully restored {} selected tweak(s) from {}.",
+                                        n, snapshot_filename
+                                    ),
+                                    false,
+                                );
+                            }
+                            if let Some(ctx) = ctx {
+                                self.start_snapshots_load(ctx, false);
+                            } else {
+                                self.snapshots = None;
+                            }
+                        }
+                        Err(e) => {
+                            self.set_status(
+                                format!("فشل استرجاع اللقطة {}:\n{}", snapshot_filename, e),
+                                format!("Failed to restore snapshot {}:\n{}", snapshot_filename, e),
                                 true,
                             );
                         }
@@ -1287,14 +1527,14 @@ impl TweakToolApp {
         if std::thread::Builder::new()
             .name("win-tweak-startup-toggle".to_string())
             .spawn(move || {
-                let result = match set_startup_program_state(&target, enable, &journal) {
-                    Ok(()) => Ok(get_startup_programs().ok()),
-                    Err(e) => Err(e.to_string()),
-                };
+                let outcome = execute_startup_program_toggle(
+                    || set_startup_program_state(&target, enable, &journal),
+                    get_startup_programs,
+                );
                 let _ = tx.send(WorkerMessage::StartupProgramToggled {
                     name,
                     enable,
-                    result,
+                    outcome,
                 });
                 ctx_clone.request_repaint();
             })
@@ -1804,6 +2044,110 @@ impl TweakToolApp {
         }
     }
 
+    fn start_snapshots_load(&mut self, ctx: &egui::Context, announce: bool) {
+        if self.snapshots_loading || (announce && self.is_busy) {
+            return;
+        }
+        self.snapshots_loading = true;
+        if announce {
+            self.is_busy = true;
+            self.set_status(
+                "جارٍ تحديث قائمة اللقطات المحفوظة...",
+                "Refreshing saved snapshots...",
+                false,
+            );
+        }
+        let journal = Arc::clone(&self.journal);
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+        if std::thread::Builder::new()
+            .name("win-tweak-snapshots-load".to_string())
+            .spawn(move || {
+                let result = journal.list_snapshots().map_err(|e| e.to_string());
+                let _ = tx.send(WorkerMessage::SnapshotsLoaded {
+                    result,
+                    announce,
+                    clears_busy: announce,
+                });
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.snapshots_loading = false;
+            if announce {
+                self.is_busy = false;
+            }
+        }
+    }
+
+    fn start_snapshot_restore(
+        &mut self,
+        ctx: &egui::Context,
+        snapshot_path: std::path::PathBuf,
+        snapshot_filename: String,
+        keys: Vec<String>,
+    ) {
+        if !self.is_admin || self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        let daemon_handle = if self.daemon.is_running() {
+            self.daemon_stopping = true;
+            self.daemon.begin_stop()
+        } else {
+            None
+        };
+        let daemon_snap = Arc::clone(&self.daemon.snapshot);
+        if keys.is_empty() {
+            self.set_status(
+                format!("جارٍ استرجاع اللقطة بالكامل: {}...", snapshot_filename),
+                format!("Restoring full snapshot: {}...", snapshot_filename),
+                false,
+            );
+        } else {
+            let n = keys.len();
+            self.set_status(
+                format!("جارٍ استرجاع {} تعديلاً محدداً من {}...", n, snapshot_filename),
+                format!(
+                    "Restoring {} selected tweak(s) from {}...",
+                    n, snapshot_filename
+                ),
+                false,
+            );
+        }
+
+        let journal = Arc::clone(&self.journal);
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+        if std::thread::Builder::new()
+            .name("win-tweak-snapshot-restore".to_string())
+            .spawn(move || {
+                if let Some(h) = daemon_handle {
+                    let _ = h.join();
+                    let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
+                    s.running = false;
+                    s.active_games.clear();
+                    s.timer_locked = false;
+                }
+                let result = journal
+                    .restore_snapshot(&snapshot_path, &keys)
+                    .map_err(|e| e.to_string());
+                let timer = query_timer_resolution();
+                let _ = tx.send(WorkerMessage::SnapshotRestoreComplete {
+                    snapshot_filename,
+                    requested_keys: keys,
+                    result,
+                    timer,
+                });
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.is_busy = false;
+            self.daemon_stopping = false;
+        }
+    }
+
     fn restore_defaults(&mut self, ctx: &egui::Context) {
         if self.is_busy {
             return;
@@ -1864,6 +2208,7 @@ impl TweakToolApp {
             || self.anticheat_probing
             || self.winget_probing
             || self.startup_loading
+            || self.snapshots_loading
             || self.daemon_stopping
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -2362,8 +2707,13 @@ impl TweakToolApp {
                                     };
 
                                     if localized_tab(ui, is_active, &label_text).clicked() {
+                                        let entering_restore = tab == ActiveTab::Restore
+                                            && self.active_tab != ActiveTab::Restore;
                                         self.active_tab = tab;
                                         self.search_query.clear();
+                                        if entering_restore {
+                                            self.start_snapshots_load(ctx, false);
+                                        }
                                     }
                                     ui.add_space(2.0);
                                 }
@@ -3707,74 +4057,602 @@ impl TweakToolApp {
     }
 
     fn render_snapshots_view(&mut self, ui: &mut egui::Ui) {
-        let max_chars = ((ui.available_width() - 16.0) / 8.5).max(32.0) as usize;
-        let heading = self.tr_fmt(
+        if self.snapshots.is_none() && !self.snapshots_loading {
+            self.start_snapshots_load(ui.ctx(), false);
+        }
+
+        let lang = self.lang;
+        let can_mutate = self.is_admin && !self.is_busy;
+        let can_refresh = !self.is_busy && !self.snapshots_loading;
+        let snapshots_loading = self.snapshots_loading;
+        let is_loaded = self.snapshots.is_some();
+
+        let mut refresh_clicked = false;
+        let mut rp_clicked = false;
+        let mut restore_all_clicked = false;
+        let mut restore_snapshot_action: Option<(std::path::PathBuf, String, Vec<String>)> = None;
+        let mut newly_selected_path: Option<std::path::PathBuf> = None;
+
+        // Top Header: Title, Subtitle, Refresh & Restore Point actions
+        let max_chars = ((ui.available_width() - 24.0) / 8.5).max(24.0) as usize;
+        let heading = tr_text(
+            lang,
             "💾 نظام اللقطات والاسترجاع الآمن (Snapshots & Rollback)",
             "💾 Safe Snapshots & System Rollback",
         );
-        localized_heading(ui, &heading);
-        ui.add_space(8.0);
-
-        let desc = self.tr_wrapped(
-            "تقوم الأداة بإنشاء لقطة احتياطية تلقائياً لكل مفتاح سجل أو خدمة قبل تعديلها،\nمما يضمن إمكانية استرجاع النظام بالكامل إلى حالته السابقة بنقرة زر واحدة وبدون فقدان أي بيانات.",
-            "The tool automatically takes a backup snapshot of every registry key and service state before mutating it,\nallowing 100% reversible rollbacks without any data loss.",
+        let subtitle = tr_text_wrapped(
+            lang,
+            "استعرض اللقطات المحفوظة للسجل والخدمات، أو استرجع تعديلات محددة بشكل انتقائي.",
+            "Inspect recorded registry & service states, or selectively roll back applied tweaks.",
             max_chars,
         );
-        localized_wrapped_label(ui, &desc);
 
-        ui.add_space(12.0);
-
-        if let Some(snap) = self.last_snapshot.as_deref() {
-            let prefix = self.tr_fmt("📁 آخر لقطة تم حفظها:", "📁 Last Saved Snapshot:");
-            ui.horizontal_wrapped(|ui| {
-                localized_colored_label(ui, egui::Color32::from_rgb(56, 189, 248), &prefix);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(snap)
-                            .monospace()
-                            .color(egui::Color32::from_rgb(56, 189, 248)),
-                    )
-                    .wrap(),
-                );
-            });
-        } else {
-            let ready_label = self.tr_wrapped(
-                "لم يتم تطبيق تعديلات في هذه الجلسة بعد. النظام في حالته المستقرة.",
-                "No mutations have been applied in this session yet. System is in baseline state.",
-                max_chars,
-            );
-            localized_label_styled(ui, &ready_label, true, |rt| {
-                rt.color(egui::Color32::from_rgb(148, 163, 184))
-            });
-        }
-
-        ui.add_space(12.0);
-
-        let can_mutate = self.is_admin && !self.is_busy;
-        let mut restore_clicked = false;
-        let mut rp_clicked = false;
-
+        localized_heading(ui, &heading);
+        localized_label_styled(ui, &subtitle, true, |rt| {
+            rt.color(egui::Color32::from_rgb(148, 163, 184))
+        });
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            let restore_btn_text = self.tr_fmt(
-                "⏮️ استرجاع جميع التعديلات المحفوظة الآن",
-                "⏮️ Restore All Recorded Settings Now",
-            );
-            if localized_button_styled(ui, &restore_btn_text, can_mutate, |rt| rt).clicked() {
-                restore_clicked = true;
+            let refresh_btn = tr_text(lang, "🔄 تحديث", "🔄 Refresh");
+            if localized_button_styled(ui, &refresh_btn, can_refresh, |rt| {
+                rt.color(egui::Color32::from_rgb(56, 189, 248))
+            })
+            .clicked()
+            {
+                refresh_clicked = true;
             }
 
-            ui.add_space(10.0);
-
-            let rp_btn_text = self.tr_fmt(
-                "🛡️ إنشاء نقطة استعادة ويندوز (Restore Point)",
+            let rp_btn_text = tr_text(
+                lang,
+                "🛡️ إنشاء نقطة استعادة ويندوز",
                 "🛡️ Create System Restore Point",
             );
-            if localized_button_styled(ui, &rp_btn_text, can_mutate, |rt| rt).clicked() {
+            if localized_button_styled(ui, &rp_btn_text, can_mutate, |rt| {
+                rt.color(egui::Color32::from_rgb(16, 185, 129))
+            })
+            .clicked()
+            {
                 rp_clicked = true;
             }
         });
 
-        if restore_clicked {
+        ui.add_space(10.0);
+
+        let snaps: Vec<SnapshotSummary> = self.snapshots.clone().unwrap_or_default();
+        let selected_path = self.selected_snapshot_path.clone();
+        let selected_snap = selected_path
+            .as_ref()
+            .and_then(|p| snaps.iter().find(|s| &s.path == p))
+            .or_else(|| snaps.first());
+
+        let render_left_pane =
+            |ui: &mut egui::Ui, newly_selected_path: &mut Option<std::path::PathBuf>| {
+                panel_card_frame(ui).show(ui, |ui| {
+                    let left_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
+                    let count = snaps.len();
+                    let list_title = tr_text_lazy(
+                        lang,
+                        || format!("اللقطات المحفوظة ({})", count),
+                        || format!("Saved Snapshots ({})", count),
+                    );
+                    let newest_label = tr_text(lang, "الأحدث أولاً", "Newest first");
+
+                    ui.horizontal_wrapped(|ui| {
+                        localized_strong(ui, &list_title);
+                        ui.add_space(6.0);
+                        localized_label_styled(ui, &newest_label, false, |rt| {
+                            rt.small().color(egui::Color32::from_rgb(148, 163, 184))
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    if !is_loaded && snapshots_loading {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spinner();
+                            let loading_txt = tr_text_wrapped(
+                                lang,
+                                "جارٍ قراءة اللقطات المحفوظة...",
+                                "Loading saved snapshots...",
+                                left_max_chars.saturating_sub(4).max(16),
+                            );
+                            localized_label_styled(ui, &loading_txt, true, |rt| {
+                                rt.color(egui::Color32::from_rgb(148, 163, 184))
+                            });
+                        });
+                    } else if snaps.is_empty() {
+                        let empty_txt = tr_text_wrapped(
+                            lang,
+                            "لا توجد لقطات محفوظة على القرص بعد. قم بتطبيق أي تعديل لإنشاء لقطة استرجاع تلقائية.",
+                            "No saved snapshots found on disk yet. Apply tweaks to create an automatic rollback snapshot.",
+                            left_max_chars,
+                        );
+                        localized_label_styled(ui, &empty_txt, true, |rt| {
+                            rt.color(egui::Color32::from_rgb(148, 163, 184))
+                        });
+                        if let Some(last) = self.last_snapshot.as_deref() {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(last)
+                                        .monospace()
+                                        .small()
+                                        .color(egui::Color32::from_rgb(56, 189, 248)),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("snapshots_timeline_scroll")
+                            .max_height(380.0)
+                            .show(ui, |ui| {
+                                for (idx, snap) in snaps.iter().enumerate() {
+                                    let is_selected = selected_snap
+                                        .is_some_and(|sel| sel.path == snap.path);
+                                    let card_fill = if is_selected {
+                                        egui::Color32::from_rgb(28, 32, 40)
+                                    } else {
+                                        egui::Color32::from_rgb(13, 17, 23)
+                                    };
+                                    let card_stroke = if is_selected {
+                                        egui::Stroke::new(
+                                            1.5,
+                                            egui::Color32::from_rgb(16, 185, 129),
+                                        )
+                                    } else {
+                                        egui::Stroke::new(
+                                            1.0,
+                                            egui::Color32::from_rgb(48, 58, 68),
+                                        )
+                                    };
+
+                                    ui.push_id(idx, |ui| {
+                                        let frame_resp = egui::Frame::none()
+                                            .fill(card_fill)
+                                            .stroke(card_stroke)
+                                            .rounding(egui::Rounding::same(6.0))
+                                            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                let (badge_text, badge_color) =
+                                                    snapshot_status_badge(lang, snap);
+
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let file_label =
+                                                        LocalizedText::plain(&snap.filename);
+                                                    let sel_resp = localized_selectable_label(
+                                                        ui,
+                                                        is_selected,
+                                                        &file_label,
+                                                    );
+                                                    if sel_resp.clicked() {
+                                                        *newly_selected_path =
+                                                            Some(snap.path.clone());
+                                                    }
+                                                    render_status_pill(
+                                                        ui,
+                                                        &badge_text,
+                                                        badge_color,
+                                                    );
+                                                });
+
+                                                ui.add_space(4.0);
+
+                                                let ts = format_snapshot_timestamp(
+                                                    snap.created_at.as_deref(),
+                                                );
+                                                let active_count = snap.pending_keys.len();
+                                                let total_count = snap.options.len();
+                                                let count_label = if snap.is_corrupt() {
+                                                    tr_text(lang, "ملف تالف", "Corrupt file")
+                                                } else {
+                                                    tr_text_lazy(
+                                                        lang,
+                                                        || {
+                                                            format!(
+                                                                "{} من {} نشط",
+                                                                active_count, total_count
+                                                            )
+                                                        },
+                                                        || {
+                                                            format!(
+                                                                "{} of {} tweaks active",
+                                                                active_count, total_count
+                                                            )
+                                                        },
+                                                    )
+                                                };
+
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(&ts)
+                                                            .monospace()
+                                                            .small()
+                                                            .color(egui::Color32::from_rgb(
+                                                                148, 163, 184,
+                                                            )),
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    localized_label_styled(
+                                                        ui,
+                                                        &count_label,
+                                                        false,
+                                                        |rt| {
+                                                            rt.small().color(
+                                                                egui::Color32::from_rgb(
+                                                                    148, 163, 184,
+                                                                ),
+                                                            )
+                                                        },
+                                                    );
+                                                });
+                                            })
+                                            .response;
+
+                                        if frame_resp.interact(egui::Sense::click()).clicked() {
+                                            *newly_selected_path = Some(snap.path.clone());
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                }
+                            });
+                    }
+                });
+            };
+
+        let render_right_pane = |ui: &mut egui::Ui,
+                                 checked_keys: &mut HashSet<String>,
+                                 restore_snapshot_action: &mut Option<(
+            std::path::PathBuf,
+            String,
+            Vec<String>,
+        )>,
+                                 restore_all_clicked: &mut bool| {
+            panel_card_frame(ui).show(ui, |ui| {
+                let right_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
+                if let Some(snap) = selected_snap {
+                    let (badge_text, badge_color) = snapshot_status_badge(lang, snap);
+
+                    // Detail Header
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(&snap.filename)
+                                .monospace()
+                                .strong()
+                                .color(egui::Color32::from_rgb(123, 208, 255)),
+                        );
+                        ui.add_space(6.0);
+                        if snap.is_corrupt() {
+                            render_status_pill(ui, &badge_text, badge_color);
+                        } else {
+                            let total_n = snap.options.len();
+                            let entries_badge = tr_text_lazy(
+                                lang,
+                                || format!("{} عناصر", total_n),
+                                || format!("{} Entries", total_n),
+                            );
+                            render_status_pill(
+                                ui,
+                                &entries_badge,
+                                egui::Color32::from_rgb(148, 163, 184),
+                            );
+                        }
+                    });
+                    if snap.is_corrupt() {
+                        let corrupt_sub = tr_text_wrapped(
+                            lang,
+                            "تعذر تحليل ملف اللقطة — يمكنك استرجاع اللقطات السليمة الأخرى.",
+                            "Snapshot file could not be parsed — other valid snapshots remain restorable.",
+                            right_max_chars,
+                        );
+                        localized_label_styled(ui, &corrupt_sub, true, |rt| {
+                            rt.small().color(egui::Color32::from_rgb(239, 68, 68))
+                        });
+                    } else {
+                        let ver_str = snap
+                            .version
+                            .map(|v| format!("v{v}"))
+                            .unwrap_or_else(|| "v?".to_string());
+                        let active_n = snap.pending_keys.len();
+                        let restored_n = snap.restored_keys.len();
+                        let meta_ar = format!(
+                            "مخطط {} · {} نشط · {} مسترجع",
+                            ver_str, active_n, restored_n
+                        );
+                        let meta_en = format!(
+                            "Schema {} · {} Active · {} Restored",
+                            ver_str, active_n, restored_n
+                        );
+                        let meta = tr_text_wrapped(lang, &meta_ar, &meta_en, right_max_chars);
+                        localized_label_styled(ui, &meta, true, |rt| {
+                            rt.small().color(egui::Color32::from_rgb(148, 163, 184))
+                        });
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    if snap.is_corrupt() {
+                        sub_card_frame()
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgb(239, 68, 68).gamma_multiply(0.5),
+                            ))
+                            .show(ui, |ui| {
+                                let err_heading =
+                                    tr_text(lang, "تفاصيل الخطأ:", "Read Error Details:");
+                                localized_colored_label(
+                                    ui,
+                                    egui::Color32::from_rgb(239, 68, 68),
+                                    &err_heading,
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            snap.error
+                                                .as_deref()
+                                                .unwrap_or("Unknown snapshot read error"),
+                                        )
+                                        .monospace()
+                                        .small()
+                                        .color(egui::Color32::from_rgb(255, 180, 171)),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    } else {
+                        if !snap.supports_selective_restore() {
+                            sub_card_frame()
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::from_rgb(245, 158, 11).gamma_multiply(0.5),
+                                ))
+                                .show(ui, |ui| {
+                                    let legacy_notice = tr_text_wrapped(
+                                        lang,
+                                        "لقطة قديمة (Schema v2): الاسترجاع الانتقائي غير مدعوم لهذا الإصدار. استخدم زر «استرجاع اللقطة بالكامل».",
+                                        "Legacy Schema v2 snapshot: selective tweak rollback is disabled. Use Restore Full Snapshot instead.",
+                                        right_max_chars.saturating_sub(4).max(18),
+                                    );
+                                    localized_label_styled(ui, &legacy_notice, true, |rt| {
+                                        rt.small().color(egui::Color32::from_rgb(245, 158, 11))
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+
+                        if snap.options.is_empty() {
+                            let no_opts = tr_text_wrapped(
+                                lang,
+                                "لا توجد تعديلات مسجلة داخل هذه اللقطة.",
+                                "No tweak options recorded in this snapshot.",
+                                right_max_chars,
+                            );
+                            localized_label_styled(ui, &no_opts, true, |rt| {
+                                rt.color(egui::Color32::from_rgb(148, 163, 184))
+                            });
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("snapshot_detail_tweaks_scroll")
+                                .max_height(290.0)
+                                .show(ui, |ui| {
+                                    for (idx, key) in snap.options.iter().enumerate() {
+                                        let is_restored = snap.restored_keys.contains(key);
+                                        let is_active = !is_restored;
+                                        let checkbox_enabled = is_active
+                                            && snap.supports_selective_restore()
+                                            && can_mutate;
+
+                                        let display_name = find_tweak(key).map(|def| {
+                                            if lang == AppLang::Arabic {
+                                                def.name_ar
+                                            } else {
+                                                def.name_en
+                                            }
+                                        });
+                                        let row_text = match display_name {
+                                            Some(name) => format!("{} ({})", name, key),
+                                            None => key.clone(),
+                                        };
+                                        let row_label = if lang == AppLang::Arabic {
+                                            LocalizedText::shaped(row_text)
+                                        } else {
+                                            LocalizedText::plain(row_text)
+                                        };
+
+                                        let mut checked =
+                                            is_active && checked_keys.contains(key);
+
+                                        ui.push_id((idx, key.as_str()), |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                let resp = localized_checkbox_enabled(
+                                                    ui,
+                                                    checkbox_enabled,
+                                                    &mut checked,
+                                                    &row_label,
+                                                );
+                                                if checkbox_enabled && resp.changed() {
+                                                    if checked {
+                                                        checked_keys.insert(key.clone());
+                                                    } else {
+                                                        checked_keys.remove(key);
+                                                    }
+                                                }
+
+                                                if is_active {
+                                                    let active_pill =
+                                                        tr_text(lang, "نشط", "Active");
+                                                    render_status_pill(
+                                                        ui,
+                                                        &active_pill,
+                                                        egui::Color32::from_rgb(16, 185, 129),
+                                                    );
+                                                } else {
+                                                    let restored_pill =
+                                                        tr_text(lang, "مسترجع", "Restored");
+                                                    render_status_pill(
+                                                        ui,
+                                                        &restored_pill,
+                                                        egui::Color32::from_rgb(148, 163, 184),
+                                                    );
+                                                }
+                                            });
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // Footer Actions
+                    let checked_in_snap: Vec<String> = snap
+                        .pending_keys
+                        .iter()
+                        .filter(|k| checked_keys.contains(*k))
+                        .cloned()
+                        .collect();
+                    let checked_count = checked_in_snap.len();
+                    let can_restore_selected =
+                        can_mutate && snap.supports_selective_restore() && checked_count > 0;
+                    let can_restore_full = can_mutate
+                        && !snap.is_corrupt()
+                        && (!snap.pending_keys.is_empty()
+                            || (snap.version == Some(2) && snap.status != "Restored"));
+
+                    ui.horizontal_wrapped(|ui| {
+                        let restore_sel_text = tr_text_lazy(
+                            lang,
+                            || format!("استرجاع التعديلات المحددة ({})", checked_count),
+                            || format!("Restore Selected Tweaks ({})", checked_count),
+                        );
+                        if localized_button_styled(
+                            ui,
+                            &restore_sel_text,
+                            can_restore_selected,
+                            |rt| rt.color(egui::Color32::from_rgb(16, 185, 129)).strong(),
+                        )
+                        .clicked()
+                        {
+                            *restore_snapshot_action = Some((
+                                snap.path.clone(),
+                                snap.filename.clone(),
+                                checked_in_snap,
+                            ));
+                        }
+
+                        let restore_full_text = tr_text(
+                            lang,
+                            "استرجاع اللقطة بالكامل",
+                            "Restore Full Snapshot",
+                        );
+                        if localized_button_styled(
+                            ui,
+                            &restore_full_text,
+                            can_restore_full,
+                            |rt| rt,
+                        )
+                        .clicked()
+                        {
+                            *restore_snapshot_action = Some((
+                                snap.path.clone(),
+                                snap.filename.clone(),
+                                Vec::new(),
+                            ));
+                        }
+
+                        let restore_all_text = tr_text(
+                            lang,
+                            "⏮️ استرجاع جميع التعديلات المحفوظة الآن",
+                            "⏮️ Restore All Recorded Settings Now",
+                        );
+                        if localized_button_styled(ui, &restore_all_text, can_mutate, |rt| rt)
+                            .clicked()
+                        {
+                            *restore_all_clicked = true;
+                        }
+                    });
+                } else {
+                    let placeholder = tr_text_wrapped(
+                        lang,
+                        "اختر لقطة من القائمة لعرض تفاصيل التعديلات واسترجاعها بشكل انتقائي.",
+                        "Select a saved snapshot from the timeline to inspect tweaks and perform selective rollback.",
+                        right_max_chars,
+                    );
+                    localized_label_styled(ui, &placeholder, true, |rt| {
+                        rt.color(egui::Color32::from_rgb(148, 163, 184))
+                    });
+                    ui.add_space(12.0);
+                    let restore_all_text = tr_text(
+                        lang,
+                        "⏮️ استرجاع جميع التعديلات المحفوظة الآن",
+                        "⏮️ Restore All Recorded Settings Now",
+                    );
+                    if localized_button_styled(ui, &restore_all_text, can_mutate, |rt| rt)
+                        .clicked()
+                    {
+                            *restore_all_clicked = true;
+                        }
+                    }
+                });
+        };
+
+        let avail_w = ui.available_width();
+        if avail_w >= 680.0 {
+            let left_w = (avail_w * 0.38).clamp(240.0, 380.0);
+            let right_w = (avail_w - left_w - 12.0).max(260.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        render_left_pane(ui, &mut newly_selected_path);
+                    },
+                );
+                ui.add_space(8.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        render_right_pane(
+                            ui,
+                            &mut self.snapshot_checked_keys,
+                            &mut restore_snapshot_action,
+                            &mut restore_all_clicked,
+                        );
+                    },
+                );
+            });
+        } else {
+            render_left_pane(ui, &mut newly_selected_path);
+            ui.add_space(10.0);
+            render_right_pane(
+                ui,
+                &mut self.snapshot_checked_keys,
+                &mut restore_snapshot_action,
+                &mut restore_all_clicked,
+            );
+        }
+
+        if let Some(path) = newly_selected_path {
+            if self.selected_snapshot_path.as_ref() != Some(&path) {
+                self.selected_snapshot_path = Some(path);
+                self.snapshot_checked_keys.clear();
+            }
+        }
+
+        if refresh_clicked {
+            self.start_snapshots_load(ui.ctx(), true);
+        } else if let Some((path, filename, keys)) = restore_snapshot_action {
+            self.start_snapshot_restore(ui.ctx(), path, filename, keys);
+        } else if restore_all_clicked {
             self.restore_defaults(ui.ctx());
         } else if rp_clicked {
             self.start_restore_point(ui.ctx());
@@ -4503,7 +5381,11 @@ mod tests {
 
     fn wait_for_worker_idle(app: &mut TweakToolApp, timeout: std::time::Duration) {
         let start = std::time::Instant::now();
-        while (app.is_busy || app.anticheat_probing || app.startup_loading || app.daemon_stopping)
+        while (app.is_busy
+            || app.anticheat_probing
+            || app.startup_loading
+            || app.snapshots_loading
+            || app.daemon_stopping)
             && start.elapsed() < timeout
         {
             app.poll_worker_results(None);
@@ -5746,7 +6628,7 @@ mod tests {
         let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
             name: "UserApp".to_string(),
             enable: false,
-            result: Ok(Some(vec![hkcu_prog])),
+            outcome: StartupToggleOutcome::Updated(vec![hkcu_prog.clone()]),
         });
         app.poll_worker_results(None);
         assert!(!app.is_busy);
@@ -5755,6 +6637,40 @@ mod tests {
         assert_eq!(app.startup_selected_idx, Some(0));
         assert_eq!(app.status_message, "Disabled startup program: UserApp");
 
+        // Reload failure after toggle reports refresh error clearly without showing a success status
+        app.is_busy = true;
+        app.startup_loading = true;
+        app.startup_selected_idx = Some(0);
+        let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
+            name: "UserApp".to_string(),
+            enable: false,
+            outcome: StartupToggleOutcome::RefreshFailed("registry query failed".to_string()),
+        });
+        app.poll_worker_results(None);
+        assert!(!app.is_busy);
+        assert!(!app.startup_loading);
+        assert!(app.status_is_error);
+        assert_eq!(app.startup_programs, Some(vec![hkcu_prog.clone()]));
+        assert!(app
+            .status_message
+            .contains("failed to refresh list: registry query failed"));
+
+        // Arabic refresh failure message is also flagged as an error
+        app.set_lang(AppLang::Arabic);
+        app.is_busy = true;
+        app.startup_loading = true;
+        let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
+            name: "UserApp".to_string(),
+            enable: true,
+            outcome: StartupToggleOutcome::RefreshFailed("access denied".to_string()),
+        });
+        app.poll_worker_results(None);
+        assert!(app.status_is_error);
+        assert!(app
+            .status_message
+            .contains("فشل تحديث القائمة: access denied"));
+        app.set_lang(AppLang::English);
+
         // Toggle success with empty reloaded list clears selection
         app.is_busy = true;
         app.startup_loading = true;
@@ -5762,10 +6678,11 @@ mod tests {
         let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
             name: "UserApp".to_string(),
             enable: true,
-            result: Ok(Some(Vec::new())),
+            outcome: StartupToggleOutcome::Updated(Vec::new()),
         });
         app.poll_worker_results(None);
         assert_eq!(app.startup_selected_idx, None);
+        assert!(!app.status_is_error);
         assert_eq!(app.status_message, "Enabled startup program: UserApp");
 
         // Toggle error clears busy/loading and reports error
@@ -5774,7 +6691,7 @@ mod tests {
         let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
             name: "UserApp".to_string(),
             enable: true,
-            result: Err("lock timeout".to_string()),
+            outcome: StartupToggleOutcome::ToggleFailed("lock timeout".to_string()),
         });
         app.poll_worker_results(None);
         assert!(!app.is_busy);
@@ -5783,6 +6700,31 @@ mod tests {
         assert!(app
             .status_message
             .contains("Failed to toggle program state: lock timeout"));
+
+        // Helper preserves reload error instead of swallowing it
+        let updated = execute_startup_program_toggle(
+            || Ok::<(), &str>(()),
+            || Ok::<Vec<StartupProgram>, &str>(vec![hkcu_prog.clone()]),
+        );
+        assert_eq!(updated, StartupToggleOutcome::Updated(vec![hkcu_prog]));
+
+        let refresh_err = execute_startup_program_toggle(
+            || Ok::<(), &str>(()),
+            || Err::<Vec<StartupProgram>, &str>("enumeration denied"),
+        );
+        assert_eq!(
+            refresh_err,
+            StartupToggleOutcome::RefreshFailed("enumeration denied".to_string())
+        );
+
+        let toggle_err = execute_startup_program_toggle(
+            || Err::<(), &str>("write failed"),
+            || Ok::<Vec<StartupProgram>, &str>(Vec::new()),
+        );
+        assert_eq!(
+            toggle_err,
+            StartupToggleOutcome::ToggleFailed("write failed".to_string())
+        );
     }
 
     #[test]
@@ -5820,6 +6762,224 @@ mod tests {
         assert!(app
             .status_message
             .contains("Startup programs list refreshed successfully"));
+    }
+
+    #[test]
+    fn test_snapshots_tab_deduplicates_loads_and_renders_loading_state() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Restore;
+        app.snapshots = None;
+        app.snapshots_loading = true;
+        app.set_status("حالة أولية", "Initial status", false);
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        let out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        assert!(app.snapshots_loading);
+        assert!(app.snapshots.is_none());
+        assert!(!app.is_busy);
+        assert!(find_text_center(&out.shapes, "Loading saved snapshots...").is_some());
+
+        // Calling start_snapshots_load while already loading is a no-op
+        app.start_snapshots_load(&ctx, true);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Initial status");
+    }
+
+    #[test]
+    fn test_snapshots_loaded_selects_newest_and_prunes_restored_keys() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        let snap_new = SnapshotSummary {
+            filename: "snapshot_20261210_184210.json".to_string(),
+            path: std::path::PathBuf::from("C:\\Backup\\snapshot_20261210_184210.json"),
+            created_at: Some("2026-12-10T18:42:10Z".to_string()),
+            version: Some(3),
+            status: "PartiallyRestored".to_string(),
+            options: vec!["timerres".to_string(), "gamemode".to_string()],
+            restored_keys: vec!["gamemode".to_string()],
+            pending_keys: vec!["timerres".to_string()],
+            error: None,
+        };
+        let snap_corrupt = SnapshotSummary {
+            filename: "snapshot_20261209_100000.json".to_string(),
+            path: std::path::PathBuf::from("C:\\Backup\\snapshot_20261209_100000.json"),
+            created_at: None,
+            version: None,
+            status: "Corrupt".to_string(),
+            options: Vec::new(),
+            restored_keys: Vec::new(),
+            pending_keys: Vec::new(),
+            error: Some("expected value at line 1 column 1".to_string()),
+        };
+
+        app.snapshots_loading = true;
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            result: Ok(vec![snap_new.clone(), snap_corrupt]),
+            announce: true,
+            clears_busy: true,
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.snapshots_loading);
+        assert!(!app.is_busy);
+        assert_eq!(app.selected_snapshot_path, Some(snap_new.path.clone()));
+        assert_eq!(app.snapshots.as_ref().map(Vec::len), Some(2));
+        assert!(app
+            .status_message
+            .contains("Snapshot timeline refreshed (2 snapshot(s))."));
+
+        // Pre-check one pending key and one already-restored key; reloading must prune restored key
+        app.snapshot_checked_keys.insert("timerres".to_string());
+        app.snapshot_checked_keys.insert("gamemode".to_string());
+        app.snapshots_loading = true;
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            result: Ok(vec![snap_new]),
+            announce: false,
+            clears_busy: false,
+        });
+        app.poll_worker_results(None);
+
+        assert!(app.snapshot_checked_keys.contains("timerres"));
+        assert!(!app.snapshot_checked_keys.contains("gamemode"));
+    }
+
+    #[test]
+    fn test_snapshots_view_renders_v3_v2_and_corrupt_states_bilingually() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Restore;
+        app.is_admin = true;
+
+        let v3_path = std::path::PathBuf::from("C:\\Backup\\snapshot_20261210_184210.json");
+        let v2_path = std::path::PathBuf::from("C:\\Backup\\snapshot_20261209_120000.json");
+        let corrupt_path = std::path::PathBuf::from("C:\\Backup\\snapshot_20261208_090000.json");
+
+        app.snapshots = Some(vec![
+            SnapshotSummary {
+                filename: "snapshot_20261210_184210.json".to_string(),
+                path: v3_path.clone(),
+                created_at: Some("2026-12-10T18:42:10Z".to_string()),
+                version: Some(3),
+                status: "PartiallyRestored".to_string(),
+                options: vec!["timerres".to_string(), "gamemode".to_string()],
+                restored_keys: vec!["gamemode".to_string()],
+                pending_keys: vec!["timerres".to_string()],
+                error: None,
+            },
+            SnapshotSummary {
+                filename: "snapshot_20261209_120000.json".to_string(),
+                path: v2_path.clone(),
+                created_at: Some("2026-12-09T12:00:00Z".to_string()),
+                version: Some(2),
+                status: "Applied".to_string(),
+                options: vec!["telemetry".to_string()],
+                restored_keys: Vec::new(),
+                pending_keys: vec!["telemetry".to_string()],
+                error: None,
+            },
+            SnapshotSummary {
+                filename: "snapshot_20261208_090000.json".to_string(),
+                path: corrupt_path.clone(),
+                created_at: None,
+                version: None,
+                status: "Corrupt".to_string(),
+                options: Vec::new(),
+                restored_keys: Vec::new(),
+                pending_keys: Vec::new(),
+                error: Some("invalid json".to_string()),
+            },
+        ]);
+        app.selected_snapshot_path = Some(v3_path);
+        app.snapshot_checked_keys.insert("timerres".to_string());
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 820.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. v3 snapshot shows selective restore button with count and Active/Restored badges
+        let out_v3 = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out_v3.shapes, "Saved Snapshots (3)").is_some());
+        assert!(find_text_center(&out_v3.shapes, "Restore Selected Tweaks (1)").is_some());
+        assert!(find_text_center(&out_v3.shapes, "Active").is_some());
+        assert!(find_text_center(&out_v3.shapes, "Restored").is_some());
+
+        // 2. v2 snapshot shows legacy notice
+        app.selected_snapshot_path = Some(v2_path);
+        let out_v2 = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out_v2.shapes, "Legacy Schema v2 snapshot").is_some());
+
+        // 3. Corrupt snapshot shows error details
+        app.selected_snapshot_path = Some(corrupt_path);
+        let out_corrupt = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out_corrupt.shapes, "Read Error Details:").is_some());
+        assert!(find_text_center(&out_corrupt.shapes, "invalid json").is_some());
+
+        // 4. Arabic mode renders without panicking
+        app.set_lang(AppLang::Arabic);
+        let _ = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+    }
+
+    #[test]
+    fn test_snapshot_restore_complete_updates_status_and_clears_checks() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_busy = true;
+        app.snapshot_checked_keys.insert("timerres".to_string());
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
+            snapshot_filename: "snapshot_20261210_184210.json".to_string(),
+            requested_keys: vec!["timerres".to_string()],
+            result: Ok(()),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.status_is_error);
+        assert!(app.snapshot_checked_keys.is_empty());
+        assert!(app.snapshots.is_none());
+        assert!(app
+            .status_message
+            .contains("Successfully restored 1 selected tweak(s)"));
+
+        // Overlap dependency error is surfaced clearly
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
+            snapshot_filename: "snapshot_20261209_120000.json".to_string(),
+            requested_keys: Vec::new(),
+            result: Err(
+                "Restore newer dependent options first: snapshot_20261210_184210.json (Registry)."
+                    .to_string(),
+            ),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app
+            .status_message
+            .contains("Restore newer dependent options first"));
     }
 
     #[test]
