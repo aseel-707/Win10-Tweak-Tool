@@ -8,17 +8,18 @@ pub mod widgets;
 use bidi::{shape_arabic, shape_arabic_wrapped, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use sysinfo::System;
 use widgets::{
-    localized_button, localized_button_styled, localized_checkbox,
+    localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_checkbox_with_description, localized_colored_label, localized_heading,
     localized_label, localized_label_styled, localized_selectable_label, localized_strong,
     localized_tab, localized_text_edit_singleline, localized_wrapped_label, set_root_language,
 };
-use win_tweak_core::catalog::{catalog_slice, find_tweak};
+use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
 use win_tweak_core::get_hardware_profile;
 use win_tweak_core::is_elevated;
 use win_tweak_core::journal::Journal;
@@ -33,7 +34,7 @@ use win_tweak_core::models::ProfileDiffReport;
 use win_tweak_core::network::benchmark_dns_providers;
 use win_tweak_core::network::DnsBenchmarkResult;
 use win_tweak_core::operations::{invoke_tweak_batch, BatchResult};
-use win_tweak_core::plan::get_tweak_plan;
+use win_tweak_core::plan::{get_tweak_plan, PlanItem, TweakPlan};
 use win_tweak_core::presets::{
     diff_keys, export_profile, import_profile_with_info, presets_map, validate_keys,
 };
@@ -43,11 +44,11 @@ use win_tweak_core::{
     query_timer_resolution, restore_daemon_boosted_processes, run_daemon_single_cycle,
     set_startup_program_state, trim_all_background_working_sets, AntiCheatComplianceReport,
     ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState, DpcLatencyReport, HardwareProfile,
-    PresetRecommendation, StartupProgram, TimerResolutionInfo,
+    PresetRecommendation, SnapshotSummary, StartupProgram, TimerResolutionInfo,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
-#[derive(PartialEq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum AppTheme {
     DarkObsidian,
     MidnightOled,
@@ -60,6 +61,26 @@ pub enum AppLang {
     English,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
+pub enum RiskFilter {
+    #[default]
+    All,
+    Safe,
+    Caution,
+    Advanced,
+}
+
+impl RiskFilter {
+    pub fn matches(self, tier: RiskTier) -> bool {
+        match self {
+            RiskFilter::All => true,
+            RiskFilter::Safe => tier == RiskTier::Safe,
+            RiskFilter::Caution => tier == RiskTier::Caution,
+            RiskFilter::Advanced => tier == RiskTier::Advanced,
+        }
+    }
+}
+
 impl AppLang {
     /// Returns the BCP-47 language tag for AccessKit root node metadata.
     pub fn bcp47_code(self) -> &'static str {
@@ -70,7 +91,7 @@ impl AppLang {
     }
 }
 
-#[derive(PartialEq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum ActiveTab {
     Security,
     Gaming,
@@ -534,6 +555,17 @@ enum WorkerMessage {
     },
     ProfileExported(Option<std::result::Result<(std::path::PathBuf, usize), String>>),
     ProfileDiffLoaded(Option<std::result::Result<ProfileDiffPayload, String>>),
+    SnapshotsLoaded {
+        result: std::result::Result<Vec<SnapshotSummary>, String>,
+        announce: bool,
+        clears_busy: bool,
+    },
+    SnapshotRestoreComplete {
+        snapshot_filename: String,
+        requested_keys: Vec<String>,
+        result: std::result::Result<(), String>,
+        timer: TimerResolutionInfo,
+    },
 }
 
 fn tr_text(lang: AppLang, ar: &str, en: &str) -> LocalizedText {
@@ -591,6 +623,62 @@ fn sub_card_frame() -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
 }
 
+fn format_snapshot_timestamp(raw: Option<&str>) -> String {
+    let Some(s) = raw else {
+        return "--".to_string();
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() >= 16 && bytes[4] == b'-' && bytes[7] == b'-' && bytes[10] == b'T' {
+        format!("{} {} UTC", &s[0..10], &s[11..16])
+    } else if s.is_empty() {
+        "--".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn snapshot_status_badge(lang: AppLang, snap: &SnapshotSummary) -> (LocalizedText, egui::Color32) {
+    if snap.is_corrupt() {
+        return (
+            tr_text(lang, "تالف", "Corrupt"),
+            egui::Color32::from_rgb(239, 68, 68),
+        );
+    }
+    match snap.status.as_str() {
+        "Applied" => (
+            tr_text(lang, "مطبّق", "Applied"),
+            egui::Color32::from_rgb(16, 185, 129),
+        ),
+        "PartiallyRestored" => (
+            tr_text(lang, "مسترجع جزئياً", "Partially Restored"),
+            egui::Color32::from_rgb(78, 222, 163),
+        ),
+        "Restored" => (
+            tr_text(lang, "مسترجع", "Restored"),
+            egui::Color32::from_rgb(148, 163, 184),
+        ),
+        "InProgress" => (
+            tr_text(lang, "قيد التنفيذ", "In Progress"),
+            egui::Color32::from_rgb(245, 158, 11),
+        ),
+        other => (
+            LocalizedText::plain(other),
+            egui::Color32::from_rgb(148, 163, 184),
+        ),
+    }
+}
+
+fn render_status_pill(ui: &mut egui::Ui, text: &LocalizedText, accent: egui::Color32) {
+    egui::Frame::none()
+        .fill(accent.gamma_multiply(0.14))
+        .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.45)))
+        .rounding(egui::Rounding::same(4.0))
+        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+        .show(ui, |ui| {
+            localized_label_styled(ui, text, false, |rt| rt.small().color(accent).strong());
+        });
+}
+
 pub struct TweakToolApp {
     journal: Arc<Journal>,
     is_admin: bool,
@@ -600,6 +688,8 @@ pub struct TweakToolApp {
     active_tab: ActiveTab,
     selected_keys: HashSet<String>,
     search_query: String,
+    risk_filter: RiskFilter,
+    plan_review_modal: Option<(TweakPlan, ActiveTab)>,
     system: System,
     status_message: String,
     status_bilingual: Option<(String, String)>,
@@ -623,6 +713,10 @@ pub struct TweakToolApp {
     startup_programs: Option<Vec<StartupProgram>>,
     startup_loading: bool,
     startup_selected_idx: Option<usize>,
+    snapshots: Option<Vec<SnapshotSummary>>,
+    snapshots_loading: bool,
+    selected_snapshot_path: Option<std::path::PathBuf>,
+    snapshot_checked_keys: HashSet<String>,
     apps_selected: HashSet<String>,
     profile_diff_modal: Option<ProfileDiffModalState>,
     worker_tx: mpsc::Sender<WorkerMessage>,
@@ -669,6 +763,91 @@ fn save_lang_pref(lang: AppLang) {
         };
         let _ = std::fs::write(path, code);
     }
+}
+
+const RELAUNCH_SESSION_MAX_AGE_SECS: u64 = 120;
+const RELAUNCH_ADMIN_ARGS: &str = "--gui --restore-session";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RelaunchSession {
+    selected_keys: Vec<String>,
+    active_tab: ActiveTab,
+    theme: AppTheme,
+    search_query: String,
+    apps_selected: Vec<String>,
+    saved_at_unix_secs: u64,
+}
+
+fn unix_timestamp_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn relaunch_session_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|d| {
+        std::path::PathBuf::from(d)
+            .join("WindowsTweakTool")
+            .join("relaunch_session.json")
+    })
+}
+
+fn has_reparse_point_component(path: &std::path::Path) -> bool {
+    if win_tweak_core::cleaner::is_reparse_point(path) {
+        return true;
+    }
+    if let Some(parent) = path.parent() {
+        if win_tweak_core::cleaner::is_reparse_point(parent) {
+            return true;
+        }
+    }
+    false
+}
+
+fn save_relaunch_session_to(path: &std::path::Path, session: &RelaunchSession) -> bool {
+    if let Some(dir) = path.parent() {
+        if win_tweak_core::cleaner::is_reparse_point(dir) {
+            return false;
+        }
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        if win_tweak_core::cleaner::is_reparse_point(dir) {
+            return false;
+        }
+    }
+    if win_tweak_core::cleaner::is_reparse_point(path) {
+        return false;
+    }
+    let Ok(json) = serde_json::to_string(session) else {
+        return false;
+    };
+    std::fs::write(path, json).is_ok()
+}
+
+fn remove_relaunch_session_at(path: &std::path::Path) {
+    if has_reparse_point_component(path) {
+        return;
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn consume_relaunch_session_at(
+    path: &std::path::Path,
+    now_unix_secs: u64,
+) -> Option<RelaunchSession> {
+    if has_reparse_point_component(path) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    remove_relaunch_session_at(path);
+
+    let session: RelaunchSession = serde_json::from_str(&raw).ok()?;
+    if now_unix_secs.abs_diff(session.saved_at_unix_secs) > RELAUNCH_SESSION_MAX_AGE_SECS {
+        return None;
+    }
+    Some(session)
 }
 
 fn dirs_or_desktop() -> std::path::PathBuf {
@@ -742,6 +921,8 @@ impl Default for TweakToolApp {
             active_tab: ActiveTab::Security,
             selected_keys: default_keys,
             search_query: String::new(),
+            risk_filter: RiskFilter::All,
+            plan_review_modal: None,
             system: sys,
             status_message: default_ar.clone(),
             status_bilingual: Some((default_ar.clone(), default_en)),
@@ -765,6 +946,10 @@ impl Default for TweakToolApp {
             startup_programs: None,
             startup_loading: false,
             startup_selected_idx: None,
+            snapshots: None,
+            snapshots_loading: false,
+            selected_snapshot_path: None,
+            snapshot_checked_keys: HashSet::new(),
             apps_selected: HashSet::new(),
             profile_diff_modal: None,
             worker_tx,
@@ -851,6 +1036,36 @@ impl TweakToolApp {
         self.search_query = query.into();
     }
 
+    /// Sets the active risk-tier filter chip.
+    pub fn set_risk_filter(&mut self, filter: RiskFilter) {
+        self.risk_filter = filter;
+    }
+
+    /// Returns the active risk-tier filter chip.
+    pub fn risk_filter(&self) -> RiskFilter {
+        self.risk_filter
+    }
+
+    /// Replaces the currently selected tweak keys (useful for tests and presets).
+    pub fn set_selected_keys(&mut self, keys: HashSet<String>) {
+        self.selected_keys = keys;
+    }
+
+    /// Opens the pre-apply plan review modal for the currently selected tweaks.
+    pub fn open_plan_preview(&mut self) {
+        self.preview_plan();
+    }
+
+    /// Closes the pre-apply plan review modal if open.
+    pub fn close_plan_preview(&mut self) {
+        self.plan_review_modal = None;
+    }
+
+    /// Returns true while the pre-apply plan review modal is open.
+    pub fn is_plan_modal_open(&self) -> bool {
+        self.plan_review_modal.is_some()
+    }
+
     /// Sets whether a background worker operation is currently marked busy.
     pub fn set_is_busy(&mut self, busy: bool) {
         self.is_busy = busy;
@@ -902,6 +1117,12 @@ impl TweakToolApp {
                         Ok(res) => {
                             if let Some(p) = res.snapshot_path {
                                 self.last_snapshot = Some(p.display().to_string());
+                                self.selected_snapshot_path = Some(p);
+                            }
+                            if let Some(ctx) = ctx {
+                                self.start_snapshots_load(ctx, false);
+                            } else {
+                                self.snapshots = None;
                             }
                             if res.success {
                                 if enable_auto_booster || enable_auto_ram {
@@ -946,6 +1167,12 @@ impl TweakToolApp {
                     self.is_busy = false;
                     self.daemon_stopping = false;
                     self.timer_info = Some(timer);
+                    self.snapshot_checked_keys.clear();
+                    if let Some(ctx) = ctx {
+                        self.start_snapshots_load(ctx, false);
+                    } else {
+                        self.snapshots = None;
+                    }
                     match result {
                         Ok(count) => {
                             self.set_status(
@@ -1281,6 +1508,109 @@ impl TweakToolApp {
                                 "تم إلغاء اختيار ملف التعديلات.",
                                 "Profile selection cancelled.",
                                 false,
+                            );
+                        }
+                    }
+                }
+                WorkerMessage::SnapshotsLoaded {
+                    result,
+                    announce,
+                    clears_busy,
+                } => {
+                    self.snapshots_loading = false;
+                    if clears_busy {
+                        self.is_busy = false;
+                    }
+                    match result {
+                        Ok(list) => {
+                            let count = list.len();
+                            let selection_valid = self
+                                .selected_snapshot_path
+                                .as_ref()
+                                .is_some_and(|p| list.iter().any(|s| &s.path == p));
+                            if !selection_valid {
+                                self.selected_snapshot_path = list.first().map(|s| s.path.clone());
+                                self.snapshot_checked_keys.clear();
+                            } else if let Some(sel_path) = self.selected_snapshot_path.as_ref() {
+                                if let Some(sel) = list.iter().find(|s| &s.path == sel_path) {
+                                    if sel.supports_selective_restore() {
+                                        self.snapshot_checked_keys
+                                            .retain(|k| sel.pending_keys.contains(k));
+                                    } else {
+                                        self.snapshot_checked_keys.clear();
+                                    }
+                                }
+                            }
+                            self.snapshots = Some(list);
+                            if announce {
+                                self.set_status(
+                                    format!("تم تحديث سجل اللقطات ({} لقطة).", count),
+                                    format!("Snapshot timeline refreshed ({} snapshot(s)).", count),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if self.snapshots.is_none() {
+                                self.snapshots = Some(Vec::new());
+                            }
+                            self.set_status(
+                                format!("فشل قراءة سجل اللقطات: {}", e),
+                                format!("Failed to load saved snapshots: {}", e),
+                                true,
+                            );
+                        }
+                    }
+                }
+                WorkerMessage::SnapshotRestoreComplete {
+                    snapshot_filename,
+                    requested_keys,
+                    result,
+                    timer,
+                } => {
+                    self.is_busy = false;
+                    self.daemon_stopping = false;
+                    self.timer_info = Some(timer);
+                    match result {
+                        Ok(()) => {
+                            self.snapshot_checked_keys.clear();
+                            if requested_keys.is_empty() {
+                                self.set_status(
+                                    format!(
+                                        "تم استرجاع اللقطة بالكامل بنجاح: {}",
+                                        snapshot_filename
+                                    ),
+                                    format!(
+                                        "Successfully restored full snapshot: {}",
+                                        snapshot_filename
+                                    ),
+                                    false,
+                                );
+                            } else {
+                                let n = requested_keys.len();
+                                self.set_status(
+                                    format!(
+                                        "تم استرجاع {} تعديلاً محدداً من اللقطة {} بنجاح.",
+                                        n, snapshot_filename
+                                    ),
+                                    format!(
+                                        "Successfully restored {} selected tweak(s) from {}.",
+                                        n, snapshot_filename
+                                    ),
+                                    false,
+                                );
+                            }
+                            if let Some(ctx) = ctx {
+                                self.start_snapshots_load(ctx, false);
+                            } else {
+                                self.snapshots = None;
+                            }
+                        }
+                        Err(e) => {
+                            self.set_status(
+                                format!("فشل استرجاع اللقطة {}:\n{}", snapshot_filename, e),
+                                format!("Failed to restore snapshot {}:\n{}", snapshot_filename, e),
+                                true,
                             );
                         }
                     }
@@ -1694,17 +2024,93 @@ impl TweakToolApp {
         self.applied_theme = Some(self.theme);
     }
 
-    fn relaunch_as_admin(&mut self) {
-        if win_tweak_core::relaunch_as_admin() {
+    fn capture_relaunch_session(&self, saved_at_unix_secs: u64) -> RelaunchSession {
+        let mut selected_keys: Vec<String> = self.selected_keys.iter().cloned().collect();
+        selected_keys.sort();
+        let mut apps_selected: Vec<String> = self.apps_selected.iter().cloned().collect();
+        apps_selected.sort();
+        RelaunchSession {
+            selected_keys,
+            active_tab: self.active_tab,
+            theme: self.theme,
+            search_query: self.search_query.clone(),
+            apps_selected,
+            saved_at_unix_secs,
+        }
+    }
+
+    fn apply_relaunch_session(&mut self, session: RelaunchSession) {
+        self.selected_keys.clear();
+        for key in session.selected_keys {
+            if find_tweak(&key).is_some() {
+                self.select_key(&key);
+            }
+        }
+        self.active_tab = session.active_tab;
+        self.theme = session.theme;
+        self.applied_theme = None;
+        self.search_query = session.search_query;
+        self.apps_selected = session.apps_selected.into_iter().collect();
+        self.set_status(
+            "تمت الترقية لمسؤول واستعادة جلستك السابقة.",
+            "Elevated to Administrator and restored your previous session.",
+            false,
+        );
+    }
+
+    fn restore_relaunch_session_from(
+        &mut self,
+        path: &std::path::Path,
+        now_unix_secs: u64,
+    ) -> bool {
+        if let Some(session) = consume_relaunch_session_at(path, now_unix_secs) {
+            self.apply_relaunch_session(session);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn restore_relaunch_session(&mut self) -> bool {
+        let Some(path) = relaunch_session_path() else {
+            return false;
+        };
+        self.restore_relaunch_session_from(&path, unix_timestamp_now())
+    }
+
+    fn relaunch_as_admin_with<F>(&mut self, session_path: Option<&std::path::Path>, relaunch: F)
+    where
+        F: FnOnce(&str) -> bool,
+    {
+        let saved = session_path
+            .map(|path| {
+                let session = self.capture_relaunch_session(unix_timestamp_now());
+                save_relaunch_session_to(path, &session)
+            })
+            .unwrap_or(false);
+
+        if relaunch(RELAUNCH_ADMIN_ARGS) {
             self.daemon.stop();
             std::process::exit(0);
         } else {
+            if saved {
+                if let Some(path) = session_path {
+                    remove_relaunch_session_at(path);
+                }
+            }
             self.set_status(
                 "تم إلغاء أو فشل طلب الترقية لمسؤول (UAC).",
                 "UAC elevation was cancelled or failed.",
                 true,
             );
         }
+    }
+
+    fn relaunch_as_admin(&mut self) {
+        self.relaunch_as_admin_with(
+            relaunch_session_path().as_deref(),
+            win_tweak_core::relaunch_as_admin_with_args,
+        );
     }
 
     fn is_dns_key(key: &str) -> bool {
@@ -1993,9 +2399,114 @@ impl TweakToolApp {
         } else {
             self.set_status(
                 format!("تعذر تجهيز الخطة: {}", plan.message),
-                plan.message,
+                plan.message.clone(),
                 true,
             );
+        }
+        self.plan_review_modal = Some((plan, self.active_tab));
+    }
+
+    fn start_snapshots_load(&mut self, ctx: &egui::Context, announce: bool) {
+        if self.snapshots_loading || (announce && self.is_busy) {
+            return;
+        }
+        self.snapshots_loading = true;
+        if announce {
+            self.is_busy = true;
+            self.set_status(
+                "جارٍ تحديث قائمة اللقطات المحفوظة...",
+                "Refreshing saved snapshots...",
+                false,
+            );
+        }
+        let journal = Arc::clone(&self.journal);
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+        if std::thread::Builder::new()
+            .name("win-tweak-snapshots-load".to_string())
+            .spawn(move || {
+                let result = journal.list_snapshots().map_err(|e| e.to_string());
+                let _ = tx.send(WorkerMessage::SnapshotsLoaded {
+                    result,
+                    announce,
+                    clears_busy: announce,
+                });
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.snapshots_loading = false;
+            if announce {
+                self.is_busy = false;
+            }
+        }
+    }
+
+    fn start_snapshot_restore(
+        &mut self,
+        ctx: &egui::Context,
+        snapshot_path: std::path::PathBuf,
+        snapshot_filename: String,
+        keys: Vec<String>,
+    ) {
+        if !self.is_admin || self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        let daemon_handle = if self.daemon.is_running() {
+            self.daemon_stopping = true;
+            self.daemon.begin_stop()
+        } else {
+            None
+        };
+        let daemon_snap = Arc::clone(&self.daemon.snapshot);
+        if keys.is_empty() {
+            self.set_status(
+                format!("جارٍ استرجاع اللقطة بالكامل: {}...", snapshot_filename),
+                format!("Restoring full snapshot: {}...", snapshot_filename),
+                false,
+            );
+        } else {
+            let n = keys.len();
+            self.set_status(
+                format!("جارٍ استرجاع {} تعديلاً محدداً من {}...", n, snapshot_filename),
+                format!(
+                    "Restoring {} selected tweak(s) from {}...",
+                    n, snapshot_filename
+                ),
+                false,
+            );
+        }
+
+        let journal = Arc::clone(&self.journal);
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+        if std::thread::Builder::new()
+            .name("win-tweak-snapshot-restore".to_string())
+            .spawn(move || {
+                if let Some(h) = daemon_handle {
+                    let _ = h.join();
+                    let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
+                    s.running = false;
+                    s.active_games.clear();
+                    s.timer_locked = false;
+                }
+                let result = journal
+                    .restore_snapshot(&snapshot_path, &keys)
+                    .map_err(|e| e.to_string());
+                let timer = query_timer_resolution();
+                let _ = tx.send(WorkerMessage::SnapshotRestoreComplete {
+                    snapshot_filename,
+                    requested_keys: keys,
+                    result,
+                    timer,
+                });
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.is_busy = false;
+            self.daemon_stopping = false;
         }
     }
 
@@ -2059,6 +2570,7 @@ impl TweakToolApp {
             || self.anticheat_probing
             || self.winget_probing
             || self.startup_loading
+            || self.snapshots_loading
             || self.daemon_stopping
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -2299,7 +2811,18 @@ impl TweakToolApp {
                         for name in names {
                             if let Some(p) = presets.get(name) {
                                 let label = this.tr_fmt(&p.name_ar, &p.name_en);
-                                if localized_button(ui, &label).clicked() {
+                                let preset_count = p.keys.len();
+                                let tooltip_ar =
+                                    format!("{} ({} خيار)", p.description_ar, preset_count);
+                                let tooltip_en =
+                                    format!("{} ({} tweaks)", p.description_en, preset_count);
+                                let tooltip = this.tr_wrapped(&tooltip_ar, &tooltip_en, 42);
+                                let resp = localized_button(ui, &label);
+                                ui.ctx().accesskit_node_builder(resp.id, |builder| {
+                                    builder.set_description(tooltip.logical().to_owned());
+                                });
+                                if resp.clicked() {
+                                    this.plan_review_modal = None;
                                     this.selected_keys = p.keys.iter().cloned().collect();
                                     this.set_status(
                                         format!("تم اختيار تجهيز: {}", p.name_ar),
@@ -2307,6 +2830,9 @@ impl TweakToolApp {
                                         false,
                                     );
                                 }
+                                resp.on_hover_ui(|ui| {
+                                    localized_wrapped_label(ui, &tooltip);
+                                });
                             }
                         }
                         if !rtl_order {
@@ -2591,8 +3117,13 @@ impl TweakToolApp {
                                     };
 
                                     if localized_tab(ui, is_active, &label_text).clicked() {
+                                        let entering_restore = tab == ActiveTab::Restore
+                                            && self.active_tab != ActiveTab::Restore;
                                         self.active_tab = tab;
                                         self.search_query.clear();
+                                        if entering_restore {
+                                            self.start_snapshots_load(ctx, false);
+                                        }
                                     }
                                     ui.add_space(2.0);
                                 }
@@ -2654,6 +3185,37 @@ impl TweakToolApp {
                     }
                 });
 
+                // Dedicated Risk-tier filter bar (All / Safe / Caution / Advanced)
+                if self.active_tab != ActiveTab::Restore || !self.search_query.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let filter_lbl = self.tr_fmt("مستوى الخطورة:", "Risk Filter:");
+                        localized_colored_label(
+                            ui,
+                            egui::Color32::from_rgb(148, 163, 184),
+                            &filter_lbl,
+                        );
+                        for (variant, ar, en) in [
+                            (RiskFilter::All, "الكل", "All"),
+                            (RiskFilter::Safe, "آمن", "Safe"),
+                            (RiskFilter::Caution, "حذر", "Caution"),
+                            (RiskFilter::Advanced, "متقدم", "Advanced"),
+                        ] {
+                            let chip_label = self.tr_fmt(ar, en);
+                            if localized_selectable_label(
+                                ui,
+                                self.risk_filter == variant,
+                                &chip_label,
+                            )
+                            .clicked()
+                            {
+                                self.risk_filter = variant;
+                            }
+                        }
+                    });
+                }
+
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -2664,6 +3226,9 @@ impl TweakToolApp {
             });
         });
 
+        // Floating Pre-Apply Plan Review Modal
+        self.render_plan_review_modal(ctx);
+        // Floating Profile Diff Preview Modal
         self.render_profile_diff_modal(ctx);
     }
 
@@ -3073,9 +3638,12 @@ impl TweakToolApp {
             let matches: Vec<_> = catalog
                 .iter()
                 .filter(|t| {
-                    t.key.to_lowercase().contains(&query)
-                        || t.name_en.to_lowercase().contains(&query)
-                        || t.name_ar.contains(&query)
+                    self.risk_filter.matches(t.risk_tier)
+                        && (t.key.to_lowercase().contains(&query)
+                            || t.name_en.to_lowercase().contains(&query)
+                            || t.name_ar.contains(&query)
+                            || t.description_en.to_lowercase().contains(&query)
+                            || t.description_ar.contains(&query))
                 })
                 .collect();
 
@@ -3130,10 +3698,21 @@ impl TweakToolApp {
 
         // 4. Normal Category Tab Mode
         let target_keys = self.active_tab.keys();
+        let mut rendered_count = 0usize;
         for key in target_keys {
             if let Some(def) = find_tweak(key) {
-                self.render_tweak_card(ui, def);
+                if self.risk_filter.matches(def.risk_tier) {
+                    self.render_tweak_card(ui, def);
+                    rendered_count += 1;
+                }
             }
+        }
+        if !target_keys.is_empty() && rendered_count == 0 {
+            let empty_msg = self.tr_fmt(
+                "لا توجد تعديلات تطابق مستوى الخطورة المحدد في هذه الفئة.",
+                "No tweaks match the selected risk filter in this category.",
+            );
+            localized_colored_label(ui, egui::Color32::from_rgb(148, 163, 184), &empty_msg);
         }
     }
 
@@ -3755,6 +4334,41 @@ impl TweakToolApp {
         }
     }
 
+    fn render_badge_pill(
+        ui: &mut egui::Ui,
+        label: &LocalizedText,
+        fg: egui::Color32,
+        bg: egui::Color32,
+    ) {
+        egui::Frame::none()
+            .fill(bg)
+            .rounding(egui::Rounding::same(10.0))
+            .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+            .show(ui, |ui| {
+                localized_label_styled(ui, label, false, |rt| rt.small().strong().color(fg));
+            });
+    }
+
+    fn risk_tier_badge(&self, tier: RiskTier) -> (LocalizedText, egui::Color32, egui::Color32) {
+        match tier {
+            RiskTier::Safe => (
+                self.tr_fmt("[آمن]", "[Safe]"),
+                egui::Color32::from_rgb(78, 222, 163),
+                egui::Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+            ),
+            RiskTier::Caution => (
+                self.tr_fmt("[حذر]", "[Caution]"),
+                egui::Color32::from_rgb(255, 185, 95),
+                egui::Color32::from_rgba_unmultiplied(226, 145, 0, 38),
+            ),
+            RiskTier::Advanced => (
+                self.tr_fmt("[متقدم]", "[Advanced]"),
+                egui::Color32::from_rgb(255, 180, 171),
+                egui::Color32::from_rgba_unmultiplied(147, 0, 10, 64),
+            ),
+        }
+    }
+
     fn render_tweak_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -3768,6 +4382,14 @@ impl TweakToolApp {
         };
 
         let raw_title = raw_text(self.lang, def.name_ar, def.name_en);
+        let raw_desc = raw_text(self.lang, def.description_ar, def.description_en);
+        let raw_advisory = match self.lang {
+            AppLang::Arabic => def.advisory_ar,
+            AppLang::English => def.advisory_en,
+        };
+
+        let (risk_label, risk_fg, risk_bg) = self.risk_tier_badge(def.risk_tier);
+        let restart_label = self.tr_fmt("[إعادة تشغيل]", "[Restart]");
         let unsupp_label = self.tr_fmt("[غير متاح]", "[Unsupported]");
         let rev_label = if !def.reversible {
             self.tr_fmt("[غير قابل للتراجع]", "[Irreversible]")
@@ -3776,7 +4398,11 @@ impl TweakToolApp {
         };
         let gui_label = self.tr_fmt("[واجهة فقط]", "[GUI Only]");
 
-        let mut badge_parts: Vec<&str> = Vec::with_capacity(3);
+        let mut badge_parts: Vec<&str> = Vec::with_capacity(6);
+        badge_parts.push(risk_label.logical());
+        if def.requires_restart {
+            badge_parts.push(restart_label.logical());
+        }
         if is_unsupported {
             badge_parts.push(unsupp_label.logical());
         }
@@ -3784,20 +4410,21 @@ impl TweakToolApp {
         if def.gui_only {
             badge_parts.push(gui_label.logical());
         }
-        let badge_description = badge_parts.join(" ");
+        let mut accessible_description = format!("{} — {}", badge_parts.join(" "), raw_desc);
+        if let Some(adv) = raw_advisory {
+            accessible_description.push_str(" — ");
+            accessible_description.push_str(adv);
+        }
 
         a11y::tweak_card_group(ui, ("a11y_tweak_card", def.key), raw_title, |ui| {
-            let badge_reserve = if is_unsupported { 110.0 } else { 0.0 }
-                + if !def.reversible { 125.0 } else { 95.0 }
-                + if def.gui_only { 85.0 } else { 0.0 }
-                + 36.0;
-            let max_chars = ((ui.available_width() - badge_reserve) / 8.0).max(26.0) as usize;
+            let max_chars = ((ui.available_width() - 64.0) / 10.0).max(18.0) as usize;
             let title = if self.lang == AppLang::Arabic {
                 LocalizedText::shaped_wrapped(def.name_ar, max_chars)
             } else {
                 LocalizedText::new(wrap_plain_words(def.name_en, max_chars), def.name_en)
             };
 
+            // Row 1: Checkbox + Title (full card width to avoid overlap/clipping at narrow widths)
             ui.horizontal(|ui| {
                 if is_unsupported {
                     let tooltip = self.tr_fmt(
@@ -3809,7 +4436,7 @@ impl TweakToolApp {
                         false,
                         &mut checked,
                         &title,
-                        Some(&badge_description),
+                        Some(&accessible_description),
                     )
                     .on_disabled_hover_ui(|ui| {
                         localized_label(ui, &tooltip);
@@ -3819,7 +4446,7 @@ impl TweakToolApp {
                     true,
                     &mut checked,
                     &title,
-                    Some(&badge_description),
+                    Some(&accessible_description),
                 )
                 .changed()
                 {
@@ -3829,107 +4456,1064 @@ impl TweakToolApp {
                         self.selected_keys.remove(def.key);
                     }
                 }
+            });
 
-                // Metadata Badges on the right
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if is_unsupported {
-                        localized_colored_label(
-                            ui,
-                            egui::Color32::from_rgb(239, 68, 68),
-                            &unsupp_label,
+            // Row 2: Indented badge strip + wrapped localized description + optional inline advisory callout
+            ui.add_space(3.0);
+            let wrap_label = self.lang != AppLang::Arabic;
+            egui::Frame::none()
+                .inner_margin(egui::Margin {
+                    left: 22.0,
+                    right: 0.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        Self::render_badge_pill(ui, &risk_label, risk_fg, risk_bg);
+
+                        if def.requires_restart {
+                            Self::render_badge_pill(
+                                ui,
+                                &restart_label,
+                                egui::Color32::from_rgb(123, 208, 255),
+                                egui::Color32::from_rgba_unmultiplied(0, 166, 224, 38),
+                            );
+                        }
+
+                        let (rev_fg, rev_bg) = if !def.reversible {
+                            (
+                                egui::Color32::from_rgb(255, 185, 95),
+                                egui::Color32::from_rgba_unmultiplied(226, 145, 0, 38),
+                            )
+                        } else {
+                            (
+                                egui::Color32::from_rgb(78, 222, 163),
+                                egui::Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+                            )
+                        };
+                        Self::render_badge_pill(ui, &rev_label, rev_fg, rev_bg);
+
+                        if def.gui_only {
+                            Self::render_badge_pill(
+                                ui,
+                                &gui_label,
+                                egui::Color32::from_rgb(123, 208, 255),
+                                egui::Color32::from_rgba_unmultiplied(0, 166, 224, 38),
+                            );
+                        }
+
+                        if is_unsupported {
+                            Self::render_badge_pill(
+                                ui,
+                                &unsupp_label,
+                                egui::Color32::from_rgb(255, 180, 171),
+                                egui::Color32::from_rgba_unmultiplied(147, 0, 10, 64),
+                            );
+                        }
+                    });
+
+                    ui.add_space(3.0);
+                    let desc_max_chars = ((ui.available_width() - 32.0) / 10.0).max(18.0) as usize;
+                    let desc_text =
+                        self.tr_wrapped(def.description_ar, def.description_en, desc_max_chars);
+                    localized_label_styled(ui, &desc_text, wrap_label, |rt| {
+                        rt.color(egui::Color32::from_rgb(187, 202, 191))
+                    });
+
+                    if let (Some(adv_ar), Some(adv_en)) = (def.advisory_ar, def.advisory_en) {
+                        ui.add_space(5.0);
+                        let adv_ar_prefixed = format!("⚠ {}", adv_ar);
+                        let adv_en_prefixed = format!("⚠ {}", adv_en);
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgba_unmultiplied(226, 145, 0, 26))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgba_unmultiplied(255, 185, 95, 85),
+                            ))
+                            .rounding(egui::Rounding::same(6.0))
+                            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                            .show(ui, |ui| {
+                                let adv_max_chars =
+                                    ((ui.available_width() - 28.0) / 10.0).max(16.0) as usize;
+                                let adv_text = self.tr_wrapped(
+                                    &adv_ar_prefixed,
+                                    &adv_en_prefixed,
+                                    adv_max_chars,
+                                );
+                                localized_label_styled(ui, &adv_text, wrap_label, |rt| {
+                                    rt.small().color(egui::Color32::from_rgb(255, 185, 95))
+                                });
+                            });
+                    }
+                });
+        });
+
+        ui.add_space(5.0);
+    }
+
+    fn render_plan_review_modal(&mut self, ctx: &egui::Context) {
+        let Some((plan, modal_tab)) = self.plan_review_modal.clone() else {
+            return;
+        };
+        if self.active_tab != modal_tab {
+            self.plan_review_modal = None;
+            return;
+        }
+
+        let mut close_modal = false;
+        let mut apply_now = false;
+
+        let total_count = plan.items.len();
+        let restart_count = plan.items.iter().filter(|i| i.requires_restart).count();
+        let warning_count = plan
+            .items
+            .iter()
+            .filter(|i| !i.advisories.is_empty() || !i.supported)
+            .count();
+
+        let raw_window_title = raw_text(
+            self.lang,
+            "مراجعة التعديلات المختارة",
+            "Review Selected Changes",
+        );
+
+        egui::Window::new(raw_window_title)
+            .id(egui::Id::new("plan_review_modal"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(540.0)
+            .max_width(680.0)
+            .max_height(440.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(egui::Color32::from_rgb(28, 32, 38))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgb(60, 74, 66),
+                    ))
+                    .rounding(egui::Rounding::same(10.0))
+                    .inner_margin(egui::Margin::same(16.0)),
+            )
+            .show(ctx, |ui| {
+                // Header row with title and accessible close button
+                ui.horizontal(|ui| {
+                    let heading =
+                        self.tr_fmt("مراجعة التعديلات المختارة", "Review Selected Changes");
+                    localized_strong(ui, &heading);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let close_btn = LocalizedText::new(
+                            "✖",
+                            raw_text(self.lang, "إغلاق معاينة الخطة", "Close plan review"),
                         );
+                        if localized_button(ui, &close_btn).clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                let summary = self.tr_lazy(
+                    || {
+                        format!(
+                            "{} خيار محدد · {} يتطلب إعادة تشغيل · {} تنبيه",
+                            total_count, restart_count, warning_count
+                        )
+                    },
+                    || {
+                        format!(
+                            "{} tweak(s) selected · {} require restart · {} advisory item(s)",
+                            total_count, restart_count, warning_count
+                        )
+                    },
+                );
+                localized_colored_label(ui, egui::Color32::from_rgb(187, 202, 191), &summary);
+
+                if !plan.errors.is_empty() {
+                    ui.add_space(8.0);
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgba_unmultiplied(147, 0, 10, 50))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgb(239, 68, 68),
+                        ))
+                        .rounding(egui::Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                        .show(ui, |ui| {
+                            for err in &plan.errors {
+                                let err_text = LocalizedText::plain(err);
+                                localized_label_styled(ui, &err_text, true, |rt| {
+                                    rt.color(egui::Color32::from_rgb(255, 180, 171))
+                                });
+                            }
+                        });
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Scrollable grouped item list: Advanced -> Caution -> Safe
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        if plan.items.is_empty() {
+                            let empty_lbl = self.tr_fmt(
+                                "لم يتم تحديد أي تعديلات بعد.",
+                                "No tweaks are currently selected.",
+                            );
+                            localized_colored_label(
+                                ui,
+                                egui::Color32::from_rgb(148, 163, 184),
+                                &empty_lbl,
+                            );
+                        } else {
+                            let tiers = [RiskTier::Advanced, RiskTier::Caution, RiskTier::Safe];
+                            for tier in tiers {
+                                let group_items: Vec<&PlanItem> = plan
+                                    .items
+                                    .iter()
+                                    .filter(|item| {
+                                        find_tweak(&item.key)
+                                            .map(|d| d.risk_tier)
+                                            .unwrap_or(RiskTier::Caution)
+                                            == tier
+                                    })
+                                    .collect();
+                                if group_items.is_empty() {
+                                    continue;
+                                }
+
+                                let (group_hdr, hdr_color, _) = self.risk_tier_badge(tier);
+                                localized_colored_label(ui, hdr_color, &group_hdr);
+                                ui.add_space(4.0);
+
+                                for item in group_items {
+                                    let def = find_tweak(&item.key);
+                                    let item_title = if let Some(d) = def {
+                                        self.tr_fmt(d.name_ar, d.name_en)
+                                    } else {
+                                        LocalizedText::plain(&item.key)
+                                    };
+                                    let has_warning = !item.supported
+                                        || !item.advisories.is_empty()
+                                        || def.is_some_and(|d| d.advisory_en.is_some());
+
+                                    let (frame_fill, frame_stroke) = if !item.supported {
+                                        (
+                                            egui::Color32::from_rgba_unmultiplied(147, 0, 10, 38),
+                                            egui::Color32::from_rgba_unmultiplied(255, 180, 171, 90),
+                                        )
+                                    } else if has_warning && item.sensitive {
+                                        (
+                                            egui::Color32::from_rgba_unmultiplied(226, 145, 0, 24),
+                                            egui::Color32::from_rgba_unmultiplied(255, 185, 95, 85),
+                                        )
+                                    } else {
+                                        (
+                                            egui::Color32::from_rgb(20, 24, 30),
+                                            egui::Color32::from_rgb(45, 55, 65),
+                                        )
+                                    };
+
+                                    egui::Frame::none()
+                                        .fill(frame_fill)
+                                        .stroke(egui::Stroke::new(1.0, frame_stroke))
+                                        .rounding(egui::Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                localized_strong(ui, &item_title);
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        if !item.supported {
+                                                            let u = self.tr_fmt(
+                                                                "[غير متاح]",
+                                                                "[Unsupported]",
+                                                            );
+                                                            Self::render_badge_pill(
+                                                                ui,
+                                                                &u,
+                                                                egui::Color32::from_rgb(
+                                                                    255, 180, 171,
+                                                                ),
+                                                                egui::Color32::from_rgba_unmultiplied(
+                                                                    147, 0, 10, 64,
+                                                                ),
+                                                            );
+                                                        }
+                                                        if !item.reversible {
+                                                            let ir = self.tr_fmt(
+                                                                "[غير قابل للتراجع]",
+                                                                "[Irreversible]",
+                                                            );
+                                                            Self::render_badge_pill(
+                                                                ui,
+                                                                &ir,
+                                                                egui::Color32::from_rgb(
+                                                                    255, 185, 95,
+                                                                ),
+                                                                egui::Color32::from_rgba_unmultiplied(
+                                                                    226, 145, 0, 38,
+                                                                ),
+                                                            );
+                                                        }
+                                                        if item.requires_restart {
+                                                            let rs = self.tr_fmt(
+                                                                "[إعادة تشغيل]",
+                                                                "[Restart]",
+                                                            );
+                                                            Self::render_badge_pill(
+                                                                ui,
+                                                                &rs,
+                                                                egui::Color32::from_rgb(
+                                                                    123, 208, 255,
+                                                                ),
+                                                                egui::Color32::from_rgba_unmultiplied(
+                                                                    0, 166, 224, 38,
+                                                                ),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+
+                                            for reason in &item.reasons {
+                                                let r_txt = LocalizedText::plain(format!(
+                                                    "✖ {}",
+                                                    reason
+                                                ));
+                                                localized_label_styled(ui, &r_txt, true, |rt| {
+                                                    rt.small().color(egui::Color32::from_rgb(
+                                                        255, 180, 171,
+                                                    ))
+                                                });
+                                            }
+
+                                            for adv in &item.advisories {
+                                                let adv_max_chars =
+                                                    ((ui.available_width() - 24.0) / 9.0)
+                                                        .max(24.0)
+                                                        as usize;
+                                                let localized_adv = if self.lang == AppLang::Arabic
+                                                {
+                                                    if let Some(d) = def {
+                                                        if d.advisory_en == Some(adv.as_str()) {
+                                                            if let Some(ar) = d.advisory_ar {
+                                                                LocalizedText::shaped_wrapped(
+                                                                    format!("⚠ {}", ar),
+                                                                    adv_max_chars,
+                                                                )
+                                                            } else {
+                                                                LocalizedText::plain(format!(
+                                                                    "⚠ {}",
+                                                                    adv
+                                                                ))
+                                                            }
+                                                        } else if adv.contains("restart") {
+                                                            LocalizedText::shaped_wrapped(
+                                                                "⚠ قد يلزم إعادة تشغيل الجهاز لتفعيل هذا التعديل.",
+                                                                adv_max_chars,
+                                                            )
+                                                        } else if adv.contains("cannot be fully undone")
+                                                        {
+                                                            LocalizedText::shaped_wrapped(
+                                                                "⚠ لا يمكن التراجع الكامل عن هذا الإجراء عبر لقطة الإعدادات.",
+                                                                adv_max_chars,
+                                                            )
+                                                        } else if adv.contains("Review the effect") {
+                                                            LocalizedText::shaped_wrapped(
+                                                                "⚠ راجع تأثير هذا التعديل على الأمان والخدمات وتوافق التطبيقات.",
+                                                                adv_max_chars,
+                                                            )
+                                                        } else {
+                                                            LocalizedText::plain(format!(
+                                                                "⚠ {}",
+                                                                adv
+                                                            ))
+                                                        }
+                                                    } else {
+                                                        LocalizedText::plain(format!("⚠ {}", adv))
+                                                    }
+                                                } else {
+                                                    LocalizedText::plain(format!("⚠ {}", adv))
+                                                };
+
+                                                localized_label_styled(
+                                                    ui,
+                                                    &localized_adv,
+                                                    true,
+                                                    |rt| {
+                                                        rt.small().color(egui::Color32::from_rgb(
+                                                            255, 185, 95,
+                                                        ))
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                                ui.add_space(4.0);
+                            }
+                        }
+                    });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                if !self.is_admin {
+                    let admin_note = self.tr_fmt(
+                        "للمعاينة فقط: يتطلب التطبيق الفعلي تشغيل الأداة كمسؤول.",
+                        "Read-only preview: applying changes requires running as Administrator.",
+                    );
+                    localized_colored_label(
+                        ui,
+                        egui::Color32::from_rgb(245, 158, 11),
+                        &admin_note,
+                    );
+                    ui.add_space(6.0);
+                }
+
+                // Footer action buttons
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_apply = self.is_admin
+                        && plan.success
+                        && !self.is_busy
+                        && !plan.items.is_empty();
+                    let apply_label = self.tr_lazy(
+                        || format!("تطبيق المحدد ({})", total_count),
+                        || format!("Apply Selected ({})", total_count),
+                    );
+                    if localized_button_styled(ui, &apply_label, can_apply, |rt| {
+                        rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
+                    })
+                    .clicked()
+                    {
+                        apply_now = true;
+                        close_modal = true;
                     }
 
-                    let rev_color = if !def.reversible {
-                        egui::Color32::from_rgb(245, 158, 11)
-                    } else {
-                        egui::Color32::from_rgb(16, 185, 129)
-                    };
-                    localized_colored_label(ui, rev_color, &rev_label);
-
-                    if def.gui_only {
-                        localized_colored_label(
-                            ui,
-                            egui::Color32::from_rgb(56, 189, 248),
-                            &gui_label,
-                        );
+                    let cancel_label = self.tr_fmt("إلغاء", "Cancel");
+                    if localized_button(ui, &cancel_label).clicked() {
+                        close_modal = true;
                     }
                 });
             });
-        });
 
-        ui.add_space(4.0);
+        if close_modal {
+            self.plan_review_modal = None;
+        }
+        if apply_now {
+            self.apply_selected(ctx);
+        }
     }
 
     fn render_snapshots_view(&mut self, ui: &mut egui::Ui) {
-        let max_chars = ((ui.available_width() - 16.0) / 8.5).max(32.0) as usize;
-        let heading = self.tr_fmt(
+        if self.snapshots.is_none() && !self.snapshots_loading {
+            self.start_snapshots_load(ui.ctx(), false);
+        }
+
+        let lang = self.lang;
+        let can_mutate = self.is_admin && !self.is_busy;
+        let can_refresh = !self.is_busy && !self.snapshots_loading;
+        let snapshots_loading = self.snapshots_loading;
+        let is_loaded = self.snapshots.is_some();
+
+        let mut refresh_clicked = false;
+        let mut rp_clicked = false;
+        let mut restore_all_clicked = false;
+        let mut restore_snapshot_action: Option<(std::path::PathBuf, String, Vec<String>)> = None;
+        let mut newly_selected_path: Option<std::path::PathBuf> = None;
+
+        // Top Header: Title, Subtitle, Refresh & Restore Point actions
+        let max_chars = ((ui.available_width() - 24.0) / 8.5).max(24.0) as usize;
+        let heading = tr_text(
+            lang,
             "💾 نظام اللقطات والاسترجاع الآمن (Snapshots & Rollback)",
             "💾 Safe Snapshots & System Rollback",
         );
-        localized_heading(ui, &heading);
-        ui.add_space(8.0);
-
-        let desc = self.tr_wrapped(
-            "تقوم الأداة بإنشاء لقطة احتياطية تلقائياً لكل مفتاح سجل أو خدمة قبل تعديلها،\nمما يضمن إمكانية استرجاع النظام بالكامل إلى حالته السابقة بنقرة زر واحدة وبدون فقدان أي بيانات.",
-            "The tool automatically takes a backup snapshot of every registry key and service state before mutating it,\nallowing 100% reversible rollbacks without any data loss.",
+        let subtitle = tr_text_wrapped(
+            lang,
+            "استعرض اللقطات المحفوظة للسجل والخدمات، أو استرجع تعديلات محددة بشكل انتقائي.",
+            "Inspect recorded registry & service states, or selectively roll back applied tweaks.",
             max_chars,
         );
-        localized_wrapped_label(ui, &desc);
 
-        ui.add_space(12.0);
-
-        if let Some(snap) = self.last_snapshot.as_deref() {
-            let prefix = self.tr_fmt("📁 آخر لقطة تم حفظها:", "📁 Last Saved Snapshot:");
-            ui.horizontal_wrapped(|ui| {
-                localized_colored_label(ui, egui::Color32::from_rgb(56, 189, 248), &prefix);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(snap)
-                            .monospace()
-                            .color(egui::Color32::from_rgb(56, 189, 248)),
-                    )
-                    .wrap(),
-                );
-            });
-        } else {
-            let ready_label = self.tr_wrapped(
-                "لم يتم تطبيق تعديلات في هذه الجلسة بعد. النظام في حالته المستقرة.",
-                "No mutations have been applied in this session yet. System is in baseline state.",
-                max_chars,
-            );
-            localized_label_styled(ui, &ready_label, true, |rt| {
-                rt.color(egui::Color32::from_rgb(148, 163, 184))
-            });
-        }
-
-        ui.add_space(12.0);
-
-        let can_mutate = self.is_admin && !self.is_busy;
-        let mut restore_clicked = false;
-        let mut rp_clicked = false;
-
+        localized_heading(ui, &heading);
+        localized_label_styled(ui, &subtitle, true, |rt| {
+            rt.color(egui::Color32::from_rgb(148, 163, 184))
+        });
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            let restore_btn_text = self.tr_fmt(
-                "⏮️ استرجاع جميع التعديلات المحفوظة الآن",
-                "⏮️ Restore All Recorded Settings Now",
-            );
-            if localized_button_styled(ui, &restore_btn_text, can_mutate, |rt| rt).clicked() {
-                restore_clicked = true;
+            let refresh_btn = tr_text(lang, "🔄 تحديث", "🔄 Refresh");
+            if localized_button_styled(ui, &refresh_btn, can_refresh, |rt| {
+                rt.color(egui::Color32::from_rgb(56, 189, 248))
+            })
+            .clicked()
+            {
+                refresh_clicked = true;
             }
 
-            ui.add_space(10.0);
-
-            let rp_btn_text = self.tr_fmt(
-                "🛡️ إنشاء نقطة استعادة ويندوز (Restore Point)",
+            let rp_btn_text = tr_text(
+                lang,
+                "🛡️ إنشاء نقطة استعادة ويندوز",
                 "🛡️ Create System Restore Point",
             );
-            if localized_button_styled(ui, &rp_btn_text, can_mutate, |rt| rt).clicked() {
+            if localized_button_styled(ui, &rp_btn_text, can_mutate, |rt| {
+                rt.color(egui::Color32::from_rgb(16, 185, 129))
+            })
+            .clicked()
+            {
                 rp_clicked = true;
             }
         });
 
-        if restore_clicked {
+        ui.add_space(10.0);
+
+        let snaps: Vec<SnapshotSummary> = self.snapshots.clone().unwrap_or_default();
+        let selected_path = self.selected_snapshot_path.clone();
+        let selected_snap = selected_path
+            .as_ref()
+            .and_then(|p| snaps.iter().find(|s| &s.path == p))
+            .or_else(|| snaps.first());
+
+        let render_left_pane =
+            |ui: &mut egui::Ui, newly_selected_path: &mut Option<std::path::PathBuf>| {
+                panel_card_frame(ui).show(ui, |ui| {
+                    let left_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
+                    let count = snaps.len();
+                    let list_title = tr_text_lazy(
+                        lang,
+                        || format!("اللقطات المحفوظة ({})", count),
+                        || format!("Saved Snapshots ({})", count),
+                    );
+                    let newest_label = tr_text(lang, "الأحدث أولاً", "Newest first");
+
+                    ui.horizontal_wrapped(|ui| {
+                        localized_strong(ui, &list_title);
+                        ui.add_space(6.0);
+                        localized_label_styled(ui, &newest_label, false, |rt| {
+                            rt.small().color(egui::Color32::from_rgb(148, 163, 184))
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    if !is_loaded && snapshots_loading {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spinner();
+                            let loading_txt = tr_text_wrapped(
+                                lang,
+                                "جارٍ قراءة اللقطات المحفوظة...",
+                                "Loading saved snapshots...",
+                                left_max_chars.saturating_sub(4).max(16),
+                            );
+                            localized_label_styled(ui, &loading_txt, true, |rt| {
+                                rt.color(egui::Color32::from_rgb(148, 163, 184))
+                            });
+                        });
+                    } else if snaps.is_empty() {
+                        let empty_txt = tr_text_wrapped(
+                            lang,
+                            "لا توجد لقطات محفوظة على القرص بعد. قم بتطبيق أي تعديل لإنشاء لقطة استرجاع تلقائية.",
+                            "No saved snapshots found on disk yet. Apply tweaks to create an automatic rollback snapshot.",
+                            left_max_chars,
+                        );
+                        localized_label_styled(ui, &empty_txt, true, |rt| {
+                            rt.color(egui::Color32::from_rgb(148, 163, 184))
+                        });
+                        if let Some(last) = self.last_snapshot.as_deref() {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(last)
+                                        .monospace()
+                                        .small()
+                                        .color(egui::Color32::from_rgb(56, 189, 248)),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("snapshots_timeline_scroll")
+                            .max_height(380.0)
+                            .show(ui, |ui| {
+                                for (idx, snap) in snaps.iter().enumerate() {
+                                    let is_selected = selected_snap
+                                        .is_some_and(|sel| sel.path == snap.path);
+                                    let card_fill = if is_selected {
+                                        egui::Color32::from_rgb(28, 32, 40)
+                                    } else {
+                                        egui::Color32::from_rgb(13, 17, 23)
+                                    };
+                                    let card_stroke = if is_selected {
+                                        egui::Stroke::new(
+                                            1.5,
+                                            egui::Color32::from_rgb(16, 185, 129),
+                                        )
+                                    } else {
+                                        egui::Stroke::new(
+                                            1.0,
+                                            egui::Color32::from_rgb(48, 58, 68),
+                                        )
+                                    };
+
+                                    ui.push_id(idx, |ui| {
+                                        let frame_resp = egui::Frame::none()
+                                            .fill(card_fill)
+                                            .stroke(card_stroke)
+                                            .rounding(egui::Rounding::same(6.0))
+                                            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                let (badge_text, badge_color) =
+                                                    snapshot_status_badge(lang, snap);
+
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let file_label =
+                                                        LocalizedText::plain(&snap.filename);
+                                                    let sel_resp = localized_selectable_label(
+                                                        ui,
+                                                        is_selected,
+                                                        &file_label,
+                                                    );
+                                                    if sel_resp.clicked() {
+                                                        *newly_selected_path =
+                                                            Some(snap.path.clone());
+                                                    }
+                                                    render_status_pill(
+                                                        ui,
+                                                        &badge_text,
+                                                        badge_color,
+                                                    );
+                                                });
+
+                                                ui.add_space(4.0);
+
+                                                let ts = format_snapshot_timestamp(
+                                                    snap.created_at.as_deref(),
+                                                );
+                                                let active_count = snap.pending_keys.len();
+                                                let total_count = snap.options.len();
+                                                let count_label = if snap.is_corrupt() {
+                                                    tr_text(lang, "ملف تالف", "Corrupt file")
+                                                } else {
+                                                    tr_text_lazy(
+                                                        lang,
+                                                        || {
+                                                            format!(
+                                                                "{} من {} نشط",
+                                                                active_count, total_count
+                                                            )
+                                                        },
+                                                        || {
+                                                            format!(
+                                                                "{} of {} tweaks active",
+                                                                active_count, total_count
+                                                            )
+                                                        },
+                                                    )
+                                                };
+
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(&ts)
+                                                            .monospace()
+                                                            .small()
+                                                            .color(egui::Color32::from_rgb(
+                                                                148, 163, 184,
+                                                            )),
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    localized_label_styled(
+                                                        ui,
+                                                        &count_label,
+                                                        false,
+                                                        |rt| {
+                                                            rt.small().color(
+                                                                egui::Color32::from_rgb(
+                                                                    148, 163, 184,
+                                                                ),
+                                                            )
+                                                        },
+                                                    );
+                                                });
+                                            })
+                                            .response;
+
+                                        if frame_resp.interact(egui::Sense::click()).clicked() {
+                                            *newly_selected_path = Some(snap.path.clone());
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                }
+                            });
+                    }
+                });
+            };
+
+        let render_right_pane = |ui: &mut egui::Ui,
+                                 checked_keys: &mut HashSet<String>,
+                                 restore_snapshot_action: &mut Option<(
+            std::path::PathBuf,
+            String,
+            Vec<String>,
+        )>,
+                                 restore_all_clicked: &mut bool| {
+            panel_card_frame(ui).show(ui, |ui| {
+                let right_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
+                if let Some(snap) = selected_snap {
+                    let (badge_text, badge_color) = snapshot_status_badge(lang, snap);
+
+                    // Detail Header
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(&snap.filename)
+                                .monospace()
+                                .strong()
+                                .color(egui::Color32::from_rgb(123, 208, 255)),
+                        );
+                        ui.add_space(6.0);
+                        if snap.is_corrupt() {
+                            render_status_pill(ui, &badge_text, badge_color);
+                        } else {
+                            let total_n = snap.options.len();
+                            let entries_badge = tr_text_lazy(
+                                lang,
+                                || format!("{} عناصر", total_n),
+                                || format!("{} Entries", total_n),
+                            );
+                            render_status_pill(
+                                ui,
+                                &entries_badge,
+                                egui::Color32::from_rgb(148, 163, 184),
+                            );
+                        }
+                    });
+                    if snap.is_corrupt() {
+                        let corrupt_sub = tr_text_wrapped(
+                            lang,
+                            "تعذر تحليل ملف اللقطة — يمكنك استرجاع اللقطات السليمة الأخرى.",
+                            "Snapshot file could not be parsed — other valid snapshots remain restorable.",
+                            right_max_chars,
+                        );
+                        localized_label_styled(ui, &corrupt_sub, true, |rt| {
+                            rt.small().color(egui::Color32::from_rgb(239, 68, 68))
+                        });
+                    } else {
+                        let ver_str = snap
+                            .version
+                            .map(|v| format!("v{v}"))
+                            .unwrap_or_else(|| "v?".to_string());
+                        let active_n = snap.pending_keys.len();
+                        let restored_n = snap.restored_keys.len();
+                        let meta_ar = format!(
+                            "مخطط {} · {} نشط · {} مسترجع",
+                            ver_str, active_n, restored_n
+                        );
+                        let meta_en = format!(
+                            "Schema {} · {} Active · {} Restored",
+                            ver_str, active_n, restored_n
+                        );
+                        let meta = tr_text_wrapped(lang, &meta_ar, &meta_en, right_max_chars);
+                        localized_label_styled(ui, &meta, true, |rt| {
+                            rt.small().color(egui::Color32::from_rgb(148, 163, 184))
+                        });
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    if snap.is_corrupt() {
+                        sub_card_frame()
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgb(239, 68, 68).gamma_multiply(0.5),
+                            ))
+                            .show(ui, |ui| {
+                                let err_heading =
+                                    tr_text(lang, "تفاصيل الخطأ:", "Read Error Details:");
+                                localized_colored_label(
+                                    ui,
+                                    egui::Color32::from_rgb(239, 68, 68),
+                                    &err_heading,
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            snap.error
+                                                .as_deref()
+                                                .unwrap_or("Unknown snapshot read error"),
+                                        )
+                                        .monospace()
+                                        .small()
+                                        .color(egui::Color32::from_rgb(255, 180, 171)),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    } else {
+                        if !snap.supports_selective_restore() {
+                            sub_card_frame()
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::from_rgb(245, 158, 11).gamma_multiply(0.5),
+                                ))
+                                .show(ui, |ui| {
+                                    let legacy_notice = tr_text_wrapped(
+                                        lang,
+                                        "لقطة قديمة (Schema v2): الاسترجاع الانتقائي غير مدعوم لهذا الإصدار. استخدم زر «استرجاع اللقطة بالكامل».",
+                                        "Legacy Schema v2 snapshot: selective tweak rollback is disabled. Use Restore Full Snapshot instead.",
+                                        right_max_chars.saturating_sub(4).max(18),
+                                    );
+                                    localized_label_styled(ui, &legacy_notice, true, |rt| {
+                                        rt.small().color(egui::Color32::from_rgb(245, 158, 11))
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+
+                        if snap.options.is_empty() {
+                            let no_opts = tr_text_wrapped(
+                                lang,
+                                "لا توجد تعديلات مسجلة داخل هذه اللقطة.",
+                                "No tweak options recorded in this snapshot.",
+                                right_max_chars,
+                            );
+                            localized_label_styled(ui, &no_opts, true, |rt| {
+                                rt.color(egui::Color32::from_rgb(148, 163, 184))
+                            });
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("snapshot_detail_tweaks_scroll")
+                                .max_height(290.0)
+                                .show(ui, |ui| {
+                                    for (idx, key) in snap.options.iter().enumerate() {
+                                        let is_restored = snap.restored_keys.contains(key);
+                                        let is_active = !is_restored;
+                                        let checkbox_enabled = is_active
+                                            && snap.supports_selective_restore()
+                                            && can_mutate;
+
+                                        let display_name = find_tweak(key).map(|def| {
+                                            if lang == AppLang::Arabic {
+                                                def.name_ar
+                                            } else {
+                                                def.name_en
+                                            }
+                                        });
+                                        let row_text = match display_name {
+                                            Some(name) => format!("{} ({})", name, key),
+                                            None => key.clone(),
+                                        };
+                                        let row_label = if lang == AppLang::Arabic {
+                                            LocalizedText::shaped(row_text)
+                                        } else {
+                                            LocalizedText::plain(row_text)
+                                        };
+
+                                        let mut checked =
+                                            is_active && checked_keys.contains(key);
+
+                                        ui.push_id((idx, key.as_str()), |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                let resp = localized_checkbox_enabled(
+                                                    ui,
+                                                    checkbox_enabled,
+                                                    &mut checked,
+                                                    &row_label,
+                                                );
+                                                if checkbox_enabled && resp.changed() {
+                                                    if checked {
+                                                        checked_keys.insert(key.clone());
+                                                    } else {
+                                                        checked_keys.remove(key);
+                                                    }
+                                                }
+
+                                                if is_active {
+                                                    let active_pill =
+                                                        tr_text(lang, "نشط", "Active");
+                                                    render_status_pill(
+                                                        ui,
+                                                        &active_pill,
+                                                        egui::Color32::from_rgb(16, 185, 129),
+                                                    );
+                                                } else {
+                                                    let restored_pill =
+                                                        tr_text(lang, "مسترجع", "Restored");
+                                                    render_status_pill(
+                                                        ui,
+                                                        &restored_pill,
+                                                        egui::Color32::from_rgb(148, 163, 184),
+                                                    );
+                                                }
+                                            });
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // Footer Actions
+                    let checked_in_snap: Vec<String> = snap
+                        .pending_keys
+                        .iter()
+                        .filter(|k| checked_keys.contains(*k))
+                        .cloned()
+                        .collect();
+                    let checked_count = checked_in_snap.len();
+                    let can_restore_selected =
+                        can_mutate && snap.supports_selective_restore() && checked_count > 0;
+                    let can_restore_full = can_mutate
+                        && !snap.is_corrupt()
+                        && (!snap.pending_keys.is_empty()
+                            || (snap.version == Some(2) && snap.status != "Restored"));
+
+                    ui.horizontal_wrapped(|ui| {
+                        let restore_sel_text = tr_text_lazy(
+                            lang,
+                            || format!("استرجاع التعديلات المحددة ({})", checked_count),
+                            || format!("Restore Selected Tweaks ({})", checked_count),
+                        );
+                        if localized_button_styled(
+                            ui,
+                            &restore_sel_text,
+                            can_restore_selected,
+                            |rt| rt.color(egui::Color32::from_rgb(16, 185, 129)).strong(),
+                        )
+                        .clicked()
+                        {
+                            *restore_snapshot_action = Some((
+                                snap.path.clone(),
+                                snap.filename.clone(),
+                                checked_in_snap,
+                            ));
+                        }
+
+                        let restore_full_text = tr_text(
+                            lang,
+                            "استرجاع اللقطة بالكامل",
+                            "Restore Full Snapshot",
+                        );
+                        if localized_button_styled(
+                            ui,
+                            &restore_full_text,
+                            can_restore_full,
+                            |rt| rt,
+                        )
+                        .clicked()
+                        {
+                            *restore_snapshot_action = Some((
+                                snap.path.clone(),
+                                snap.filename.clone(),
+                                Vec::new(),
+                            ));
+                        }
+
+                        let restore_all_text = tr_text(
+                            lang,
+                            "⏮️ استرجاع جميع التعديلات المحفوظة الآن",
+                            "⏮️ Restore All Recorded Settings Now",
+                        );
+                        if localized_button_styled(ui, &restore_all_text, can_mutate, |rt| rt)
+                            .clicked()
+                        {
+                            *restore_all_clicked = true;
+                        }
+                    });
+                } else {
+                    let placeholder = tr_text_wrapped(
+                        lang,
+                        "اختر لقطة من القائمة لعرض تفاصيل التعديلات واسترجاعها بشكل انتقائي.",
+                        "Select a saved snapshot from the timeline to inspect tweaks and perform selective rollback.",
+                        right_max_chars,
+                    );
+                    localized_label_styled(ui, &placeholder, true, |rt| {
+                        rt.color(egui::Color32::from_rgb(148, 163, 184))
+                    });
+                    ui.add_space(12.0);
+                    let restore_all_text = tr_text(
+                        lang,
+                        "⏮️ استرجاع جميع التعديلات المحفوظة الآن",
+                        "⏮️ Restore All Recorded Settings Now",
+                    );
+                    if localized_button_styled(ui, &restore_all_text, can_mutate, |rt| rt)
+                        .clicked()
+                    {
+                            *restore_all_clicked = true;
+                        }
+                    }
+                });
+        };
+
+        let avail_w = ui.available_width();
+        if avail_w >= 680.0 {
+            let left_w = (avail_w * 0.38).clamp(240.0, 380.0);
+            let right_w = (avail_w - left_w - 12.0).max(260.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        render_left_pane(ui, &mut newly_selected_path);
+                    },
+                );
+                ui.add_space(8.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        render_right_pane(
+                            ui,
+                            &mut self.snapshot_checked_keys,
+                            &mut restore_snapshot_action,
+                            &mut restore_all_clicked,
+                        );
+                    },
+                );
+            });
+        } else {
+            render_left_pane(ui, &mut newly_selected_path);
+            ui.add_space(10.0);
+            render_right_pane(
+                ui,
+                &mut self.snapshot_checked_keys,
+                &mut restore_snapshot_action,
+                &mut restore_all_clicked,
+            );
+        }
+
+        if let Some(path) = newly_selected_path {
+            if self.selected_snapshot_path.as_ref() != Some(&path) {
+                self.selected_snapshot_path = Some(path);
+                self.snapshot_checked_keys.clear();
+            }
+        }
+
+        if refresh_clicked {
+            self.start_snapshots_load(ui.ctx(), true);
+        } else if let Some((path, filename, keys)) = restore_snapshot_action {
+            self.start_snapshot_restore(ui.ctx(), path, filename, keys);
+        } else if restore_all_clicked {
             self.restore_defaults(ui.ctx());
         } else if rp_clicked {
             self.start_restore_point(ui.ctx());
@@ -4549,7 +6133,7 @@ fn wrap_plain_words(text: &str, max_chars: usize) -> String {
     lines.join("\n")
 }
 
-pub fn run_gui() -> eframe::Result<()> {
+pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1040.0, 720.0])
@@ -4623,6 +6207,9 @@ pub fn run_gui() -> eframe::Result<()> {
             cc.egui_ctx.set_fonts(fonts);
             let mut app = TweakToolApp::default();
             app.set_lang(load_lang_pref());
+            if restore_session {
+                app.restore_relaunch_session();
+            }
             set_root_language(&cc.egui_ctx, app.lang.bcp47_code());
             Ok(Box::new(app))
         }),
@@ -4658,7 +6245,11 @@ mod tests {
 
     fn wait_for_worker_idle(app: &mut TweakToolApp, timeout: std::time::Duration) {
         let start = std::time::Instant::now();
-        while (app.is_busy || app.anticheat_probing || app.startup_loading || app.daemon_stopping)
+        while (app.is_busy
+            || app.anticheat_probing
+            || app.startup_loading
+            || app.snapshots_loading
+            || app.daemon_stopping)
             && start.elapsed() < timeout
         {
             app.poll_worker_results(None);
@@ -6035,6 +7626,395 @@ mod tests {
         assert!(app
             .status_message
             .contains("Startup programs list refreshed successfully"));
+    }
+
+    fn unique_test_session_path(label: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!(
+                "win_tweak_gui_session_{}_{}_{}",
+                label,
+                std::process::id(),
+                id
+            ))
+            .join("relaunch_session.json")
+    }
+
+    #[test]
+    fn test_relaunch_session_round_trip_restores_state_and_deletes_file() {
+        let path = unique_test_session_path("round_trip");
+        let now = 1_700_000_100;
+
+        let mut source = TweakToolApp::default();
+        wait_for_worker_idle(&mut source, std::time::Duration::from_secs(5));
+        source.selected_keys.clear();
+        source.select_key("telemetry");
+        source.select_key("gamemode");
+        source.active_tab = ActiveTab::Gaming;
+        source.theme = AppTheme::CyberNeon;
+        source.search_query = "latency".to_string();
+        source.apps_selected.insert("Git.Git".to_string());
+        source.apps_selected.insert("Discord.Discord".to_string());
+
+        let captured = source.capture_relaunch_session(now);
+        assert!(save_relaunch_session_to(&path, &captured));
+        assert!(path.exists());
+
+        let mut restored = TweakToolApp::default();
+        wait_for_worker_idle(&mut restored, std::time::Duration::from_secs(5));
+        restored.set_lang(AppLang::English);
+
+        assert!(restored.restore_relaunch_session_from(&path, now + 30));
+        assert!(!path.exists(), "session file must be deleted after consume");
+        assert_eq!(restored.active_tab, ActiveTab::Gaming);
+        assert_eq!(restored.theme, AppTheme::CyberNeon);
+        assert_eq!(restored.search_query, "latency");
+        assert_eq!(
+            restored.selected_keys,
+            HashSet::from(["telemetry".to_string(), "gamemode".to_string()])
+        );
+        assert_eq!(
+            restored.apps_selected,
+            HashSet::from(["Git.Git".to_string(), "Discord.Discord".to_string()])
+        );
+        assert!(!restored.status_is_error);
+        assert_eq!(
+            restored.status_message,
+            "Elevated to Administrator and restored your previous session."
+        );
+        restored.set_lang(AppLang::Arabic);
+        assert_eq!(
+            restored.status_message,
+            "تمت الترقية لمسؤول واستعادة جلستك السابقة."
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_relaunch_session_expired_or_malformed_falls_back_and_cleans_up() {
+        let expired_path = unique_test_session_path("expired");
+        let now = 1_700_000_500;
+        let expired = RelaunchSession {
+            selected_keys: vec!["gamemode".to_string()],
+            active_tab: ActiveTab::Network,
+            theme: AppTheme::MidnightOled,
+            search_query: "dns".to_string(),
+            apps_selected: vec!["Git.Git".to_string()],
+            saved_at_unix_secs: now - (RELAUNCH_SESSION_MAX_AGE_SECS + 1),
+        };
+        assert!(save_relaunch_session_to(&expired_path, &expired));
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        let default_keys = app.selected_keys.clone();
+        assert!(!app.restore_relaunch_session_from(&expired_path, now));
+        assert!(
+            !expired_path.exists(),
+            "expired session file must still be deleted"
+        );
+        assert_eq!(app.selected_keys, default_keys);
+        assert_eq!(app.active_tab, ActiveTab::Security);
+        assert_eq!(app.theme, AppTheme::DarkObsidian);
+        assert!(app.search_query.is_empty());
+        assert!(app.apps_selected.is_empty());
+        let _ = std::fs::remove_dir_all(expired_path.parent().unwrap());
+
+        let malformed_path = unique_test_session_path("malformed");
+        std::fs::create_dir_all(malformed_path.parent().unwrap()).unwrap();
+        std::fs::write(&malformed_path, "{ not valid json").unwrap();
+        assert!(!app.restore_relaunch_session_from(&malformed_path, now));
+        assert!(
+            !malformed_path.exists(),
+            "malformed session file must still be deleted"
+        );
+        assert_eq!(app.selected_keys, default_keys);
+        let _ = std::fs::remove_dir_all(malformed_path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_relaunch_session_filters_retired_unknown_and_conflicting_keys() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+
+        let session = RelaunchSession {
+            selected_keys: vec![
+                "msimode".to_string(),
+                "large_system_cache".to_string(),
+                "nonexistent_tweak_key".to_string(),
+                "dns_cf".to_string(),
+                "dns_gg".to_string(),
+                "coreisolation".to_string(),
+                "harden_dma".to_string(),
+                "telemetry".to_string(),
+            ],
+            active_tab: ActiveTab::Hardening,
+            theme: AppTheme::MidnightOled,
+            search_query: String::new(),
+            apps_selected: Vec::new(),
+            saved_at_unix_secs: 1_700_000_000,
+        };
+
+        app.apply_relaunch_session(session);
+        assert!(!app.selected_keys.contains("msimode"));
+        assert!(!app.selected_keys.contains("large_system_cache"));
+        assert!(!app.selected_keys.contains("nonexistent_tweak_key"));
+        assert!(app.selected_keys.contains("telemetry"));
+        assert!(!app.selected_keys.contains("dns_cf"));
+        assert!(app.selected_keys.contains("dns_gg"));
+        assert!(!app.selected_keys.contains("coreisolation"));
+        assert!(app.selected_keys.contains("harden_dma"));
+    }
+
+    #[test]
+    fn test_relaunch_as_admin_cancel_deletes_saved_session() {
+        let path = unique_test_session_path("uac_cancel");
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Cleanup;
+        app.search_query = "cache".to_string();
+
+        let mut saw_file_during_relaunch = false;
+        let mut captured_args = String::new();
+        app.relaunch_as_admin_with(Some(&path), |args| {
+            captured_args = args.to_string();
+            saw_file_during_relaunch = path.exists();
+            false
+        });
+
+        assert_eq!(captured_args, RELAUNCH_ADMIN_ARGS);
+        assert!(
+            saw_file_during_relaunch,
+            "session file must be persisted before ShellExecuteW"
+        );
+        assert!(
+            !path.exists(),
+            "session file must be deleted immediately on UAC cancel"
+        );
+        assert!(app.status_is_error);
+        assert_eq!(app.status_message, "UAC elevation was cancelled or failed.");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_snapshots_tab_deduplicates_loads_and_renders_loading_state() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Restore;
+        app.snapshots = None;
+        app.snapshots_loading = true;
+        app.set_status("حالة أولية", "Initial status", false);
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        let out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        assert!(app.snapshots_loading);
+        assert!(app.snapshots.is_none());
+        assert!(!app.is_busy);
+        assert!(find_text_center(&out.shapes, "Loading saved snapshots...").is_some());
+
+        // Calling start_snapshots_load while already loading is a no-op
+        app.start_snapshots_load(&ctx, true);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Initial status");
+    }
+
+    #[test]
+    fn test_snapshots_loaded_selects_newest_and_prunes_restored_keys() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        let snap_new = SnapshotSummary {
+            filename: "snapshot_20261210_184210.json".to_string(),
+            path: std::path::PathBuf::from("C:\\Backup\\snapshot_20261210_184210.json"),
+            created_at: Some("2026-12-10T18:42:10Z".to_string()),
+            version: Some(3),
+            status: "PartiallyRestored".to_string(),
+            options: vec!["timerres".to_string(), "gamemode".to_string()],
+            restored_keys: vec!["gamemode".to_string()],
+            pending_keys: vec!["timerres".to_string()],
+            error: None,
+        };
+        let snap_corrupt = SnapshotSummary {
+            filename: "snapshot_20261209_100000.json".to_string(),
+            path: std::path::PathBuf::from("C:\\Backup\\snapshot_20261209_100000.json"),
+            created_at: None,
+            version: None,
+            status: "Corrupt".to_string(),
+            options: Vec::new(),
+            restored_keys: Vec::new(),
+            pending_keys: Vec::new(),
+            error: Some("expected value at line 1 column 1".to_string()),
+        };
+
+        app.snapshots_loading = true;
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            result: Ok(vec![snap_new.clone(), snap_corrupt]),
+            announce: true,
+            clears_busy: true,
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.snapshots_loading);
+        assert!(!app.is_busy);
+        assert_eq!(app.selected_snapshot_path, Some(snap_new.path.clone()));
+        assert_eq!(app.snapshots.as_ref().map(Vec::len), Some(2));
+        assert!(app
+            .status_message
+            .contains("Snapshot timeline refreshed (2 snapshot(s))."));
+
+        // Pre-check one pending key and one already-restored key; reloading must prune restored key
+        app.snapshot_checked_keys.insert("timerres".to_string());
+        app.snapshot_checked_keys.insert("gamemode".to_string());
+        app.snapshots_loading = true;
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            result: Ok(vec![snap_new]),
+            announce: false,
+            clears_busy: false,
+        });
+        app.poll_worker_results(None);
+
+        assert!(app.snapshot_checked_keys.contains("timerres"));
+        assert!(!app.snapshot_checked_keys.contains("gamemode"));
+    }
+
+    #[test]
+    fn test_snapshots_view_renders_v3_v2_and_corrupt_states_bilingually() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Restore;
+        app.is_admin = true;
+
+        let v3_path = std::path::PathBuf::from("C:\\Backup\\snapshot_20261210_184210.json");
+        let v2_path = std::path::PathBuf::from("C:\\Backup\\snapshot_20261209_120000.json");
+        let corrupt_path = std::path::PathBuf::from("C:\\Backup\\snapshot_20261208_090000.json");
+
+        app.snapshots = Some(vec![
+            SnapshotSummary {
+                filename: "snapshot_20261210_184210.json".to_string(),
+                path: v3_path.clone(),
+                created_at: Some("2026-12-10T18:42:10Z".to_string()),
+                version: Some(3),
+                status: "PartiallyRestored".to_string(),
+                options: vec!["timerres".to_string(), "gamemode".to_string()],
+                restored_keys: vec!["gamemode".to_string()],
+                pending_keys: vec!["timerres".to_string()],
+                error: None,
+            },
+            SnapshotSummary {
+                filename: "snapshot_20261209_120000.json".to_string(),
+                path: v2_path.clone(),
+                created_at: Some("2026-12-09T12:00:00Z".to_string()),
+                version: Some(2),
+                status: "Applied".to_string(),
+                options: vec!["telemetry".to_string()],
+                restored_keys: Vec::new(),
+                pending_keys: vec!["telemetry".to_string()],
+                error: None,
+            },
+            SnapshotSummary {
+                filename: "snapshot_20261208_090000.json".to_string(),
+                path: corrupt_path.clone(),
+                created_at: None,
+                version: None,
+                status: "Corrupt".to_string(),
+                options: Vec::new(),
+                restored_keys: Vec::new(),
+                pending_keys: Vec::new(),
+                error: Some("invalid json".to_string()),
+            },
+        ]);
+        app.selected_snapshot_path = Some(v3_path);
+        app.snapshot_checked_keys.insert("timerres".to_string());
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 820.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. v3 snapshot shows selective restore button with count and Active/Restored badges
+        let out_v3 = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out_v3.shapes, "Saved Snapshots (3)").is_some());
+        assert!(find_text_center(&out_v3.shapes, "Restore Selected Tweaks (1)").is_some());
+        assert!(find_text_center(&out_v3.shapes, "Active").is_some());
+        assert!(find_text_center(&out_v3.shapes, "Restored").is_some());
+
+        // 2. v2 snapshot shows legacy notice
+        app.selected_snapshot_path = Some(v2_path);
+        let out_v2 = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out_v2.shapes, "Legacy Schema v2 snapshot").is_some());
+
+        // 3. Corrupt snapshot shows error details
+        app.selected_snapshot_path = Some(corrupt_path);
+        let out_corrupt = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out_corrupt.shapes, "Read Error Details:").is_some());
+        assert!(find_text_center(&out_corrupt.shapes, "invalid json").is_some());
+
+        // 4. Arabic mode renders without panicking
+        app.set_lang(AppLang::Arabic);
+        let _ = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+    }
+
+    #[test]
+    fn test_snapshot_restore_complete_updates_status_and_clears_checks() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_busy = true;
+        app.snapshot_checked_keys.insert("timerres".to_string());
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
+            snapshot_filename: "snapshot_20261210_184210.json".to_string(),
+            requested_keys: vec!["timerres".to_string()],
+            result: Ok(()),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.status_is_error);
+        assert!(app.snapshot_checked_keys.is_empty());
+        assert!(app.snapshots.is_none());
+        assert!(app
+            .status_message
+            .contains("Successfully restored 1 selected tweak(s)"));
+
+        // Overlap dependency error is surfaced clearly
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
+            snapshot_filename: "snapshot_20261209_120000.json".to_string(),
+            requested_keys: Vec::new(),
+            result: Err(
+                "Restore newer dependent options first: snapshot_20261210_184210.json (Registry)."
+                    .to_string(),
+            ),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app
+            .status_message
+            .contains("Restore newer dependent options first"));
     }
 
     #[test]

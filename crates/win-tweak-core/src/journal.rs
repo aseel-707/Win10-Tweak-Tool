@@ -1,6 +1,7 @@
 use crate::error::{Result, TweakError};
 use crate::models::{
     canonical_registry_id, BcdSnapshotEntry, RegistrySnapshotEntry, ServiceSnapshotEntry, Snapshot,
+    SnapshotSummary,
 };
 use crate::registry::{
     reg_get_raw, reg_get_raw_with_key_status, reg_remove_key_if_empty, reg_remove_value,
@@ -461,10 +462,7 @@ impl Default for Journal {
 
 impl Journal {
     pub fn default_dir() -> PathBuf {
-        let user_profile = std::env::var("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("C:\\"));
-        user_profile.join("WindowsTweakTool_Backup")
+        crate::snapshot_security::default_backup_dir()
     }
 
     pub fn new(custom_dir: Option<PathBuf>) -> Result<Self> {
@@ -473,7 +471,12 @@ impl Journal {
             None => Self::default_dir(),
         };
 
-        fs::create_dir_all(&dir)?;
+        if fs::symlink_metadata(&dir).is_ok() {
+            let _guards = crate::snapshot_security::verify_directory_for_journal(&dir)?;
+        } else {
+            crate::snapshot_security::create_protected_dir_all(&dir)?;
+            let _guards = crate::snapshot_security::verify_directory_for_journal(&dir)?;
+        }
         Ok(Self::at_directory(dir, false))
     }
 
@@ -556,6 +559,83 @@ impl Journal {
         &self.snapshot_dir
     }
 
+    /// Scans `snapshot_*.json` files in this journal's directory in descending filename order
+    /// (newest first). Corrupt or unreadable files are returned with `error: Some(...)` rather
+    /// than aborting the scan.
+    pub fn list_snapshots(&self) -> Result<Vec<SnapshotSummary>> {
+        Self::list_snapshots_in_dir(&self.snapshot_dir)
+    }
+
+    /// Scans `snapshot_*.json` files in `dir` in descending filename order (newest first)
+    /// without creating `dir` if it does not exist. Reuses `Journal::read_json_snapshot` so
+    /// reparse-point checks and the 16 MiB size cap remain enforced.
+    pub fn list_snapshots_in_dir(dir: &Path) -> Result<Vec<SnapshotSummary>> {
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        if crate::cleaner::is_reparse_point(dir) {
+            return Err(TweakError::Safety(format!(
+                "Refusing to scan snapshot directory through reparse point or symlink: {:?}",
+                dir
+            )));
+        }
+
+        let mut files = Vec::new();
+        for item in fs::read_dir(dir)?.flatten() {
+            let p = item.path();
+            let name = p
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or_default()
+                .to_string();
+            if name.starts_with("snapshot_") && name.ends_with(".json") {
+                files.push((name, p));
+            }
+        }
+
+        files.sort_by(|a, b| b.0.cmp(&a.0)); // Descending order (newest first)
+
+        let mut summaries = Vec::with_capacity(files.len());
+        for (filename, path) in files {
+            match Self::read_json_snapshot(&path) {
+                Ok(snap) => {
+                    let pending_keys: Vec<String> = snap
+                        .options
+                        .iter()
+                        .filter(|o| !snap.restored_keys.contains(o))
+                        .cloned()
+                        .collect();
+                    summaries.push(SnapshotSummary {
+                        filename,
+                        path,
+                        created_at: Some(snap.created_at),
+                        version: Some(snap.version),
+                        status: snap.status,
+                        options: snap.options,
+                        restored_keys: snap.restored_keys,
+                        pending_keys,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    summaries.push(SnapshotSummary {
+                        filename,
+                        path,
+                        created_at: None,
+                        version: None,
+                        status: "Corrupt".to_string(),
+                        options: Vec::new(),
+                        restored_keys: Vec::new(),
+                        pending_keys: Vec::new(),
+                        error: Some(e.to_string()),
+                    });
+                }
+            }
+        }
+
+        Ok(summaries)
+    }
+
     pub fn set_current_key(&self, key: Option<String>) {
         let mut cur = self.current_key.lock().unwrap_or_else(|p| p.into_inner());
         *cur = key;
@@ -591,6 +671,8 @@ impl Journal {
             ));
         }
 
+        let _dir_guards =
+            crate::snapshot_security::verify_directory_for_journal(&self.snapshot_dir)?;
         let lock = JournalLock::acquire(&self.snapshot_dir)?;
 
         let now = chrono::Local::now();
@@ -611,15 +693,11 @@ impl Journal {
         // Write initial InProgress snapshot to disk atomically
         let base_snapshot_bytes = self.write_snapshot_to_disk(&path, &snapshot)?;
 
-        let wal_file = match fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&wal_path)
-        {
+        let wal_file = match crate::snapshot_security::create_protected_wal_file(&wal_path) {
             Ok(file) => file,
             Err(e) => {
                 let _ = fs::remove_file(&path);
-                return Err(TweakError::Io(e));
+                return Err(e);
             }
         };
 
@@ -1419,14 +1497,12 @@ impl Journal {
         }
 
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let _parent_guards = crate::snapshot_security::verify_directory_for_journal(parent)?;
         let temp_name = format!(".snapshot_{}.tmp", Uuid::new_v4().simple());
         let temp_path = parent.join(temp_name);
 
         let write_result = (|| -> Result<u64> {
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp_path)?;
+            let file = crate::snapshot_security::create_protected_snapshot_temp_file(&temp_path)?;
             let mut writer = BufWriter::new(file);
             serde_json::to_writer_pretty(&mut writer, snapshot)?;
             writer.flush()?;
@@ -1435,6 +1511,7 @@ impl Journal {
                 .map_err(|e| TweakError::Io(e.into_error()))?;
             let written_bytes = inner_file.stream_position()?;
             inner_file.sync_all()?;
+            crate::snapshot_security::rename_open_snapshot_file(&inner_file, path)?;
             Ok(written_bytes)
         })();
 
@@ -1446,10 +1523,6 @@ impl Journal {
             }
         };
 
-        if let Err(e) = fs::rename(&temp_path, path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(TweakError::Io(e));
-        }
         self.snapshot_rewrite_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(written_bytes)
@@ -1476,13 +1549,7 @@ impl Journal {
     }
 
     pub fn read_json_snapshot(path: &Path) -> Result<Snapshot> {
-        if crate::cleaner::is_reparse_point(path) {
-            return Err(TweakError::Safety(format!(
-                "Refusing to read snapshot from reparse point or symlink: {:?}",
-                path
-            )));
-        }
-        let file = fs::File::open(path)?;
+        let file = crate::snapshot_security::open_verified_snapshot_file(path)?;
         let mut bytes = Vec::new();
         file.take(MAX_SNAPSHOT_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
@@ -1499,24 +1566,21 @@ impl Journal {
         let mut snapshot: Snapshot = serde_json::from_slice(slice)?;
 
         let wal_path = Self::wal_path_for(path);
-        Self::ensure_not_reparse_point(&wal_path, "replay")?;
-        match fs::File::open(&wal_path) {
-            Ok(wal_file) => {
-                let remaining_budget = MAX_SNAPSHOT_BYTES.saturating_sub(bytes.len() as u64);
-                let mut wal_bytes = Vec::new();
-                wal_file
-                    .take(remaining_budget + 1)
-                    .read_to_end(&mut wal_bytes)?;
-                if wal_bytes.len() as u64 > remaining_budget {
-                    return Err(TweakError::Journal(format!(
-                        "Combined snapshot and WAL {:?} exceeds maximum allowed size ({} bytes).",
-                        wal_path, MAX_SNAPSHOT_BYTES
-                    )));
-                }
-                Self::replay_wal_bytes(&mut snapshot, &wal_bytes)?;
+        if let Some(wal_file) =
+            crate::snapshot_security::open_verified_optional_wal_file(&wal_path)?
+        {
+            let remaining_budget = MAX_SNAPSHOT_BYTES.saturating_sub(bytes.len() as u64);
+            let mut wal_bytes = Vec::new();
+            wal_file
+                .take(remaining_budget + 1)
+                .read_to_end(&mut wal_bytes)?;
+            if wal_bytes.len() as u64 > remaining_budget {
+                return Err(TweakError::Journal(format!(
+                    "Combined snapshot and WAL {:?} exceeds maximum allowed size ({} bytes).",
+                    wal_path, MAX_SNAPSHOT_BYTES
+                )));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(TweakError::Io(e)),
+            Self::replay_wal_bytes(&mut snapshot, &wal_bytes)?;
         }
 
         Ok(snapshot)
@@ -1562,12 +1626,18 @@ impl Journal {
             ));
         }
 
-        // 1. Validate Registry entries (allowed hives + mutable subpath)
+        // 1. Validate Registry entries (allowed hives + mutable subpath + catalog allowlist)
         for reg_entry in snapshot.registry.values() {
             let (_root, subpath) = crate::registry::parse_registry_path(&reg_entry.path)?;
             crate::registry::validate_mutable_registry_subpath(&reg_entry.path, &subpath)?;
             if reg_entry.name.contains('\0') {
                 return Err(TweakError::Journal("Invalid registry value name".into()));
+            }
+            if !crate::allowlist::is_allowed_registry_target(&reg_entry.path, &reg_entry.name) {
+                return Err(TweakError::Safety(format!(
+                    "Snapshot references unauthorized registry target outside tweak catalog: {}|{}",
+                    reg_entry.path, reg_entry.name
+                )));
             }
             if reg_entry.exists {
                 let (Some(kind), Some(value)) = (&reg_entry.kind, &reg_entry.value) else {
@@ -1577,11 +1647,17 @@ impl Journal {
             }
         }
 
-        // 2. Validate Service entries (valid service name + startup_type in {2, 3, 4})
+        // 2. Validate Service entries (valid service name + catalog allowlist + startup_type in {2, 3, 4})
         for svc_entry in snapshot.services.values() {
             if !crate::is_valid_service_name(&svc_entry.name) {
                 return Err(TweakError::Journal(format!(
                     "Invalid service name in snapshot: {:?}",
+                    svc_entry.name
+                )));
+            }
+            if !crate::allowlist::is_allowed_service_name(&svc_entry.name) {
+                return Err(TweakError::Safety(format!(
+                    "Snapshot references unauthorized Windows service outside tweak catalog: {:?}",
                     svc_entry.name
                 )));
             }
@@ -1595,11 +1671,17 @@ impl Journal {
             }
         }
 
-        // 3. Validate BCD entries
+        // 3. Validate BCD entries (valid identifier + catalog allowlist)
         for bcd_entry in snapshot.bcd.values() {
             if !crate::is_valid_bcd_element(&bcd_entry.name) {
                 return Err(TweakError::Journal(format!(
                     "Invalid or disallowed BCD element in snapshot: {:?}",
+                    bcd_entry.name
+                )));
+            }
+            if !crate::allowlist::is_allowed_bcd_element(&bcd_entry.name) {
+                return Err(TweakError::Safety(format!(
+                    "Snapshot references unauthorized BCD element outside tweak catalog: {:?}",
                     bcd_entry.name
                 )));
             }
@@ -1653,22 +1735,10 @@ impl Journal {
                 .map_err(|e| TweakError::Journal(e.to_string()))?;
         }
 
-        // 6. Validate DoH entries
+        // 6. Validate DoH entries (known DNS presets only)
         for doh_entry in snapshot.doh.values() {
-            if !crate::is_valid_ip_str(&doh_entry.server_address) {
-                return Err(TweakError::Journal(format!(
-                    "Invalid DoH server IP address in snapshot: {:?}",
-                    doh_entry.server_address
-                )));
-            }
-            if (doh_entry.exists || !doh_entry.doh_template.is_empty())
-                && !crate::is_valid_doh_template(&doh_entry.doh_template)
-            {
-                return Err(TweakError::Journal(format!(
-                    "Invalid DoH template URL in snapshot: {:?}",
-                    doh_entry.doh_template
-                )));
-            }
+            crate::network::validate_doh_entry(doh_entry)
+                .map_err(|e| TweakError::Journal(e.to_string()))?;
         }
 
         // 7. Validate AppX entries
@@ -1838,6 +1908,13 @@ impl Journal {
                 "Finish the active transaction before restoring.".to_string(),
             ));
         }
+        let _dir_guards = if !self.is_dry_run() {
+            Some(crate::snapshot_security::verify_directory_for_journal(
+                &self.snapshot_dir,
+            )?)
+        } else {
+            None
+        };
         let _lock = if !self.is_dry_run() {
             Some(JournalLock::acquire(&self.snapshot_dir)?)
         } else {
@@ -2384,7 +2461,35 @@ impl Journal {
         self.revert_inner(keys, Some(startup_dir))
     }
 
+    fn has_untrusted_legacy_user_backups() -> bool {
+        let Ok(user_profile) = std::env::var("USERPROFILE") else {
+            return false;
+        };
+        let legacy_dir = PathBuf::from(user_profile).join("WindowsTweakTool_Backup");
+        if crate::cleaner::is_reparse_point(&legacy_dir) || !legacy_dir.is_dir() {
+            return false;
+        }
+        fs::read_dir(&legacy_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("snapshot_") && n.ends_with(".json"))
+            })
+    }
+
     fn revert_inner(&self, keys: &[String], startup_dir_override: Option<&Path>) -> Result<usize> {
+        let _dir_guards = if !self.is_dry_run() {
+            Some(crate::snapshot_security::verify_directory_for_journal(
+                &self.snapshot_dir,
+            )?)
+        } else {
+            None
+        };
         let _lock = if !self.is_dry_run() {
             Some(JournalLock::acquire(&self.snapshot_dir)?)
         } else {
@@ -2416,6 +2521,7 @@ impl Journal {
         for (name, path) in files {
             let snap = match Self::read_json_snapshot(&path) {
                 Ok(s) => s,
+                Err(e @ TweakError::Safety(_)) => return Err(e),
                 Err(e) => {
                     newer_snapshots.push(TrackedNewerSnapshot::Corrupt {
                         filename: name,
@@ -2492,11 +2598,16 @@ impl Journal {
         }
 
         if !remaining.is_empty() || restored_count == 0 {
+            let legacy_note = if Self::has_untrusted_legacy_user_backups() {
+                " Legacy snapshots in %USERPROFILE%\\WindowsTweakTool_Backup are ignored for security and require explicit administrator review or re-baselining."
+            } else {
+                ""
+            };
             let msg = if remaining.is_empty() {
-                "No unrestored journal found. No guessed defaults written.".to_string()
+                format!("No unrestored journal found. No guessed defaults written.{legacy_note}")
             } else {
                 format!(
-                    "No unrestored journal found for: {}. No guessed defaults written.",
+                    "No unrestored journal found for: {}. No guessed defaults written.{legacy_note}",
                     remaining.join(", ")
                 )
             };
@@ -2910,6 +3021,82 @@ mod power_rollback_tests {
         assert!(failed_keys.contains("cpu_unpark"));
         assert!(failed_keys.contains("cpu_pcores"));
         assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn test_list_snapshots_descending_order_and_corrupt_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::new(Some(dir.path().to_path_buf())).unwrap();
+
+        let older = Snapshot {
+            version: 2,
+            created_at: "2026-12-08T14:05:22Z".to_string(),
+            status: "Applied".to_string(),
+            options: vec!["telemetry".to_string()],
+            ..Default::default()
+        };
+        let mid = Snapshot {
+            version: 3,
+            created_at: "2026-12-09T21:15:04Z".to_string(),
+            status: "PartiallyRestored".to_string(),
+            options: vec!["timerres".to_string(), "gamemode".to_string()],
+            restored_keys: vec!["gamemode".to_string()],
+            ..Default::default()
+        };
+
+        fs::write(
+            dir.path().join("snapshot_20261208_140522.json"),
+            serde_json::to_string_pretty(&older).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("snapshot_20261209_211504.json"),
+            serde_json::to_string_pretty(&mid).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("snapshot_20261210_184210.json"),
+            "{ invalid json",
+        )
+        .unwrap();
+        // Non-snapshot JSON file should be ignored
+        fs::write(dir.path().join("notes.json"), "{}").unwrap();
+
+        let list = journal.list_snapshots().unwrap();
+        assert_eq!(list.len(), 3);
+
+        // 1. Newest: corrupt file
+        assert_eq!(list[0].filename, "snapshot_20261210_184210.json");
+        assert!(list[0].is_corrupt());
+        assert!(!list[0].supports_selective_restore());
+        assert_eq!(list[0].status, "Corrupt");
+        assert!(list[0].error.is_some());
+
+        // 2. Middle: v3 partially restored
+        assert_eq!(list[1].filename, "snapshot_20261209_211504.json");
+        assert!(!list[1].is_corrupt());
+        assert!(list[1].supports_selective_restore());
+        assert_eq!(list[1].version, Some(3));
+        assert_eq!(list[1].status, "PartiallyRestored");
+        assert_eq!(list[1].options, vec!["timerres", "gamemode"]);
+        assert_eq!(list[1].restored_keys, vec!["gamemode"]);
+        assert_eq!(list[1].pending_keys, vec!["timerres"]);
+
+        // 3. Oldest: legacy v2 snapshot
+        assert_eq!(list[2].filename, "snapshot_20261208_140522.json");
+        assert!(!list[2].is_corrupt());
+        assert!(!list[2].supports_selective_restore());
+        assert_eq!(list[2].version, Some(2));
+        assert_eq!(list[2].pending_keys, vec!["telemetry"]);
+    }
+
+    #[test]
+    fn test_list_snapshots_in_nonexistent_dir_returns_empty_without_creating() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does_not_exist");
+        let list = Journal::list_snapshots_in_dir(&missing).unwrap();
+        assert!(list.is_empty());
+        assert!(!missing.exists());
     }
 
     #[test]

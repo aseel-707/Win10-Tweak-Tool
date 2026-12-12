@@ -3584,6 +3584,8 @@ dependencies = [
  "ar-reshaper",
  "eframe",
  "rfd",
+ "serde",
+ "serde_json",
  "sysinfo",
  "unicode-bidi",
  "win-tweak-core",

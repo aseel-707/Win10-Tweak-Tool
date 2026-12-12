@@ -6,6 +6,7 @@ fn plan_rejects_mutating_actions_before_dispatch() {
     let export = scratch.path().join("unexpected.json");
     for args in [
         vec!["--restore-defaults"],
+        vec!["--snapshot", "snapshot_test.json"],
         vec!["--restore-point"],
         vec!["--daemon"],
         vec!["--daemon-once"],
