@@ -8,29 +8,34 @@ use win_tweak_core::registry::{
 #[test]
 fn test_strict_type_preservation_roundtrip_all_5_registry_types() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
-    let test_key = "HKCU:\\Software\\WinTweakTest_JournalEngineTypes";
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let val_dword = "WinTweakTest_Types_Dword";
+    let val_qword = "WinTweakTest_Types_Qword";
+    let val_string = "WinTweakTest_Types_String";
+    let val_multi = "WinTweakTest_Types_Multi";
+    let val_binary = "WinTweakTest_Types_Binary";
 
     // 1. Initial State Setup for all 5 Win32 Registry Types
     // DWord boundary
     let orig_dword = 4294967295u32;
-    reg_set_raw(test_key, "TestDword", &json!(orig_dword), "DWord").unwrap();
+    reg_set_raw(test_key, val_dword, &json!(orig_dword), "DWord").unwrap();
 
     // QWord 64-bit value
     let orig_qword = 18446744073709551615u64;
-    reg_set_raw(test_key, "TestQword", &json!(orig_qword), "QWord").unwrap();
+    reg_set_raw(test_key, val_qword, &json!(orig_qword), "QWord").unwrap();
 
     // String with UTF-8 & Arabic characters
     let orig_string = "إعداد_ويندوز_الأصلي_OriginalValue";
-    reg_set_raw(test_key, "TestString", &json!(orig_string), "String").unwrap();
+    reg_set_raw(test_key, val_string, &json!(orig_string), "String").unwrap();
 
     // MultiString array
     let orig_multi = vec!["قيمة_1", "قيمة_2", "ThirdValueString"];
-    reg_set_raw(test_key, "TestMulti", &json!(orig_multi), "MultiString").unwrap();
+    reg_set_raw(test_key, val_multi, &json!(orig_multi), "MultiString").unwrap();
 
     // Binary byte array
     let orig_bin = vec![0u8, 1, 127, 128, 254, 255];
-    reg_set_raw(test_key, "TestBinary", &json!(orig_bin), "Binary").unwrap();
+    reg_set_raw(test_key, val_binary, &json!(orig_bin), "Binary").unwrap();
 
     // 2. Start Snapshot Transaction
     let opt_name = "test_opt_all_types";
@@ -39,46 +44,46 @@ fn test_strict_type_preservation_roundtrip_all_5_registry_types() {
 
     // 3. Mutate every type through the journal
     journal
-        .set_reg(test_key, "TestDword", &json!(0), "DWord")
+        .set_reg(test_key, val_dword, &json!(0), "DWord")
         .unwrap();
     journal
-        .set_reg(test_key, "TestQword", &json!(100u64), "QWord")
+        .set_reg(test_key, val_qword, &json!(100u64), "QWord")
         .unwrap();
     journal
-        .set_reg(test_key, "TestString", &json!("ModifiedValue"), "String")
+        .set_reg(test_key, val_string, &json!("ModifiedValue"), "String")
         .unwrap();
     journal
         .set_reg(
             test_key,
-            "TestMulti",
+            val_multi,
             &json!(["Changed1", "Changed2"]),
             "MultiString",
         )
         .unwrap();
     journal
-        .set_reg(test_key, "TestBinary", &json!([9, 8, 7]), "Binary")
+        .set_reg(test_key, val_binary, &json!([9, 8, 7]), "Binary")
         .unwrap();
 
     journal.complete_snapshot("Completed", &[]).unwrap();
 
     // 4. Verify mutations took effect
-    let (kd, vd) = reg_get_raw(test_key, "TestDword").unwrap().unwrap();
+    let (kd, vd) = reg_get_raw(test_key, val_dword).unwrap().unwrap();
     assert_eq!(kd, "DWord");
     assert_eq!(vd, json!(0));
 
-    let (kq, vq) = reg_get_raw(test_key, "TestQword").unwrap().unwrap();
+    let (kq, vq) = reg_get_raw(test_key, val_qword).unwrap().unwrap();
     assert_eq!(kq, "QWord");
     assert_eq!(vq, json!(100u64));
 
-    let (ks, vs) = reg_get_raw(test_key, "TestString").unwrap().unwrap();
+    let (ks, vs) = reg_get_raw(test_key, val_string).unwrap().unwrap();
     assert_eq!(ks, "String");
     assert_eq!(vs, json!("ModifiedValue"));
 
-    let (km, vm) = reg_get_raw(test_key, "TestMulti").unwrap().unwrap();
+    let (km, vm) = reg_get_raw(test_key, val_multi).unwrap().unwrap();
     assert_eq!(km, "MultiString");
     assert_eq!(vm, json!(["Changed1", "Changed2"]));
 
-    let (kb, vb) = reg_get_raw(test_key, "TestBinary").unwrap().unwrap();
+    let (kb, vb) = reg_get_raw(test_key, val_binary).unwrap().unwrap();
     assert_eq!(kb, "Binary");
     assert_eq!(vb, json!([9, 8, 7]));
 
@@ -87,41 +92,40 @@ fn test_strict_type_preservation_roundtrip_all_5_registry_types() {
     assert_eq!(restored, 1);
 
     // 6. Strict Verification: Every value restored to exact original type and content
-    let (kd_restored, vd_restored) = reg_get_raw(test_key, "TestDword").unwrap().unwrap();
+    let (kd_restored, vd_restored) = reg_get_raw(test_key, val_dword).unwrap().unwrap();
     assert_eq!(kd_restored, "DWord");
     assert_eq!(vd_restored, json!(orig_dword));
 
-    let (kq_restored, vq_restored) = reg_get_raw(test_key, "TestQword").unwrap().unwrap();
+    let (kq_restored, vq_restored) = reg_get_raw(test_key, val_qword).unwrap().unwrap();
     assert_eq!(kq_restored, "QWord");
     assert_eq!(vq_restored, json!(orig_qword));
 
-    let (ks_restored, vs_restored) = reg_get_raw(test_key, "TestString").unwrap().unwrap();
+    let (ks_restored, vs_restored) = reg_get_raw(test_key, val_string).unwrap().unwrap();
     assert_eq!(ks_restored, "String");
     assert_eq!(vs_restored, json!(orig_string));
 
-    let (km_restored, vm_restored) = reg_get_raw(test_key, "TestMulti").unwrap().unwrap();
+    let (km_restored, vm_restored) = reg_get_raw(test_key, val_multi).unwrap().unwrap();
     assert_eq!(km_restored, "MultiString");
     assert_eq!(vm_restored, json!(orig_multi));
 
-    let (kb_restored, vb_restored) = reg_get_raw(test_key, "TestBinary").unwrap().unwrap();
+    let (kb_restored, vb_restored) = reg_get_raw(test_key, val_binary).unwrap().unwrap();
     assert_eq!(kb_restored, "Binary");
     assert_eq!(vb_restored, json!(orig_bin));
 
     // Cleanup
-    let _ = reg_remove_value(test_key, "TestDword");
-    let _ = reg_remove_value(test_key, "TestQword");
-    let _ = reg_remove_value(test_key, "TestString");
-    let _ = reg_remove_value(test_key, "TestMulti");
-    let _ = reg_remove_value(test_key, "TestBinary");
-    let _ = reg_remove_key_if_empty(test_key);
+    let _ = reg_remove_value(test_key, val_dword);
+    let _ = reg_remove_value(test_key, val_qword);
+    let _ = reg_remove_value(test_key, val_string);
+    let _ = reg_remove_value(test_key, val_multi);
+    let _ = reg_remove_value(test_key, val_binary);
 }
 
 #[test]
 fn test_rollback_newly_created_value_deletes_value_and_empty_key() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
-    let new_key = "HKCU:\\Software\\WinTweakTest_IsolatedNewKey";
-    let val_name = "FreshlyCreatedParam";
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let new_key = r"HKCU:\Software\Classes\Directory\shell\OpenPSAdmin";
+    let val_name = "Icon";
 
     // Ensure it does not exist initially
     let _ = reg_remove_value(new_key, val_name);
@@ -167,9 +171,9 @@ fn test_rollback_newly_created_value_deletes_value_and_empty_key() {
 #[test]
 fn test_multi_option_ownership_prevents_premature_rollback() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
-    let test_key = "HKCU:\\Software\\WinTweakTest_SharedMultiOwner";
-    let val_name = "SharedSetting";
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let val_name = "WinTweakTest_SharedMultiOwner";
 
     // Initial state = 100
     reg_set_raw(test_key, val_name, &json!(100), "DWord").unwrap();
@@ -224,15 +228,14 @@ fn test_multi_option_ownership_prevents_premature_rollback() {
 
     // Cleanup
     let _ = reg_remove_value(test_key, val_name);
-    let _ = reg_remove_key_if_empty(test_key);
 }
 
 #[test]
 fn test_snapshot_dependency_ordering_enforcement() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
-    let test_key = "HKCU:\\Software\\WinTweakTest_DepOrdering";
-    let val_name = "TargetParam";
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let val_name = "WinTweakTest_DepOrdering";
 
     reg_set_raw(test_key, val_name, &json!(10), "DWord").unwrap();
 
@@ -286,13 +289,12 @@ fn test_snapshot_dependency_ordering_enforcement() {
 
     // Cleanup
     let _ = reg_remove_value(test_key, val_name);
-    let _ = reg_remove_key_if_empty(test_key);
 }
 
 #[test]
 fn test_revert_unknown_or_already_restored_option_rejected() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
 
     // Unknown option with empty journal
     let res = journal.revert(&["completely_unknown_opt".to_string()]);
@@ -305,13 +307,14 @@ fn test_revert_unknown_or_already_restored_option_rejected() {
     }
 
     // Now record a snapshot and restore it
-    let test_key = "HKCU:\\Software\\WinTweakTest_DoubleRestore";
-    reg_set_raw(test_key, "TestVal", &json!(1), "DWord").unwrap();
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let val_name = "WinTweakTest_DoubleRestore";
+    reg_set_raw(test_key, val_name, &json!(1), "DWord").unwrap();
 
     journal.start_snapshot(&["double_opt".to_string()]).unwrap();
     journal.set_current_key(Some("double_opt".to_string()));
     journal
-        .set_reg(test_key, "TestVal", &json!(2), "DWord")
+        .set_reg(test_key, val_name, &json!(2), "DWord")
         .unwrap();
     journal.complete_snapshot("Completed", &[]).unwrap();
 
@@ -323,8 +326,7 @@ fn test_revert_unknown_or_already_restored_option_rejected() {
     let res_second = journal.revert(&["double_opt".to_string()]);
     assert!(res_second.is_err());
 
-    let _ = reg_remove_value(test_key, "TestVal");
-    let _ = reg_remove_key_if_empty(test_key);
+    let _ = reg_remove_value(test_key, val_name);
 }
 
 #[test]
@@ -337,7 +339,7 @@ fn test_journal_default_fallback_initialization() {
 #[test]
 fn test_journal_service_and_bcd_snapshot_capture() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
 
     let snap_path = journal
         .start_snapshot(&["svc_bcd_opt".to_string()])
@@ -382,17 +384,16 @@ fn test_journal_service_and_bcd_snapshot_capture() {
 #[test]
 fn test_journal_v2_full_revert_support() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
-    let test_key = "HKCU:\\Software\\WinTweakTest_V2Legacy";
-    let val_name = "V2Val";
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let val_name = "WinTweakTest_V2Legacy";
 
     // Set initial registry value
     reg_set_raw(test_key, val_name, &json!(55), "DWord").unwrap();
 
     // Craft a valid Version 2 snapshot JSON file
-    let v2_file = tmp
-        .path()
-        .join("snapshot_20261106_120000_000_v2legacy.json");
+    let v2_file = snap_dir.join("snapshot_20261106_120000_000_v2legacy.json");
     let mut reg_map = indexmap::IndexMap::new();
     reg_map.insert(
         format!("{}|{}", test_key, val_name),
@@ -434,16 +435,16 @@ fn test_journal_v2_full_revert_support() {
 
     // Cleanup
     let _ = reg_remove_value(test_key, val_name);
-    let _ = reg_remove_key_if_empty(test_key);
 }
 
 #[test]
 fn test_cross_snapshot_service_dependency_conflict() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
     // Create snapshot 1 (older): modifies service "SysMain"
-    let snap1_path = tmp.path().join("snapshot_20261106_100000_000_snap1.json");
+    let snap1_path = snap_dir.join("snapshot_20261106_100000_000_snap1.json");
     let mut svc_map1 = indexmap::IndexMap::new();
     svc_map1.insert(
         "SysMain".to_string(),
@@ -467,7 +468,7 @@ fn test_cross_snapshot_service_dependency_conflict() {
     std::fs::write(&snap1_path, serde_json::to_string_pretty(&snap1).unwrap()).unwrap();
 
     // Create snapshot 2 (newer): also modifies service "SysMain"
-    let snap2_path = tmp.path().join("snapshot_20261106_110000_000_snap2.json");
+    let snap2_path = snap_dir.join("snapshot_20261106_110000_000_snap2.json");
     let mut svc_map2 = indexmap::IndexMap::new();
     svc_map2.insert(
         "SysMain".to_string(),
@@ -511,10 +512,11 @@ fn test_cross_snapshot_service_dependency_conflict() {
 #[test]
 fn test_cross_snapshot_bcd_dependency_conflict() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
     // Create snapshot 1 (older): modifies BCD "disabledynamictick"
-    let snap1_path = tmp.path().join("snapshot_20261106_100000_000_bcd1.json");
+    let snap1_path = snap_dir.join("snapshot_20261106_100000_000_bcd1.json");
     let mut bcd_map1 = indexmap::IndexMap::new();
     bcd_map1.insert(
         "disabledynamictick".to_string(),
@@ -536,7 +538,7 @@ fn test_cross_snapshot_bcd_dependency_conflict() {
     std::fs::write(&snap1_path, serde_json::to_string_pretty(&snap1).unwrap()).unwrap();
 
     // Create snapshot 2 (newer): also modifies BCD "disabledynamictick"
-    let snap2_path = tmp.path().join("snapshot_20261106_110000_000_bcd2.json");
+    let snap2_path = snap_dir.join("snapshot_20261106_110000_000_bcd2.json");
     let mut bcd_map2 = indexmap::IndexMap::new();
     bcd_map2.insert(
         "disabledynamictick".to_string(),
@@ -572,7 +574,7 @@ fn test_startup_toggle_auto_snapshot_and_rollback() {
 
     // 1. Verify non-allowlisted Run registry path is strictly rejected without mutating registry or leaving active snapshot
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
     let active_key = "HKCU:\\Software\\WinTweakTest_StartupRun";
     let disabled_key = "HKCU:\\Software\\WinTweakTest_StartupRun_Disabled";
     let item_name = "MockStartupApp";
@@ -638,7 +640,7 @@ fn test_startup_toggle_auto_snapshot_and_rollback() {
     std::fs::write(&shortcut, b"mock shortcut").unwrap();
 
     let folder_journal_dir = tempdir().unwrap();
-    let folder_journal = Journal::new(Some(folder_journal_dir.path().to_path_buf())).unwrap();
+    let folder_journal = Journal::new(Some(folder_journal_dir.path().join("snapshots"))).unwrap();
 
     let folder_item = StartupProgram {
         name: "MockApp.lnk".to_string(),
@@ -701,15 +703,15 @@ fn test_startup_toggle_auto_snapshot_and_rollback() {
 #[test]
 fn test_multi_snapshot_full_revert_restores_all_in_order() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
-    let test_key = "HKCU:\\Software\\WinTweakTest_MultiSnapFullRevert";
-    let shared_val = "SharedVal";
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let shared_val = "WinTweakTest_MultiSnap_SharedVal";
 
     reg_set_raw(test_key, shared_val, &json!(100), "DWord").unwrap();
     let mut snap_paths = Vec::new();
 
     for i in 0..5u32 {
-        let val_name = format!("DistinctVal_{i}");
+        let val_name = format!("WinTweakTest_MultiSnap_DistinctVal_{i}");
         reg_set_raw(test_key, &val_name, &json!(i), "DWord").unwrap();
 
         let opt = format!("multi_opt_{i}");
@@ -734,7 +736,7 @@ fn test_multi_snapshot_full_revert_restores_all_in_order() {
     assert_eq!(final_shared, json!(100));
 
     for i in 0..5u32 {
-        let val_name = format!("DistinctVal_{i}");
+        let val_name = format!("WinTweakTest_MultiSnap_DistinctVal_{i}");
         let (_, final_val) = reg_get_raw(test_key, &val_name).unwrap().unwrap();
         assert_eq!(final_val, json!(i));
         let _ = reg_remove_value(test_key, &val_name);
@@ -747,16 +749,15 @@ fn test_multi_snapshot_full_revert_restores_all_in_order() {
     }
 
     let _ = reg_remove_value(test_key, shared_val);
-    let _ = reg_remove_key_if_empty(test_key);
 }
 
 #[test]
 fn test_selective_revert_blocked_by_newer_overlap_and_partially_restored_snapshot() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
-    let test_key = "HKCU:\\Software\\WinTweakTest_SelectiveRevertTracked";
-    let shared_val = "SharedVal";
-    let other_val = "OtherVal";
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let shared_val = "WinTweakTest_SelRevert_SharedVal";
+    let other_val = "WinTweakTest_SelRevert_OtherVal";
 
     reg_set_raw(test_key, shared_val, &json!(10), "DWord").unwrap();
     reg_set_raw(test_key, other_val, &json!(20), "DWord").unwrap();
@@ -831,14 +832,15 @@ fn test_selective_revert_blocked_by_newer_overlap_and_partially_restored_snapsho
 
     let _ = reg_remove_value(test_key, shared_val);
     let _ = reg_remove_value(test_key, other_val);
-    let _ = reg_remove_key_if_empty(test_key);
 }
 
 #[test]
 fn test_revert_blocked_by_corrupt_newer_snapshot() {
     let tmp = tempdir().unwrap();
-    let older_path = tmp.path().join("snapshot_20260101_000001.json");
-    let newer_corrupt_path = tmp.path().join("snapshot_20260102_000001.json");
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let older_path = snap_dir.join("snapshot_20260101_000001.json");
+    let newer_corrupt_path = snap_dir.join("snapshot_20260102_000001.json");
 
     let older = win_tweak_core::models::Snapshot {
         status: "Completed".to_string(),
@@ -847,8 +849,6 @@ fn test_revert_blocked_by_corrupt_newer_snapshot() {
     };
     std::fs::write(&older_path, serde_json::to_string_pretty(&older).unwrap()).unwrap();
     std::fs::write(&newer_corrupt_path, "{ not valid json !!!").unwrap();
-
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
 
     let full_err = journal.revert(&[]).unwrap_err().to_string();
     assert!(

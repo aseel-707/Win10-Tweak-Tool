@@ -1,3 +1,4 @@
+use crate::catalog::{find_tweak, RiskTier};
 use crate::presets::validate_keys;
 use serde::{Deserialize, Serialize};
 
@@ -41,42 +42,6 @@ fn build_plan(
     gui: bool,
     validate_selection: bool,
 ) -> TweakPlan {
-    let restart_keys = [
-        "performance",
-        "gamemode",
-        "gfx_pipeline",
-        "msimode",
-        "timerres",
-        "startup",
-        "coreisolation",
-        "harden_lsa",
-        "harden_dma",
-        "gaming_nic",
-        "cpu_unpark",
-        "cpu_pcores",
-        "disk_io",
-        "memory_mgmt",
-        "fast_startup",
-        "ntfs_perf",
-        "hags_boost",
-        "visual_effects_perf",
-        "gpu_priority",
-        "tcp_latency",
-    ];
-
-    let sensitive_keys = [
-        "coreisolation",
-        "edge_purge",
-        "harden_scripthost",
-        "harden_rdp",
-        "harden_ransomware",
-        "hags_boost",
-        "asr_rules",
-        "exploit_guard",
-        "services",
-        "aggressive",
-    ];
-
     let catalog_set: std::collections::HashSet<&str> = catalog_keys.iter().copied().collect();
     let mut items = Vec::with_capacity(keys.len());
     let mut errors = Vec::new();
@@ -96,6 +61,7 @@ fn build_plan(
 
     for key in keys {
         let is_supported = catalog_set.contains(key.as_str());
+        let tweak = find_tweak(key);
         let mut reasons = Vec::new();
         let mut advisories = Vec::new();
 
@@ -124,22 +90,18 @@ fn build_plan(
             reasons.push("LargeSystemCache is marked unavailable: it is a server-only setting that starves application memory on desktops and causes stutter and app hangs.".to_string());
         }
 
-        if key == "hags_boost" {
-            advisories.push("HAGS depends on GPU and driver support; on some systems it causes black screens, crashes or frozen app windows. Leave it to Windows unless you need it.".to_string());
+        if let Some(advisory) = tweak.and_then(|t| t.advisory_en) {
+            advisories.push(advisory.to_string());
         }
 
-        if key == "harden_ransomware" {
-            advisories.push("Controlled Folder Access silently blocks unrecognized apps (games, launchers, mods) from saving to Documents, Desktop and Pictures.".to_string());
-        }
-
-        let is_reversible = crate::catalog::find_tweak(key).is_some_and(|t| t.reversible);
+        let is_reversible = tweak.is_some_and(|t| t.reversible);
         if !is_reversible {
             advisories.push(
                 "This action cannot be fully undone by a configuration snapshot.".to_string(),
             );
         }
 
-        let is_sensitive = sensitive_keys.contains(&key.as_str());
+        let is_sensitive = tweak.is_some_and(|t| t.risk_tier == RiskTier::Advanced);
         if is_sensitive {
             advisories.push(
                 "Review the effect on security, services and application compatibility."
@@ -147,7 +109,7 @@ fn build_plan(
             );
         }
 
-        let req_restart = restart_keys.contains(&key.as_str());
+        let req_restart = tweak.is_some_and(|t| t.requires_restart);
         if req_restart {
             advisories.push("A restart may be required.".to_string());
         }

@@ -9,7 +9,7 @@ use win_tweak_core::registry::{reg_get_raw, reg_remove_value, reg_set_raw};
 #[test]
 fn test_nested_snapshots_rejected() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
 
     let snap1 = journal.start_snapshot(&["safe".to_string()]);
     assert!(snap1.is_ok());
@@ -23,7 +23,7 @@ fn test_nested_snapshots_rejected() {
 #[test]
 fn test_initial_journal_is_durable_before_apply() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
 
     let snap_path = journal.start_snapshot(&["safe".to_string()]).unwrap();
     assert!(snap_path.exists());
@@ -41,7 +41,7 @@ fn test_initial_journal_is_durable_before_apply() {
 #[test]
 fn test_unknown_key_rejected_before_snapshot() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
 
     let res = invoke_tweak_batch(&["nonexistent_tweak".to_string()], false, &journal);
     assert!(res.is_err());
@@ -133,22 +133,23 @@ fn test_registry_roundtrip_all_types() {
 #[test]
 fn test_journal_rollback_and_ownership() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
-    let test_key = "HKCU:\\Software\\WinTweakTest_JournalTest";
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let val_name = "WinTweakTest_ParitySharedValue";
 
     // Set initial state
-    reg_set_raw(test_key, "SharedValue", &json!(10), "DWord").unwrap();
+    reg_set_raw(test_key, val_name, &json!(10), "DWord").unwrap();
 
     // Start snapshot A with option "optA"
     journal.start_snapshot(&["optA".to_string()]).unwrap();
     journal.set_current_key(Some("optA".to_string()));
     journal
-        .set_reg(test_key, "SharedValue", &json!(20), "DWord")
+        .set_reg(test_key, val_name, &json!(20), "DWord")
         .unwrap();
     journal.complete_snapshot("Completed", &[]).unwrap();
 
     // Verify it changed to 20
-    let (_, val) = reg_get_raw(test_key, "SharedValue").unwrap().unwrap();
+    let (_, val) = reg_get_raw(test_key, val_name).unwrap().unwrap();
     assert_eq!(val, json!(20));
 
     // Revert optA
@@ -156,9 +157,9 @@ fn test_journal_rollback_and_ownership() {
     assert_eq!(count, 1);
 
     // Verify restored back to 10
-    let (_, val_after) = reg_get_raw(test_key, "SharedValue").unwrap().unwrap();
+    let (_, val_after) = reg_get_raw(test_key, val_name).unwrap().unwrap();
     assert_eq!(val_after, json!(10));
 
     // Cleanup
-    let _ = reg_remove_value(test_key, "SharedValue");
+    let _ = reg_remove_value(test_key, val_name);
 }

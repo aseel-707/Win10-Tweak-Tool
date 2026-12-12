@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use eframe::egui::accesskit::Role;
-use win_tweak_core::catalog::find_tweak;
+use win_tweak_core::catalog::{find_tweak, RiskTier, TweakDefinition};
 use win_tweak_core::models::{ProfileDiffReport, RegistryDiffItem};
 use win_tweak_core::plan::{PlanItem, TweakPlan};
 
@@ -55,6 +55,18 @@ impl PlanReviewModalState {
             ops_expanded: true,
             create_restore_point: false,
         }
+    }
+
+    pub fn ready(
+        request_id: u64,
+        confirm_mode: bool,
+        selected_keys: Vec<String>,
+        plan: TweakPlan,
+        diff: std::result::Result<ProfileDiffReport, String>,
+    ) -> Self {
+        let mut state = Self::loading(request_id, confirm_mode, selected_keys);
+        state.apply_result(plan, diff);
+        state
     }
 
     pub fn apply_result(
@@ -194,9 +206,23 @@ fn format_diff_value(value: &impl std::fmt::Display) -> String {
     }
 }
 
-fn localize_plan_notice(lang: AppLang, raw: &str, max_chars: usize) -> LocalizedText {
+fn localize_plan_notice(
+    lang: AppLang,
+    raw: &str,
+    def: Option<&TweakDefinition>,
+    max_chars: usize,
+) -> LocalizedText {
     if lang == AppLang::English {
         return LocalizedText::plain(raw);
+    }
+    if let Some(ar) = def.and_then(|d| {
+        if d.advisory_en == Some(raw) {
+            d.advisory_ar
+        } else {
+            None
+        }
+    }) {
+        return tr_text_wrapped(lang, ar, raw, max_chars);
     }
     let translated = match raw {
         "This action cannot be fully undone by a configuration snapshot." => {
@@ -393,11 +419,7 @@ fn render_plan_review_window(
     let modal_width = (screen_size.x - 48.0).clamp(520.0, 920.0);
     let modal_max_height = (screen_size.y - 48.0).clamp(420.0, 720.0);
 
-    let dialog_name = raw_text(
-        lang,
-        "مراجعة التعديلات المختارة وخطة التنفيذ",
-        "Review Selected Changes Dialog",
-    );
+    let dialog_name = raw_text(lang, "مراجعة التعديلات المختارة", "Review Selected Changes");
 
     egui::Window::new("plan_review_modal")
         .id(egui::Id::new("plan_review_modal_window"))
@@ -793,7 +815,7 @@ fn render_advisories_tab(
                     localized_colored_label(ui, palette.error_text, &err_hdr);
                     ui.add_space(4.0);
                     for err in &plan.errors {
-                        let line = localize_plan_notice(lang, err, max_chars);
+                        let line = localize_plan_notice(lang, err, None, max_chars);
                         localized_label_styled(ui, &line, true, |rt| rt.color(palette.error_text));
                     }
                 });
@@ -824,10 +846,11 @@ fn render_plan_item_card(
     palette: ModalPalette,
     max_chars: usize,
 ) {
+    let def = find_tweak(&item.key);
     sub_card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            let title = if let Some(def) = find_tweak(&item.key) {
-                tr_text(lang, def.name_ar, def.name_en)
+            let title = if let Some(d) = def {
+                tr_text(lang, d.name_ar, d.name_en)
             } else {
                 LocalizedText::plain(&item.key)
             };
@@ -838,6 +861,17 @@ fn render_plan_item_card(
                     .size(11.5)
                     .color(palette.accent_secondary),
             );
+
+            if let Some(d) = def {
+                let (risk_lbl, risk_color) = match d.risk_tier {
+                    RiskTier::Safe => (tr_text(lang, "[آمن]", "[Safe]"), palette.accent_primary),
+                    RiskTier::Caution => (tr_text(lang, "[حذر]", "[Caution]"), palette.warn_text),
+                    RiskTier::Advanced => {
+                        (tr_text(lang, "[متقدم]", "[Advanced]"), palette.error_text)
+                    }
+                };
+                localized_colored_label(ui, risk_color, &risk_lbl);
+            }
 
             if !item.supported {
                 let b = tr_text(lang, "⛔ غير مدعوم", "⛔ Unsupported");
@@ -861,11 +895,11 @@ fn render_plan_item_card(
         });
 
         for reason in &item.reasons {
-            let txt = localize_plan_notice(lang, reason, max_chars);
+            let txt = localize_plan_notice(lang, reason, def, max_chars);
             localized_label_styled(ui, &txt, true, |rt| rt.size(12.0).color(palette.error_text));
         }
         for adv in &item.advisories {
-            let txt = localize_plan_notice(lang, adv, max_chars);
+            let txt = localize_plan_notice(lang, adv, def, max_chars);
             localized_label_styled(ui, &txt, true, |rt| rt.size(12.0).color(palette.muted_text));
         }
     });
