@@ -2956,7 +2956,8 @@ mod power_rollback_tests {
     #[test]
     fn test_list_snapshots_descending_order_and_corrupt_entries() {
         let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::new(Some(dir.path().to_path_buf())).unwrap();
+        let snap_dir = dir.path().join("snapshots");
+        let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
         let older = Snapshot {
             version: 2,
@@ -2975,22 +2976,22 @@ mod power_rollback_tests {
         };
 
         fs::write(
-            dir.path().join("snapshot_20261208_140522.json"),
+            snap_dir.join("snapshot_20261208_140522.json"),
             serde_json::to_string_pretty(&older).unwrap(),
         )
         .unwrap();
         fs::write(
-            dir.path().join("snapshot_20261209_211504.json"),
+            snap_dir.join("snapshot_20261209_211504.json"),
             serde_json::to_string_pretty(&mid).unwrap(),
         )
         .unwrap();
         fs::write(
-            dir.path().join("snapshot_20261210_184210.json"),
+            snap_dir.join("snapshot_20261210_184210.json"),
             "{ invalid json",
         )
         .unwrap();
         // Non-snapshot JSON file should be ignored
-        fs::write(dir.path().join("notes.json"), "{}").unwrap();
+        fs::write(snap_dir.join("notes.json"), "{}").unwrap();
 
         let list = journal.list_snapshots().unwrap();
         assert_eq!(list.len(), 3);
