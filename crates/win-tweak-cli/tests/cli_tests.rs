@@ -364,6 +364,8 @@ fn test_format_batch_result_text_groups_applied_failed_and_skipped() {
     use win_tweak_core::operations::{BatchItemStatus, BatchResult, BatchResultItem};
 
     let res = BatchResult {
+        verified_count: 1,
+        blocked_count: 0,
         success: false,
         results: vec![
             BatchResultItem {
@@ -372,6 +374,8 @@ fn test_format_batch_result_text_groups_applied_failed_and_skipped() {
                 success: true,
                 message: "Applied".to_string(),
                 reversible: true,
+                verified: true,
+                block_cause: None,
             },
             BatchResultItem {
                 key: "telemetry".to_string(),
@@ -379,6 +383,8 @@ fn test_format_batch_result_text_groups_applied_failed_and_skipped() {
                 success: false,
                 message: "Access denied writing HKLM\\SOFTWARE\\Policies".to_string(),
                 reversible: true,
+                verified: false,
+                block_cause: None,
             },
             BatchResultItem {
                 key: "copilot".to_string(),
@@ -386,6 +392,8 @@ fn test_format_batch_result_text_groups_applied_failed_and_skipped() {
                 success: false,
                 message: "Skipped after earlier failure".to_string(),
                 reversible: true,
+                verified: false,
+                block_cause: None,
             },
         ],
         snapshot_path: Some(PathBuf::from("C:\\Snapshots\\snapshot_20261211_103012.json")),

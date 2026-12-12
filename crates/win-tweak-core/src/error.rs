@@ -44,6 +44,13 @@ pub enum TweakError {
     #[error("Insufficient permissions: Administrator role required")]
     AccessDenied,
 
+    #[error("Post-write read-back failed ({cause:?}) on {target}: {detail}")]
+    WriteBlocked {
+        cause: crate::models::WriteBlockCause,
+        target: String,
+        detail: String,
+    },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

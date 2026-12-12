@@ -113,7 +113,32 @@ impl ServiceManager {
                 startup_type, name
             )));
         }
-        let (_scm, svc_guard) = open_service(name, SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS)?;
+        let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{name}");
+        let (_scm, svc_guard) = open_service(name, SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS)
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("0x80070005")
+                    || msg.to_ascii_lowercase().contains("access is denied")
+                {
+                    let cause = crate::registry::classify_write_block(
+                        &reg_path,
+                        Some(5),
+                        false,
+                        crate::is_elevated(),
+                    );
+                    TweakError::WriteBlocked {
+                        cause,
+                        target: format!("Service\\{name}"),
+                        detail: format!(
+                            "Access denied changing service {} ({})",
+                            name,
+                            cause.description_en()
+                        ),
+                    }
+                } else {
+                    e
+                }
+            })?;
 
         let res = unsafe {
             ChangeServiceConfigW(
@@ -131,7 +156,55 @@ impl ServiceManager {
             )
         };
 
-        res.map_err(|e| TweakError::Service(format!("Failed to change config for {}: {}", name, e)))
+        if let Err(e) = res {
+            if is_win32_error_code(e.code().0, 5) {
+                let cause = crate::registry::classify_write_block(
+                    &reg_path,
+                    Some(5),
+                    false,
+                    crate::is_elevated(),
+                );
+                return Err(TweakError::WriteBlocked {
+                    cause,
+                    target: format!("Service\\{name}"),
+                    detail: format!(
+                        "Access denied configuring service {} ({})",
+                        name,
+                        cause.description_en()
+                    ),
+                });
+            }
+            return Err(TweakError::Service(format!(
+                "Failed to change config for {}: {}",
+                name, e
+            )));
+        }
+
+        // Post-write read-back verification of service Start value in registry
+        if let Ok(Some((_, val))) = crate::registry::reg_get_raw(&reg_path, "Start") {
+            let actual = val.as_u64().map(|v| v as u32);
+            if actual != Some(startup_type) {
+                let cause = crate::registry::classify_write_block(
+                    &reg_path,
+                    None,
+                    true,
+                    crate::is_elevated(),
+                );
+                return Err(TweakError::WriteBlocked {
+                    cause,
+                    target: format!("Service\\{name}\\Start"),
+                    detail: format!(
+                        "Service {} startup reverted by {} (expected {}, read back {:?})",
+                        name,
+                        cause.description_en(),
+                        startup_type,
+                        actual
+                    ),
+                });
+            }
+        }
+
+        Ok(())
     }
 
     pub fn query_service_status(name: &str) -> Result<String> {

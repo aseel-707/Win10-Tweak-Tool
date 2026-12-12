@@ -1,6 +1,7 @@
 use crate::catalog::{catalog_slice, find_tweak};
 use crate::error::{Result, TweakError};
 use crate::journal::Journal;
+use crate::models::{TweakLiveStatus, WriteBlockCause};
 use crate::plan::get_tweak_plan;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -20,6 +21,10 @@ pub struct BatchResultItem {
     pub success: bool,
     pub message: String,
     pub reversible: bool,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub block_cause: Option<WriteBlockCause>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +36,10 @@ pub struct BatchResult {
     pub message: String,
     pub title: String,
     pub icon: String,
+    #[serde(default)]
+    pub verified_count: usize,
+    #[serde(default)]
+    pub blocked_count: usize,
 }
 
 impl BatchResult {
@@ -73,14 +82,29 @@ impl BatchResult {
 }
 
 pub fn invoke_tweak_batch(keys: &[String], gui: bool, journal: &Journal) -> Result<BatchResult> {
-    invoke_tweak_batch_with_applier(keys, gui, journal, |def, j| (def.apply)(j))
+    invoke_tweak_batch_impl(keys, gui, journal, |def, j| (def.apply)(j), true)
 }
 
+/// Runs a batch with a caller-supplied applier. A custom applier does not touch the real
+/// system state, so post-write read-back verification is skipped for it.
 pub fn invoke_tweak_batch_with_applier<F>(
     keys: &[String],
     gui: bool,
     journal: &Journal,
+    applier: F,
+) -> Result<BatchResult>
+where
+    F: FnMut(&crate::catalog::TweakDefinition, &Journal) -> Result<()>,
+{
+    invoke_tweak_batch_impl(keys, gui, journal, applier, false)
+}
+
+fn invoke_tweak_batch_impl<F>(
+    keys: &[String],
+    gui: bool,
+    journal: &Journal,
     mut applier: F,
+    verify_read_back: bool,
 ) -> Result<BatchResult>
 where
     F: FnMut(&crate::catalog::TweakDefinition, &Journal) -> Result<()>,
@@ -134,22 +158,84 @@ where
 
         match applier(def, journal) {
             Ok(()) => {
-                results.push(BatchResultItem {
-                    key: key.clone(),
-                    status: BatchItemStatus::Applied,
-                    success: true,
-                    message: "Applied".to_string(),
-                    reversible: def.reversible,
-                });
+                if !verify_read_back
+                    || journal.is_dry_run()
+                    || crate::probe::is_action_only_tweak(key)
+                {
+                    results.push(BatchResultItem {
+                        key: key.clone(),
+                        status: BatchItemStatus::Applied,
+                        success: true,
+                        message: "Applied".to_string(),
+                        reversible: def.reversible,
+                        verified: true,
+                        block_cause: None,
+                    });
+                } else {
+                    let probe = crate::probe::probe_tweak(key);
+                    match probe.status {
+                        TweakLiveStatus::Active | TweakLiveStatus::ActionOnly => {
+                            results.push(BatchResultItem {
+                                key: key.clone(),
+                                status: BatchItemStatus::Applied,
+                                success: true,
+                                message: "Applied and verified".to_string(),
+                                reversible: def.reversible,
+                                verified: true,
+                                block_cause: None,
+                            });
+                        }
+                        TweakLiveStatus::Blocked => {
+                            let cause = probe
+                                .block_cause
+                                .unwrap_or(WriteBlockCause::InsufficientPrivileges);
+                            let detail = probe.detail.unwrap_or_else(|| {
+                                format!("Blocked by {}", cause.description_en())
+                            });
+                            has_failure = true;
+                            results.push(BatchResultItem {
+                                key: key.clone(),
+                                status: BatchItemStatus::Failed,
+                                success: false,
+                                message: format!("Post-write read-back failed: {detail}"),
+                                reversible: def.reversible,
+                                verified: false,
+                                block_cause: Some(cause),
+                            });
+                            break;
+                        }
+                        _ => {
+                            let (cause, detail) = crate::probe::classify_probe_mismatch(&probe);
+                            has_failure = true;
+                            results.push(BatchResultItem {
+                                key: key.clone(),
+                                status: BatchItemStatus::Failed,
+                                success: false,
+                                message: format!("Post-write read-back failed: {detail}"),
+                                reversible: def.reversible,
+                                verified: false,
+                                block_cause: Some(cause),
+                            });
+                            break;
+                        }
+                    }
+                }
             }
             Err(e) => {
                 has_failure = true;
+                let block_cause = match &e {
+                    TweakError::WriteBlocked { cause, .. } => Some(*cause),
+                    TweakError::AccessDenied => Some(WriteBlockCause::InsufficientPrivileges),
+                    _ => None,
+                };
                 results.push(BatchResultItem {
                     key: key.clone(),
                     status: BatchItemStatus::Failed,
                     success: false,
                     message: e.to_string(),
                     reversible: def.reversible,
+                    verified: false,
+                    block_cause,
                 });
                 for remaining_key in &keys[idx + 1..] {
                     let remaining_reversible = find_tweak(remaining_key)
@@ -161,6 +247,8 @@ where
                         success: false,
                         message: "Skipped after earlier failure".to_string(),
                         reversible: remaining_reversible,
+                        verified: false,
+                        block_cause: None,
                     });
                 }
                 break; // Stop batch after failure; durable journal remains available
@@ -188,10 +276,16 @@ where
 
     journal.complete_snapshot(status, &notes)?;
 
+    let verified_count = results.iter().filter(|r| r.success && r.verified).count();
+    let blocked_count = results
+        .iter()
+        .filter(|r| !r.success && r.block_cause.is_some())
+        .count();
+
     let is_success = !has_failure && results.len() == keys.len();
     let message = if is_success {
         format!(
-            "Applied {} option(s). Some changes require a restart.",
+            "Applied and verified {} option(s). Some changes require a restart.",
             results.len()
         )
     } else {
@@ -230,5 +324,7 @@ where
         } else {
             "Error".to_string()
         },
+        verified_count,
+        blocked_count,
     })
 }

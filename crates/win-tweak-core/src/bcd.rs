@@ -1,6 +1,67 @@
 use crate::error::{Result, TweakError};
 use std::process::Command;
 
+pub fn parse_bcd_enum_value(stdout: &str, name: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let mut iter = trimmed.split_whitespace();
+        if let Some(first) = iter.next() {
+            if first.eq_ignore_ascii_case(name) {
+                let rest: Vec<&str> = iter.collect();
+                if !rest.is_empty() {
+                    return Some(rest.join(" "));
+                }
+                return Some(String::new());
+            }
+        }
+    }
+    None
+}
+
+/// Strictly read-only query of a BCD element under `{current}` via `bcdedit /enum {current}`.
+pub fn query_bcd_value(name: &str) -> Result<Option<String>> {
+    if !crate::is_valid_bcd_element(name) {
+        return Err(TweakError::Safety(format!(
+            "Invalid or prohibited BCD element name: '{}'",
+            name
+        )));
+    }
+    let bcdedit = crate::get_system32_exe("bcdedit.exe")?;
+    let output = Command::new(&bcdedit)
+        .args(["/enum", "{current}"])
+        .output()
+        .map_err(|e| TweakError::Bcd(format!("Failed to execute bcdedit /enum: {}", e)))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            stdout.trim().to_string()
+        };
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("access is denied")
+            || lower.contains("could not be opened")
+            || lower.contains("privilege")
+        {
+            return Err(TweakError::WriteBlocked {
+                cause: crate::models::WriteBlockCause::InsufficientPrivileges,
+                target: format!("BCD\\{name}"),
+                detail,
+            });
+        }
+        return Err(TweakError::Bcd(format!(
+            "bcdedit /enum {{current}} failed (exit code {:?}): {}",
+            output.status.code(),
+            detail
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_bcd_enum_value(&stdout, name))
+}
+
 pub fn set_bcd_value(name: &str, value: &str) -> Result<()> {
     if !crate::is_valid_bcd_element(name) {
         return Err(TweakError::Safety(format!(
@@ -78,5 +139,31 @@ pub fn delete_bcd_value(name: &str) -> Result<()> {
             output.status.code(),
             detail
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bcd_enum_value;
+
+    #[test]
+    fn test_parse_bcd_enum_value_matches_case_insensitively() {
+        let sample = "\
+Windows Boot Loader
+-------------------
+identifier              {current}
+device                  partition=C:
+disabledynamictick      Yes
+nx                      OptIn
+";
+        assert_eq!(
+            parse_bcd_enum_value(sample, "disabledynamictick"),
+            Some("Yes".to_string())
+        );
+        assert_eq!(
+            parse_bcd_enum_value(sample, "DisableDynamicTick"),
+            Some("Yes".to_string())
+        );
+        assert_eq!(parse_bcd_enum_value(sample, "useplatformclock"), None);
     }
 }

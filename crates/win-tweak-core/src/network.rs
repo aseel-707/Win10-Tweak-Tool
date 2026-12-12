@@ -244,6 +244,24 @@ pub fn get_active_network_interfaces() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Read-only query of configured static IPv4 DNS servers for every active physical adapter.
+/// Returns `(interface_alias, servers)` pairs where an empty `servers` vec means DHCP/automatic.
+pub(crate) fn query_active_adapter_dns() -> Result<Vec<(String, Vec<String>)>> {
+    let interfaces = active_interfaces()?;
+    let mut results = Vec::with_capacity(interfaces.len());
+    for iface in interfaces {
+        let reg_path = format!(
+            r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{{{}}}",
+            iface.guid
+        );
+        let (_, configured) =
+            crate::registry::reg_get_raw_with_key_status(&reg_path, "NameServer")?;
+        let servers = configured_ipv4_servers(configured).unwrap_or_default();
+        results.push((iface.alias, servers));
+    }
+    Ok(results)
+}
+
 fn active_interfaces() -> Result<Vec<ActiveInterface>> {
     use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 
