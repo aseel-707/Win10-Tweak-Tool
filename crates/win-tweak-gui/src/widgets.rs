@@ -226,6 +226,57 @@ pub fn localized_wrapped_label(ui: &mut egui::Ui, text: &LocalizedText) -> egui:
     localized_label_styled(ui, text, true, |rt| rt)
 }
 
+/// Minimum hit-target size required by WCAG 2.2 SC 2.5.8 Target Size (Minimum).
+pub const MIN_TARGET_SIZE: egui::Vec2 = egui::vec2(24.0, 24.0);
+
+/// Renders an icon button enforcing at least a 24x24 logical pixel hit target
+/// (`MIN_TARGET_SIZE`) while exposing `text.logical` to AccessKit and clipboard actions.
+pub fn localized_icon_button(ui: &mut egui::Ui, text: &LocalizedText) -> egui::Response {
+    let response = ui.add(egui::Button::new(text.visual()).min_size(MIN_TARGET_SIZE));
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::Button,
+        true,
+        None,
+        text.logical(),
+    );
+    response
+}
+
+/// Renders a `ComboBox` paired with a persistent visible bilingual label linked via
+/// `labelled_by`, exposing logical unshaped text and the selected value to AccessKit.
+pub fn localized_labeled_combo_box<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    label: &LocalizedText,
+    selected_text: &str,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    ui.horizontal(|ui| {
+        let label_response = localized_label(ui, label);
+        let combo = egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(selected_text)
+            .show_ui(ui, add_contents);
+
+        let response = combo.response.labelled_by(label_response.id);
+        let logical = label.logical();
+        response.widget_info(|| {
+            let mut info =
+                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), logical);
+            info.current_text_value = Some(selected_text.to_owned());
+            info
+        });
+        crate::a11y::set_accessible_name(ui.ctx(), response.id, logical);
+
+        egui::InnerResponse {
+            inner: combo.inner,
+            response,
+        }
+    })
+    .inner
+}
+
 /// Renders a single-line text input whose visual hint uses `hint.visual` and whose
 /// AccessKit accessible name uses `hint.logical`.
 pub fn localized_text_edit_singleline(
@@ -239,9 +290,28 @@ pub fn localized_text_edit_singleline(
             .hint_text(hint.visual())
             .desired_width(desired_width),
     );
-    ui.ctx().accesskit_node_builder(response.id, |builder| {
-        builder.set_name(hint.logical().to_owned());
-    });
+    crate::a11y::set_accessible_name(ui.ctx(), response.id, hint.logical());
+    response
+}
+
+/// Renders a single-line text input paired with a persistent visible bilingual label
+/// linked via `labelled_by`, keeping `hint` as supplemental guidance.
+pub fn localized_labeled_text_edit_singleline(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    label: &LocalizedText,
+    hint: &LocalizedText,
+    desired_width: f32,
+) -> egui::Response {
+    let label_response = localized_label(ui, label);
+    let response = ui
+        .add(
+            egui::TextEdit::singleline(value)
+                .hint_text(hint.visual())
+                .desired_width(desired_width),
+        )
+        .labelled_by(label_response.id);
+    crate::a11y::set_accessible_name(ui.ctx(), response.id, label.logical());
     response
 }
 
@@ -251,6 +321,142 @@ mod tests {
 
     fn contains_presentation_forms(s: &str) -> bool {
         s.chars().any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c))
+    }
+
+    #[test]
+    fn test_localized_icon_button_meets_min_target_size_and_logical_name() {
+        use egui::accesskit::Role;
+
+        for (text, expected_name) in [
+            (LocalizedText::new("✖", "Clear search"), "Clear search"),
+            (LocalizedText::new("✖", "مسح البحث"), "مسح البحث"),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+
+            let mut btn_rect = egui::Rect::NOTHING;
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = localized_icon_button(ui, &text);
+                    btn_rect = resp.rect;
+                });
+            });
+
+            assert!(
+                btn_rect.width() >= MIN_TARGET_SIZE.x && btn_rect.height() >= MIN_TARGET_SIZE.y,
+                "Expected >= 24x24 hit target, got {:?}",
+                btn_rect.size()
+            );
+
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit update must be emitted");
+            let (_, node) = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Button && n.name() == Some(expected_name))
+                .expect("Icon button node must expose localized accessible name");
+            assert!(!contains_presentation_forms(
+                node.name().unwrap_or_default()
+            ));
+        }
+    }
+
+    #[test]
+    fn test_localized_labeled_combo_box_exposes_label_and_value() {
+        use egui::accesskit::Role;
+
+        for (label, expected_name) in [
+            (LocalizedText::plain("Theme:"), "Theme:"),
+            (LocalizedText::shaped("المظهر:"), "المظهر:"),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    localized_labeled_combo_box(
+                        ui,
+                        "test_theme_selector",
+                        &label,
+                        "Dark Obsidian",
+                        |_| {},
+                    );
+                });
+            });
+
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit update must be emitted");
+            let (_, combo_node) = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::ComboBox)
+                .expect("ComboBox node must exist in AccessKit tree");
+            assert_eq!(combo_node.name(), Some(expected_name));
+            assert_eq!(combo_node.value(), Some("Dark Obsidian"));
+            assert!(
+                !combo_node.labelled_by().is_empty(),
+                "ComboBox must reference its persistent visible label via labelled_by"
+            );
+            assert!(!contains_presentation_forms(
+                combo_node.name().unwrap_or_default()
+            ));
+        }
+    }
+
+    #[test]
+    fn test_localized_labeled_text_edit_links_persistent_label_via_labelled_by() {
+        use egui::accesskit::Role;
+
+        for (label, hint, expected_label) in [
+            (
+                LocalizedText::plain("Search:"),
+                LocalizedText::plain("🔍 Search tweaks..."),
+                "Search:",
+            ),
+            (
+                LocalizedText::shaped("البحث:"),
+                LocalizedText::shaped("🔍 ابحث في التعديلات..."),
+                "البحث:",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut query = "telemetry".to_string();
+
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    localized_labeled_text_edit_singleline(ui, &mut query, &label, &hint, 220.0);
+                });
+            });
+
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit update must be emitted");
+            let (_, edit_node) = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::TextInput)
+                .expect("TextInput node must exist in AccessKit tree");
+            let label_id = *edit_node
+                .labelled_by()
+                .first()
+                .expect("TextInput must be linked to its persistent label via labelled_by");
+            let (_, label_node) = update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == label_id)
+                .expect("Referenced label node must exist");
+            assert_eq!(label_node.role(), Role::Label);
+            assert_eq!(label_node.name(), Some(expected_label));
+            assert!(!contains_presentation_forms(
+                label_node.name().unwrap_or_default()
+            ));
+        }
     }
 
     #[test]
@@ -346,5 +552,69 @@ mod tests {
         assert!(!contains_presentation_forms(
             &copy_out.platform_output.copied_text
         ));
+    }
+
+    #[test]
+    fn test_non_wrapping_localized_label_wraps_atomically_in_horizontal_wrapped() {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(260.0, 120.0),
+            )),
+            ..Default::default()
+        };
+
+        let first = LocalizedText::plain("Search:");
+        let badge = LocalizedText::plain("(13 of 13 tweaks)");
+        let mut query = String::new();
+        let hint = LocalizedText::plain("Search tweaks...");
+
+        let out = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    localized_labeled_text_edit_singleline(ui, &mut query, &first, &hint, 160.0);
+                    localized_colored_label(ui, egui::Color32::LIGHT_GRAY, &badge);
+                });
+            });
+        });
+
+        let mut text_shapes = Vec::new();
+        fn collect<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::TextShape>) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut text_shapes);
+        }
+
+        let first_shape = text_shapes
+            .iter()
+            .find(|ts| ts.galley.text() == "Search:")
+            .expect("Search: label must be rendered");
+        let badge_shape = text_shapes
+            .iter()
+            .find(|ts| ts.galley.text() == "(13 of 13 tweaks)")
+            .expect("Badge label must be rendered");
+
+        assert_eq!(
+            badge_shape.galley.rows.len(),
+            1,
+            "Non-wrapping localized label must stay single-row inside horizontal_wrapped"
+        );
+        assert!(
+            !first_shape
+                .visual_bounding_rect()
+                .shrink(1.0)
+                .intersects(badge_shape.visual_bounding_rect().shrink(1.0)),
+            "Wrapped badge must not overlap controls on the preceding row"
+        );
     }
 }

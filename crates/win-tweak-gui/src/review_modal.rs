@@ -14,10 +14,7 @@ use crate::widgets::{
     localized_colored_label, localized_label_styled, localized_strong, localized_tab,
     localized_text_edit_singleline, localized_wrapped_label,
 };
-use crate::{
-    panel_card_frame, raw_text, sub_card_frame, tr_text, tr_text_lazy, tr_text_wrapped, AppLang,
-    AppTheme,
-};
+use crate::{raw_text, tr_text, tr_text_lazy, tr_text_wrapped, AppLang, AppTheme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReviewModalTab {
@@ -131,8 +128,23 @@ struct ModalPalette {
     proposed_border: egui::Color32,
     primary_btn_fill: egui::Color32,
     primary_btn_text: egui::Color32,
+    card_fill: egui::Color32,
+    inner_card_fill: egui::Color32,
 }
 
+fn panel_card_frame(ui: &egui::Ui, palette: ModalPalette) -> egui::Frame {
+    egui::Frame::group(ui.style())
+        .rounding(egui::Rounding::same(8.0))
+        .fill(palette.card_fill)
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+}
+
+fn sub_card_frame(palette: ModalPalette) -> egui::Frame {
+    egui::Frame::none()
+        .fill(palette.inner_card_fill)
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+}
 fn modal_palette(theme: AppTheme) -> ModalPalette {
     match theme {
         AppTheme::DarkObsidian => ModalPalette {
@@ -152,6 +164,8 @@ fn modal_palette(theme: AppTheme) -> ModalPalette {
             proposed_border: egui::Color32::from_rgb(16, 185, 129),
             primary_btn_fill: egui::Color32::from_rgb(16, 185, 129),
             primary_btn_text: egui::Color32::from_rgb(0, 33, 19),
+            card_fill: AppTheme::DarkObsidian.palette().card_fill,
+            inner_card_fill: AppTheme::DarkObsidian.palette().inner_card_fill,
         },
         AppTheme::MidnightOled => ModalPalette {
             backdrop: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 215),
@@ -170,6 +184,8 @@ fn modal_palette(theme: AppTheme) -> ModalPalette {
             proposed_border: egui::Color32::from_rgb(0, 255, 136),
             primary_btn_fill: egui::Color32::from_rgb(0, 255, 136),
             primary_btn_text: egui::Color32::from_rgb(0, 0, 0),
+            card_fill: AppTheme::MidnightOled.palette().card_fill,
+            inner_card_fill: AppTheme::MidnightOled.palette().inner_card_fill,
         },
         AppTheme::CyberNeon => ModalPalette {
             backdrop: egui::Color32::from_rgba_unmultiplied(6, 9, 18, 205),
@@ -188,6 +204,8 @@ fn modal_palette(theme: AppTheme) -> ModalPalette {
             proposed_border: egui::Color32::from_rgb(52, 211, 153),
             primary_btn_fill: egui::Color32::from_rgb(168, 85, 247),
             primary_btn_text: egui::Color32::from_rgb(255, 255, 255),
+            card_fill: AppTheme::CyberNeon.palette().card_fill,
+            inner_card_fill: AppTheme::CyberNeon.palette().inner_card_fill,
         },
     }
 }
@@ -539,7 +557,7 @@ fn render_plan_review_window(
                                     Role::TabList,
                                     tablist_name,
                                     |ui| {
-                                        sub_card_frame().show(ui, |ui| {
+                                        sub_card_frame(palette).show(ui, |ui| {
                                             ui.horizontal_wrapped(|ui| {
                                                 let adv_tab_label = tr_text_lazy(
                                                     lang,
@@ -714,7 +732,7 @@ fn render_plan_warning_banner(
 
     if !has_warnings {
         if restart > 0 {
-            sub_card_frame().show(ui, |ui| {
+            sub_card_frame(palette).show(ui, |ui| {
                 let info = tr_text_lazy(
                     lang,
                     || {
@@ -806,7 +824,7 @@ fn render_advisories_tab(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if !plan.errors.is_empty() {
-                panel_card_frame(ui).show(ui, |ui| {
+                panel_card_frame(ui, palette).show(ui, |ui| {
                     let err_hdr = tr_text(
                         lang,
                         "❌ أخطاء التحقق من الخطة",
@@ -847,7 +865,7 @@ fn render_plan_item_card(
     max_chars: usize,
 ) {
     let def = find_tweak(&item.key);
-    sub_card_frame().show(ui, |ui| {
+    sub_card_frame(palette).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             let title = if let Some(d) = def {
                 tr_text(lang, d.name_ar, d.name_en)
@@ -917,7 +935,7 @@ fn render_diffs_tab(
     let report = match diff_result {
         Some(Ok(r)) => r,
         Some(Err(err)) => {
-            panel_card_frame(ui).show(ui, |ui| {
+            panel_card_frame(ui, palette).show(ui, |ui| {
                 let msg = tr_text_lazy(
                     lang,
                     || format!("تعذر حساب فروقات السجل: {}", err),
@@ -951,7 +969,7 @@ fn render_diffs_tab(
     let filtered = filter_diff_items(report, *show_changed_only, diff_search);
 
     // Scrollable Monospace Diff Table
-    sub_card_frame().show(ui, |ui| {
+    sub_card_frame(palette).show(ui, |ui| {
         egui::ScrollArea::vertical()
             .id_salt("plan_diffs_table_scroll")
             .max_height(210.0)
@@ -1062,7 +1080,7 @@ fn render_diffs_tab(
     // Collapsible Non-Registry System Operations section
     if !report.uncovered_operations.is_empty() {
         ui.add_space(8.0);
-        sub_card_frame().show(ui, |ui| {
+        sub_card_frame(palette).show(ui, |ui| {
             let ops_count = report.uncovered_operations.len();
             let chevron = if *ops_expanded { "▾" } else { "▸" };
             let ops_header = tr_text_lazy(
@@ -1222,7 +1240,7 @@ fn render_restore_confirm_window(
 
                             ui.add_space(10.0);
 
-                            panel_card_frame(ui).show(ui, |ui| {
+                            panel_card_frame(ui, palette).show(ui, |ui| {
                                 let snap_hdr = tr_text(
                                     lang,
                                     "📁 مسار آخر لقطة استرجاع:",
