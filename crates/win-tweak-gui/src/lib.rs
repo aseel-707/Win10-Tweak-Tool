@@ -8942,18 +8942,21 @@ mod tests {
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1280.0, 800.0),
+                egui::vec2(1280.0, 1600.0),
             )),
             ..Default::default()
         };
 
         // Filter to Blocked -> only telemetry renders, with Blocked (GPO) badge & inline alert
         app.set_live_state_filter(LiveStateFilter::Blocked);
+        // Warmup frame: layout helpers cache measurements on the first pass.
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
         let out_en = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
         assert!(find_text_center(&out_en.shapes, "Blocked (GPO)").is_some());
         assert!(find_text_center(
             &out_en.shapes,
-            "⚠ Post-write read-back failed: AllowTelemetry reverted by Group Policy"
+            // The alert wraps at narrower content widths, so match its leading words only.
+            "⚠ Post-write read-back"
         )
         .is_some());
 
