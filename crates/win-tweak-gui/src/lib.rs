@@ -8,6 +8,7 @@ pub mod widgets;
 use bidi::{shape_arabic, shape_arabic_wrapped, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -44,7 +45,7 @@ use win_tweak_core::{
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
-#[derive(PartialEq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum AppTheme {
     DarkObsidian,
     MidnightOled,
@@ -87,7 +88,7 @@ impl AppLang {
     }
 }
 
-#[derive(PartialEq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum ActiveTab {
     Security,
     Gaming,
@@ -712,6 +713,91 @@ fn save_lang_pref(lang: AppLang) {
         };
         let _ = std::fs::write(path, code);
     }
+}
+
+const RELAUNCH_SESSION_MAX_AGE_SECS: u64 = 120;
+const RELAUNCH_ADMIN_ARGS: &str = "--gui --restore-session";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RelaunchSession {
+    selected_keys: Vec<String>,
+    active_tab: ActiveTab,
+    theme: AppTheme,
+    search_query: String,
+    apps_selected: Vec<String>,
+    saved_at_unix_secs: u64,
+}
+
+fn unix_timestamp_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn relaunch_session_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|d| {
+        std::path::PathBuf::from(d)
+            .join("WindowsTweakTool")
+            .join("relaunch_session.json")
+    })
+}
+
+fn has_reparse_point_component(path: &std::path::Path) -> bool {
+    if win_tweak_core::cleaner::is_reparse_point(path) {
+        return true;
+    }
+    if let Some(parent) = path.parent() {
+        if win_tweak_core::cleaner::is_reparse_point(parent) {
+            return true;
+        }
+    }
+    false
+}
+
+fn save_relaunch_session_to(path: &std::path::Path, session: &RelaunchSession) -> bool {
+    if let Some(dir) = path.parent() {
+        if win_tweak_core::cleaner::is_reparse_point(dir) {
+            return false;
+        }
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        if win_tweak_core::cleaner::is_reparse_point(dir) {
+            return false;
+        }
+    }
+    if win_tweak_core::cleaner::is_reparse_point(path) {
+        return false;
+    }
+    let Ok(json) = serde_json::to_string(session) else {
+        return false;
+    };
+    std::fs::write(path, json).is_ok()
+}
+
+fn remove_relaunch_session_at(path: &std::path::Path) {
+    if has_reparse_point_component(path) {
+        return;
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn consume_relaunch_session_at(
+    path: &std::path::Path,
+    now_unix_secs: u64,
+) -> Option<RelaunchSession> {
+    if has_reparse_point_component(path) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    remove_relaunch_session_at(path);
+
+    let session: RelaunchSession = serde_json::from_str(&raw).ok()?;
+    if now_unix_secs.abs_diff(session.saved_at_unix_secs) > RELAUNCH_SESSION_MAX_AGE_SECS {
+        return None;
+    }
+    Some(session)
 }
 
 fn dirs_or_desktop() -> std::path::PathBuf {
@@ -1814,17 +1900,93 @@ impl TweakToolApp {
         self.applied_theme = Some(self.theme);
     }
 
-    fn relaunch_as_admin(&mut self) {
-        if win_tweak_core::relaunch_as_admin() {
+    fn capture_relaunch_session(&self, saved_at_unix_secs: u64) -> RelaunchSession {
+        let mut selected_keys: Vec<String> = self.selected_keys.iter().cloned().collect();
+        selected_keys.sort();
+        let mut apps_selected: Vec<String> = self.apps_selected.iter().cloned().collect();
+        apps_selected.sort();
+        RelaunchSession {
+            selected_keys,
+            active_tab: self.active_tab,
+            theme: self.theme,
+            search_query: self.search_query.clone(),
+            apps_selected,
+            saved_at_unix_secs,
+        }
+    }
+
+    fn apply_relaunch_session(&mut self, session: RelaunchSession) {
+        self.selected_keys.clear();
+        for key in session.selected_keys {
+            if find_tweak(&key).is_some() {
+                self.select_key(&key);
+            }
+        }
+        self.active_tab = session.active_tab;
+        self.theme = session.theme;
+        self.applied_theme = None;
+        self.search_query = session.search_query;
+        self.apps_selected = session.apps_selected.into_iter().collect();
+        self.set_status(
+            "تمت الترقية لمسؤول واستعادة جلستك السابقة.",
+            "Elevated to Administrator and restored your previous session.",
+            false,
+        );
+    }
+
+    fn restore_relaunch_session_from(
+        &mut self,
+        path: &std::path::Path,
+        now_unix_secs: u64,
+    ) -> bool {
+        if let Some(session) = consume_relaunch_session_at(path, now_unix_secs) {
+            self.apply_relaunch_session(session);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn restore_relaunch_session(&mut self) -> bool {
+        let Some(path) = relaunch_session_path() else {
+            return false;
+        };
+        self.restore_relaunch_session_from(&path, unix_timestamp_now())
+    }
+
+    fn relaunch_as_admin_with<F>(&mut self, session_path: Option<&std::path::Path>, relaunch: F)
+    where
+        F: FnOnce(&str) -> bool,
+    {
+        let saved = session_path
+            .map(|path| {
+                let session = self.capture_relaunch_session(unix_timestamp_now());
+                save_relaunch_session_to(path, &session)
+            })
+            .unwrap_or(false);
+
+        if relaunch(RELAUNCH_ADMIN_ARGS) {
             self.daemon.stop();
             std::process::exit(0);
         } else {
+            if saved {
+                if let Some(path) = session_path {
+                    remove_relaunch_session_at(path);
+                }
+            }
             self.set_status(
                 "تم إلغاء أو فشل طلب الترقية لمسؤول (UAC).",
                 "UAC elevation was cancelled or failed.",
                 true,
             );
         }
+    }
+
+    fn relaunch_as_admin(&mut self) {
+        self.relaunch_as_admin_with(
+            relaunch_session_path().as_deref(),
+            win_tweak_core::relaunch_as_admin_with_args,
+        );
     }
 
     fn is_dns_key(key: &str) -> bool {
@@ -5261,7 +5423,7 @@ fn wrap_plain_words(text: &str, max_chars: usize) -> String {
     lines.join("\n")
 }
 
-pub fn run_gui() -> eframe::Result<()> {
+pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1040.0, 720.0])
@@ -5335,6 +5497,9 @@ pub fn run_gui() -> eframe::Result<()> {
             cc.egui_ctx.set_fonts(fonts);
             let mut app = TweakToolApp::default();
             app.set_lang(load_lang_pref());
+            if restore_session {
+                app.restore_relaunch_session();
+            }
             set_root_language(&cc.egui_ctx, app.lang.bcp47_code());
             Ok(Box::new(app))
         }),
@@ -6751,6 +6916,177 @@ mod tests {
         assert!(app
             .status_message
             .contains("Startup programs list refreshed successfully"));
+    }
+
+    fn unique_test_session_path(label: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!(
+                "win_tweak_gui_session_{}_{}_{}",
+                label,
+                std::process::id(),
+                id
+            ))
+            .join("relaunch_session.json")
+    }
+
+    #[test]
+    fn test_relaunch_session_round_trip_restores_state_and_deletes_file() {
+        let path = unique_test_session_path("round_trip");
+        let now = 1_700_000_100;
+
+        let mut source = TweakToolApp::default();
+        wait_for_worker_idle(&mut source, std::time::Duration::from_secs(5));
+        source.selected_keys.clear();
+        source.select_key("telemetry");
+        source.select_key("gamemode");
+        source.active_tab = ActiveTab::Gaming;
+        source.theme = AppTheme::CyberNeon;
+        source.search_query = "latency".to_string();
+        source.apps_selected.insert("Git.Git".to_string());
+        source.apps_selected.insert("Discord.Discord".to_string());
+
+        let captured = source.capture_relaunch_session(now);
+        assert!(save_relaunch_session_to(&path, &captured));
+        assert!(path.exists());
+
+        let mut restored = TweakToolApp::default();
+        wait_for_worker_idle(&mut restored, std::time::Duration::from_secs(5));
+        restored.set_lang(AppLang::English);
+
+        assert!(restored.restore_relaunch_session_from(&path, now + 30));
+        assert!(!path.exists(), "session file must be deleted after consume");
+        assert_eq!(restored.active_tab, ActiveTab::Gaming);
+        assert_eq!(restored.theme, AppTheme::CyberNeon);
+        assert_eq!(restored.search_query, "latency");
+        assert_eq!(
+            restored.selected_keys,
+            HashSet::from(["telemetry".to_string(), "gamemode".to_string()])
+        );
+        assert_eq!(
+            restored.apps_selected,
+            HashSet::from(["Git.Git".to_string(), "Discord.Discord".to_string()])
+        );
+        assert!(!restored.status_is_error);
+        assert_eq!(
+            restored.status_message,
+            "Elevated to Administrator and restored your previous session."
+        );
+        restored.set_lang(AppLang::Arabic);
+        assert_eq!(
+            restored.status_message,
+            "تمت الترقية لمسؤول واستعادة جلستك السابقة."
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_relaunch_session_expired_or_malformed_falls_back_and_cleans_up() {
+        let expired_path = unique_test_session_path("expired");
+        let now = 1_700_000_500;
+        let expired = RelaunchSession {
+            selected_keys: vec!["gamemode".to_string()],
+            active_tab: ActiveTab::Network,
+            theme: AppTheme::MidnightOled,
+            search_query: "dns".to_string(),
+            apps_selected: vec!["Git.Git".to_string()],
+            saved_at_unix_secs: now - (RELAUNCH_SESSION_MAX_AGE_SECS + 1),
+        };
+        assert!(save_relaunch_session_to(&expired_path, &expired));
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        let default_keys = app.selected_keys.clone();
+        assert!(!app.restore_relaunch_session_from(&expired_path, now));
+        assert!(
+            !expired_path.exists(),
+            "expired session file must still be deleted"
+        );
+        assert_eq!(app.selected_keys, default_keys);
+        assert_eq!(app.active_tab, ActiveTab::Security);
+        assert_eq!(app.theme, AppTheme::DarkObsidian);
+        assert!(app.search_query.is_empty());
+        assert!(app.apps_selected.is_empty());
+        let _ = std::fs::remove_dir_all(expired_path.parent().unwrap());
+
+        let malformed_path = unique_test_session_path("malformed");
+        std::fs::create_dir_all(malformed_path.parent().unwrap()).unwrap();
+        std::fs::write(&malformed_path, "{ not valid json").unwrap();
+        assert!(!app.restore_relaunch_session_from(&malformed_path, now));
+        assert!(
+            !malformed_path.exists(),
+            "malformed session file must still be deleted"
+        );
+        assert_eq!(app.selected_keys, default_keys);
+        let _ = std::fs::remove_dir_all(malformed_path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_relaunch_session_filters_retired_unknown_and_conflicting_keys() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+
+        let session = RelaunchSession {
+            selected_keys: vec![
+                "msimode".to_string(),
+                "large_system_cache".to_string(),
+                "nonexistent_tweak_key".to_string(),
+                "dns_cf".to_string(),
+                "dns_gg".to_string(),
+                "coreisolation".to_string(),
+                "harden_dma".to_string(),
+                "telemetry".to_string(),
+            ],
+            active_tab: ActiveTab::Hardening,
+            theme: AppTheme::MidnightOled,
+            search_query: String::new(),
+            apps_selected: Vec::new(),
+            saved_at_unix_secs: 1_700_000_000,
+        };
+
+        app.apply_relaunch_session(session);
+        assert!(!app.selected_keys.contains("msimode"));
+        assert!(!app.selected_keys.contains("large_system_cache"));
+        assert!(!app.selected_keys.contains("nonexistent_tweak_key"));
+        assert!(app.selected_keys.contains("telemetry"));
+        assert!(!app.selected_keys.contains("dns_cf"));
+        assert!(app.selected_keys.contains("dns_gg"));
+        assert!(!app.selected_keys.contains("coreisolation"));
+        assert!(app.selected_keys.contains("harden_dma"));
+    }
+
+    #[test]
+    fn test_relaunch_as_admin_cancel_deletes_saved_session() {
+        let path = unique_test_session_path("uac_cancel");
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Cleanup;
+        app.search_query = "cache".to_string();
+
+        let mut saw_file_during_relaunch = false;
+        let mut captured_args = String::new();
+        app.relaunch_as_admin_with(Some(&path), |args| {
+            captured_args = args.to_string();
+            saw_file_during_relaunch = path.exists();
+            false
+        });
+
+        assert_eq!(captured_args, RELAUNCH_ADMIN_ARGS);
+        assert!(
+            saw_file_during_relaunch,
+            "session file must be persisted before ShellExecuteW"
+        );
+        assert!(
+            !path.exists(),
+            "session file must be deleted immediately on UAC cancel"
+        );
+        assert!(app.status_is_error);
+        assert_eq!(app.status_message, "UAC elevation was cancelled or failed.");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
