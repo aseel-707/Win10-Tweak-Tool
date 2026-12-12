@@ -21,7 +21,7 @@ use widgets::{
     localized_checkbox_with_description, localized_colored_label, localized_heading,
     localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box,
     localized_labeled_text_edit_singleline, localized_selectable_label, localized_strong,
-    localized_tab, localized_wrapped_label, set_root_language,
+    localized_tab, localized_text_edit_singleline, localized_wrapped_label, set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
 use win_tweak_core::get_hardware_profile;
@@ -34,11 +34,14 @@ use win_tweak_core::maintenance::{
     test_disk_health, test_winget_available, upgrade_all_winget_apps, DiskHealthInfo,
 };
 use win_tweak_core::measure_system_responsiveness;
+use win_tweak_core::models::ProfileDiffReport;
 use win_tweak_core::network::benchmark_dns_providers;
 use win_tweak_core::network::DnsBenchmarkResult;
 use win_tweak_core::operations::{invoke_tweak_batch, BatchResult};
 use win_tweak_core::plan::{get_tweak_plan, PlanItem, TweakPlan};
-use win_tweak_core::presets::presets_map;
+use win_tweak_core::presets::{
+    diff_keys, export_profile, import_profile_with_info, presets_map, validate_keys,
+};
 use win_tweak_core::recommend_preset;
 use win_tweak_core::{
     audit_anticheat_compliance, get_current_process_memory_mb, get_startup_programs,
@@ -468,6 +471,50 @@ impl Drop for DaemonController {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ProfileDiffPayload {
+    report: ProfileDiffReport,
+    validated_keys: Vec<String>,
+    profile_version: u32,
+}
+
+#[derive(Clone, Debug)]
+struct ProfileDiffModalState {
+    payload: ProfileDiffPayload,
+    changes_only: bool,
+    filter_query: String,
+}
+
+fn export_profile_to_path(
+    path: &std::path::Path,
+    keys: &[String],
+) -> std::result::Result<(std::path::PathBuf, usize), String> {
+    export_profile(path, keys)
+        .map(|()| (path.to_path_buf(), keys.len()))
+        .map_err(|e| e.to_string())
+}
+
+fn load_and_diff_profile_for_gui(
+    path: &std::path::Path,
+) -> std::result::Result<ProfileDiffPayload, String> {
+    let info = import_profile_with_info(path).map_err(|e| e.to_string())?;
+    let catalog = catalog_slice();
+    let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
+    validate_keys(&info.keys, &catalog_keys, true).map_err(|e| e.to_string())?;
+
+    let mut report = diff_keys(&info.keys, true).map_err(|e| e.to_string())?;
+    report.profile_path = Some(path.display().to_string());
+    report.checksum_verified = info.checksum_verified;
+    report.expected_checksum = info.expected_checksum;
+    report.calculated_checksum = Some(info.calculated_checksum);
+
+    Ok(ProfileDiffPayload {
+        report,
+        validated_keys: info.keys,
+        profile_version: info.version,
+    })
+}
+
 #[derive(Debug, PartialEq)]
 enum StartupToggleOutcome {
     Updated(Vec<StartupProgram>),
@@ -537,6 +584,8 @@ enum WorkerMessage {
         enable: bool,
         outcome: StartupToggleOutcome,
     },
+    ProfileExported(Option<std::result::Result<(std::path::PathBuf, usize), String>>),
+    ProfileDiffLoaded(Option<std::result::Result<ProfileDiffPayload, String>>),
     SnapshotsLoaded {
         result: std::result::Result<Vec<SnapshotSummary>, String>,
         announce: bool,
@@ -705,6 +754,7 @@ pub struct TweakToolApp {
     selected_snapshot_path: Option<std::path::PathBuf>,
     snapshot_checked_keys: HashSet<String>,
     apps_selected: HashSet<String>,
+    profile_diff_modal: Option<ProfileDiffModalState>,
     worker_tx: mpsc::Sender<WorkerMessage>,
     worker_rx: mpsc::Receiver<WorkerMessage>,
 }
@@ -937,6 +987,7 @@ impl Default for TweakToolApp {
             selected_snapshot_path: None,
             snapshot_checked_keys: HashSet::new(),
             apps_selected: HashSet::new(),
+            profile_diff_modal: None,
             worker_tx,
             worker_rx,
         }
@@ -1420,6 +1471,79 @@ impl TweakToolApp {
                                 format!("فشل تغيير حالة البرنامج: {}", e),
                                 format!("Failed to toggle program state: {}", e),
                                 true,
+                            );
+                        }
+                    }
+                }
+                WorkerMessage::ProfileExported(outcome) => {
+                    self.is_busy = false;
+                    match outcome {
+                        Some(Ok((path, count))) => {
+                            self.set_status(
+                                format!(
+                                    "تم تصدير ملف التعديلات ({} خيار) بنجاح إلى: {}",
+                                    count,
+                                    path.display()
+                                ),
+                                format!(
+                                    "Exported profile ({} tweak(s)) successfully to: {}",
+                                    count,
+                                    path.display()
+                                ),
+                                false,
+                            );
+                        }
+                        Some(Err(e)) => {
+                            self.set_status(
+                                format!("فشل تصدير ملف التعديلات: {}", e),
+                                format!("Failed to export profile: {}", e),
+                                true,
+                            );
+                        }
+                        None => {
+                            self.set_status(
+                                "تم إلغاء تصدير ملف التعديلات.",
+                                "Profile export cancelled.",
+                                false,
+                            );
+                        }
+                    }
+                }
+                WorkerMessage::ProfileDiffLoaded(outcome) => {
+                    self.is_busy = false;
+                    match outcome {
+                        Some(Ok(payload)) => {
+                            let total = payload.report.total_options;
+                            let changes = payload.report.changes_count;
+                            self.profile_diff_modal = Some(ProfileDiffModalState {
+                                payload,
+                                changes_only: false,
+                                filter_query: String::new(),
+                            });
+                            self.set_status(
+                                format!(
+                                    "تم تحميل معاينة الملف: {} خيار ({} تغيير بالسجل). راجع الفروق قبل التحميل.",
+                                    total, changes
+                                ),
+                                format!(
+                                    "Loaded profile diff preview: {} option(s) ({} registry change(s)). Review before loading.",
+                                    total, changes
+                                ),
+                                false,
+                            );
+                        }
+                        Some(Err(e)) => {
+                            self.set_status(
+                                format!("فشل استيراد أو فحص ملف التعديلات: {}", e),
+                                format!("Failed to import or diff profile: {}", e),
+                                true,
+                            );
+                        }
+                        None => {
+                            self.set_status(
+                                "تم إلغاء اختيار ملف التعديلات.",
+                                "Profile selection cancelled.",
+                                false,
                             );
                         }
                     }
@@ -2057,12 +2181,7 @@ impl TweakToolApp {
         }
     }
 
-    fn apply_selected(&mut self, ctx: &egui::Context) {
-        if self.is_busy {
-            return;
-        }
-        self.is_busy = true;
-
+    fn ordered_selected_keys(&self) -> Vec<String> {
         let catalog = catalog_slice();
         let mut ordered_keys: Vec<String> = Vec::with_capacity(self.selected_keys.len());
         for tweak in catalog {
@@ -2075,6 +2194,153 @@ impl TweakToolApp {
                 ordered_keys.push(key.clone());
             }
         }
+        ordered_keys
+    }
+
+    fn start_profile_export(&mut self, ctx: &egui::Context) {
+        if self.is_busy {
+            return;
+        }
+        let keys = self.ordered_selected_keys();
+        if keys.is_empty() {
+            self.set_status(
+                "لا يمكن تصدير ملف فارغ. اختر تعديلاً واحداً على الأقل.",
+                "Cannot export an empty profile. Select at least one tweak first.",
+                true,
+            );
+            return;
+        }
+        self.is_busy = true;
+        self.set_status(
+            "جارٍ فتح نافذة حفظ ملف التعديلات...",
+            "Opening save dialog to export profile...",
+            false,
+        );
+        let initial_dir = dirs_or_desktop();
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+        if std::thread::Builder::new()
+            .name("win-tweak-profile-export".to_string())
+            .spawn(move || {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("JSON Profile", &["json"])
+                    .set_file_name("win-tweak-profile.json")
+                    .set_directory(initial_dir)
+                    .save_file();
+                let outcome = picked.map(|path| export_profile_to_path(&path, &keys));
+                let _ = tx.send(WorkerMessage::ProfileExported(outcome));
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.is_busy = false;
+            self.set_status(
+                "تعذّر بدء عملية تصدير ملف التعديلات في الخلفية.",
+                "Failed to start background profile export.",
+                true,
+            );
+        }
+    }
+
+    fn start_profile_open_and_diff(&mut self, ctx: &egui::Context) {
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        self.set_status(
+            "جارٍ فتح ملف التعديلات وفحص التكامل والفروق...",
+            "Opening profile dialog and verifying checksum & registry diff...",
+            false,
+        );
+        let initial_dir = dirs_or_desktop();
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+        if std::thread::Builder::new()
+            .name("win-tweak-profile-diff".to_string())
+            .spawn(move || {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("JSON Profile", &["json"])
+                    .set_directory(initial_dir)
+                    .pick_file();
+                let outcome = picked.map(|path| load_and_diff_profile_for_gui(&path));
+                let _ = tx.send(WorkerMessage::ProfileDiffLoaded(outcome));
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.is_busy = false;
+            self.set_status(
+                "تعذّر بدء عملية استيراد وفحص ملف التعديلات في الخلفية.",
+                "Failed to start background profile import/diff.",
+                true,
+            );
+        }
+    }
+
+    fn apply_profile_diff_selection(&mut self) {
+        let Some(state) = self.profile_diff_modal.take() else {
+            return;
+        };
+        let total = state.payload.validated_keys.len();
+        let loadable: Vec<String> = state
+            .payload
+            .validated_keys
+            .into_iter()
+            .filter(|k| !Self::is_retired_key(k))
+            .collect();
+        let skipped_retired = total.saturating_sub(loadable.len());
+        let loaded_count = loadable.len();
+
+        if loaded_count == 0 {
+            self.set_status(
+                format!(
+                    "لم يتم تحميل أي تعديل: جميع الخيارات ({}) متقاعدة وتم تجاوزها.",
+                    skipped_retired
+                ),
+                format!(
+                    "No tweaks loaded: all {} option(s) in this profile are retired and were skipped.",
+                    skipped_retired
+                ),
+                true,
+            );
+            return;
+        }
+
+        self.selected_keys = loadable.into_iter().collect();
+        if skipped_retired > 0 {
+            self.set_status(
+                format!(
+                    "تم تحميل {} خياراً إلى التحديد وتجاوز {} خياراً متقاعداً. اضغط «تطبيق التعديلات المختارة» للتنفيذ.",
+                    loaded_count, skipped_retired
+                ),
+                format!(
+                    "Loaded {} tweak(s) into selection and skipped {} retired option(s). Click Apply Selected to apply changes.",
+                    loaded_count, skipped_retired
+                ),
+                false,
+            );
+        } else {
+            self.set_status(
+                format!(
+                    "تم تحميل {} خياراً إلى التحديد بنجاح. اضغط «تطبيق التعديلات المختارة» للتنفيذ.",
+                    loaded_count
+                ),
+                format!(
+                    "Loaded {} tweak(s) into selection. Click Apply Selected to apply changes.",
+                    loaded_count
+                ),
+                false,
+            );
+        }
+    }
+
+    fn apply_selected(&mut self, ctx: &egui::Context) {
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+
+        let ordered_keys = self.ordered_selected_keys();
 
         let enable_auto_booster = ordered_keys.iter().any(|k| k == "autoBooster");
         let enable_auto_ram = ordered_keys.iter().any(|k| k == "autoRamClean");
@@ -2129,17 +2395,7 @@ impl TweakToolApp {
 
     fn preview_plan(&mut self) {
         let catalog = catalog_slice();
-        let mut ordered_keys: Vec<String> = Vec::with_capacity(self.selected_keys.len());
-        for tweak in catalog {
-            if self.selected_keys.contains(tweak.key) {
-                ordered_keys.push(tweak.key.to_string());
-            }
-        }
-        for key in &self.selected_keys {
-            if !ordered_keys.contains(key) {
-                ordered_keys.push(key.clone());
-            }
-        }
+        let ordered_keys = self.ordered_selected_keys();
         let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
         let plan = get_tweak_plan(&ordered_keys, &catalog_keys, true);
 
@@ -2487,15 +2743,39 @@ impl TweakToolApp {
                         localized_label(ui, &count_str);
                     };
 
+                    let palette = self.palette();
+                    let render_profile_buttons = |ui: &mut egui::Ui, this: &mut Self| {
+                        let import_label = this.tr_fmt("استيراد ملف", "Import Profile");
+                        let export_label = this.tr_fmt("تصدير ملف", "Export Profile");
+                        let diff_label = this.tr_fmt("فحص الفروق", "Diff Profile");
+                        let can_open = !this.is_busy;
+                        let can_export = !this.selected_keys.is_empty() && !this.is_busy;
+
+                        if localized_button_styled(ui, &import_label, can_open, |rt| rt).clicked() {
+                            this.start_profile_open_and_diff(ui.ctx());
+                        }
+                        if localized_button_styled(ui, &export_label, can_export, |rt| rt).clicked()
+                        {
+                            this.start_profile_export(ui.ctx());
+                        }
+                        if localized_button_styled(ui, &diff_label, can_open, |rt| {
+                            rt.color(palette.info_fg)
+                        })
+                        .clicked()
+                        {
+                            this.start_profile_open_and_diff(ui.ctx());
+                        }
+                    };
+
                     let render_presets = |ui: &mut egui::Ui, this: &mut Self| {
                         let presets = presets_map();
                         for name in [
-                            "Max",
-                            "Privacy",
-                            "Performance",
-                            "Gaming",
-                            "Balanced",
                             "Safe",
+                            "Balanced",
+                            "Gaming",
+                            "Performance",
+                            "Privacy",
+                            "Max",
                         ] {
                             if let Some(p) = presets.get(name) {
                                 let label = this.tr_fmt(&p.name_ar, &p.name_en);
@@ -2523,15 +2803,17 @@ impl TweakToolApp {
                                 });
                             }
                         }
+                        ui.separator();
+                        render_profile_buttons(ui, this);
                     };
 
-                    if ui.available_width() < 860.0 {
+                    if ui.available_width() < 1180.0 {
                         ui.horizontal_wrapped(render_telemetry);
                         ui.add_space(2.0);
                         ui.horizontal_wrapped(|ui| render_presets(ui, self));
                     } else {
                         split_header_row(ui, "telemetry_presets_row", render_telemetry, |ui| {
-                            render_presets(ui, self)
+                            render_presets(ui, self);
                         });
                     }
 
@@ -2967,6 +3249,387 @@ impl TweakToolApp {
 
         // Floating Pre-Apply Plan Review Modal
         self.render_plan_review_modal(ctx);
+        // Floating Profile Diff Preview Modal
+        self.render_profile_diff_modal(ctx);
+    }
+
+    fn render_profile_diff_modal(&mut self, ctx: &egui::Context) {
+        if self.profile_diff_modal.is_none() {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.profile_diff_modal = None;
+            return;
+        }
+
+        let lang = self.lang;
+        let palette = self.palette();
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 32.0).clamp(360.0, 920.0);
+        let modal_h = (screen.height() - 48.0).clamp(320.0, 680.0);
+
+        let mut close_requested = false;
+        let mut load_requested = false;
+
+        if let Some(state) = self.profile_diff_modal.as_mut() {
+            let dialog_name = raw_text(lang, "معاينة فروق ملف التعديلات", "Profile Diff Preview");
+            egui::Window::new("profile_diff_preview_window")
+                .id(egui::Id::new("profile_diff_preview_modal"))
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .fixed_size(egui::vec2(modal_w, modal_h))
+                .show(ctx, |ui| {
+                    a11y::landmark_region(
+                        ui,
+                        "a11y_profile_diff_dialog",
+                        Role::Dialog,
+                        dialog_name,
+                        |ui| {
+                            // Header row: title + close button in LTR order
+                            split_header_row(
+                                ui,
+                                "profile_diff_modal_header",
+                                |ui| {
+                                    let title = tr_text(
+                                        lang,
+                                        "معاينة فروق ملف التعديلات",
+                                        "Profile Diff Preview",
+                                    );
+                                    localized_heading(ui, &title);
+                                },
+                                |ui| {
+                                    let close_icon = LocalizedText::new(
+                                        "✖",
+                                        raw_text(lang, "إغلاق النافذة", "Close modal"),
+                                    );
+                                    if localized_icon_button(ui, &close_icon).clicked() {
+                                        close_requested = true;
+                                    }
+                                },
+                            );
+
+                            ui.add_space(4.0);
+
+                            // Profile path + SHA-256 verification badge + summary stats
+                            let report = &state.payload.report;
+                            let path_str = report
+                                .profile_path
+                                .as_deref()
+                                .unwrap_or("<in-memory profile>");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(path_str)
+                                            .monospace()
+                                            .color(palette.info_fg),
+                                    )
+                                    .wrap(),
+                                );
+
+                                let (badge_text, badge_color) = match report.checksum_verified {
+                                    Some(true) => (
+                                        tr_text(
+                                            lang,
+                                            "✓ تم التحقق من SHA-256",
+                                            "✓ SHA-256 Verified",
+                                        ),
+                                        palette.success_fg,
+                                    ),
+                                    None => (
+                                        tr_text_lazy(
+                                            lang,
+                                            || {
+                                                format!(
+                                                    "⚠ ملف قديم غير موقّع (v{})",
+                                                    state.payload.profile_version
+                                                )
+                                            },
+                                            || {
+                                                format!(
+                                                    "⚠ Unsigned Legacy Profile (v{})",
+                                                    state.payload.profile_version
+                                                )
+                                            },
+                                        ),
+                                        palette.warning_fg,
+                                    ),
+                                    Some(false) => (
+                                        tr_text(
+                                            lang,
+                                            "✖ فشل التحقق من SHA-256",
+                                            "✖ SHA-256 Verification Failed",
+                                        ),
+                                        palette.danger_fg,
+                                    ),
+                                };
+                                localized_colored_label(ui, badge_color, &badge_text);
+                            });
+
+                            ui.add_space(2.0);
+                            let summary = tr_text_lazy(
+                                lang,
+                                || {
+                                    format!(
+                                        "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
+                                        report.total_options,
+                                        report.changes_count,
+                                        report.unchanged_count
+                                    )
+                                },
+                                || {
+                                    format!(
+                                        "{} options | {} registry changes | {} already match",
+                                        report.total_options,
+                                        report.changes_count,
+                                        report.unchanged_count
+                                    )
+                                },
+                            );
+                            localized_colored_label(ui, palette.text_muted, &summary);
+
+                            let retired_count = state
+                                .payload
+                                .validated_keys
+                                .iter()
+                                .filter(|k| Self::is_retired_key(k))
+                                .count();
+                            if retired_count > 0 {
+                                let max_chars = ((modal_w - 48.0) / 8.0).max(32.0) as usize;
+                                let notice_ar = format!(
+                                    "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
+                                    retired_count
+                                );
+                                let notice_en = format!(
+                                    "Note: {} retired option(s) will be skipped when loading into selection.",
+                                    retired_count
+                                );
+                                let notice =
+                                    tr_text_wrapped(lang, &notice_ar, &notice_en, max_chars);
+                                localized_label_styled(ui, &notice, true, |rt| {
+                                    rt.color(palette.warning_fg)
+                                });
+                            }
+
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+
+                            // Compact filter toolbar: Changes Only / All toggle + search input
+                            ui.horizontal_wrapped(|ui| {
+                                let changes_only_lbl =
+                                    tr_text(lang, "التغييرات فقط", "Changes Only");
+                                if localized_selectable_label(
+                                    ui,
+                                    state.changes_only,
+                                    &changes_only_lbl,
+                                )
+                                .clicked()
+                                {
+                                    state.changes_only = true;
+                                }
+
+                                let all_lbl = tr_text(lang, "الكل", "All");
+                                if localized_selectable_label(ui, !state.changes_only, &all_lbl)
+                                    .clicked()
+                                {
+                                    state.changes_only = false;
+                                }
+
+                                ui.add_space(8.0);
+
+                                let filter_hint = tr_text(
+                                    lang,
+                                    "تصفية حسب المفتاح أو مسار السجل...",
+                                    "Filter by key or registry path...",
+                                );
+                                let search_w = (modal_w - 280.0).clamp(160.0, 280.0);
+                                localized_text_edit_singleline(
+                                    ui,
+                                    &mut state.filter_query,
+                                    &filter_hint,
+                                    search_w,
+                                );
+                                if !state.filter_query.is_empty() {
+                                    let clear_lbl = LocalizedText::new(
+                                        "✖",
+                                        raw_text(lang, "مسح التصفية", "Clear filter"),
+                                    );
+                                    if localized_icon_button(ui, &clear_lbl).clicked() {
+                                        state.filter_query.clear();
+                                    }
+                                }
+                            });
+
+                            ui.add_space(6.0);
+
+                            // Scrollable diff rows + Non-Registry Operations
+                            let scroll_max_h = (modal_h - 240.0).max(110.0);
+                            let query_lower = state.filter_query.trim().to_ascii_lowercase();
+                            egui::ScrollArea::vertical()
+                                .id_salt("profile_diff_scroll")
+                                .max_height(scroll_max_h)
+                                .show(ui, |ui| {
+                                    let mut shown_rows = 0usize;
+                                    for item in &report.items {
+                                        if state.changes_only && !item.will_change {
+                                            continue;
+                                        }
+                                        if !query_lower.is_empty() {
+                                            let matches = item
+                                                .tweak_key
+                                                .to_ascii_lowercase()
+                                                .contains(&query_lower)
+                                                || item
+                                                    .path
+                                                    .to_ascii_lowercase()
+                                                    .contains(&query_lower)
+                                                || item
+                                                    .name
+                                                    .to_ascii_lowercase()
+                                                    .contains(&query_lower);
+                                            if !matches {
+                                                continue;
+                                            }
+                                        }
+                                        shown_rows += 1;
+                                        let cur_str = match &item.current_value {
+                                            Some(v) => v.to_string(),
+                                            None => "<Not Set>".to_string(),
+                                        };
+                                        let val_name = if item.name.is_empty() {
+                                            "(Default)"
+                                        } else {
+                                            item.name.as_str()
+                                        };
+                                        let (tag, accent) = if item.will_change {
+                                            ("[CHANGE]", palette.warning_fg)
+                                        } else {
+                                            ("[OK]", palette.success_fg)
+                                        };
+
+                                        sub_card_frame(&palette).show(ui, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(tag)
+                                                        .monospace()
+                                                        .strong()
+                                                        .color(accent),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&item.tweak_key)
+                                                        .monospace()
+                                                        .strong(),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} -> {}",
+                                                        cur_str, item.proposed_value
+                                                    ))
+                                                    .monospace()
+                                                    .color(accent),
+                                                );
+                                            });
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&item.path)
+                                                            .monospace()
+                                                            .small()
+                                                            .color(palette.text_muted),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(val_name)
+                                                            .monospace()
+                                                            .small()
+                                                            .color(palette.info_fg),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+
+                                    if shown_rows == 0 {
+                                        let max_chars = ((modal_w - 64.0) / 8.0).max(28.0) as usize;
+                                        let empty_lbl = tr_text_wrapped(
+                                            lang,
+                                            "لا توجد تغييرات سجل تطابق التصفية الحالية.",
+                                            "No registry entries match the current filter.",
+                                            max_chars,
+                                        );
+                                        localized_label_styled(ui, &empty_lbl, true, |rt| {
+                                            rt.color(palette.text_muted)
+                                        });
+                                    }
+
+                                    if !report.uncovered_operations.is_empty() {
+                                        ui.add_space(6.0);
+                                        panel_card_frame(ui, &palette).show(ui, |ui| {
+                                            let ops_count = report.uncovered_operations.len();
+                                            let non_reg_title = tr_text_lazy(
+                                                lang,
+                                                || format!("عمليات غير متعلقة بالسجل ({})", ops_count),
+                                                || format!("Non-Registry Operations ({})", ops_count),
+                                            );
+                                            localized_strong(ui, &non_reg_title);
+                                            ui.add_space(4.0);
+                                            for op in &report.uncovered_operations {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!("• {}", op))
+                                                            .monospace()
+                                                            .small()
+                                                            .color(palette.text_muted),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            // Footer actions: Close + Load Into Selection in LTR order
+                            split_header_row(
+                                ui,
+                                "profile_diff_modal_footer",
+                                |_| {},
+                                |ui| {
+                                    let close_lbl = tr_text(lang, "إغلاق", "Close");
+                                    if localized_button(ui, &close_lbl).clicked() {
+                                        close_requested = true;
+                                    }
+
+                                    let load_lbl =
+                                        tr_text(lang, "تحميل إلى التحديد", "Load Into Selection");
+                                    if localized_button_styled(ui, &load_lbl, true, |rt| {
+                                        rt.color(palette.success_fg).strong()
+                                    })
+                                    .clicked()
+                                    {
+                                        load_requested = true;
+                                    }
+                                },
+                            );
+                        },
+                    );
+                });
+        }
+
+        if load_requested {
+            self.apply_profile_diff_selection();
+        } else if close_requested {
+            self.profile_diff_modal = None;
+        }
     }
 }
 
@@ -7779,5 +8442,262 @@ mod tests {
         assert!(app
             .status_message
             .contains("Restore newer dependent options first"));
+    }
+
+    #[test]
+    fn test_profile_export_import_diff_roundtrip_and_gui_only_keys() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.selected_keys.clear();
+        app.select_key("autoRamClean");
+        app.select_key("autoBooster");
+        app.select_key("gamemode");
+        app.select_key("telemetry");
+
+        let ordered = app.ordered_selected_keys();
+        assert_eq!(ordered.len(), 4);
+        // Must follow catalog order rather than HashSet iteration order
+        let catalog_positions: Vec<usize> = ordered
+            .iter()
+            .map(|k| {
+                catalog_slice()
+                    .iter()
+                    .position(|t| t.key == k)
+                    .expect("key must exist in catalog")
+            })
+            .collect();
+        assert!(
+            catalog_positions.windows(2).all(|w| w[0] < w[1]),
+            "Exported keys must be in catalog order: {:?}",
+            ordered
+        );
+
+        let unique = format!(
+            "win_tweak_gui_profile_roundtrip_{}.json",
+            std::process::id()
+        );
+        let path = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_file(&path);
+
+        let (written_path, count) =
+            export_profile_to_path(&path, &ordered).expect("v2 profile export must succeed");
+        assert_eq!(written_path, path);
+        assert_eq!(count, 4);
+
+        // Must be readable by core import_profile_with_info (same path used by CLI --profile)
+        let info = import_profile_with_info(&path).expect("exported v2 profile must verify");
+        assert_eq!(info.version, 2);
+        assert_eq!(info.checksum_verified, Some(true));
+        assert_eq!(info.keys, ordered);
+
+        // GUI diff loader must accept GUI-only tweaks (autoBooster, autoRamClean) without headless error
+        let payload = load_and_diff_profile_for_gui(&path)
+            .expect("GUI profile diff must accept autoBooster and autoRamClean");
+        assert_eq!(payload.profile_version, 2);
+        assert_eq!(payload.report.checksum_verified, Some(true));
+        assert_eq!(payload.report.total_options, 4);
+        assert_eq!(
+            payload.report.changes_count + payload.report.unchanged_count,
+            payload.report.items.len()
+        );
+        assert!(payload
+            .report
+            .uncovered_operations
+            .iter()
+            .any(|op| op.starts_with("autoBooster:")));
+        assert!(payload
+            .report
+            .uncovered_operations
+            .iter()
+            .any(|op| op.starts_with("autoRamClean:")));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_profile_legacy_v1_tampered_malformed_and_empty_handling() {
+        let pid = std::process::id();
+        let legacy_path = std::env::temp_dir().join(format!("win_tweak_legacy_v1_{}.json", pid));
+        let tampered_path =
+            std::env::temp_dir().join(format!("win_tweak_tampered_v2_{}.json", pid));
+        let malformed_path = std::env::temp_dir().join(format!("win_tweak_malformed_{}.json", pid));
+
+        // 1. Legacy unsigned v1 profile loads with checksum_verified == None
+        std::fs::write(&legacy_path, r#"["telemetry", "gamemode"]"#).unwrap();
+        let legacy =
+            load_and_diff_profile_for_gui(&legacy_path).expect("legacy v1 profile must load");
+        assert_eq!(legacy.profile_version, 1);
+        assert_eq!(legacy.report.checksum_verified, None);
+        assert_eq!(legacy.validated_keys, vec!["telemetry", "gamemode"]);
+
+        // 2. Tampered v2 checksum fails cleanly
+        std::fs::write(
+            &tampered_path,
+            r#"{"version":2,"keys":["telemetry"],"checksum":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        )
+        .unwrap();
+        let err = load_and_diff_profile_for_gui(&tampered_path)
+            .expect_err("tampered v2 profile must be rejected");
+        assert!(
+            err.to_ascii_lowercase().contains("checksum"),
+            "Expected checksum mismatch error, got: {}",
+            err
+        );
+
+        // 3. Malformed JSON fails cleanly
+        std::fs::write(&malformed_path, "{ not valid json").unwrap();
+        let err = load_and_diff_profile_for_gui(&malformed_path)
+            .expect_err("malformed JSON must be rejected");
+        assert!(
+            err.to_ascii_lowercase().contains("invalid profile"),
+            "Expected invalid profile error, got: {}",
+            err
+        );
+
+        // 4. Empty selection is rejected synchronously without spawning a worker
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.selected_keys.clear();
+        let ctx = egui::Context::default();
+        app.start_profile_export(&ctx);
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app
+            .status_message
+            .contains("Cannot export an empty profile"));
+
+        let _ = std::fs::remove_file(&legacy_path);
+        let _ = std::fs::remove_file(&tampered_path);
+        let _ = std::fs::remove_file(&malformed_path);
+    }
+
+    #[test]
+    fn test_profile_diff_modal_retired_keys_filter_load_close_and_a11y() {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("win_tweak_retired_v1_{}.json", pid));
+        std::fs::write(
+            &path,
+            r#"["telemetry", "msimode", "large_system_cache", "autoBooster"]"#,
+        )
+        .unwrap();
+        let payload = load_and_diff_profile_for_gui(&path)
+            .expect("profile with retired keys and GUI-only key must diff cleanly");
+        let _ = std::fs::remove_file(&path);
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.is_busy = true;
+        let _ = app
+            .worker_tx
+            .send(WorkerMessage::ProfileDiffLoaded(Some(Ok(payload))));
+        app.poll_worker_results(None);
+        assert!(!app.is_busy);
+        assert!(app.profile_diff_modal.is_some());
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        load_windows_fonts(&ctx);
+
+        // Verify Arabic & English rendering across wide and narrow viewports with zero AccessKit Presentation Forms leaks
+        for (w, h) in [(1280.0, 800.0), (1040.0, 720.0), (800.0, 520.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            for lang in [AppLang::English, AppLang::Arabic] {
+                app.set_lang(lang);
+                let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+                let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+
+                if lang == AppLang::English {
+                    assert!(find_text_center(&out.shapes, "Import Profile").is_some());
+                    assert!(find_text_center(&out.shapes, "Export Profile").is_some());
+                    assert!(find_text_center(&out.shapes, "Diff Profile").is_some());
+                    assert!(find_text_center(&out.shapes, "Profile Diff Preview").is_some());
+                    assert!(find_text_center(&out.shapes, "Unsigned Legacy Profile").is_some());
+                    assert!(find_text_center(&out.shapes, "Changes Only").is_some());
+                    assert!(find_text_center(&out.shapes, "Load Into Selection").is_some());
+                } else {
+                    let update = out
+                        .platform_output
+                        .accesskit_update
+                        .expect("AccessKit update expected");
+                    for (_, node) in &update.nodes {
+                        if let Some(name) = node.name() {
+                            assert!(
+                                !contains_presentation_forms(name),
+                                "Profile Diff modal leaked Presentation Forms in AccessKit at {}x{}: {:?}",
+                                w,
+                                h,
+                                name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Click "Changes Only" toggle and verify state updates
+        app.set_lang(AppLang::English);
+        let size = egui::vec2(1280.0, 800.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        // Warmup frames so egui::Window anchored at CENTER_CENTER stabilizes after
+        // resizing from 800x520 (Arabic) back to 1280x800 (English).
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let changes_only_pos =
+            find_text_center(&out.shapes, "Changes Only").expect("Changes Only toggle visible");
+        let _ = click_at(&ctx, &mut app, size, changes_only_pos);
+        assert!(app.profile_diff_modal.as_ref().unwrap().changes_only);
+
+        // Click "Load Into Selection" -> replaces selected_keys, skips retired keys, reports skipped count
+        // Warmup frame so egui::Window / ScrollArea height stabilizes after filtering.
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(input, |ctx| app.render_ui(ctx));
+        let load_pos = find_text_center(&out.shapes, "Load Into Selection")
+            .expect("Load Into Selection button visible");
+        let _ = click_at(&ctx, &mut app, size, load_pos);
+        assert!(app.profile_diff_modal.is_none());
+        assert!(app.selected_keys.contains("telemetry"));
+        assert!(app.selected_keys.contains("autoBooster"));
+        assert!(!app.selected_keys.contains("msimode"));
+        assert!(!app.selected_keys.contains("large_system_cache"));
+        assert!(!app.status_is_error);
+        assert!(app.status_message.contains("skipped 2 retired option(s)"));
+
+        // Verify ProfileExported worker messages (success, error, cancel)
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::ProfileExported(Some(Ok((
+            std::path::PathBuf::from("C:\\Temp\\my-profile.json"),
+            2,
+        )))));
+        app.poll_worker_results(None);
+        assert!(!app.is_busy);
+        assert!(!app.status_is_error);
+        assert!(app.status_message.contains("my-profile.json"));
+
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::ProfileExported(Some(Err(
+            "reparse point blocked".to_string(),
+        ))));
+        app.poll_worker_results(None);
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("reparse point blocked"));
+
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::ProfileExported(None));
+        app.poll_worker_results(None);
+        assert!(!app.is_busy);
+        assert!(!app.status_is_error);
+        assert!(app.status_message.contains("cancelled"));
     }
 }
