@@ -463,6 +463,32 @@ fn load_and_diff_profile_for_gui(
     })
 }
 
+#[derive(Debug, PartialEq)]
+enum StartupToggleOutcome {
+    Updated(Vec<StartupProgram>),
+    RefreshFailed(String),
+    ToggleFailed(String),
+}
+
+fn execute_startup_program_toggle<FToggle, FReload, E1, E2>(
+    toggle: FToggle,
+    reload: FReload,
+) -> StartupToggleOutcome
+where
+    FToggle: FnOnce() -> std::result::Result<(), E1>,
+    FReload: FnOnce() -> std::result::Result<Vec<StartupProgram>, E2>,
+    E1: std::fmt::Display,
+    E2: std::fmt::Display,
+{
+    match toggle() {
+        Ok(()) => match reload() {
+            Ok(progs) => StartupToggleOutcome::Updated(progs),
+            Err(e) => StartupToggleOutcome::RefreshFailed(e.to_string()),
+        },
+        Err(e) => StartupToggleOutcome::ToggleFailed(e.to_string()),
+    }
+}
+
 enum WorkerMessage {
     WingetProbed(bool),
     AntiCheatAudit {
@@ -504,7 +530,7 @@ enum WorkerMessage {
     StartupProgramToggled {
         name: String,
         enable: bool,
-        result: std::result::Result<Option<Vec<StartupProgram>>, String>,
+        outcome: StartupToggleOutcome,
     },
     ProfileExported(Option<std::result::Result<(std::path::PathBuf, usize), String>>),
     ProfileDiffLoaded(Option<std::result::Result<ProfileDiffPayload, String>>),
@@ -1125,19 +1151,17 @@ impl TweakToolApp {
                 WorkerMessage::StartupProgramToggled {
                     name,
                     enable,
-                    result,
+                    outcome,
                 } => {
                     self.is_busy = false;
                     self.startup_loading = false;
-                    match result {
-                        Ok(reloaded) => {
-                            if let Some(progs) = reloaded {
-                                let new_len = progs.len();
-                                self.startup_programs = Some(progs);
-                                if let Some(idx) = self.startup_selected_idx {
-                                    if idx >= new_len {
-                                        self.startup_selected_idx = new_len.checked_sub(1);
-                                    }
+                    match outcome {
+                        StartupToggleOutcome::Updated(progs) => {
+                            let new_len = progs.len();
+                            self.startup_programs = Some(progs);
+                            if let Some(idx) = self.startup_selected_idx {
+                                if idx >= new_len {
+                                    self.startup_selected_idx = new_len.checked_sub(1);
                                 }
                             }
                             let (ar, en) = if enable {
@@ -1153,7 +1177,33 @@ impl TweakToolApp {
                             };
                             self.set_status(ar, en, false);
                         }
-                        Err(e) => {
+                        StartupToggleOutcome::RefreshFailed(e) => {
+                            let (ar, en) = if enable {
+                                (
+                                    format!(
+                                        "تم تفعيل برنامج بدء التشغيل {} لكن فشل تحديث القائمة: {}",
+                                        name, e
+                                    ),
+                                    format!(
+                                        "Enabled startup program {}, but failed to refresh list: {}",
+                                        name, e
+                                    ),
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "تم تعطيل برنامج بدء التشغيل {} لكن فشل تحديث القائمة: {}",
+                                        name, e
+                                    ),
+                                    format!(
+                                        "Disabled startup program {}, but failed to refresh list: {}",
+                                        name, e
+                                    ),
+                                )
+                            };
+                            self.set_status(ar, en, true);
+                        }
+                        StartupToggleOutcome::ToggleFailed(e) => {
                             self.set_status(
                                 format!("فشل تغيير حالة البرنامج: {}", e),
                                 format!("Failed to toggle program state: {}", e),
@@ -1379,14 +1429,14 @@ impl TweakToolApp {
         if std::thread::Builder::new()
             .name("win-tweak-startup-toggle".to_string())
             .spawn(move || {
-                let result = match set_startup_program_state(&target, enable, &journal) {
-                    Ok(()) => Ok(get_startup_programs().ok()),
-                    Err(e) => Err(e.to_string()),
-                };
+                let outcome = execute_startup_program_toggle(
+                    || set_startup_program_state(&target, enable, &journal),
+                    get_startup_programs,
+                );
                 let _ = tx.send(WorkerMessage::StartupProgramToggled {
                     name,
                     enable,
-                    result,
+                    outcome,
                 });
                 ctx_clone.request_repaint();
             })
@@ -5851,7 +5901,7 @@ mod tests {
         let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
             name: "UserApp".to_string(),
             enable: false,
-            result: Ok(Some(vec![hkcu_prog])),
+            outcome: StartupToggleOutcome::Updated(vec![hkcu_prog.clone()]),
         });
         app.poll_worker_results(None);
         assert!(!app.is_busy);
@@ -5860,6 +5910,40 @@ mod tests {
         assert_eq!(app.startup_selected_idx, Some(0));
         assert_eq!(app.status_message, "Disabled startup program: UserApp");
 
+        // Reload failure after toggle reports refresh error clearly without showing a success status
+        app.is_busy = true;
+        app.startup_loading = true;
+        app.startup_selected_idx = Some(0);
+        let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
+            name: "UserApp".to_string(),
+            enable: false,
+            outcome: StartupToggleOutcome::RefreshFailed("registry query failed".to_string()),
+        });
+        app.poll_worker_results(None);
+        assert!(!app.is_busy);
+        assert!(!app.startup_loading);
+        assert!(app.status_is_error);
+        assert_eq!(app.startup_programs, Some(vec![hkcu_prog.clone()]));
+        assert!(app
+            .status_message
+            .contains("failed to refresh list: registry query failed"));
+
+        // Arabic refresh failure message is also flagged as an error
+        app.set_lang(AppLang::Arabic);
+        app.is_busy = true;
+        app.startup_loading = true;
+        let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
+            name: "UserApp".to_string(),
+            enable: true,
+            outcome: StartupToggleOutcome::RefreshFailed("access denied".to_string()),
+        });
+        app.poll_worker_results(None);
+        assert!(app.status_is_error);
+        assert!(app
+            .status_message
+            .contains("فشل تحديث القائمة: access denied"));
+        app.set_lang(AppLang::English);
+
         // Toggle success with empty reloaded list clears selection
         app.is_busy = true;
         app.startup_loading = true;
@@ -5867,10 +5951,11 @@ mod tests {
         let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
             name: "UserApp".to_string(),
             enable: true,
-            result: Ok(Some(Vec::new())),
+            outcome: StartupToggleOutcome::Updated(Vec::new()),
         });
         app.poll_worker_results(None);
         assert_eq!(app.startup_selected_idx, None);
+        assert!(!app.status_is_error);
         assert_eq!(app.status_message, "Enabled startup program: UserApp");
 
         // Toggle error clears busy/loading and reports error
@@ -5879,7 +5964,7 @@ mod tests {
         let _ = app.worker_tx.send(WorkerMessage::StartupProgramToggled {
             name: "UserApp".to_string(),
             enable: true,
-            result: Err("lock timeout".to_string()),
+            outcome: StartupToggleOutcome::ToggleFailed("lock timeout".to_string()),
         });
         app.poll_worker_results(None);
         assert!(!app.is_busy);
@@ -5888,6 +5973,31 @@ mod tests {
         assert!(app
             .status_message
             .contains("Failed to toggle program state: lock timeout"));
+
+        // Helper preserves reload error instead of swallowing it
+        let updated = execute_startup_program_toggle(
+            || Ok::<(), &str>(()),
+            || Ok::<Vec<StartupProgram>, &str>(vec![hkcu_prog.clone()]),
+        );
+        assert_eq!(updated, StartupToggleOutcome::Updated(vec![hkcu_prog]));
+
+        let refresh_err = execute_startup_program_toggle(
+            || Ok::<(), &str>(()),
+            || Err::<Vec<StartupProgram>, &str>("enumeration denied"),
+        );
+        assert_eq!(
+            refresh_err,
+            StartupToggleOutcome::RefreshFailed("enumeration denied".to_string())
+        );
+
+        let toggle_err = execute_startup_program_toggle(
+            || Err::<(), &str>("write failed"),
+            || Ok::<Vec<StartupProgram>, &str>(Vec::new()),
+        );
+        assert_eq!(
+            toggle_err,
+            StartupToggleOutcome::ToggleFailed("write failed".to_string())
+        );
     }
 
     #[test]
