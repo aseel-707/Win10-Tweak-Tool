@@ -6,10 +6,18 @@ use crate::plan::get_tweak_plan;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BatchItemStatus {
+    Applied,
+    Failed,
+    Skipped,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct BatchResultItem {
     pub key: String,
+    pub status: BatchItemStatus,
     pub success: bool,
     pub message: String,
     pub reversible: bool,
@@ -34,7 +42,88 @@ pub struct BatchResult {
     pub blocked_count: usize,
 }
 
+impl BatchResult {
+    pub fn applied_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| r.status == BatchItemStatus::Applied)
+            .count()
+    }
+
+    pub fn failed_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| r.status == BatchItemStatus::Failed)
+            .count()
+    }
+
+    pub fn skipped_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| r.status == BatchItemStatus::Skipped)
+            .count()
+    }
+
+    pub fn remaining_keys(&self) -> Vec<String> {
+        self.results
+            .iter()
+            .filter(|r| matches!(r.status, BatchItemStatus::Failed | BatchItemStatus::Skipped))
+            .map(|r| r.key.clone())
+            .collect()
+    }
+
+    pub fn rollback_applied_keys(&self) -> Vec<String> {
+        self.results
+            .iter()
+            .filter(|r| r.status == BatchItemStatus::Applied && r.reversible)
+            .map(|r| r.key.clone())
+            .collect()
+    }
+}
+
 pub fn invoke_tweak_batch(keys: &[String], gui: bool, journal: &Journal) -> Result<BatchResult> {
+    invoke_tweak_batch_internal(keys, gui, journal, |def, j| (def.apply)(j), true)
+}
+
+pub fn invoke_tweak_batch_with_applier<F>(
+    keys: &[String],
+    gui: bool,
+    journal: &Journal,
+    applier: F,
+) -> Result<BatchResult>
+where
+    F: FnMut(&crate::catalog::TweakDefinition, &Journal) -> Result<()>,
+{
+    invoke_tweak_batch_internal(keys, gui, journal, applier, false)
+}
+
+fn push_skipped_remaining(results: &mut Vec<BatchResultItem>, remaining: &[String]) {
+    for remaining_key in remaining {
+        let remaining_reversible = find_tweak(remaining_key)
+            .map(|d| d.reversible)
+            .unwrap_or(false);
+        results.push(BatchResultItem {
+            key: remaining_key.clone(),
+            status: BatchItemStatus::Skipped,
+            success: false,
+            message: "Skipped after earlier failure".to_string(),
+            reversible: remaining_reversible,
+            verified: false,
+            block_cause: None,
+        });
+    }
+}
+
+fn invoke_tweak_batch_internal<F>(
+    keys: &[String],
+    gui: bool,
+    journal: &Journal,
+    mut applier: F,
+    verify_readback: bool,
+) -> Result<BatchResult>
+where
+    F: FnMut(&crate::catalog::TweakDefinition, &Journal) -> Result<()>,
+{
     if keys.is_empty() {
         return Err(TweakError::Catalog(
             "Select at least one option.".to_string(),
@@ -76,17 +165,21 @@ pub fn invoke_tweak_batch(keys: &[String], gui: bool, journal: &Journal) -> Resu
     let mut results = Vec::with_capacity(keys.len());
     let mut has_failure = false;
 
-    for key in keys {
+    for (idx, key) in keys.iter().enumerate() {
         let def = find_tweak(key)
             .ok_or_else(|| TweakError::Catalog(format!("Unknown tweak: {}", key)))?;
 
         journal.set_current_key(Some(key.clone()));
 
-        match (def.apply)(journal) {
+        match applier(def, journal) {
             Ok(()) => {
-                if journal.is_dry_run() || crate::probe::is_action_only_tweak(key) {
+                if !verify_readback
+                    || journal.is_dry_run()
+                    || crate::probe::is_action_only_tweak(key)
+                {
                     results.push(BatchResultItem {
                         key: key.clone(),
+                        status: BatchItemStatus::Applied,
                         success: true,
                         message: "Applied".to_string(),
                         reversible: def.reversible,
@@ -99,6 +192,7 @@ pub fn invoke_tweak_batch(keys: &[String], gui: bool, journal: &Journal) -> Resu
                         TweakLiveStatus::Active | TweakLiveStatus::ActionOnly => {
                             results.push(BatchResultItem {
                                 key: key.clone(),
+                                status: BatchItemStatus::Applied,
                                 success: true,
                                 message: "Applied and verified".to_string(),
                                 reversible: def.reversible,
@@ -116,12 +210,14 @@ pub fn invoke_tweak_batch(keys: &[String], gui: bool, journal: &Journal) -> Resu
                             has_failure = true;
                             results.push(BatchResultItem {
                                 key: key.clone(),
+                                status: BatchItemStatus::Failed,
                                 success: false,
                                 message: format!("Post-write read-back failed: {detail}"),
                                 reversible: def.reversible,
                                 verified: false,
                                 block_cause: Some(cause),
                             });
+                            push_skipped_remaining(&mut results, &keys[idx + 1..]);
                             break;
                         }
                         _ => {
@@ -129,12 +225,14 @@ pub fn invoke_tweak_batch(keys: &[String], gui: bool, journal: &Journal) -> Resu
                             has_failure = true;
                             results.push(BatchResultItem {
                                 key: key.clone(),
+                                status: BatchItemStatus::Failed,
                                 success: false,
                                 message: format!("Post-write read-back failed: {detail}"),
                                 reversible: def.reversible,
                                 verified: false,
                                 block_cause: Some(cause),
                             });
+                            push_skipped_remaining(&mut results, &keys[idx + 1..]);
                             break;
                         }
                     }
@@ -149,12 +247,14 @@ pub fn invoke_tweak_batch(keys: &[String], gui: bool, journal: &Journal) -> Resu
                 };
                 results.push(BatchResultItem {
                     key: key.clone(),
+                    status: BatchItemStatus::Failed,
                     success: false,
                     message: e.to_string(),
                     reversible: def.reversible,
                     verified: false,
                     block_cause,
                 });
+                push_skipped_remaining(&mut results, &keys[idx + 1..]);
                 break; // Stop batch after failure; durable journal remains available
             }
         }
@@ -173,7 +273,7 @@ pub fn invoke_tweak_batch(keys: &[String], gui: bool, journal: &Journal) -> Resu
         .chain(
             results
                 .iter()
-                .filter(|r| !r.success)
+                .filter(|r| r.status == BatchItemStatus::Failed)
                 .map(|r| r.message.clone()),
         )
         .collect();
@@ -193,12 +293,28 @@ pub fn invoke_tweak_batch(keys: &[String], gui: bool, journal: &Journal) -> Resu
             results.len()
         )
     } else {
-        results
+        let applied = results
             .iter()
-            .filter(|r| !r.success)
+            .filter(|r| r.status == BatchItemStatus::Applied)
+            .count();
+        let failed = results
+            .iter()
+            .filter(|r| r.status == BatchItemStatus::Failed)
+            .count();
+        let skipped = results
+            .iter()
+            .filter(|r| r.status == BatchItemStatus::Skipped)
+            .count();
+        let failure_details = results
+            .iter()
+            .filter(|r| r.status == BatchItemStatus::Failed)
             .map(|r| format!("{}: {}", r.key, r.message))
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        format!(
+            "Applied {}, Failed {}, Skipped {}.\n{}",
+            applied, failed, skipped, failure_details
+        )
     };
 
     Ok(BatchResult {

@@ -22,7 +22,9 @@ use win_tweak_core::models::{
     PowerSettingEntry, PowerSnapshot, RegistrySnapshotEntry, ServiceSnapshotEntry, Snapshot,
 };
 use win_tweak_core::network::apply_dns_provider;
-use win_tweak_core::operations::invoke_tweak_batch;
+use win_tweak_core::operations::{
+    invoke_tweak_batch, invoke_tweak_batch_with_applier, BatchItemStatus,
+};
 use win_tweak_core::plan::{get_catalog_readiness, get_tweak_plan};
 use win_tweak_core::power::restore_power_setting;
 use win_tweak_core::registry::{reg_remove_key_if_empty, reg_remove_value, reg_set_raw};
@@ -228,12 +230,112 @@ fn test_invoke_tweak_batch_empty_unknown_unsupported_and_dry_run() {
     assert_eq!(batch.icon, "Information");
     assert_eq!(batch.results.len(), 2);
     assert_eq!(batch.results[0].key, "safe");
+    assert_eq!(batch.results[0].status, BatchItemStatus::Applied);
     assert!(batch.results[0].success);
     assert!(batch.results[0].reversible);
     assert_eq!(batch.results[1].key, "telemetry");
+    assert_eq!(batch.results[1].status, BatchItemStatus::Applied);
     assert!(batch.results[1].success);
     assert!(batch.results[1].reversible);
     assert!(!dry_journal.get_recorded_diffs().is_empty());
+}
+
+#[test]
+fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let keys = vec![
+        "safe".to_string(),
+        "cleanup".to_string(), // reversible == false
+        "telemetry".to_string(),
+        "copilot".to_string(),
+    ];
+
+    let batch = invoke_tweak_batch_with_applier(&keys, true, &journal, |def, _j| {
+        if def.key == "telemetry" {
+            Err(TweakError::Registry(
+                "Access denied writing HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection"
+                    .to_string(),
+            ))
+        } else {
+            Ok(())
+        }
+    })
+    .expect("Mid-batch failure should return BatchResult instead of Err");
+
+    assert!(!batch.success);
+    assert_eq!(batch.icon, "Error");
+    assert_eq!(batch.results.len(), 4);
+    assert_eq!(batch.applied_count(), 2);
+    assert_eq!(batch.failed_count(), 1);
+    assert_eq!(batch.skipped_count(), 1);
+
+    // Item 0: safe (Applied, reversible)
+    assert_eq!(batch.results[0].key, "safe");
+    assert_eq!(batch.results[0].status, BatchItemStatus::Applied);
+    assert!(batch.results[0].success);
+    assert!(batch.results[0].reversible);
+
+    // Item 1: cleanup (Applied, non-reversible)
+    assert_eq!(batch.results[1].key, "cleanup");
+    assert_eq!(batch.results[1].status, BatchItemStatus::Applied);
+    assert!(batch.results[1].success);
+    assert!(!batch.results[1].reversible);
+
+    // Item 2: telemetry (Failed with exact error cause)
+    assert_eq!(batch.results[2].key, "telemetry");
+    assert_eq!(batch.results[2].status, BatchItemStatus::Failed);
+    assert!(!batch.results[2].success);
+    assert!(batch.results[2]
+        .message
+        .contains("Access denied writing HKLM\\SOFTWARE\\Policies"));
+
+    // Item 3: copilot (Skipped)
+    assert_eq!(batch.results[3].key, "copilot");
+    assert_eq!(batch.results[3].status, BatchItemStatus::Skipped);
+    assert!(!batch.results[3].success);
+    assert_eq!(batch.results[3].message, "Skipped after earlier failure");
+
+    // Batch message summarizes counts before listing failure reason
+    assert!(
+        batch
+            .message
+            .starts_with("Applied 2, Failed 1, Skipped 1.\n"),
+        "Unexpected batch failure message: {}",
+        batch.message
+    );
+    assert!(batch.message.contains("telemetry:"));
+
+    // Scoped retry targets failed + skipped keys in order
+    assert_eq!(
+        batch.remaining_keys(),
+        vec!["telemetry".to_string(), "copilot".to_string()]
+    );
+
+    // Scoped rollback targets only applied keys with reversible == true
+    let rollback_keys = batch.rollback_applied_keys();
+    assert_eq!(rollback_keys, vec!["safe".to_string()]);
+
+    // Snapshot file exists with CompletedWithErrors status
+    let snap_path = batch
+        .snapshot_path
+        .as_ref()
+        .expect("Batch must record snapshot path");
+    assert!(snap_path.exists());
+    let snap_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(snap_path).unwrap()).unwrap();
+    assert_eq!(snap_json["Status"], "CompletedWithErrors");
+
+    // Scoped Journal::revert(&rollback_keys) restores the 1 applied reversible key ("safe")
+    let reverted = journal
+        .revert(&rollback_keys)
+        .expect("Scoped rollback of applied reversible keys must succeed");
+    assert_eq!(reverted, 1);
+
+    let snap_after: win_tweak_core::models::Snapshot =
+        serde_json::from_str(&fs::read_to_string(snap_path).unwrap()).unwrap();
+    assert_eq!(snap_after.restored_keys, vec!["safe".to_string()]);
+    assert_eq!(snap_after.status, "PartiallyRestored");
 }
 
 // =========================================================================
