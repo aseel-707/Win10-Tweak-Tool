@@ -261,6 +261,20 @@ fn test_benchmark_multi_entry_journal_transaction_and_revert() {
     journal.complete_snapshot("Completed", &[]).unwrap();
     let tx_ms = start_tx.elapsed().as_secs_f64() * 1000.0;
 
+    assert_eq!(
+        journal.snapshot_rewrite_count(),
+        2,
+        "60-entry transaction must perform only 2 full snapshot rewrites (start_snapshot + complete_snapshot)"
+    );
+    for entry in fs::read_dir(tmp.path()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.ends_with(".wal") && !name.ends_with(".tmp"),
+            "Unexpected leftover sidecar/temp file after completion: {}",
+            name
+        );
+    }
+
     let start_revert = Instant::now();
     let restored = journal.revert(&[]).unwrap();
     let revert_ms = start_revert.elapsed().as_secs_f64() * 1000.0;

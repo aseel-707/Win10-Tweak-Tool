@@ -7,15 +7,203 @@ use crate::registry::{
     reg_set_raw,
 };
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use uuid::Uuid;
 
 const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op")]
+enum WalRecord {
+    Registry {
+        id: String,
+        entry: RegistrySnapshotEntry,
+    },
+    AddRegistryOwner {
+        path: String,
+        name: String,
+        owner: String,
+    },
+    FileMove {
+        key: String,
+        entry: crate::models::FileMoveSnapshotEntry,
+    },
+    Service {
+        key: String,
+        entry: ServiceSnapshotEntry,
+    },
+    AddServiceOwner {
+        name: String,
+        owner: String,
+    },
+    PowerInit {
+        scheme: String,
+    },
+    AddPowerOwner {
+        owner: String,
+    },
+    PowerSetting {
+        key: String,
+        entry: crate::models::PowerSettingEntry,
+    },
+    AddPowerSettingOwner {
+        key: String,
+        owner: String,
+    },
+    Bcd {
+        key: String,
+        entry: BcdSnapshotEntry,
+    },
+    AddBcdOwner {
+        name: String,
+        owner: String,
+    },
+    Tcp {
+        entry: crate::models::TcpGlobalSnapshotEntry,
+    },
+    AddTcpOwner {
+        owner: String,
+    },
+    Dns {
+        key: String,
+        entry: crate::models::DnsSnapshotEntry,
+    },
+    AddDnsOwner {
+        interface_alias: String,
+        owner: String,
+    },
+    Appx {
+        key: String,
+        entry: crate::models::AppxSnapshotEntry,
+    },
+    AddAppxOwner {
+        package_name: String,
+        owner: String,
+    },
+}
+
+impl WalRecord {
+    fn apply(&self, snapshot: &mut Snapshot) {
+        match self {
+            Self::Registry { id, entry } => {
+                snapshot.registry.insert(id.clone(), entry.clone());
+            }
+            Self::AddRegistryOwner { path, name, owner } => {
+                if let Some(entry) = snapshot.find_registry_entry_mut(path, name) {
+                    if !entry.owners.contains(owner) {
+                        entry.owners.push(owner.clone());
+                    }
+                }
+            }
+            Self::FileMove { key, entry } => {
+                snapshot.file_moves.insert(key.clone(), entry.clone());
+            }
+            Self::Service { key, entry } => {
+                snapshot.services.insert(key.clone(), entry.clone());
+            }
+            Self::AddServiceOwner { name, owner } => {
+                if let Some(entry) = snapshot.find_service_entry_mut(name) {
+                    if !entry.owners.contains(owner) {
+                        entry.owners.push(owner.clone());
+                    }
+                }
+            }
+            Self::PowerInit { scheme } => {
+                snapshot
+                    .power
+                    .get_or_insert_with(|| crate::models::PowerSnapshot {
+                        scheme: scheme.clone(),
+                        owners: Vec::new(),
+                        created_schemes: Vec::new(),
+                        settings: IndexMap::new(),
+                    });
+            }
+            Self::AddPowerOwner { owner } => {
+                if let Some(power) = snapshot.power.as_mut() {
+                    if !power.owners.contains(owner) {
+                        power.owners.push(owner.clone());
+                    }
+                }
+            }
+            Self::PowerSetting { key, entry } => {
+                if let Some(power) = snapshot.power.as_mut() {
+                    power.settings.insert(key.clone(), entry.clone());
+                }
+            }
+            Self::AddPowerSettingOwner { key, owner } => {
+                if let Some(power) = snapshot.power.as_mut() {
+                    if let Some(entry) = power.settings.get_mut(key) {
+                        if !entry.owners.contains(owner) {
+                            entry.owners.push(owner.clone());
+                        }
+                    }
+                }
+            }
+            Self::Bcd { key, entry } => {
+                snapshot.bcd.insert(key.clone(), entry.clone());
+            }
+            Self::AddBcdOwner { name, owner } => {
+                if let Some(entry) = snapshot.find_bcd_entry_mut(name) {
+                    if !entry.owners.contains(owner) {
+                        entry.owners.push(owner.clone());
+                    }
+                }
+            }
+            Self::Tcp { entry } => {
+                snapshot.tcp = Some(entry.clone());
+            }
+            Self::AddTcpOwner { owner } => {
+                if let Some(entry) = snapshot.tcp.as_mut() {
+                    if !entry.owners.contains(owner) {
+                        entry.owners.push(owner.clone());
+                    }
+                }
+            }
+            Self::Dns { key, entry } => {
+                snapshot.dns.insert(key.clone(), entry.clone());
+            }
+            Self::AddDnsOwner {
+                interface_alias,
+                owner,
+            } => {
+                if let Some(entry) = snapshot.find_dns_entry_mut(interface_alias) {
+                    if !entry.owners.contains(owner) {
+                        entry.owners.push(owner.clone());
+                    }
+                }
+            }
+            Self::Appx { key, entry } => {
+                snapshot.appx.insert(key.clone(), entry.clone());
+            }
+            Self::AddAppxOwner {
+                package_name,
+                owner,
+            } => {
+                if let Some(entry) = snapshot.find_appx_entry_mut(package_name) {
+                    if !entry.owners.contains(owner) {
+                        entry.owners.push(owner.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ActiveSnapshot {
+    path: PathBuf,
+    snapshot: Snapshot,
+    wal_path: PathBuf,
+    wal_file: fs::File,
+    wal_synced_len: u64,
+    pending_wal_records: Vec<WalRecord>,
+    base_snapshot_bytes: u64,
+}
 
 enum TrackedNewerSnapshot {
     Loaded {
@@ -254,8 +442,9 @@ impl JournalLock {
 
 pub struct Journal {
     snapshot_dir: PathBuf,
-    active_snapshot: Mutex<Option<(PathBuf, Snapshot)>>,
+    active_snapshot: Mutex<Option<ActiveSnapshot>>,
     baseline_pending: std::sync::atomic::AtomicBool,
+    snapshot_rewrite_count: std::sync::atomic::AtomicUsize,
     active_lock: Mutex<Option<JournalLock>>,
     current_key: Mutex<Option<String>>,
     is_restoring: Mutex<bool>,
@@ -294,11 +483,43 @@ impl Journal {
             active_snapshot: Mutex::new(None),
             active_lock: Mutex::new(None),
             baseline_pending: std::sync::atomic::AtomicBool::new(false),
+            snapshot_rewrite_count: std::sync::atomic::AtomicUsize::new(0),
             current_key: Mutex::new(None),
             is_restoring: Mutex::new(false),
             dry_run: Mutex::new(dry_run),
             recorded_diffs: Mutex::new(IndexMap::new()),
             applied_tcp_params: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn snapshot_rewrite_count(&self) -> usize {
+        self.snapshot_rewrite_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn wal_path_for(snapshot_path: &Path) -> PathBuf {
+        let mut os = snapshot_path.as_os_str().to_os_string();
+        os.push(".wal");
+        PathBuf::from(os)
+    }
+
+    fn ensure_not_reparse_point(path: &Path, action: &str) -> Result<()> {
+        if crate::cleaner::is_reparse_point(path) {
+            return Err(TweakError::Safety(format!(
+                "Refusing to {action} WAL reparse point or symlink: {:?}",
+                path
+            )));
+        }
+        Ok(())
+    }
+
+    fn remove_wal_if_exists(wal_path: &Path) -> Result<()> {
+        Self::ensure_not_reparse_point(wal_path, "delete")?;
+        match fs::remove_file(wal_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(TweakError::Io(e)),
         }
     }
 
@@ -352,7 +573,7 @@ impl Journal {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .map(|(p, _)| p.clone())
+            .map(|state| state.path.clone())
     }
 
     pub fn start_snapshot(&self, options: &[String]) -> Result<PathBuf> {
@@ -379,21 +600,45 @@ impl Journal {
             Uuid::new_v4().simple()
         );
         let path = self.snapshot_dir.join(format!("snapshot_{}.json", stamp));
+        let wal_path = Self::wal_path_for(&path);
+        Self::ensure_not_reparse_point(&wal_path, "create")?;
 
         let snapshot = Snapshot {
             options: options.to_vec(),
             ..Default::default()
         };
 
-        // Write initially to disk atomically
-        self.write_snapshot_to_disk(&path, &snapshot)?;
+        // Write initial InProgress snapshot to disk atomically
+        let base_snapshot_bytes = self.write_snapshot_to_disk(&path, &snapshot)?;
 
+        let wal_file = match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&wal_path)
+        {
+            Ok(file) => file,
+            Err(e) => {
+                let _ = fs::remove_file(&path);
+                return Err(TweakError::Io(e));
+            }
+        };
+
+        self.baseline_pending
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.applied_tcp_params
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
         *self.active_lock.lock().unwrap_or_else(|p| p.into_inner()) = Some(lock);
-        *active = Some((path.clone(), snapshot));
+        *active = Some(ActiveSnapshot {
+            path: path.clone(),
+            snapshot,
+            wal_path,
+            wal_file,
+            wal_synced_len: 0,
+            pending_wal_records: Vec::new(),
+            base_snapshot_bytes,
+        });
         Ok(path)
     }
 
@@ -405,20 +650,27 @@ impl Journal {
             .active_snapshot
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some((path, snapshot)) = active.as_ref() {
-            let mut completed = snapshot.clone();
+        if let Some(state) = active.as_ref() {
+            let mut completed = state.snapshot.clone();
             completed.status = status.to_string();
             completed.notes.extend_from_slice(notes);
-            self.write_snapshot_to_disk(path, &completed)?;
-            active.take();
+            self.write_snapshot_to_disk(&state.path, &completed)?;
+
+            let finished = active.take().unwrap();
+            let wal_path = finished.wal_path;
+            drop(finished.wal_file);
+            self.baseline_pending
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             self.applied_tcp_params
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clear();
+            let remove_res = Self::remove_wal_if_exists(&wal_path);
             self.active_lock
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take();
+            remove_res?;
         }
         Ok(())
     }
@@ -429,13 +681,13 @@ impl Journal {
 
     fn with_active_snapshot_mut<T, F>(&self, f: F) -> Result<T>
     where
-        F: FnOnce(&mut Snapshot, Option<&str>) -> Result<(bool, T)>,
+        F: FnOnce(&mut Snapshot, Option<&str>) -> Result<(Vec<WalRecord>, T)>,
     {
         let mut active_lock = self
             .active_snapshot
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let (snapshot_path, snapshot) = active_lock.as_mut().ok_or_else(|| {
+        let active_state = active_lock.as_mut().ok_or_else(|| {
             TweakError::Journal(
                 "A saved configuration transaction is required before changing settings."
                     .to_string(),
@@ -448,8 +700,8 @@ impl Journal {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
 
-        let (changed, result) = f(snapshot, current_key_val.as_deref())?;
-        self.persist_baseline(snapshot_path, snapshot, changed)?;
+        let (records, result) = f(&mut active_state.snapshot, current_key_val.as_deref())?;
+        self.persist_wal_records(active_state, records)?;
         Ok(result)
     }
 
@@ -459,8 +711,16 @@ impl Journal {
         }
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
-            let changed = if let Some(entry) = snapshot.find_registry_entry_mut(path, name) {
-                add_owner(&mut entry.owners, current_key)
+            let record = if let Some(entry) = snapshot.find_registry_entry_mut(path, name) {
+                if add_owner(&mut entry.owners, current_key) {
+                    Some(WalRecord::AddRegistryOwner {
+                        path: path.to_string(),
+                        name: name.to_string(),
+                        owner: current_key.unwrap().to_string(),
+                    })
+                } else {
+                    None
+                }
             } else {
                 let (key_existed, raw_opt) = reg_get_raw_with_key_status(path, name)?;
 
@@ -480,11 +740,11 @@ impl Journal {
                 };
 
                 let id = canonical_registry_id(path, name);
-                snapshot.registry.insert(id, entry);
-                true
+                snapshot.registry.insert(id.clone(), entry.clone());
+                Some(WalRecord::Registry { id, entry })
             };
 
-            Ok((changed, ()))
+            Ok((record.into_iter().collect(), ()))
         })
     }
 
@@ -499,8 +759,9 @@ impl Journal {
                 destination: destination.to_string(),
                 owners: initial_owners(current_key),
             };
-            snapshot.file_moves.insert(source.to_string(), entry);
-            Ok((true, ()))
+            let key = source.to_string();
+            snapshot.file_moves.insert(key.clone(), entry.clone());
+            Ok((vec![WalRecord::FileMove { key, entry }], ()))
         })
     }
 
@@ -684,21 +945,27 @@ impl Journal {
         }
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
-            let changed = if let Some(entry) = snapshot.find_service_entry_mut(name) {
-                add_owner(&mut entry.owners, current_key)
+            let record = if let Some(entry) = snapshot.find_service_entry_mut(name) {
+                if add_owner(&mut entry.owners, current_key) {
+                    Some(WalRecord::AddServiceOwner {
+                        name: name.to_string(),
+                        owner: current_key.unwrap().to_string(),
+                    })
+                } else {
+                    None
+                }
             } else {
                 let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", name);
                 let (exists, start_value) = reg_get_raw_with_key_status(&reg_path, "Start")?;
-                if !exists {
-                    let entry = ServiceSnapshotEntry {
+                let entry = if !exists {
+                    ServiceSnapshotEntry {
                         name: name.to_string(),
                         start_mode: "Unknown".to_string(),
                         status: "NotFound".to_string(),
                         has_delayed_auto_start: false,
                         delayed_auto_start: 0,
                         owners: initial_owners(current_key),
-                    };
-                    snapshot.services.insert(name.to_string(), entry);
+                    }
                 } else {
                     let dword = |field: &str, value: Option<(String, Value)>| -> Result<u32> {
                         value
@@ -727,21 +994,21 @@ impl Journal {
                     let runtime_status = crate::services::query_service_status(name)?;
                     crate::services::service_was_running(name, &runtime_status)?;
 
-                    let entry = ServiceSnapshotEntry {
+                    ServiceSnapshotEntry {
                         name: name.to_string(),
                         start_mode,
                         status: runtime_status,
                         has_delayed_auto_start: has_delayed,
                         delayed_auto_start: delayed_val,
                         owners: initial_owners(current_key),
-                    };
-
-                    snapshot.services.insert(name.to_string(), entry);
-                }
-                true
+                    }
+                };
+                let key = name.to_string();
+                snapshot.services.insert(key.clone(), entry.clone());
+                Some(WalRecord::Service { key, entry })
             };
 
-            Ok((changed, ()))
+            Ok((record.into_iter().collect(), ()))
         })
     }
 
@@ -757,28 +1024,24 @@ impl Journal {
         self.with_active_snapshot_mut(|snapshot, current_key| {
             let key_id = format!("{}/{}", subgroup, setting).to_ascii_lowercase();
 
-            let mut changed = snapshot.power.is_none();
-            let power_snap = match snapshot.power {
-                Some(ref mut power) => power,
-                None => snapshot.power.insert(crate::models::PowerSnapshot {
-                    scheme: crate::power::get_active_power_scheme()?,
-                    owners: vec![],
-                    created_schemes: vec![],
-                    settings: IndexMap::new(),
-                }),
+            let existing_setting = snapshot
+                .power
+                .as_ref()
+                .map(|p| p.settings.contains_key(&key_id))
+                .unwrap_or(false);
+
+            let scheme_to_init = if snapshot.power.is_none() {
+                Some(crate::power::get_active_power_scheme()?)
+            } else {
+                None
             };
 
-            changed |= add_owner(&mut power_snap.owners, current_key);
-
-            if let Some(entry) = power_snap.settings.get_mut(&key_id) {
-                changed |= add_owner(&mut entry.owners, current_key);
-            } else {
-                let active_scheme = if power_snap.scheme.is_empty() {
-                    crate::power::get_active_power_scheme()?
-                } else {
-                    power_snap.scheme.clone()
+            let new_setting_entry = if !existing_setting {
+                let active_scheme = match (&snapshot.power, &scheme_to_init) {
+                    (Some(p), _) if !p.scheme.is_empty() => p.scheme.clone(),
+                    (_, Some(s)) => s.clone(),
+                    _ => crate::power::get_active_power_scheme()?,
                 };
-
                 let (ac, dc) =
                     crate::power::get_power_setting_value(&active_scheme, subgroup, setting)?;
                 if ac.is_none() {
@@ -786,8 +1049,7 @@ impl Journal {
                         "Cannot change {setting} without its original AC value"
                     )));
                 }
-
-                let entry = crate::models::PowerSettingEntry {
+                Some(crate::models::PowerSettingEntry {
                     scheme_guid: active_scheme,
                     subgroup_guid: subgroup.to_string(),
                     setting_guid: setting.to_string(),
@@ -795,14 +1057,48 @@ impl Journal {
                     dc_value_index: dc,
                     exists: ac.is_some() || dc.is_some(),
                     owners: initial_owners(current_key),
-                };
+                })
+            } else {
+                None
+            };
 
-                power_snap.settings.insert(key_id, entry);
-                changed = true;
+            let mut records = Vec::new();
+            let power_snap = match snapshot.power {
+                Some(ref mut power) => power,
+                None => {
+                    let scheme = scheme_to_init.unwrap();
+                    records.push(WalRecord::PowerInit {
+                        scheme: scheme.clone(),
+                    });
+                    snapshot.power.insert(crate::models::PowerSnapshot {
+                        scheme,
+                        owners: vec![],
+                        created_schemes: vec![],
+                        settings: IndexMap::new(),
+                    })
+                }
+            };
+
+            if add_owner(&mut power_snap.owners, current_key) {
+                records.push(WalRecord::AddPowerOwner {
+                    owner: current_key.unwrap().to_string(),
+                });
+            }
+
+            if let Some(entry) = new_setting_entry {
+                power_snap.settings.insert(key_id.clone(), entry.clone());
+                records.push(WalRecord::PowerSetting { key: key_id, entry });
+            } else if let Some(entry) = power_snap.settings.get_mut(&key_id) {
+                if add_owner(&mut entry.owners, current_key) {
+                    records.push(WalRecord::AddPowerSettingOwner {
+                        key: key_id,
+                        owner: current_key.unwrap().to_string(),
+                    });
+                }
             }
 
             let scheme = power_snap.scheme.clone();
-            Ok((changed, scheme))
+            Ok((records, scheme))
         })
     }
 
@@ -826,8 +1122,15 @@ impl Journal {
         }
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
-            let changed = if let Some(entry) = snapshot.find_bcd_entry_mut(name) {
-                add_owner(&mut entry.owners, current_key)
+            let record = if let Some(entry) = snapshot.find_bcd_entry_mut(name) {
+                if add_owner(&mut entry.owners, current_key) {
+                    Some(WalRecord::AddBcdOwner {
+                        name: name.to_string(),
+                        owner: current_key.unwrap().to_string(),
+                    })
+                } else {
+                    None
+                }
             } else {
                 let bcd = crate::get_system32_exe("bcdedit.exe")?;
                 let output = std::process::Command::new(bcd)
@@ -869,11 +1172,12 @@ impl Journal {
                     owners: initial_owners(current_key),
                 };
 
-                snapshot.bcd.insert(name.to_string(), entry);
-                true
+                let key = name.to_string();
+                snapshot.bcd.insert(key.clone(), entry.clone());
+                Some(WalRecord::Bcd { key, entry })
             };
 
-            Ok((changed, ()))
+            Ok((record.into_iter().collect(), ()))
         })
     }
 
@@ -903,8 +1207,14 @@ impl Journal {
         }
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
-            let changed = if let Some(entry) = snapshot.tcp.as_mut() {
-                add_owner(&mut entry.owners, current_key)
+            let record = if let Some(entry) = snapshot.tcp.as_mut() {
+                if add_owner(&mut entry.owners, current_key) {
+                    Some(WalRecord::AddTcpOwner {
+                        owner: current_key.unwrap().to_string(),
+                    })
+                } else {
+                    None
+                }
             } else {
                 let settings = crate::network::query_tcp_global_settings();
 
@@ -916,11 +1226,11 @@ impl Journal {
                     owners: initial_owners(current_key),
                 };
 
-                snapshot.tcp = Some(entry);
-                true
+                snapshot.tcp = Some(entry.clone());
+                Some(WalRecord::Tcp { entry })
             };
 
-            Ok((changed, ()))
+            Ok((record.into_iter().collect(), ()))
         })
     }
 
@@ -963,13 +1273,20 @@ impl Journal {
 
     pub(crate) fn capture_dns_state(&self, interface_alias: &str, guid: uuid::Uuid) -> Result<()> {
         self.with_active_snapshot_mut(|snapshot, current_key| {
-            let changed = if let Some(entry) = snapshot.find_dns_entry_mut(interface_alias) {
+            let record = if let Some(entry) = snapshot.find_dns_entry_mut(interface_alias) {
                 if entry.interface_guid != guid.to_string() {
                     return Err(TweakError::Network(format!(
                         "Adapter identity changed for {interface_alias}"
                     )));
                 }
-                add_owner(&mut entry.owners, current_key)
+                if add_owner(&mut entry.owners, current_key) {
+                    Some(WalRecord::AddDnsOwner {
+                        interface_alias: interface_alias.to_string(),
+                        owner: current_key.unwrap().to_string(),
+                    })
+                } else {
+                    None
+                }
             } else {
                 let reg_path = crate::network::ipv4_interface_reg_path(guid);
                 let (exists, configured) = reg_get_raw_with_key_status(&reg_path, "NameServer")?;
@@ -988,11 +1305,12 @@ impl Journal {
                     owners: initial_owners(current_key),
                 };
 
-                snapshot.dns.insert(interface_alias.to_string(), entry);
-                true
+                let key = interface_alias.to_string();
+                snapshot.dns.insert(key.clone(), entry.clone());
+                Some(WalRecord::Dns { key, entry })
             };
 
-            Ok((changed, ()))
+            Ok((record.into_iter().collect(), ()))
         })
     }
 
@@ -1008,8 +1326,15 @@ impl Journal {
         }
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
-            let changed = if let Some(entry) = snapshot.find_appx_entry_mut(package_name) {
-                add_owner(&mut entry.owners, current_key)
+            let record = if let Some(entry) = snapshot.find_appx_entry_mut(package_name) {
+                if add_owner(&mut entry.owners, current_key) {
+                    Some(WalRecord::AddAppxOwner {
+                        package_name: package_name.to_string(),
+                        owner: current_key.unwrap().to_string(),
+                    })
+                } else {
+                    None
+                }
             } else {
                 let entry = crate::models::AppxSnapshotEntry {
                     package_name: package_name.to_string(),
@@ -1019,26 +1344,73 @@ impl Journal {
                     owners: initial_owners(current_key),
                 };
 
-                snapshot.appx.insert(package_name.to_string(), entry);
-                true
+                let key = package_name.to_string();
+                snapshot.appx.insert(key.clone(), entry.clone());
+                Some(WalRecord::Appx { key, entry })
             };
 
-            Ok((changed, ()))
+            Ok((record.into_iter().collect(), ()))
         })
     }
 
     // Callers hold active_snapshot while editing and persisting the same baseline.
-    fn persist_baseline(&self, path: &Path, snapshot: &Snapshot, changed: bool) -> Result<()> {
+    fn persist_wal_records(
+        &self,
+        active: &mut ActiveSnapshot,
+        new_records: Vec<WalRecord>,
+    ) -> Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
-        if changed || self.baseline_pending.load(Relaxed) {
+        if !new_records.is_empty() {
+            active.pending_wal_records.extend(new_records);
             self.baseline_pending.store(true, Relaxed);
-            self.write_snapshot_to_disk(path, snapshot)?;
-            self.baseline_pending.store(false, Relaxed);
         }
+        if active.pending_wal_records.is_empty() && !self.baseline_pending.load(Relaxed) {
+            return Ok(());
+        }
+        self.baseline_pending.store(true, Relaxed);
+
+        Self::ensure_not_reparse_point(&active.wal_path, "append to")?;
+
+        let mut buf = Vec::new();
+        for record in &active.pending_wal_records {
+            serde_json::to_writer(&mut buf, record)?;
+            buf.push(b'\n');
+        }
+
+        let projected_size = active
+            .base_snapshot_bytes
+            .saturating_add(active.wal_synced_len)
+            .saturating_add(buf.len() as u64);
+        if projected_size > MAX_SNAPSHOT_BYTES {
+            return Err(TweakError::Journal(format!(
+                "Snapshot and WAL {:?} would exceed maximum allowed size ({} bytes).",
+                active.wal_path, MAX_SNAPSHOT_BYTES
+            )));
+        }
+
+        let write_res = (|| -> std::io::Result<()> {
+            active
+                .wal_file
+                .seek(SeekFrom::Start(active.wal_synced_len))?;
+            active.wal_file.write_all(&buf)?;
+            active.wal_file.flush()?;
+            active.wal_file.sync_data()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_res {
+            let _ = active.wal_file.set_len(active.wal_synced_len);
+            let _ = active.wal_file.seek(SeekFrom::Start(active.wal_synced_len));
+            return Err(TweakError::Io(e));
+        }
+
+        active.wal_synced_len = active.wal_synced_len.saturating_add(buf.len() as u64);
+        active.pending_wal_records.clear();
+        self.baseline_pending.store(false, Relaxed);
         Ok(())
     }
 
-    fn write_snapshot_to_disk(&self, path: &Path, snapshot: &Snapshot) -> Result<()> {
+    fn write_snapshot_to_disk(&self, path: &Path, snapshot: &Snapshot) -> Result<u64> {
         if crate::cleaner::is_reparse_point(path) {
             return Err(TweakError::Safety(format!(
                 "Refusing to overwrite snapshot reparse point: {:?}",
@@ -1050,7 +1422,7 @@ impl Journal {
         let temp_name = format!(".snapshot_{}.tmp", Uuid::new_v4().simple());
         let temp_path = parent.join(temp_name);
 
-        let write_result = (|| -> Result<()> {
+        let write_result = (|| -> Result<u64> {
             let file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1058,21 +1430,47 @@ impl Journal {
             let mut writer = BufWriter::new(file);
             serde_json::to_writer_pretty(&mut writer, snapshot)?;
             writer.flush()?;
-            let inner_file = writer
+            let mut inner_file = writer
                 .into_inner()
                 .map_err(|e| TweakError::Io(e.into_error()))?;
+            let written_bytes = inner_file.stream_position()?;
             inner_file.sync_all()?;
-            Ok(())
+            Ok(written_bytes)
         })();
 
-        if let Err(e) = write_result {
-            let _ = fs::remove_file(&temp_path);
-            return Err(e);
-        }
+        let written_bytes = match write_result {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(e);
+            }
+        };
 
         if let Err(e) = fs::rename(&temp_path, path) {
             let _ = fs::remove_file(&temp_path);
             return Err(TweakError::Io(e));
+        }
+        self.snapshot_rewrite_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(written_bytes)
+    }
+
+    fn replay_wal_bytes(snapshot: &mut Snapshot, wal_bytes: &[u8]) -> Result<()> {
+        let data = wal_bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(wal_bytes);
+        // Only complete newline-terminated lines are committed; ignore any trailing
+        // partial line left by an abrupt crash or power loss.
+        let Some(last_nl) = data.iter().rposition(|&b| b == b'\n') else {
+            return Ok(());
+        };
+        let complete_region = &data[..=last_nl];
+
+        for raw_line in complete_region.split(|&b| b == b'\n') {
+            let trimmed = raw_line.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let record: WalRecord = serde_json::from_slice(trimmed)?;
+            record.apply(snapshot);
         }
         Ok(())
     }
@@ -1098,7 +1496,29 @@ impl Journal {
         } else {
             &bytes[..]
         };
-        let snapshot: Snapshot = serde_json::from_slice(slice)?;
+        let mut snapshot: Snapshot = serde_json::from_slice(slice)?;
+
+        let wal_path = Self::wal_path_for(path);
+        Self::ensure_not_reparse_point(&wal_path, "replay")?;
+        match fs::File::open(&wal_path) {
+            Ok(wal_file) => {
+                let remaining_budget = MAX_SNAPSHOT_BYTES.saturating_sub(bytes.len() as u64);
+                let mut wal_bytes = Vec::new();
+                wal_file
+                    .take(remaining_budget + 1)
+                    .read_to_end(&mut wal_bytes)?;
+                if wal_bytes.len() as u64 > remaining_budget {
+                    return Err(TweakError::Journal(format!(
+                        "Combined snapshot and WAL {:?} exceeds maximum allowed size ({} bytes).",
+                        wal_path, MAX_SNAPSHOT_BYTES
+                    )));
+                }
+                Self::replay_wal_bytes(&mut snapshot, &wal_bytes)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(TweakError::Io(e)),
+        }
+
         Ok(snapshot)
     }
 
@@ -1980,6 +2400,7 @@ impl Journal {
         }
 
         self.write_snapshot_to_disk(snapshot_path, &snapshot)?;
+        Self::remove_wal_if_exists(&Self::wal_path_for(snapshot_path))?;
 
         if !errors.is_empty() {
             return Err(TweakError::Journal(errors.join("; ")));
