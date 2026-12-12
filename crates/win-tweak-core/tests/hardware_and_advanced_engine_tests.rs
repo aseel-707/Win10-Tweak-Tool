@@ -253,7 +253,7 @@ fn test_dns_provider_definitions_and_benchmarking() {
 #[test]
 fn test_appx_snapshot_journal_roundtrip_and_rollback() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
 
     let snap_path = journal.start_snapshot(&["debloat".to_string()]).unwrap();
     assert!(snap_path.exists());
@@ -304,7 +304,7 @@ fn test_dns_snapshot_journal_roundtrip_and_rollback() {
         return;
     };
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
 
     let snap_path = journal.start_snapshot(&["dns_cf".to_string()]).unwrap();
     assert!(snap_path.exists());
@@ -339,7 +339,7 @@ fn test_cross_snapshot_dns_and_appx_dependency_conflicts() {
         return;
     };
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
 
     // Snapshot 1: dns_cf modifies Ethernet
     journal.start_snapshot(&["dns_cf".to_string()]).unwrap();

@@ -954,13 +954,46 @@ pub fn apply_dns_provider(provider_id: &str, journal: &Journal) -> Result<()> {
 }
 
 fn validate_ipv4_dns(automatic: bool, servers: &[String]) -> Result<()> {
-    if (!automatic && servers.is_empty())
-        || servers
-            .iter()
-            .any(|ip| ip.parse::<std::net::Ipv4Addr>().is_err())
-    {
+    if automatic {
+        if !servers.is_empty() {
+            return Err(TweakError::Safety(
+                "Automatic DNS configuration must not contain static server addresses".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if servers.is_empty() || servers.len() > 8 {
         return Err(TweakError::Safety("Invalid IPv4 DNS configuration".into()));
     }
+    for ip_str in servers {
+        let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() else {
+            return Err(TweakError::Safety("Invalid IPv4 DNS configuration".into()));
+        };
+        if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+            return Err(TweakError::Safety(format!(
+                "Disallowed IPv4 DNS address in configuration: {ip_str}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_existing_adapter_guid(guid: uuid::Uuid) -> Result<()> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToIndex,
+    };
+    let mut luid = Default::default();
+    let mut index = 0u32;
+    unsafe {
+        ConvertInterfaceGuidToLuid(&windows::core::GUID::from_u128(guid.as_u128()), &mut luid)
+            .ok()
+            .and_then(|_| ConvertInterfaceLuidToIndex(&luid, &mut index).ok())
+    }
+    .map_err(|e| {
+        TweakError::Safety(format!(
+            "DNS snapshot references unknown or non-existent network adapter GUID {guid}: {e}"
+        ))
+    })?;
     Ok(())
 }
 
@@ -1078,26 +1111,71 @@ pub fn restore_dns_interface(alias: &str, automatic: bool, servers: &[String]) -
 pub(crate) fn validate_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Result<()> {
     if !entry.address_family.eq_ignore_ascii_case("IPv4")
         || !crate::is_valid_powershell_safe_str(&entry.interface_alias)
-        || (!entry.interface_guid.is_empty()
-            && uuid::Uuid::parse_str(&entry.interface_guid).is_err())
     {
         return Err(TweakError::Safety(
             "Invalid DNS adapter or unsupported address family".into(),
         ));
     }
+    if entry.interface_guid.is_empty() {
+        return Err(TweakError::Safety(
+            "DNS snapshot entry must specify a valid existing adapter GUID".into(),
+        ));
+    }
+    let guid = uuid::Uuid::parse_str(&entry.interface_guid).map_err(|_| {
+        TweakError::Safety(format!(
+            "Invalid DNS adapter GUID in snapshot: {:?}",
+            entry.interface_guid
+        ))
+    })?;
+    verify_existing_adapter_guid(guid)?;
+    if !entry.owners.is_empty()
+        && !entry
+            .owners
+            .iter()
+            .all(|owner| DNS_PROVIDERS.iter().any(|p| p.id == owner))
+    {
+        return Err(TweakError::Safety(format!(
+            "DNS snapshot entry references unauthorized owner key(s): {:?}",
+            entry.owners
+        )));
+    }
     validate_ipv4_dns(entry.automatic, &entry.server_addresses)
+}
+
+pub(crate) fn validate_doh_entry(entry: &crate::models::DohSnapshotEntry) -> Result<()> {
+    if !crate::is_valid_ip_str(&entry.server_address) {
+        return Err(TweakError::Safety(format!(
+            "Invalid DoH server IP address in snapshot: {:?}",
+            entry.server_address
+        )));
+    }
+    if (entry.exists || !entry.doh_template.is_empty())
+        && !crate::is_valid_doh_template(&entry.doh_template)
+    {
+        return Err(TweakError::Safety(format!(
+            "Invalid DoH template URL in snapshot: {:?}",
+            entry.doh_template
+        )));
+    }
+    if !crate::allowlist::is_allowed_doh_entry(
+        &entry.server_address,
+        &entry.doh_template,
+        entry.exists,
+    ) {
+        return Err(TweakError::Safety(format!(
+            "Unauthorized DoH configuration in snapshot (server={:?}, template={:?}); only known DNS presets are permitted",
+            entry.server_address, entry.doh_template
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_dns_entry_target(
     entry: &crate::models::DnsSnapshotEntry,
 ) -> Result<DnsBatchTarget> {
     validate_dns_entry(entry)?;
-    let guid = if entry.interface_guid.is_empty() {
-        adapter_guid(&entry.interface_alias)?
-    } else {
-        uuid::Uuid::parse_str(&entry.interface_guid)
-            .map_err(|e| TweakError::Network(e.to_string()))?
-    };
+    let guid = uuid::Uuid::parse_str(&entry.interface_guid)
+        .map_err(|e| TweakError::Network(e.to_string()))?;
     let index = interface_index_from_guid(guid)?;
     Ok(DnsBatchTarget {
         index,
@@ -1114,18 +1192,7 @@ pub(crate) fn restore_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Resu
 
 /// Restores DNS over HTTPS (DoH) configuration for a given server address
 pub fn restore_doh_server(entry: &crate::models::DohSnapshotEntry) -> Result<()> {
-    if !crate::is_valid_ip_str(&entry.server_address) {
-        return Err(TweakError::Safety(format!(
-            "Refusing invalid DoH server IP address during rollback: '{}'",
-            entry.server_address
-        )));
-    }
-    if entry.exists && !crate::is_valid_doh_template(&entry.doh_template) {
-        return Err(TweakError::Safety(format!(
-            "Refusing invalid DoH template URL during rollback: '{}'",
-            entry.doh_template
-        )));
-    }
+    validate_doh_entry(entry)?;
 
     let ps_exe = crate::get_system32_exe("powershell.exe")?;
     let mut cmd = Command::new(ps_exe);
@@ -1447,7 +1514,7 @@ mod dns_baseline_tests {
             );
 
             let tmp = tempfile::tempdir().unwrap();
-            let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+            let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
             journal.start_snapshot(&[preset_name.to_string()]).unwrap();
 
             let mut global_calls: Vec<Vec<String>> = Vec::new();
