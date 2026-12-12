@@ -40,6 +40,13 @@ fn apply_service_startup_batch(j: &Journal, services: &[&str], startup_type: u32
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum RiskTier {
+    Safe,
+    Caution,
+    Advanced,
+}
+
 #[derive(Clone, Copy)]
 pub struct TweakDefinition {
     pub key: &'static str,
@@ -47,6 +54,12 @@ pub struct TweakDefinition {
     pub name_en: &'static str,
     pub reversible: bool,
     pub gui_only: bool,
+    pub risk_tier: RiskTier,
+    pub requires_restart: bool,
+    pub description_en: &'static str,
+    pub description_ar: &'static str,
+    pub advisory_en: Option<&'static str>,
+    pub advisory_ar: Option<&'static str>,
     pub apply: fn(&Journal) -> Result<()>,
 }
 
@@ -78,6 +91,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Safe Baseline",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Applies low-risk privacy defaults, disables advertising ID and app suggestions, and speeds up menus.",
+        description_ar: "يطبق إعدادات خصوصية آمنة ويعطل إعلانات واقتراحات النظام ويسرّع فتح القوائم.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection",
@@ -130,6 +149,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Telemetry",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Disables Windows diagnostic telemetry, feedback prompts, and cloud data collection services.",
+        description_ar: "يعطل خدمات جمع بيانات التشخيص والتتبع وإرسال التقارير إلى مايكروسوفت.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection",
@@ -164,6 +189,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Privacy Sensors",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Restricts background access to location, sensors, and diagnostic tracking permissions.",
+        description_ar: "يقيد وصول النظام والتطبيقات في الخلفية إلى الموقع والمستشعرات.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\LocationAndSensors",
@@ -192,6 +223,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Core Isolation",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Advanced,
+        requires_restart: true,
+        description_en: "Disables Memory Integrity (HVCI / VBS) to lower virtualization overhead at the cost of kernel security.",
+        description_ar: "يعطل عزل النواة وحماية الذاكرة (HVCI) لتقليل العبء على المعالج مقابل خفض الأمان.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                     "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
@@ -208,6 +245,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Windows Copilot",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Disables Windows Copilot integration and removes its taskbar and policy entry points.",
+        description_ar: "يعطل مساعد Windows Copilot ويزيل تكامله من شريط المهام والنظام.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKCU:\\Software\\Policies\\Microsoft\\Windows\\WindowsCopilot",
@@ -236,6 +279,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize System Responsiveness",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: true,
+        description_en: "Tunes system responsiveness, menu delays, and hung-app shutdown timeouts for snappier desktop use.",
+        description_ar: "يحسن استجابة النظام ويقلل زمن تأخير القوائم وإغلاق البرامج المعلقة.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKCU:\\Control Panel\\Desktop",
@@ -268,6 +317,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Enable Game Mode",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: true,
+        description_en: "Enables Windows Game Mode and prioritizes foreground gaming threads for steadier frame times.",
+        description_ar: "يفعّل وضع الألعاب في ويندوز ويمنح الأولوية لعمليات الألعاب لتقليل تذبذب الإطارات.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKCU:\\Software\\Microsoft\\GameBar",
@@ -290,6 +345,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize Counter-Strike 2",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Sets high CPU priority for Counter-Strike 2 via Image File Execution Options.",
+        description_ar: "يضبط أولوية معالج عالية للعبة Counter-Strike 2 لتحسين سلاسة الأداء.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                     "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\cs2.exe\\PerfOptions",
@@ -312,6 +373,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Auto Game Booster Watcher (Background Daemon)",
         reversible: true,
         gui_only: true,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Runs the background GUI watcher that boosts detected games and locks timer resolution automatically.",
+        description_ar: "يشغل مراقب الواجهة الخلفي لرفع أولوية الألعاب وضبط المؤقت تلقائياً أثناء اللعب.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |_| Ok(()),
     },
     TweakDefinition {
@@ -320,6 +387,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize GPU MSI Mode (Unavailable - Requires Device Verification)",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Unavailable: PCI Message Signaled Interrupts cannot be safely verified per GPU device.",
+        description_ar: "غير متاح: لا يمكن التحقق الآمن من وضع مقاطعات MSI لكل بطاقة شاشة تلقائياً.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             if j.is_dry_run() {
                 return Ok(());
@@ -336,6 +409,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Dynamic Ticks (Boot Timer Jitter Reduction)",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Disables dynamic boot ticks via BCD to reduce scheduler timer jitter on supported hardware.",
+        description_ar: "يعطل العلامات الديناميكية في الإقلاع لتقليل تذبذب مؤقت النظام على الأجهزة المدعومة.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_bcd("disabledynamictick", "yes")?;
             Ok(())
@@ -347,6 +426,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize Startup Delay",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: true,
+        description_en: "Removes the artificial Windows login startup delay so autostart apps launch faster.",
+        description_ar: "يلغي تأخير الإقلاع الافتراضي لتشغيل برامج بدء التشغيل بشكل أسرع.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize",
@@ -363,6 +448,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Sticky Keys",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Disables Sticky Keys, Filter Keys, and Toggle Keys popups triggered by repeated key presses.",
+        description_ar: "يعطل نوافذ Sticky Keys المنبثقة عند الضغط المتكرر على مفاتيح الاختصار أثناء اللعب.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKCU:\\Control Panel\\Accessibility\\StickyKeys",
@@ -391,6 +482,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Reduce Input Latency",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Reduces mouse and keyboard input queue sizes and disables pointer acceleration quirks.",
+        description_ar: "يقلل زمن استجابة الفأرة ولوحة المفاتيح ويضبط طابور الإدخال لاستجابة أدق.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKCU:\\Control Panel\\Keyboard",
@@ -416,6 +513,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Xbox Overlays & DVR",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Disables Xbox Game Bar overlays and background GameDVR capture hooks to prevent stutter.",
+        description_ar: "يعطل شريط Xbox Game Bar وخطافات التسجيل بالخلفية لتقليل التقطيع.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKCU:\\System\\GameConfigStore",
@@ -438,6 +541,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize Background Services",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Advanced,
+        requires_restart: false,
+        description_en: "Disables non-essential background services such as telemetry, fax, and diagnostic trackers.",
+        description_ar: "يوقف الخدمات الخلفية غير الضرورية مثل التتبع والفاكس وجمع بيانات التشخيص.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             let services = [
                 "DiagTrack",
@@ -463,6 +572,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Aggressive Services Optimization",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Advanced,
+        requires_restart: false,
+        description_en: "Disables SysMain, Windows Search indexing, and error reporting services to free CPU and disk I/O.",
+        description_ar: "يوقف خدمات SysMain وفهرسة البحث وتقارير الأخطاء لتخفيف استهلاك المعالج والقرص.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             let services = ["SysMain", "WSearch", "WerSvc", "PcaSvc"];
             apply_service_startup_batch(j, &services, 0x00000004)
@@ -474,6 +589,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Background Apps",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Prevents UWP and Store apps from running silently in the background without permission.",
+        description_ar: "يمنع تطبيقات المتجر من العمل بصمت في الخلفية دون إذنك.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications",
@@ -496,6 +617,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Graphics Pipeline & MPO Fix (DWM Composition & Overlay)",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Disables Multi-Plane Overlay (MPO) and tunes DWM composition to reduce browser and game stutter.",
+        description_ar: "يعطل طبقة MPO ويحسن تكوين الرسوميات DWM للحد من التقطيع في الألعاب والمتصفحات.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm",
@@ -524,6 +651,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "CPU Core Unparking",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Configures the active power plan to keep processor cores unparked for instant thread wake-up.",
+        description_ar: "يضبط خطة الطاقة لإلغاء خمول أنوية المعالج وضمان استجابة فورية للمهام.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             if j.is_dry_run() {
                 return Ok(());
@@ -539,6 +672,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Intel Hybrid P-Core Scheduling",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Guides foreground gaming workloads onto Intel Hybrid Performance Cores (P-Cores).",
+        description_ar: "يوجه مهام الألعاب والتطبيقات النشطة إلى أنوية الأداء القوية في معالجات Intel الهجينة.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             if j.is_dry_run() {
                 return Ok(());
@@ -554,6 +693,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "CPU Scheduling Quantum",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Tunes Win32PrioritySeparation for short, responsive foreground CPU scheduling quanta.",
+        description_ar: "يضبط الحصص الزمنية لجدولة المعالج لمنح النوافذ النشطة والألعاب استجابة أسرع.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\PriorityControl",
@@ -570,6 +715,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Power Throttling",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Disables Windows Power Throttling so active processes are not downclocked aggressively.",
+        description_ar: "يعطل خنق الطاقة في ويندوز لمنع خفض تردد العمليات النشطة.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Power\\PowerThrottling",
@@ -586,6 +737,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize Disk I/O & NTFS",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Disables NTFS last-access timestamp writes to reduce unnecessary background disk activity.",
+        description_ar: "يعطل تحديث طوابع آخر وصول في NTFS لتقليل عمليات الكتابة غير الضرورية على القرص.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
@@ -608,6 +765,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize Memory Management",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Keeps kernel drivers resident in RAM instead of paging them to disk when memory is plentiful.",
+        description_ar: "يبقي نواة النظام والتعريفات في الذاكرة العشوائية بدلاً من نقلها إلى ملف الترحيل.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management",
@@ -624,6 +787,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize Storage Latency",
         reversible: false,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Increases NTFS memory cache usage and verifies SSD/NVMe TRIM support for faster storage I/O.",
+        description_ar: "يرفع كفاءة ذاكرة NTFS ويتأكد من تفعيل TRIM لتحسين استجابة أقراص SSD وNVMe.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
@@ -654,6 +823,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Edge Background Preloading",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Advanced,
+        requires_restart: false,
+        description_en: "Disables Microsoft Edge Startup Boost and background preloading when the browser is closed.",
+        description_ar: "يوقف التحميل المسبق وتشغيل متصفح Microsoft Edge في الخلفية بعد إغلاقه.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge",
@@ -676,6 +851,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Windows Recall & AI Snapshots",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Disables Windows Recall AI snapshots and background screen data analysis policies.",
+        description_ar: "يعطل ميزة Windows Recall والتقاط لقطات الشاشة للذكاء الاصطناعي في الخلفية.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI",
@@ -698,6 +879,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Customer Experience Improvement (CEIP)",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Opts out of the Windows Customer Experience Improvement Program (CEIP) telemetry.",
+        description_ar: "يعطل برنامج تحسين تجربة العملاء (CEIP) وإرسال إحصائيات الاستخدام.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\SQMClient\\Windows",
@@ -714,6 +901,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Purge Provisioned Packages",
         reversible: false,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Removes provisioned AppX bloatware packages so they are not reinstalled for new user accounts.",
+        description_ar: "يزيل حزم التطبيقات الدعائية المدمجة لمنع إعادة تثبيتها للحسابات الجديدة.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             let _ = crate::debloat::purge_provisioned_bloatware(j)?;
             Ok(())
@@ -725,6 +918,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Clear System Caches",
         reversible: false,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Clears temporary system folders, prefetch leftovers, and empties the Recycle Bin safely.",
+        description_ar: "ينظف الملفات المؤقتة للنظام والمستخدم ويفرغ سلة المحذوفات بأمان.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             if j.is_dry_run() {
                 return Ok(());
@@ -747,6 +946,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Clear Extended Caches",
         reversible: false,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Removes browser caches, crash dumps, and Windows Error Reporting archives to reclaim disk space.",
+        description_ar: "يمسح ملفات الكاش الموسعة للمتصفحات وتقارير الأعطال لتوفير مساحة على القرص.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             if j.is_dry_run() {
                 return Ok(());
@@ -769,6 +974,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Rebuild Icon Cache",
         reversible: false,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Clears corrupted Explorer icon and thumbnail caches so Windows rebuilds them cleanly.",
+        description_ar: "يحذف كاش الأيقونات والصور المصغرة التالفة ليعيد ويندوز بناءها بشكل سليم.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             if j.is_dry_run() {
                 return Ok(());
@@ -787,6 +998,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Clear GPU Shader Cache",
         reversible: false,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Deletes NVIDIA, AMD, and DirectX shader caches to fix stale shaders and reclaim space.",
+        description_ar: "يفرغ كاش مظللات الرسوميات لبطاقات NVIDIA وAMD وDirectX لإصلاح مشاكل التقطيع.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             if j.is_dry_run() {
                 return Ok(());
@@ -804,6 +1021,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Clean WinSxS Component Store",
         reversible: false,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Runs DISM component store cleanup to remove superseded Windows Update files.",
+        description_ar: "يشغل تنظيف مكونات WinSxS عبر DISM لإزالة ملفات التحديثات القديمة.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             if j.is_dry_run() {
                 return Ok(());
@@ -829,6 +1052,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize RAM Working Sets",
         reversible: false,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Trims idle process working sets using Win32 APIs without purging the standby cache.",
+        description_ar: "يحرر ذاكرة العمل للعمليات الخاملة عبر واجهات Win32 دون مسح ذاكرة الاستعداد.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             if j.is_dry_run() {
                 return Ok(());
@@ -843,6 +1072,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Auto RAM Cleaner Watcher (Background Daemon)",
         reversible: true,
         gui_only: true,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Enables periodic background working-set trimming inside the GUI Auto-Boost daemon.",
+        description_ar: "يفعّل التنظيف التلقائي الدوري لذاكرة العمل داخل خدمة المراقبة الخلفية بالواجهة.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |_| Ok(()),
     },
     TweakDefinition {
@@ -851,6 +1086,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize Network Stack",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Tunes TCP auto-tuning, RSS, and congestion control via netsh to reduce network latency.",
+        description_ar: "يحسن إعدادات مكدس الشبكة TCP وRSS عبر netsh لتقليل زمن الاستجابة في الألعاب.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| crate::network::apply_network_latency_tuning(j),
     },
     TweakDefinition {
@@ -859,6 +1100,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize Gaming NIC Adapter",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Disables NIC power saving and interrupt moderation delays for lower gaming ping jitter.",
+        description_ar: "يعطل توفير الطاقة وتأخير بطاقة الشبكة لتقليل تذبذب الاتصال أثناء اللعب.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| crate::network::apply_gaming_nic_tuning(j),
     },
     TweakDefinition {
@@ -867,6 +1114,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Enable DNS-over-HTTPS (DoH) Auto-Upgrade Policy",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Enables Windows DNS-over-HTTPS (DoH) auto-upgrade policy to encrypt DNS lookups.",
+        description_ar: "يفعّل الترقية التلقائية لتشفير استعلامات DNS عبر HTTPS لزيادة الخصوصية.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient",
@@ -883,6 +1136,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Set Cloudflare DNS (1.1.1.1)",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Sets active network adapters to Cloudflare DNS (1.1.1.1 / 1.0.0.1) for fast lookups.",
+        description_ar: "يضبط خوادم DNS على Cloudflare السريعة (1.1.1.1) لتسريع تصفح الشبكة.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| crate::network::apply_dns_provider("dns_cf", j),
     },
     TweakDefinition {
@@ -891,6 +1150,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Set Cloudflare Security DNS",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Sets Cloudflare Security DNS (1.1.1.2) to automatically block known malware domains.",
+        description_ar: "يضبط خوادم Cloudflare Security DNS لحظر مواقع البرمجيات الخبيثة تلقائياً.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| crate::network::apply_dns_provider("dns_cf_malware", j),
     },
     TweakDefinition {
@@ -899,6 +1164,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Set Cloudflare Family DNS",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Sets Cloudflare Family DNS (1.1.1.3) to block malware and adult content domains.",
+        description_ar: "يضبط خوادم Cloudflare Family DNS لحظر البرمجيات الخبيثة والمحتوى غير المناسب.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| crate::network::apply_dns_provider("dns_cf_family", j),
     },
     TweakDefinition {
@@ -907,6 +1178,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Set Google DNS (8.8.8.8)",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Sets active network adapters to Google Public DNS (8.8.8.8 / 8.8.4.4).",
+        description_ar: "يضبط خوادم DNS على خوادم Google Public DNS الموثوقة (8.8.8.8).",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| crate::network::apply_dns_provider("dns_gg", j),
     },
     TweakDefinition {
@@ -915,6 +1192,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Set Quad9 DNS",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Sets Quad9 DNS (9.9.9.9) for threat-blocking and privacy-focused name resolution.",
+        description_ar: "يضبط خوادم Quad9 DNS للحماية الأمنية العالية وحظر النطاقات الضارة.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| crate::network::apply_dns_provider("dns_quad9", j),
     },
     TweakDefinition {
@@ -923,6 +1206,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Set AdGuard AdBlock DNS",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Sets AdGuard DNS (94.140.14.14) to block ads and online trackers at the DNS level.",
+        description_ar: "يضبط خوادم AdGuard DNS لحظر الإعلانات والمتتبعات على مستوى الشبكة.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| crate::network::apply_dns_provider("dns_adguard", j),
     },
     TweakDefinition {
@@ -931,6 +1220,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Windows 11 Classic UI & Taskbar",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Restores the classic Windows right-click menu and aligns the Windows 11 taskbar cleanly.",
+        description_ar: "يستعيد قائمة الزر الأيمن الكلاسيكية ويحسن تخطيط شريط المهام في ويندوز 11.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
@@ -953,6 +1248,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Add Useful Right-Click Context Menu Tools",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Adds Open PowerShell as Administrator and Take Ownership shortcuts to the context menu.",
+        description_ar: "يضيف اختصاري فتح PowerShell كمسؤول وأخذ الملكية إلى قائمة الزر الأيمن.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKCU:\\Software\\Classes\\Directory\\shell\\OpenPSAdmin",
@@ -1017,6 +1318,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Remove Debloat Apps",
         reversible: false,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Uninstalls preinstalled UWP bloatware apps for the current user via PowerShell.",
+        description_ar: "يزيل تطبيقات ويندوز الافتراضية غير الضرورية للمستخدم الحالي عبر PowerShell.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             let _ = crate::debloat::remove_uwp_bloatware(j)?;
             Ok(())
@@ -1028,6 +1335,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable OneDrive Cloud Sync & Integration",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Disables OneDrive file sync and prevents OneDrive from starting automatically with Windows.",
+        description_ar: "يعطل مزامنة ملفات OneDrive ويمنعه من التشغيل التلقائي عند بدء النظام.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive",
@@ -1050,6 +1363,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Anti-Ransomware Folder Protection (may block games/apps from saving)",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Advanced,
+        requires_restart: false,
+        description_en: "Enables Windows Defender Controlled Folder Access to block unauthorized file encryption.",
+        description_ar: "يفعّل حماية المجلدات في Windows Defender لمنع برمجيات الفدية من تشفير ملفاتك.",
+        advisory_en: Some("Controlled Folder Access silently blocks unrecognized apps (games, launchers, mods) from saving to Documents, Desktop and Pictures."),
+        advisory_ar: Some("قد تمنع حماية المجلدات التطبيقات والألعاب غير المعروفة من الحفظ في المستندات وسطح المكتب والصور بصمت."),
         apply: |j| {
             j.set_reg(
                     "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\Controlled Folder Access",
@@ -1066,6 +1385,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Protect LLMNR and NetBIOS Exposure",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Disables LLMNR and NetBIOS multicast name resolution to block local credential spoofing.",
+        description_ar: "يعطل بروتوكولي LLMNR وNetBIOS لمنع هجمات انتحال الشبكة المحلية وسرقة البيانات.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient",
@@ -1082,6 +1407,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Windows Script Host",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Advanced,
+        requires_restart: false,
+        description_en: "Disables Windows Script Host so malicious .vbs and .js scripts cannot execute directly.",
+        description_ar: "يعطل Windows Script Host لمنع تشغيل السكربتات الضارة بامتداد .vbs و.js.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Microsoft\\Windows Script Host\\Settings",
@@ -1104,6 +1435,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Protect AutoRun & USB Exposure",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Disables AutoRun and AutoPlay on removable drives to stop USB-borne malware.",
+        description_ar: "يعطل التشغيل التلقائي للوسائط القابلة للإزالة للحماية من فيروسات USB.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
@@ -1126,6 +1463,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Legacy SMBv1 Protocol",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Disables the obsolete SMBv1 file-sharing protocol exploited by ransomware worms.",
+        description_ar: "يعطل بروتوكول SMBv1 القديم والضعيف للحماية من هجمات الشبكة وبرامج الفدية.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters",
@@ -1142,6 +1485,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Protect LSA Memory (RunAsPPL)",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Enables LSA Protected Process Light (RunAsPPL) to guard Windows credentials in memory.",
+        description_ar: "يفعّل حماية عملية LSA في الذاكرة (RunAsPPL) لمنع استخراج كلمات المرور.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa",
@@ -1158,6 +1507,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Enforce RDP Network Level Authentication",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Advanced,
+        requires_restart: false,
+        description_en: "Requires Network Level Authentication (NLA) before establishing Remote Desktop sessions.",
+        description_ar: "يفرض المصادقة على مستوى الشبكة (NLA) قبل فتح أي جلسة سطح مكتب بعيد RDP.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
@@ -1174,6 +1529,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Protect Kernel DMA External Ports",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Blocks external PCIe/Thunderbolt DMA access while the system is locked.",
+        description_ar: "يمنع هجمات الوصول المباشر للذاكرة عبر منافذ Kernel DMA الخارجية أثناء القفل.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Kernel DMA Protection",
@@ -1190,6 +1551,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Protect Remote Assistance & Access",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Disables unsolicited Windows Remote Assistance invitations and remote help access.",
+        description_ar: "يعطل المساعدة عن بُعد ويقيد الوصول الإداري عن بُعد غير المصرح به.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Remote Assistance",
@@ -1206,6 +1573,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Attack Surface Reduction (ASR) Rules",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Advanced,
+        requires_restart: false,
+        description_en: "Enables Windows Defender Attack Surface Reduction rules against Office and script exploits.",
+        description_ar: "يفعّل قواعد تقليل مساحة الهجوم (ASR) لحظر استغلال السكربتات وملفات أوفيس.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                     "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\ASR",
@@ -1236,6 +1609,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Enable Windows Defender Cloud & Realtime Protection",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Advanced,
+        requires_restart: false,
+        description_en: "Enables Windows Defender cloud-delivered protection, realtime scanning, and PUA blocking.",
+        description_ar: "يفعّل الحماية السحابية والمراقبة اللحظية وحظر التطبيقات غير المرغوبة في Defender.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Policy Manager",
@@ -1258,6 +1637,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Harden Network Exposure & Administrative Shares",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Disables default administrative shares (C$, ADMIN$) and hardens local LAN exposure.",
+        description_ar: "يعطل المشاركات الإدارية الافتراضية ويقلل تعرض الجهاز على الشبكة المحلية.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters",
@@ -1274,6 +1659,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Bing Search in Start Menu",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Removes Bing web results and cloud search suggestions from the Windows Start menu.",
+        description_ar: "يزيل نتائج بحث Bing والاقتراحات السحابية من قائمة ابدأ لتسريع البحث المحلي.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKCU:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer",
@@ -1302,6 +1693,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable Hybrid Fast Startup",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Disables Hybrid Fast Startup so shutdowns perform a clean kernel boot and avoid driver bugs.",
+        description_ar: "يعطل الإقلاع السريع الهجين لضمان إعادة تشغيل نظيفة للنواة وتفادي مشاكل التعريفات.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power",
@@ -1318,6 +1715,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Large System Cache (Unavailable - server-only setting, causes stutter and app hangs)",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: false,
+        description_en: "Unavailable: server-only cache setting that starves desktop apps and causes stutter or hangs.",
+        description_ar: "غير متاح: إعداد مخصص للسيرفرات يستنزف ذاكرة التطبيقات ويسبب تقطيعاً على الحواسيب المكتبية.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             // LargeSystemCache=1 is a file-server setting: it lets the file cache starve
             // application working sets on desktops, causing stutter, hangs and driver issues.
@@ -1337,6 +1740,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize NTFS & Disable 8.3 Names / Last Access",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Disables legacy 8.3 short filenames and last-access timestamps to speed up NTFS operations.",
+        description_ar: "يعطل أسماء 8.3 القديمة وطوابع آخر وصول لتسريع عمليات نظام الملفات NTFS.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
@@ -1359,6 +1768,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Enable Hardware Accelerated GPU Scheduling (HAGS) - optional, can break some GPUs/apps",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Advanced,
+        requires_restart: true,
+        description_en: "Offloads GPU memory scheduling from CPU threads to the dedicated GPU hardware scheduler.",
+        description_ar: "ينقل جدولة ذاكرة الرسوميات من المعالج إلى مجدول بطاقة الشاشة المخصص بالعتاد.",
+        advisory_en: Some("HAGS depends on GPU and driver support; on some systems it causes black screens, crashes or frozen app windows. Leave it to Windows unless you need it."),
+        advisory_ar: Some("تعتمد HAGS على دعم بطاقة الشاشة والتعريف؛ قد تسبب شاشات سوداء أو تجمد النوافذ على بعض الأجهزة. اتركها للنظام إلا عند الحاجة."),
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
@@ -1375,6 +1790,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize Visual Effects & Disable Animations (Preserve ClearType)",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: true,
+        description_en: "Disables window animations and transitions while preserving ClearType font smoothing.",
+        description_ar: "يعطل حركات النوافذ والقوائم لتسريع الواجهة مع الحفاظ على وضوح الخطوط ClearType.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKCU:\\Control Panel\\Desktop\\WindowMetrics",
@@ -1427,6 +1848,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Disable GameDVR Background Capture & Broadcast",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Safe,
+        requires_restart: false,
+        description_en: "Disables background GameDVR video capture and broadcasting via system policy.",
+        description_ar: "يعطل تسجيل الفيديو والبث الخلفي لـ GameDVR بالكامل عبر سياسات النظام.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR",
@@ -1467,6 +1894,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Optimize GPU Priority Scheduling for Games",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Elevates Multimedia Class Scheduler Service (MMCSS) GPU priority for active games.",
+        description_ar: "يرفع أولوية بطاقة الشاشة في خدمة جدولة الوسائط (MMCSS) لتحسين أداء الألعاب.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| {
             j.set_reg(
                     "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games",
@@ -1501,6 +1934,12 @@ static CATALOG: &[TweakDefinition] = &[
         name_en: "Deep TCP/IP Latency Tuning Engine",
         reversible: true,
         gui_only: false,
+        risk_tier: RiskTier::Caution,
+        requires_restart: true,
+        description_en: "Disables network throttling and optimizes TCP/IP stack parameters for lower online ping.",
+        description_ar: "يعطل تقييد الشبكة ويحسن معاملات TCP/IP لتقليل زمن الاستجابة في اللعب عبر الإنترنت.",
+        advisory_en: None,
+        advisory_ar: None,
         apply: |j| crate::network::apply_tcp_latency_engine(j),
     },
 ];
