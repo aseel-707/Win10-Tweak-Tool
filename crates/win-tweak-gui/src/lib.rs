@@ -3,6 +3,7 @@
 
 pub mod a11y;
 pub mod bidi;
+mod review_modal;
 pub mod theme;
 pub mod widgets;
 
@@ -11,6 +12,10 @@ pub use theme::{AppTheme, ThemePalette};
 use bidi::{shape_arabic, shape_arabic_wrapped, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
+use review_modal::{
+    render_active_modal, render_pending_restart_banner, ActiveModal, ModalAction,
+    PlanReviewModalState, RestoreConfirmModalState,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +43,7 @@ use win_tweak_core::models::ProfileDiffReport;
 use win_tweak_core::network::benchmark_dns_providers;
 use win_tweak_core::network::DnsBenchmarkResult;
 use win_tweak_core::operations::{invoke_tweak_batch, BatchItemStatus, BatchResult};
-use win_tweak_core::plan::{get_tweak_plan, PlanItem, TweakPlan};
+use win_tweak_core::plan::{get_tweak_plan, TweakPlan};
 use win_tweak_core::presets::{
     diff_keys, export_profile, import_profile_with_info, presets_map, validate_keys,
 };
@@ -549,10 +554,17 @@ enum WorkerMessage {
         announce: bool,
         clears_busy: bool,
     },
+    PlanPreviewReady {
+        request_id: u64,
+        plan: TweakPlan,
+        diff: std::result::Result<ProfileDiffReport, String>,
+    },
     ApplyComplete {
         result: std::result::Result<BatchResult, String>,
+        error_ar: Option<String>,
         enable_auto_booster: bool,
         enable_auto_ram: bool,
+        restore_point_notice: Option<(String, String)>,
     },
     RestoreComplete {
         result: std::result::Result<usize, String>,
@@ -725,7 +737,6 @@ pub struct TweakToolApp {
     selected_keys: HashSet<String>,
     search_query: String,
     risk_filter: RiskFilter,
-    plan_review_modal: Option<(TweakPlan, ActiveTab)>,
     system: System,
     status_message: String,
     status_bilingual: Option<(String, String)>,
@@ -757,6 +768,9 @@ pub struct TweakToolApp {
     selected_snapshot_path: Option<std::path::PathBuf>,
     snapshot_checked_keys: HashSet<String>,
     apps_selected: HashSet<String>,
+    active_modal: Option<ActiveModal>,
+    next_plan_request_id: u64,
+    pending_restart_keys: Vec<String>,
     profile_diff_modal: Option<ProfileDiffModalState>,
     worker_tx: mpsc::Sender<WorkerMessage>,
     worker_rx: mpsc::Receiver<WorkerMessage>,
@@ -961,7 +975,6 @@ impl Default for TweakToolApp {
             selected_keys: default_keys,
             search_query: String::new(),
             risk_filter: RiskFilter::All,
-            plan_review_modal: None,
             system: sys,
             status_message: default_ar.clone(),
             status_bilingual: Some((default_ar.clone(), default_en)),
@@ -993,6 +1006,9 @@ impl Default for TweakToolApp {
             selected_snapshot_path: None,
             snapshot_checked_keys: HashSet::new(),
             apps_selected: HashSet::new(),
+            active_modal: None,
+            next_plan_request_id: 0,
+            pending_restart_keys: Vec::new(),
             profile_diff_modal: None,
             worker_tx,
             worker_rx,
@@ -1100,12 +1116,14 @@ impl TweakToolApp {
 
     /// Closes the pre-apply plan review modal if open.
     pub fn close_plan_preview(&mut self) {
-        self.plan_review_modal = None;
+        if matches!(self.active_modal, Some(ActiveModal::PlanReview(_))) {
+            self.active_modal = None;
+        }
     }
 
     /// Returns true while the pre-apply plan review modal is open.
     pub fn is_plan_modal_open(&self) -> bool {
-        self.plan_review_modal.is_some()
+        matches!(self.active_modal, Some(ActiveModal::PlanReview(_)))
     }
 
     /// Sets whether a background worker operation is currently marked busy.
@@ -1148,10 +1166,46 @@ impl TweakToolApp {
                         );
                     }
                 }
+                WorkerMessage::PlanPreviewReady {
+                    request_id,
+                    plan,
+                    diff,
+                } => {
+                    let status_update = if let Some(ActiveModal::PlanReview(ref mut modal)) =
+                        self.active_modal
+                    {
+                        if modal.request_id == request_id {
+                            let summary = (plan.success, plan.items.len(), plan.message.clone());
+                            modal.apply_result(plan, diff);
+                            Some(summary)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((success, count, message)) = status_update {
+                        if success {
+                            self.set_status(
+                                format!("الخطة جاهزة: {} خيار مدعوم جاهز للتطبيق.", count),
+                                format!("Plan ready: {} supported tweak(s) ready to apply.", count),
+                                false,
+                            );
+                        } else {
+                            self.set_status(
+                                format!("تعذر تجهيز الخطة: {}", message),
+                                message,
+                                true,
+                            );
+                        }
+                    }
+                }
                 WorkerMessage::ApplyComplete {
                     result,
+                    error_ar,
                     enable_auto_booster,
                     enable_auto_ram,
+                    restore_point_notice,
                 } => {
                     self.is_busy = false;
                     self.daemon_stopping = false;
@@ -1165,6 +1219,26 @@ impl TweakToolApp {
                                 self.start_snapshots_load(ctx, false);
                             } else {
                                 self.snapshots = None;
+                            }
+                            let succeeded_keys: Vec<String> = res
+                                .results
+                                .iter()
+                                .filter(|item| item.success)
+                                .map(|item| item.key.clone())
+                                .collect();
+                            if !succeeded_keys.is_empty() {
+                                let catalog = catalog_slice();
+                                let catalog_keys: Vec<&str> =
+                                    catalog.iter().map(|t| t.key).collect();
+                                let applied_plan =
+                                    get_tweak_plan(&succeeded_keys, &catalog_keys, true);
+                                for item in applied_plan.items {
+                                    if item.requires_restart
+                                        && !self.pending_restart_keys.contains(&item.key)
+                                    {
+                                        self.pending_restart_keys.push(item.key);
+                                    }
+                                }
                             }
                             self.last_batch_result = Some(res.clone());
                             if res.success {
@@ -1182,14 +1256,29 @@ impl TweakToolApp {
                                     }
                                 }
                                 let count = res.results.len();
-                                self.set_status(
-                                    format!("تم تطبيق {} خياراً بنجاح وحفظ لقطة الاسترجاع.", count),
-                                    format!(
-                                        "Applied {} tweak(s) successfully and saved rollback snapshot.",
-                                        count
+                                let (ar_msg, en_msg) = match restore_point_notice {
+                                    Some((rp_ar, rp_en)) => (
+                                        format!(
+                                            "تم تطبيق {} خياراً بنجاح وحفظ لقطة الاسترجاع. ({})",
+                                            count, rp_ar
+                                        ),
+                                        format!(
+                                            "Applied {} tweak(s) successfully and saved rollback snapshot. ({})",
+                                            count, rp_en
+                                        ),
                                     ),
-                                    false,
-                                );
+                                    None => (
+                                        format!(
+                                            "تم تطبيق {} خياراً بنجاح وحفظ لقطة الاسترجاع.",
+                                            count
+                                        ),
+                                        format!(
+                                            "Applied {} tweak(s) successfully and saved rollback snapshot.",
+                                            count
+                                        ),
+                                    ),
+                                };
+                                self.set_status(ar_msg, en_msg, false);
                             } else {
                                 self.show_batch_results_modal = true;
                                 let applied = res.applied_count();
@@ -1222,11 +1311,9 @@ impl TweakToolApp {
                             }
                         }
                         Err(e) => {
-                            self.set_status(
-                                format!("خطأ أثناء التطبيق:\n{}", e),
-                                format!("Error while applying:\n{}", e),
-                                true,
-                            );
+                            let ar_msg =
+                                error_ar.unwrap_or_else(|| format!("خطأ أثناء التطبيق:\n{}", e));
+                            self.set_status(ar_msg, format!("Error while applying:\n{}", e), true);
                         }
                     }
                 }
@@ -2229,6 +2316,61 @@ impl TweakToolApp {
         ordered_keys
     }
 
+    fn is_plan_review_loading(&self) -> bool {
+        matches!(
+            self.active_modal,
+            Some(ActiveModal::PlanReview(ref m)) if m.loading
+        )
+    }
+
+    fn open_plan_review(&mut self, ctx: &egui::Context, confirm_mode: bool) {
+        let ordered_keys = self.ordered_selected_keys();
+        self.next_plan_request_id = self.next_plan_request_id.wrapping_add(1);
+        let request_id = self.next_plan_request_id;
+
+        self.active_modal = Some(ActiveModal::PlanReview(Box::new(
+            PlanReviewModalState::loading(request_id, confirm_mode, ordered_keys.clone()),
+        )));
+
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        if std::thread::Builder::new()
+            .name("win-tweak-plan-preview".to_string())
+            .spawn(move || {
+                let catalog = catalog_slice();
+                let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
+                let plan = get_tweak_plan(&ordered_keys, &catalog_keys, true);
+                let diff = if plan.success {
+                    diff_keys(&ordered_keys, true).map_err(|e| e.to_string())
+                } else {
+                    Err(plan.message.clone())
+                };
+                let _ = tx.send(WorkerMessage::PlanPreviewReady {
+                    request_id,
+                    plan,
+                    diff,
+                });
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.active_modal = None;
+            self.set_status(
+                "تعذر تشغيل مهمة فحص الخطة في الخلفية.",
+                "Failed to spawn background plan review worker.",
+                true,
+            );
+        }
+    }
+
+    fn open_restore_confirm(&mut self) {
+        self.active_modal = Some(ActiveModal::RestoreConfirm(RestoreConfirmModalState {
+            last_snapshot: self.last_snapshot.clone(),
+            daemon_running: self.daemon.is_running(),
+        }));
+    }
+
     fn start_profile_export(&mut self, ctx: &egui::Context) {
         if self.is_busy {
             return;
@@ -2366,18 +2508,17 @@ impl TweakToolApp {
         }
     }
 
-    fn apply_selected(&mut self, ctx: &egui::Context) {
+    fn apply_selected_keys(
+        &mut self,
+        ctx: &egui::Context,
+        ordered_keys: Vec<String>,
+        create_restore_point: bool,
+    ) {
         if self.is_busy {
             return;
         }
 
-        let ordered_keys = self.ordered_selected_keys();
-
-        self.apply_keys(ctx, ordered_keys);
-    }
-
-    fn apply_keys(&mut self, ctx: &egui::Context, ordered_keys: Vec<String>) {
-        if self.is_busy || ordered_keys.is_empty() {
+        if ordered_keys.is_empty() {
             return;
         }
         self.is_busy = true;
@@ -2397,11 +2538,19 @@ impl TweakToolApp {
         };
         let daemon_snap = Arc::clone(&self.daemon.snapshot);
 
-        self.set_status(
-            "جارٍ تطبيق التعديلات المختارة وحفظ لقطة الاسترجاع...",
-            "Applying selected tweaks and saving rollback snapshot...",
-            false,
-        );
+        if create_restore_point {
+            self.set_status(
+                "جارٍ إنشاء نقطة استعادة النظام ثم تطبيق التعديلات المختارة...",
+                "Creating Windows System Restore Point and applying selected tweaks...",
+                false,
+            );
+        } else {
+            self.set_status(
+                "جارٍ تطبيق التعديلات المختارة وحفظ لقطة الاسترجاع...",
+                "Applying selected tweaks and saving rollback snapshot...",
+                false,
+            );
+        }
 
         let journal = Arc::clone(&self.journal);
         let tx = self.worker_tx.clone();
@@ -2417,12 +2566,60 @@ impl TweakToolApp {
                     s.active_games.clear();
                     s.timer_locked = false;
                 }
+
+                let mut restore_point_notice = None;
+                if create_restore_point {
+                    match create_system_restore_point("Win10-Tweak-Tool Pre-Apply Restore Point") {
+                        Ok(RestorePointResult::Created) => {}
+                        Ok(RestorePointResult::Throttled) => {
+                            restore_point_notice = Some((
+                                RestorePointResult::Throttled.message_ar().to_string(),
+                                RestorePointResult::Throttled.message_en().to_string(),
+                            ));
+                        }
+                        Ok(
+                            other @ (RestorePointResult::SkippedDisabled
+                            | RestorePointResult::Failed),
+                        ) => {
+                            let _ = tx.send(WorkerMessage::ApplyComplete {
+                                result: Err(other.message_en().to_string()),
+                                error_ar: Some(other.message_ar().to_string()),
+                                enable_auto_booster,
+                                enable_auto_ram,
+                                restore_point_notice: None,
+                            });
+                            ctx_clone.request_repaint();
+                            return;
+                        }
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            let _ = tx.send(WorkerMessage::ApplyComplete {
+                                result: Err(format!(
+                                    "Failed to create System Restore Point: {}",
+                                    err_str
+                                )),
+                                error_ar: Some(format!(
+                                    "فشل إنشاء نقطة استعادة النظام قبل التطبيق: {}",
+                                    err_str
+                                )),
+                                enable_auto_booster,
+                                enable_auto_ram,
+                                restore_point_notice: None,
+                            });
+                            ctx_clone.request_repaint();
+                            return;
+                        }
+                    }
+                }
+
                 let result =
                     invoke_tweak_batch(&ordered_keys, true, &journal).map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::ApplyComplete {
                     result,
+                    error_ar: None,
                     enable_auto_booster,
                     enable_auto_ram,
+                    restore_point_notice,
                 });
                 ctx_clone.request_repaint();
             })
@@ -2431,6 +2628,12 @@ impl TweakToolApp {
             self.is_busy = false;
             self.daemon_stopping = false;
         }
+    }
+
+    /// Applies an explicit key list without creating a new restore point
+    /// (used when retrying the remaining items of an earlier batch).
+    fn apply_keys(&mut self, ctx: &egui::Context, ordered_keys: Vec<String>) {
+        self.apply_selected_keys(ctx, ordered_keys, false);
     }
 
     fn retry_remaining_batch(&mut self, ctx: &egui::Context) {
@@ -2509,6 +2712,11 @@ impl TweakToolApp {
         let ordered_keys = self.ordered_selected_keys();
         let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
         let plan = get_tweak_plan(&ordered_keys, &catalog_keys, true);
+        let diff = if plan.success {
+            diff_keys(&ordered_keys, true).map_err(|e| e.to_string())
+        } else {
+            Err(plan.message.clone())
+        };
 
         if plan.success {
             let count = plan.items.len();
@@ -2524,7 +2732,11 @@ impl TweakToolApp {
                 true,
             );
         }
-        self.plan_review_modal = Some((plan, self.active_tab));
+        self.next_plan_request_id = self.next_plan_request_id.wrapping_add(1);
+        let request_id = self.next_plan_request_id;
+        self.active_modal = Some(ActiveModal::PlanReview(Box::new(
+            PlanReviewModalState::ready(request_id, false, ordered_keys, plan, diff),
+        )));
     }
 
     fn start_snapshots_load(&mut self, ctx: &egui::Context, announce: bool) {
@@ -2693,6 +2905,7 @@ impl TweakToolApp {
             || self.startup_loading
             || self.snapshots_loading
             || self.daemon_stopping
+            || self.is_plan_review_loading()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         } else {
@@ -2901,7 +3114,7 @@ impl TweakToolApp {
                                     builder.set_description(tooltip.logical().to_owned());
                                 });
                                 if resp.clicked() {
-                                    this.plan_review_modal = None;
+                                    this.close_plan_preview();
                                     this.selected_keys = p.keys.iter().cloned().collect();
                                     this.set_status(
                                         format!("تم اختيار تجهيز: {}", p.name_ar),
@@ -3006,7 +3219,7 @@ impl TweakToolApp {
                         let apply_btn =
                             localized_button_styled(ui, &apply_label, can_apply, |rt| rt);
                         if apply_btn.clicked() {
-                            self.apply_selected(ctx);
+                            self.open_plan_review(ctx, true);
                         }
 
                         // If not admin, show prominent Run as Admin button right next to Apply
@@ -3028,7 +3241,7 @@ impl TweakToolApp {
                         // Plan Preview Button
                         let plan_label = self.tr_fmt("📋 معاينة الخطة", "📋 Preview Plan");
                         if localized_button(ui, &plan_label).clicked() {
-                            self.preview_plan();
+                            self.open_plan_review(ctx, false);
                         }
 
                         // Rollback / Restore Button
@@ -3043,7 +3256,7 @@ impl TweakToolApp {
                             |rt| rt,
                         );
                         if restore_btn.clicked() {
-                            self.restore_defaults(ctx);
+                            self.open_restore_confirm();
                         }
 
                         // Quick Flush RAM
@@ -3303,6 +3516,12 @@ impl TweakToolApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             let main_name = raw_text(self.lang, "المحتوى الرئيسي والتعديلات", "Main Tweak Content");
             a11y::landmark_region(ui, "a11y_landmark_main", Role::Main, main_name, |ui| {
+                render_pending_restart_banner(
+                    ui,
+                    self.lang,
+                    self.theme,
+                    &mut self.pending_restart_keys,
+                );
                 // Top Toolbar: Search Bar + Select All / Deselect All
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -3391,8 +3610,37 @@ impl TweakToolApp {
             });
         });
 
-        // Floating Pre-Apply Plan Review Modal
-        self.render_plan_review_modal(ctx);
+        // ---------------- MODAL OVERLAYS: Plan Review, Rollback Confirm & Profile Diff ----------------
+        let modal_action = if let Some(ref mut modal) = self.active_modal {
+            render_active_modal(
+                ctx,
+                modal,
+                self.lang,
+                self.theme,
+                self.is_admin,
+                self.is_busy,
+            )
+        } else {
+            ModalAction::None
+        };
+
+        match modal_action {
+            ModalAction::None => {}
+            ModalAction::Close => {
+                self.active_modal = None;
+            }
+            ModalAction::ConfirmApply {
+                keys,
+                create_restore_point,
+            } => {
+                self.active_modal = None;
+                self.apply_selected_keys(ctx, keys, create_restore_point);
+            }
+            ModalAction::ConfirmRestore => {
+                self.active_modal = None;
+                self.restore_defaults(ctx);
+            }
+        }
         // Floating Batch Execution Results Modal
         self.render_batch_results_modal(ctx);
 
@@ -5187,351 +5435,6 @@ impl TweakToolApp {
         ui.add_space(5.0);
     }
 
-    fn render_plan_review_modal(&mut self, ctx: &egui::Context) {
-        let Some((plan, modal_tab)) = self.plan_review_modal.clone() else {
-            return;
-        };
-        if self.active_tab != modal_tab {
-            self.plan_review_modal = None;
-            return;
-        }
-
-        let palette = self.palette();
-        let mut close_modal = false;
-        let mut apply_now = false;
-
-        let total_count = plan.items.len();
-        let restart_count = plan.items.iter().filter(|i| i.requires_restart).count();
-        let warning_count = plan
-            .items
-            .iter()
-            .filter(|i| !i.advisories.is_empty() || !i.supported)
-            .count();
-
-        let raw_window_title = raw_text(
-            self.lang,
-            "مراجعة التعديلات المختارة",
-            "Review Selected Changes",
-        );
-
-        egui::Window::new(raw_window_title)
-            .id(egui::Id::new("plan_review_modal"))
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(true)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(540.0)
-            .max_width(680.0)
-            .max_height(440.0)
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .fill(palette.window_fill)
-                    .stroke(egui::Stroke::new(1.0, palette.inactive_border))
-                    .rounding(egui::Rounding::same(10.0))
-                    .inner_margin(egui::Margin::same(16.0)),
-            )
-            .show(ctx, |ui| {
-                // Header row with title and accessible close button in LTR order
-                let heading = self.tr_fmt("مراجعة التعديلات المختارة", "Review Selected Changes");
-                let close_btn = LocalizedText::new(
-                    "✖",
-                    raw_text(self.lang, "إغلاق معاينة الخطة", "Close plan review"),
-                );
-                split_header_row(
-                    ui,
-                    "plan_review_modal_header",
-                    |ui| {
-                        localized_strong(ui, &heading);
-                    },
-                    |ui| {
-                        if localized_icon_button(ui, &close_btn).clicked() {
-                            close_modal = true;
-                        }
-                    },
-                );
-
-                ui.add_space(4.0);
-                let summary = self.tr_lazy(
-                    || {
-                        format!(
-                            "{} خيار محدد · {} يتطلب إعادة تشغيل · {} تنبيه",
-                            total_count, restart_count, warning_count
-                        )
-                    },
-                    || {
-                        format!(
-                            "{} tweak(s) selected · {} require restart · {} advisory item(s)",
-                            total_count, restart_count, warning_count
-                        )
-                    },
-                );
-                localized_colored_label(ui, palette.text_muted, &summary);
-
-                if !plan.errors.is_empty() {
-                    ui.add_space(8.0);
-                    egui::Frame::none()
-                        .fill(ThemePalette::tint(palette.danger_fg, 36))
-                        .stroke(egui::Stroke::new(1.0, palette.danger_fg))
-                        .rounding(egui::Rounding::same(6.0))
-                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-                        .show(ui, |ui| {
-                            for err in &plan.errors {
-                                let err_text = LocalizedText::plain(err);
-                                localized_label_styled(ui, &err_text, true, |rt| {
-                                    rt.color(palette.danger_fg)
-                                });
-                            }
-                        });
-                }
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // Scrollable grouped item list: Advanced -> Caution -> Safe
-                egui::ScrollArea::vertical()
-                    .max_height(240.0)
-                    .show(ui, |ui| {
-                        if plan.items.is_empty() {
-                            let empty_lbl = self.tr_fmt(
-                                "لم يتم تحديد أي تعديلات بعد.",
-                                "No tweaks are currently selected.",
-                            );
-                            localized_colored_label(ui, palette.text_muted, &empty_lbl);
-                        } else {
-                            let tiers = [RiskTier::Advanced, RiskTier::Caution, RiskTier::Safe];
-                            for tier in tiers {
-                                let group_items: Vec<&PlanItem> = plan
-                                    .items
-                                    .iter()
-                                    .filter(|item| {
-                                        find_tweak(&item.key)
-                                            .map(|d| d.risk_tier)
-                                            .unwrap_or(RiskTier::Caution)
-                                            == tier
-                                    })
-                                    .collect();
-                                if group_items.is_empty() {
-                                    continue;
-                                }
-
-                                let (group_hdr, hdr_color, _) = self.risk_tier_badge(tier);
-                                localized_colored_label(ui, hdr_color, &group_hdr);
-                                ui.add_space(4.0);
-
-                                for item in group_items {
-                                    let def = find_tweak(&item.key);
-                                    let item_title = if let Some(d) = def {
-                                        self.tr_fmt(d.name_ar, d.name_en)
-                                    } else {
-                                        LocalizedText::plain(&item.key)
-                                    };
-                                    let has_warning = !item.supported
-                                        || !item.advisories.is_empty()
-                                        || def.is_some_and(|d| d.advisory_en.is_some());
-
-                                    let (frame_fill, frame_stroke) = if !item.supported {
-                                        (
-                                            ThemePalette::tint(palette.danger_fg, 36),
-                                            ThemePalette::tint(palette.danger_fg, 96),
-                                        )
-                                    } else if has_warning && item.sensitive {
-                                        (
-                                            ThemePalette::tint(palette.warning_fg, 28),
-                                            ThemePalette::tint(palette.warning_fg, 96),
-                                        )
-                                    } else {
-                                        (palette.inner_card_fill, palette.inactive_border)
-                                    };
-
-                                    egui::Frame::none()
-                                        .fill(frame_fill)
-                                        .stroke(egui::Stroke::new(1.0, frame_stroke))
-                                        .rounding(egui::Rounding::same(6.0))
-                                        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                localized_strong(ui, &item_title);
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                                        if !item.supported {
-                                                            let u = self.tr_fmt(
-                                                                "[غير متاح]",
-                                                                "[Unsupported]",
-                                                            );
-                                                            Self::render_badge_pill(
-                                                                ui,
-                                                                &u,
-                                                                palette.danger_fg,
-                                                                ThemePalette::tint(
-                                                                    palette.danger_fg,
-                                                                    40,
-                                                                ),
-                                                            );
-                                                        }
-                                                        if !item.reversible {
-                                                            let ir = self.tr_fmt(
-                                                                "[غير قابل للتراجع]",
-                                                                "[Irreversible]",
-                                                            );
-                                                            Self::render_badge_pill(
-                                                                ui,
-                                                                &ir,
-                                                                palette.warning_fg,
-                                                                ThemePalette::tint(
-                                                                    palette.warning_fg,
-                                                                    36,
-                                                                ),
-                                                            );
-                                                        }
-                                                        if item.requires_restart {
-                                                            let rs = self.tr_fmt(
-                                                                "[إعادة تشغيل]",
-                                                                "[Restart]",
-                                                            );
-                                                            Self::render_badge_pill(
-                                                                ui,
-                                                                &rs,
-                                                                palette.info_fg,
-                                                                ThemePalette::tint(
-                                                                    palette.info_fg,
-                                                                    36,
-                                                                ),
-                                                            );
-                                                        }
-                                                    },
-                                                );
-                                            });
-
-                                            for reason in &item.reasons {
-                                                let r_txt = LocalizedText::plain(format!(
-                                                    "✖ {}",
-                                                    reason
-                                                ));
-                                                localized_label_styled(ui, &r_txt, true, |rt| {
-                                                    rt.small().color(palette.danger_fg)
-                                                });
-                                            }
-
-                                            for adv in &item.advisories {
-                                                let adv_max_chars =
-                                                    ((ui.available_width() - 24.0) / 9.0)
-                                                        .max(24.0)
-                                                        as usize;
-                                                let localized_adv = if self.lang == AppLang::Arabic
-                                                {
-                                                    if let Some(d) = def {
-                                                        if d.advisory_en == Some(adv.as_str()) {
-                                                            if let Some(ar) = d.advisory_ar {
-                                                                LocalizedText::shaped_wrapped(
-                                                                    format!("⚠ {}", ar),
-                                                                    adv_max_chars,
-                                                                )
-                                                            } else {
-                                                                LocalizedText::plain(format!(
-                                                                    "⚠ {}",
-                                                                    adv
-                                                                ))
-                                                            }
-                                                        } else if adv.contains("restart") {
-                                                            LocalizedText::shaped_wrapped(
-                                                                "⚠ قد يلزم إعادة تشغيل الجهاز لتفعيل هذا التعديل.",
-                                                                adv_max_chars,
-                                                            )
-                                                        } else if adv.contains("cannot be fully undone")
-                                                        {
-                                                            LocalizedText::shaped_wrapped(
-                                                                "⚠ لا يمكن التراجع الكامل عن هذا الإجراء عبر لقطة الإعدادات.",
-                                                                adv_max_chars,
-                                                            )
-                                                        } else if adv.contains("Review the effect") {
-                                                            LocalizedText::shaped_wrapped(
-                                                                "⚠ راجع تأثير هذا التعديل على الأمان والخدمات وتوافق التطبيقات.",
-                                                                adv_max_chars,
-                                                            )
-                                                        } else {
-                                                            LocalizedText::plain(format!(
-                                                                "⚠ {}",
-                                                                adv
-                                                            ))
-                                                        }
-                                                    } else {
-                                                        LocalizedText::plain(format!("⚠ {}", adv))
-                                                    }
-                                                } else {
-                                                    LocalizedText::plain(format!("⚠ {}", adv))
-                                                };
-
-                                                localized_label_styled(
-                                                    ui,
-                                                    &localized_adv,
-                                                    true,
-                                                    |rt| rt.small().color(palette.warning_fg),
-                                                );
-                                            }
-                                        });
-                                    ui.add_space(4.0);
-                                }
-                                ui.add_space(4.0);
-                            }
-                        }
-                    });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                if !self.is_admin {
-                    let admin_note = self.tr_fmt(
-                        "للمعاينة فقط: يتطلب التطبيق الفعلي تشغيل الأداة كمسؤول.",
-                        "Read-only preview: applying changes requires running as Administrator.",
-                    );
-                    localized_colored_label(ui, palette.warning_fg, &admin_note);
-                    ui.add_space(6.0);
-                }
-
-                // Footer action buttons in strict LTR order
-                let can_apply = self.is_admin
-                    && plan.success
-                    && !self.is_busy
-                    && !plan.items.is_empty();
-                let cancel_label = self.tr_fmt("إلغاء", "Cancel");
-                let apply_label = self.tr_lazy(
-                    || format!("تطبيق المحدد ({})", total_count),
-                    || format!("Apply Selected ({})", total_count),
-                );
-                split_header_row(
-                    ui,
-                    "plan_review_modal_footer",
-                    |_ui| {},
-                    |ui| {
-                        if localized_button(ui, &cancel_label).clicked() {
-                            close_modal = true;
-                        }
-                        if localized_button_styled(ui, &apply_label, can_apply, |rt| {
-                            rt.strong().color(palette.success_fg)
-                        })
-                        .clicked()
-                        {
-                            apply_now = true;
-                            close_modal = true;
-                        }
-                    },
-                );
-            });
-
-        if close_modal {
-            self.plan_review_modal = None;
-        }
-        if apply_now {
-            self.apply_selected(ctx);
-        }
-    }
-
     fn render_snapshots_view(&mut self, ui: &mut egui::Ui) {
         if self.snapshots.is_none() && !self.snapshots_loading {
             self.start_snapshots_load(ui.ctx(), false);
@@ -6106,7 +6009,7 @@ impl TweakToolApp {
         } else if let Some((path, filename, keys)) = restore_snapshot_action {
             self.start_snapshot_restore(ui.ctx(), path, filename, keys);
         } else if restore_all_clicked {
-            self.restore_defaults(ui.ctx());
+            self.open_restore_confirm();
         } else if rp_clicked {
             self.start_restore_point(ui.ctx());
         }
@@ -7550,11 +7453,33 @@ mod tests {
             let plan_pos = find_text_center(&out.shapes, "Preview Plan")
                 .expect("Preview Plan button must be visible");
             let _ = click_at(&ctx, &mut app, size, plan_pos);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.is_plan_review_loading() && std::time::Instant::now() < deadline {
+                app.poll_worker_results(None);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                !app.is_plan_review_loading(),
+                "Preset '{}' plan review worker timed out",
+                name
+            );
+            if let Some(ActiveModal::PlanReview(ref modal)) = app.active_modal {
+                let plan = modal
+                    .plan
+                    .as_ref()
+                    .expect("Plan review modal must populate plan");
+                assert!(
+                    plan.success,
+                    "Preset '{}' failed Preview Plan: {}",
+                    name, plan.message
+                );
+            }
             assert!(
                 !app.status_is_error,
                 "Preset '{}' failed Preview Plan: {}",
                 name, app.status_message
             );
+            app.active_modal = None;
 
             // Dry-run apply the exact preset keys
             let keys: Vec<String> = app.selected_keys.iter().cloned().collect();
@@ -7610,11 +7535,33 @@ mod tests {
             let plan_pos = find_text_center(&out.shapes, "Preview Plan")
                 .expect("Preview Plan button must exist");
             let _ = click_at(&ctx, &mut app, size, plan_pos);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.is_plan_review_loading() && std::time::Instant::now() < deadline {
+                app.poll_worker_results(None);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                !app.is_plan_review_loading(),
+                "Select All on {:?} plan review worker timed out",
+                tab
+            );
+            if let Some(ActiveModal::PlanReview(ref modal)) = app.active_modal {
+                let plan = modal
+                    .plan
+                    .as_ref()
+                    .expect("Plan review modal must populate plan");
+                assert!(
+                    plan.success,
+                    "Select All on {:?} caused plan conflict: {}",
+                    tab, plan.message
+                );
+            }
             assert!(
                 !app.status_is_error,
                 "Select All on {:?} caused plan conflict: {}",
                 tab, app.status_message
             );
+            app.active_modal = None;
         }
 
         // Dry-run apply the combined Select-All set across ALL 11 tabs
@@ -8436,6 +8383,327 @@ mod tests {
     }
 
     #[test]
+    fn test_plan_review_modal_loading_ready_and_stale_request_ignored() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_admin = true;
+        app.selected_keys = ["telemetry", "fast_startup", "debloat"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // Build a deterministic plan + diff payload
+        let catalog = catalog_slice();
+        let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
+        let keys = app.ordered_selected_keys();
+        let plan = get_tweak_plan(&keys, &catalog_keys, true);
+        let diff_report = ProfileDiffReport {
+            profile_path: None,
+            total_options: keys.len(),
+            checksum_verified: None,
+            expected_checksum: None,
+            calculated_checksum: None,
+            items: vec![
+                win_tweak_core::models::RegistryDiffItem {
+                    tweak_key: "telemetry".to_string(),
+                    path: "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection"
+                        .to_string(),
+                    name: "AllowTelemetry".to_string(),
+                    kind: "DWord".to_string(),
+                    current_value: Some(1.into()),
+                    proposed_value: 0.into(),
+                    will_change: true,
+                },
+                win_tweak_core::models::RegistryDiffItem {
+                    tweak_key: "fast_startup".to_string(),
+                    path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power"
+                        .to_string(),
+                    name: "HiberbootEnabled".to_string(),
+                    kind: "DWord".to_string(),
+                    current_value: Some(0.into()),
+                    proposed_value: 0.into(),
+                    will_change: false,
+                },
+            ],
+            changes_count: 1,
+            unchanged_count: 1,
+            uncovered_operations: vec![
+                "debloat: Removes user-installed bloatware packages via PowerShell AppX cmdlets"
+                    .to_string(),
+            ],
+        };
+
+        // Deterministically verify loading spinner UI and stale request_id filtering
+        let deterministic_req_id = 9001;
+        app.active_modal = Some(ActiveModal::PlanReview(Box::new(
+            PlanReviewModalState::loading(deterministic_req_id, true, keys.clone()),
+        )));
+        assert!(!app.is_busy);
+        assert!(app.is_plan_review_loading());
+
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let loading_out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(
+            &loading_out.shapes,
+            "Analyzing execution plan and computing dry-run registry diffs..."
+        )
+        .is_some());
+
+        // Stale request_id must be ignored while modal remains in loading state
+        let _ = app.worker_tx.send(WorkerMessage::PlanPreviewReady {
+            request_id: deterministic_req_id + 1,
+            plan: plan.clone(),
+            diff: Ok(diff_report.clone()),
+        });
+        app.poll_worker_results(None);
+        assert!(app.is_plan_review_loading());
+
+        let (unsupported, irreversible, _sensitive, restart) =
+            review_modal::plan_warning_summary(&plan);
+        assert_eq!(unsupported, 0);
+        assert!(irreversible >= 1, "debloat must be marked irreversible");
+        assert!(restart >= 1, "fast_startup must require restart");
+
+        // Verify diff filtering helper
+        assert_eq!(
+            review_modal::filter_diff_items(&diff_report, true, "").len(),
+            1
+        );
+        assert_eq!(
+            review_modal::filter_diff_items(&diff_report, false, "").len(),
+            2
+        );
+        assert_eq!(
+            review_modal::filter_diff_items(&diff_report, false, "Hiberboot").len(),
+            1
+        );
+
+        let _ = app.worker_tx.send(WorkerMessage::PlanPreviewReady {
+            request_id: deterministic_req_id,
+            plan,
+            diff: Ok(diff_report),
+        });
+        app.poll_worker_results(None);
+        assert!(!app.is_plan_review_loading());
+
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let ready_out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&ready_out.shapes, "AllowTelemetry").is_some());
+        assert!(find_text_center(&ready_out.shapes, "Confirm & Apply (3)").is_some());
+
+        // End-to-end background worker test via open_plan_review must not spawn apply batch
+        app.open_plan_review(&ctx, true);
+        assert!(!app.is_busy);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.is_plan_review_loading() && std::time::Instant::now() < deadline {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.is_plan_review_loading());
+        assert!(!app.is_busy);
+    }
+
+    #[test]
+    fn test_restore_confirm_modal_and_pending_restart_banner() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_admin = true;
+        app.last_snapshot =
+            Some("C:\\Users\\Test\\WindowsTweakTool_Backup\\snapshot_001.json".to_string());
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // Opening restore confirmation modal must not spawn restore worker
+        app.open_restore_confirm();
+        assert!(!app.is_busy);
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let modal_out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&modal_out.shapes, "Confirm & Restore").is_some());
+        assert!(find_text_center(&modal_out.shapes, "snapshot_001.json").is_some());
+
+        // Close modal and simulate ApplyComplete with restart-requiring tweaks
+        app.active_modal = None;
+        let batch = BatchResult {
+            success: true,
+            results: vec![
+                win_tweak_core::operations::BatchResultItem {
+                    key: "fast_startup".to_string(),
+                    status: win_tweak_core::operations::BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                },
+                win_tweak_core::operations::BatchResultItem {
+                    key: "telemetry".to_string(),
+                    status: win_tweak_core::operations::BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                },
+            ],
+            snapshot_path: None,
+            message: "Applied 2 tweaks".to_string(),
+            title: "Done".to_string(),
+            icon: "Information".to_string(),
+        };
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Ok(batch),
+            error_ar: None,
+            enable_auto_booster: false,
+            enable_auto_ram: false,
+            restore_point_notice: None,
+        });
+        app.poll_worker_results(None);
+        assert_eq!(app.pending_restart_keys, vec!["fast_startup".to_string()]);
+
+        let banner_out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        assert!(
+            find_text_center(&banner_out.shapes, "Restart Required: 1 applied tweak(s)").is_some()
+        );
+        assert!(find_text_center(&banner_out.shapes, "Dismiss").is_some());
+    }
+
+    #[test]
+    fn test_modals_and_restart_banner_arabic_accesskit_and_all_themes() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.is_admin = true;
+        app.pending_restart_keys = vec!["fast_startup".to_string(), "gamemode".to_string()];
+
+        let catalog = catalog_slice();
+        let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
+        let keys = vec![
+            "telemetry".to_string(),
+            "fast_startup".to_string(),
+            "debloat".to_string(),
+        ];
+        let plan = get_tweak_plan(&keys, &catalog_keys, true);
+        let diff_report = ProfileDiffReport {
+            profile_path: None,
+            total_options: keys.len(),
+            checksum_verified: None,
+            expected_checksum: None,
+            calculated_checksum: None,
+            items: vec![win_tweak_core::models::RegistryDiffItem {
+                tweak_key: "telemetry".to_string(),
+                path: "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection".to_string(),
+                name: "AllowTelemetry".to_string(),
+                kind: "DWord".to_string(),
+                current_value: None,
+                proposed_value: 0.into(),
+                will_change: true,
+            }],
+            changes_count: 1,
+            unchanged_count: 0,
+            uncovered_operations: vec!["debloat: Removes user-installed bloatware".to_string()],
+        };
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        let themes = [
+            AppTheme::DarkObsidian,
+            AppTheme::MidnightOled,
+            AppTheme::CyberNeon,
+        ];
+        let langs = [AppLang::Arabic, AppLang::English];
+
+        for theme in themes {
+            app.theme = theme;
+            for lang in langs {
+                app.set_lang(lang);
+
+                // 1. Plan review modal (Diffs tab + Advisories tab)
+                let mut state = PlanReviewModalState::loading(1, true, keys.clone());
+                state.apply_result(plan.clone(), Ok(diff_report.clone()));
+                state.active_tab = review_modal::ReviewModalTab::Diffs;
+                app.active_modal = Some(ActiveModal::PlanReview(Box::new(state)));
+
+                let out_diffs = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                let update_diffs = out_diffs
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit update expected for plan review diffs tab");
+                for (_, node) in &update_diffs.nodes {
+                    if let Some(name) = node.name() {
+                        assert!(
+                            !contains_presentation_forms(name),
+                            "AccessKit node leaked Presentation Forms-B in diffs modal ({:?}, {:?}): {:?}",
+                            theme,
+                            lang,
+                            name
+                        );
+                    }
+                }
+
+                if let Some(ActiveModal::PlanReview(ref mut m)) = app.active_modal {
+                    m.active_tab = review_modal::ReviewModalTab::Advisories;
+                }
+                let out_adv = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                let update_adv = out_adv
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit update expected for plan review advisories tab");
+                for (_, node) in &update_adv.nodes {
+                    if let Some(name) = node.name() {
+                        assert!(
+                            !contains_presentation_forms(name),
+                            "AccessKit node leaked Presentation Forms-B in advisories modal ({:?}, {:?}): {:?}",
+                            theme,
+                            lang,
+                            name
+                        );
+                    }
+                }
+
+                // 2. Restore confirmation modal
+                app.open_restore_confirm();
+                let out_restore = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                let update_restore = out_restore
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit update expected for restore confirm modal");
+                for (_, node) in &update_restore.nodes {
+                    if let Some(name) = node.name() {
+                        assert!(
+                            !contains_presentation_forms(name),
+                            "AccessKit node leaked Presentation Forms-B in restore modal ({:?}, {:?}): {:?}",
+                            theme,
+                            lang,
+                            name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_theme_palettes_meet_wcag_aa_contrast() {
         for theme in AppTheme::ALL {
             let p = theme.palette();
@@ -9094,8 +9362,10 @@ mod tests {
 
         let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
             result: Ok(failed_batch),
+            error_ar: None,
             enable_auto_booster: false,
             enable_auto_ram: false,
+            restore_point_notice: None,
         });
         app.poll_worker_results(None);
 
