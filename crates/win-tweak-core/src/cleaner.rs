@@ -772,7 +772,26 @@ fn get_protected_paths_cache() -> Arc<ProtectedPathsCache> {
         }
     }
 
-    // Protect default backup directory and personal user directories
+    // Protect machine-wide backup directory under %ProgramData%\WindowsTweakTool
+    let default_backup = crate::journal::Journal::default_dir();
+    for bkp in [
+        Some(default_backup.clone()),
+        default_backup.parent().map(Path::to_path_buf),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(c) = dunce::canonicalize(&bkp) {
+            let norm = normalize_path_key(&c);
+            push_unique(&mut strictly_protected_prefixes, norm.clone());
+            push_unique(&mut protected_dirs, norm);
+        }
+        let norm = normalize_path_key(&bkp);
+        push_unique(&mut strictly_protected_prefixes, norm.clone());
+        push_unique(&mut protected_dirs, norm);
+    }
+
+    // Protect legacy user-profile backup directory and personal user directories
     if let Some(ref up) = key.vars[0] {
         let up_path = PathBuf::from(up);
         let bkp = up_path.join("WindowsTweakTool_Backup");
