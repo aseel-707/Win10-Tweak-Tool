@@ -410,16 +410,10 @@ struct AppxRestoreBatchItem {
     family: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AppxRestorePlanItem {
-    payload: AppxRestoreBatchItem,
-    invalid_family_fallback: bool,
-}
-
 fn prepare_appx_restore_batch<F>(
     entries: &[AppxSnapshotEntry],
     is_safe_manifest: F,
-) -> (Vec<Option<Result<()>>>, Vec<AppxRestorePlanItem>)
+) -> (Vec<Option<Result<()>>>, Vec<AppxRestoreBatchItem>)
 where
     F: Fn(&std::path::Path) -> bool,
 {
@@ -449,13 +443,14 @@ where
             None => None,
         };
 
-        let (validated_family, invalid_family_fallback) = if entry.package_family_name.is_empty() {
-            (None, false)
+        let validated_family = if entry.package_family_name.is_empty() {
+            None
         } else if crate::is_valid_appx_name(&entry.package_family_name) {
-            (Some(entry.package_family_name.clone()), false)
+            Some(entry.package_family_name.clone())
         } else if validated_manifest.is_some() {
-            // Do not pass invalid family name to PowerShell; return TweakError::Safety only if manifest fails.
-            (None, true)
+            // Never pass an invalid family name to PowerShell; rely on manifest restore and
+            // preserve its actual failure reason if it fails.
+            None
         } else {
             results[idx] = Some(Err(TweakError::Safety(format!(
                 "Refusing invalid AppX package family name during rollback: {}",
@@ -472,13 +467,10 @@ where
             continue;
         }
 
-        runnable.push(AppxRestorePlanItem {
-            payload: AppxRestoreBatchItem {
-                idx,
-                manifest: validated_manifest,
-                family: validated_family,
-            },
-            invalid_family_fallback,
+        runnable.push(AppxRestoreBatchItem {
+            idx,
+            manifest: validated_manifest,
+            family: validated_family,
         });
     }
 
@@ -488,22 +480,17 @@ where
 fn resolve_appx_restore_results(
     entries: &[AppxSnapshotEntry],
     mut results: Vec<Option<Result<()>>>,
-    runnable: &[AppxRestorePlanItem],
+    runnable: &[AppxRestoreBatchItem],
     batch_results: &BatchCommandResults,
     fallback_err: Option<&str>,
 ) -> Vec<Result<()>> {
     for item in runnable {
-        let idx = item.payload.idx;
+        let idx = item.idx;
         let entry = &entries[idx];
         let key = idx.to_string();
 
         if batch_results.ok.contains(&key) {
             results[idx] = Some(Ok(()));
-        } else if item.invalid_family_fallback {
-            results[idx] = Some(Err(TweakError::Safety(format!(
-                "Refusing invalid AppX package family name during rollback: {}",
-                entry.package_family_name
-            ))));
         } else if let Some(msg) = batch_results.err.get(&key).filter(|m| !m.is_empty()) {
             results[idx] = Some(Err(TweakError::Debloat(format!(
                 "Failed to reinstall or register package {}: {}",
@@ -558,8 +545,7 @@ pub fn restore_appx_packages(entries: &[AppxSnapshotEntry]) -> Vec<Result<()>> {
         );
     }
 
-    let payloads: Vec<&AppxRestoreBatchItem> = runnable.iter().map(|r| &r.payload).collect();
-    let json_payload = match serde_json::to_string(&payloads) {
+    let json_payload = match serde_json::to_string(&runnable) {
         Ok(json) => json,
         Err(e) => {
             let msg = format!("Failed to serialize AppX restore batch: {}", e);
@@ -777,21 +763,35 @@ mod tests {
         let (pre_results, runnable) = prepare_appx_restore_batch(&entries, |_| true);
         assert_eq!(runnable.len(), 2);
         // Invalid family names must be stripped from the PowerShell JSON payload
-        assert_eq!(runnable[0].payload.family, None);
-        assert!(runnable[0].invalid_family_fallback);
-        assert_eq!(runnable[1].payload.family, None);
-        assert!(runnable[1].invalid_family_fallback);
+        assert_eq!(runnable[0].family, None);
+        assert_eq!(runnable[1].family, None);
 
-        // Simulate entry 0 manifest succeeding and entry 1 manifest failing
+        // Simulate entry 0 manifest succeeding and entry 1 manifest failing:
+        // entry 1 must preserve the actual manifest failure reason rather than
+        // replacing it with the invalid family name error.
         let batch = parse_batch_output("OK:0\nERR:1|Manifest missing\n");
         let final_results =
             resolve_appx_restore_results(&entries, pre_results, &runnable, &batch, None);
         assert!(final_results[0].is_ok());
-        assert!(matches!(final_results[1], Err(TweakError::Safety(_))));
-        assert!(final_results[1]
-            .as_ref()
-            .unwrap_err()
-            .to_string()
-            .contains("invalid AppX package family name"));
+        assert!(matches!(final_results[1], Err(TweakError::Debloat(_))));
+        let err_msg = final_results[1].as_ref().unwrap_err().to_string();
+        assert!(err_msg.contains("Manifest missing"));
+        assert!(!err_msg.contains("invalid AppX package family name"));
+
+        // Fallback PowerShell error must also be preserved rather than overwritten
+        let (pre_results_fb, runnable_fb) = prepare_appx_restore_batch(&entries, |_| true);
+        let fb_results = resolve_appx_restore_results(
+            &entries,
+            pre_results_fb,
+            &runnable_fb,
+            &BatchCommandResults::default(),
+            Some("PowerShell spawn error: access denied"),
+        );
+        for res in fb_results {
+            assert!(matches!(res, Err(TweakError::Debloat(_))));
+            let msg = res.unwrap_err().to_string();
+            assert!(msg.contains("PowerShell spawn error: access denied"));
+            assert!(!msg.contains("invalid AppX package family name"));
+        }
     }
 }

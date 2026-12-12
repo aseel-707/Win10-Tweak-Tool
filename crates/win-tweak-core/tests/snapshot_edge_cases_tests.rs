@@ -351,24 +351,167 @@ fn failed_completion_keeps_transaction_locked_and_retryable() {
 #[test]
 fn baseline_write_failure_must_be_retried_before_reuse() {
     use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::LockFile;
+
     let tmp = tempdir().unwrap();
     let journal = Journal::new(Some(tmp.path().into())).unwrap();
     let path = journal.start_snapshot(&["retry".into()]).unwrap();
+    let wal_path = std::path::PathBuf::from(format!("{}.wal", path.display()));
     journal.set_current_key(Some("retry".into()));
     let key = r"HKCU:\Software\WinTweakTest\ReadOnlyCapture";
-    let reader = fs::OpenOptions::new()
+
+    let locker = fs::OpenOptions::new()
         .read(true)
-        .share_mode(1)
-        .open(&path)
+        .write(true)
+        .share_mode(1 | 2 | 4)
+        .open(&wal_path)
         .unwrap();
+    unsafe {
+        LockFile(HANDLE(locker.as_raw_handle()), 0, 0, u32::MAX, u32::MAX).unwrap();
+    }
+
     assert!(journal.save_registry_original_state(key, "value").is_err());
     assert!(journal.save_registry_original_state(key, "value").is_err());
-    drop(reader);
+    drop(locker);
     journal.save_registry_original_state(key, "value").unwrap();
     assert_eq!(
         Journal::read_json_snapshot(&path).unwrap().registry.len(),
         1
     );
+}
+
+#[test]
+fn test_wal_crash_recovery_with_truncated_trailing_line() {
+    use std::io::Write;
+    use win_tweak_core::registry::{
+        reg_get_raw, reg_remove_key_if_empty, reg_remove_value, reg_set_raw,
+    };
+
+    let tmp = tempdir().unwrap();
+    let test_key = r"HKCU:\Software\WinTweakTest_WalCrashRecovery";
+    let _ = reg_remove_value(test_key, "CrashVal1");
+    let _ = reg_remove_value(test_key, "CrashVal2");
+    let _ = reg_remove_key_if_empty(test_key);
+
+    reg_set_raw(test_key, "CrashVal1", &json!(10u32), "DWord").unwrap();
+    reg_set_raw(test_key, "CrashVal2", &json!("orig"), "String").unwrap();
+
+    let snap_path = {
+        let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+        let path = journal
+            .start_snapshot(&["opt_a".to_string(), "opt_b".to_string()])
+            .unwrap();
+        journal.set_current_key(Some("opt_a".to_string()));
+        journal
+            .set_reg(test_key, "CrashVal1", &json!(99u32), "DWord")
+            .unwrap();
+
+        journal.set_current_key(Some("opt_b".to_string()));
+        // Second owner claims CrashVal1 and also mutates CrashVal2
+        journal
+            .set_reg(test_key, "CrashVal1", &json!(100u32), "DWord")
+            .unwrap();
+        journal
+            .set_reg(test_key, "CrashVal2", &json!("mutated"), "String")
+            .unwrap();
+
+        // Drop journal without calling complete_snapshot to simulate abrupt crash
+        path
+    };
+
+    let wal_path = std::path::PathBuf::from(format!("{}.wal", snap_path.display()));
+    assert!(
+        wal_path.exists(),
+        "WAL sidecar must exist after mid-batch crash"
+    );
+
+    // Simulate a partial trailing line written right as power failed (no trailing newline)
+    {
+        let mut wal_file = fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+        wal_file
+            .write_all(br#"{"op":"Registry","id":"hkcu:\software\truncated","entry":{"Path":"HKCU:\Software"#)
+            .unwrap();
+        wal_file.flush().unwrap();
+    }
+
+    // Replaying via read_json_snapshot must recover both committed entries and ignore the truncated tail
+    let recovered = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(recovered.status, "InProgress");
+    assert_eq!(recovered.registry.len(), 2);
+    let entry1 = recovered
+        .find_registry_entry(test_key, "CrashVal1")
+        .expect("CrashVal1 must be recovered from WAL");
+    assert_eq!(entry1.value, Some(json!(10u32)));
+    assert_eq!(entry1.owners, vec!["opt_a", "opt_b"]);
+    let entry2 = recovered
+        .find_registry_entry(test_key, "CrashVal2")
+        .expect("CrashVal2 must be recovered from WAL");
+    assert_eq!(entry2.value, Some(json!("orig")));
+    assert_eq!(entry2.owners, vec!["opt_b"]);
+
+    // Reverting on next launch must restore all committed entries and clean up the WAL sidecar
+    let recovery_journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let restored_count = recovery_journal.revert(&[]).unwrap();
+    assert_eq!(restored_count, 2);
+
+    let (_, val1) = reg_get_raw(test_key, "CrashVal1").unwrap().unwrap();
+    assert_eq!(val1, json!(10u32));
+    let (_, val2) = reg_get_raw(test_key, "CrashVal2").unwrap().unwrap();
+    assert_eq!(val2, json!("orig"));
+    assert!(
+        !wal_path.exists(),
+        "Leftover WAL sidecar must be deleted after restore"
+    );
+
+    let final_snap = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(final_snap.status, "Restored");
+
+    let _ = reg_remove_value(test_key, "CrashVal1");
+    let _ = reg_remove_value(test_key, "CrashVal2");
+    let _ = reg_remove_key_if_empty(test_key);
+}
+
+#[test]
+fn test_completed_snapshot_is_valid_v3_with_no_wal_or_tmp_leftovers() {
+    use win_tweak_core::registry::{reg_remove_key_if_empty, reg_remove_value};
+
+    let tmp = tempdir().unwrap();
+    let test_key = r"HKCU:\Software\WinTweakTest_WalCleanComplete";
+    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    let snap_path = journal.start_snapshot(&["clean_opt".to_string()]).unwrap();
+    journal.set_current_key(Some("clean_opt".to_string()));
+    journal
+        .set_reg(test_key, "CleanVal1", &json!(1u32), "DWord")
+        .unwrap();
+    journal
+        .set_reg(test_key, "CleanVal2", &json!(2u32), "DWord")
+        .unwrap();
+    journal.set_current_key(None);
+    journal.complete_snapshot("Completed", &[]).unwrap();
+
+    // Verify clean JSON Schema v3 file on disk with zero .wal or .tmp files remaining
+    let raw = fs::read_to_string(&snap_path).unwrap();
+    let parsed: Snapshot = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed.version, 3);
+    assert_eq!(parsed.status, "Completed");
+    assert_eq!(parsed.registry.len(), 2);
+
+    for entry in fs::read_dir(tmp.path()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.ends_with(".wal") && !name.ends_with(".tmp"),
+            "Unexpected leftover sidecar/temp file after completion: {}",
+            name
+        );
+    }
+
+    let _ = journal.revert(&[]);
+    let _ = reg_remove_value(test_key, "CleanVal1");
+    let _ = reg_remove_value(test_key, "CleanVal2");
+    let _ = reg_remove_key_if_empty(test_key);
 }
 
 #[test]
