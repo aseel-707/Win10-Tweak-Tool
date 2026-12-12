@@ -292,7 +292,7 @@ fn test_services_handle_safety_on_invalid_service() {
 #[test]
 fn test_journal_atomic_write_and_double_write_prevention() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
     let test_key = "HKCU:\\Software\\WinTweakTest_JournalDoubleWrite";
 
     // Initialize base registry value: Initial = 100
@@ -409,7 +409,7 @@ fn test_reg_remove_key_if_empty_root_guard() {
 #[test]
 fn test_journal_case_insensitive_and_slash_deduplication() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
     let key1 = "hkcu:/software/WinTweakTest_SlashCase";
     let key2 = "HKCU:\\Software\\wintweaktest_slashcase";
 

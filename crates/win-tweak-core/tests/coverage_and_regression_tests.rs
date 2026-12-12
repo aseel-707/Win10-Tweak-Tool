@@ -188,7 +188,8 @@ fn test_catalog_all_non_gui_tweaks_dry_run_cleanly() {
 #[test]
 fn test_invoke_tweak_batch_empty_unknown_unsupported_and_dry_run() {
     let tmp = tempdir().unwrap();
-    let live_journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let live_journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
     // 1. Empty keys rejected before snapshot creation
     let empty_err = invoke_tweak_batch(&[], false, &live_journal).unwrap_err();
@@ -207,7 +208,7 @@ fn test_invoke_tweak_batch_empty_unknown_unsupported_and_dry_run() {
     assert!(!live_journal.is_active());
 
     // Verify no snapshot JSON files were created on disk for rejected batches
-    let snap_files: Vec<_> = fs::read_dir(tmp.path())
+    let snap_files: Vec<_> = fs::read_dir(&snap_dir)
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("snapshot_"))
@@ -242,7 +243,7 @@ fn test_invoke_tweak_batch_empty_unknown_unsupported_and_dry_run() {
 #[test]
 fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
     let keys = vec![
         "safe".to_string(),
         "cleanup".to_string(), // reversible == false
@@ -413,7 +414,7 @@ fn test_journal_dry_run_values_equivalent_edge_matrix() {
 #[test]
 fn test_journal_mutations_without_active_snapshot_rejected() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
     assert!(!journal.is_active());
 
     let reg_err = journal
@@ -504,7 +505,7 @@ fn test_journal_file_move_rollback_collision_keeps_partially_restored() {
 #[test]
 fn test_journal_save_service_original_state_nonexistent_service() {
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
     let fake_svc = "WinTweakNonExistentService_Cov_99999";
 
     let snap_path = journal.start_snapshot(&["svc_test".to_string()]).unwrap();
@@ -858,7 +859,7 @@ fn test_network_apply_dns_provider_dry_run_and_unknown_provider() {
     assert!(apply_dns_provider("dns_cf", &dry).is_ok());
 
     let tmp = tempdir().unwrap();
-    let live = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let live = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
     let err = apply_dns_provider("nonexistent_dns_provider_xyz", &live).unwrap_err();
     assert!(
         matches!(err, TweakError::Network(_)),

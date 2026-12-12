@@ -8,6 +8,7 @@ pub mod widgets;
 use bidi::{shape_arabic, shape_arabic_wrapped, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -16,9 +17,9 @@ use widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_checkbox_with_description, localized_colored_label, localized_heading,
     localized_label, localized_label_styled, localized_selectable_label, localized_strong,
-    localized_tab, localized_text_edit_singleline, set_root_language,
+    localized_tab, localized_text_edit_singleline, localized_wrapped_label, set_root_language,
 };
-use win_tweak_core::catalog::{catalog_slice, find_tweak};
+use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
 use win_tweak_core::get_hardware_profile;
 use win_tweak_core::is_elevated;
 use win_tweak_core::journal::Journal;
@@ -32,7 +33,7 @@ use win_tweak_core::measure_system_responsiveness;
 use win_tweak_core::network::benchmark_dns_providers;
 use win_tweak_core::network::DnsBenchmarkResult;
 use win_tweak_core::operations::{invoke_tweak_batch, BatchItemStatus, BatchResult};
-use win_tweak_core::plan::get_tweak_plan;
+use win_tweak_core::plan::{get_tweak_plan, PlanItem, TweakPlan};
 use win_tweak_core::presets::presets_map;
 use win_tweak_core::recommend_preset;
 use win_tweak_core::{
@@ -44,7 +45,7 @@ use win_tweak_core::{
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
-#[derive(PartialEq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum AppTheme {
     DarkObsidian,
     MidnightOled,
@@ -57,6 +58,26 @@ pub enum AppLang {
     English,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
+pub enum RiskFilter {
+    #[default]
+    All,
+    Safe,
+    Caution,
+    Advanced,
+}
+
+impl RiskFilter {
+    pub fn matches(self, tier: RiskTier) -> bool {
+        match self {
+            RiskFilter::All => true,
+            RiskFilter::Safe => tier == RiskTier::Safe,
+            RiskFilter::Caution => tier == RiskTier::Caution,
+            RiskFilter::Advanced => tier == RiskTier::Advanced,
+        }
+    }
+}
+
 impl AppLang {
     /// Returns the BCP-47 language tag for AccessKit root node metadata.
     pub fn bcp47_code(self) -> &'static str {
@@ -67,7 +88,7 @@ impl AppLang {
     }
 }
 
-#[derive(PartialEq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum ActiveTab {
     Security,
     Gaming,
@@ -618,6 +639,8 @@ pub struct TweakToolApp {
     active_tab: ActiveTab,
     selected_keys: HashSet<String>,
     search_query: String,
+    risk_filter: RiskFilter,
+    plan_review_modal: Option<(TweakPlan, ActiveTab)>,
     system: System,
     status_message: String,
     status_bilingual: Option<(String, String)>,
@@ -695,6 +718,91 @@ fn save_lang_pref(lang: AppLang) {
     }
 }
 
+const RELAUNCH_SESSION_MAX_AGE_SECS: u64 = 120;
+const RELAUNCH_ADMIN_ARGS: &str = "--gui --restore-session";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RelaunchSession {
+    selected_keys: Vec<String>,
+    active_tab: ActiveTab,
+    theme: AppTheme,
+    search_query: String,
+    apps_selected: Vec<String>,
+    saved_at_unix_secs: u64,
+}
+
+fn unix_timestamp_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn relaunch_session_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|d| {
+        std::path::PathBuf::from(d)
+            .join("WindowsTweakTool")
+            .join("relaunch_session.json")
+    })
+}
+
+fn has_reparse_point_component(path: &std::path::Path) -> bool {
+    if win_tweak_core::cleaner::is_reparse_point(path) {
+        return true;
+    }
+    if let Some(parent) = path.parent() {
+        if win_tweak_core::cleaner::is_reparse_point(parent) {
+            return true;
+        }
+    }
+    false
+}
+
+fn save_relaunch_session_to(path: &std::path::Path, session: &RelaunchSession) -> bool {
+    if let Some(dir) = path.parent() {
+        if win_tweak_core::cleaner::is_reparse_point(dir) {
+            return false;
+        }
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        if win_tweak_core::cleaner::is_reparse_point(dir) {
+            return false;
+        }
+    }
+    if win_tweak_core::cleaner::is_reparse_point(path) {
+        return false;
+    }
+    let Ok(json) = serde_json::to_string(session) else {
+        return false;
+    };
+    std::fs::write(path, json).is_ok()
+}
+
+fn remove_relaunch_session_at(path: &std::path::Path) {
+    if has_reparse_point_component(path) {
+        return;
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn consume_relaunch_session_at(
+    path: &std::path::Path,
+    now_unix_secs: u64,
+) -> Option<RelaunchSession> {
+    if has_reparse_point_component(path) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    remove_relaunch_session_at(path);
+
+    let session: RelaunchSession = serde_json::from_str(&raw).ok()?;
+    if now_unix_secs.abs_diff(session.saved_at_unix_secs) > RELAUNCH_SESSION_MAX_AGE_SECS {
+        return None;
+    }
+    Some(session)
+}
+
 fn dirs_or_desktop() -> std::path::PathBuf {
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
         let desk = std::path::PathBuf::from(userprofile).join("Desktop");
@@ -766,6 +874,8 @@ impl Default for TweakToolApp {
             active_tab: ActiveTab::Security,
             selected_keys: default_keys,
             search_query: String::new(),
+            risk_filter: RiskFilter::All,
+            plan_review_modal: None,
             system: sys,
             status_message: default_ar.clone(),
             status_bilingual: Some((default_ar.clone(), default_en)),
@@ -879,6 +989,36 @@ impl TweakToolApp {
     /// Sets the search query filter text.
     pub fn set_search_query(&mut self, query: impl Into<String>) {
         self.search_query = query.into();
+    }
+
+    /// Sets the active risk-tier filter chip.
+    pub fn set_risk_filter(&mut self, filter: RiskFilter) {
+        self.risk_filter = filter;
+    }
+
+    /// Returns the active risk-tier filter chip.
+    pub fn risk_filter(&self) -> RiskFilter {
+        self.risk_filter
+    }
+
+    /// Replaces the currently selected tweak keys (useful for tests and presets).
+    pub fn set_selected_keys(&mut self, keys: HashSet<String>) {
+        self.selected_keys = keys;
+    }
+
+    /// Opens the pre-apply plan review modal for the currently selected tweaks.
+    pub fn open_plan_preview(&mut self) {
+        self.preview_plan();
+    }
+
+    /// Closes the pre-apply plan review modal if open.
+    pub fn close_plan_preview(&mut self) {
+        self.plan_review_modal = None;
+    }
+
+    /// Returns true while the pre-apply plan review modal is open.
+    pub fn is_plan_modal_open(&self) -> bool {
+        self.plan_review_modal.is_some()
     }
 
     /// Sets whether a background worker operation is currently marked busy.
@@ -1792,17 +1932,93 @@ impl TweakToolApp {
         self.applied_theme = Some(self.theme);
     }
 
-    fn relaunch_as_admin(&mut self) {
-        if win_tweak_core::relaunch_as_admin() {
+    fn capture_relaunch_session(&self, saved_at_unix_secs: u64) -> RelaunchSession {
+        let mut selected_keys: Vec<String> = self.selected_keys.iter().cloned().collect();
+        selected_keys.sort();
+        let mut apps_selected: Vec<String> = self.apps_selected.iter().cloned().collect();
+        apps_selected.sort();
+        RelaunchSession {
+            selected_keys,
+            active_tab: self.active_tab,
+            theme: self.theme,
+            search_query: self.search_query.clone(),
+            apps_selected,
+            saved_at_unix_secs,
+        }
+    }
+
+    fn apply_relaunch_session(&mut self, session: RelaunchSession) {
+        self.selected_keys.clear();
+        for key in session.selected_keys {
+            if find_tweak(&key).is_some() {
+                self.select_key(&key);
+            }
+        }
+        self.active_tab = session.active_tab;
+        self.theme = session.theme;
+        self.applied_theme = None;
+        self.search_query = session.search_query;
+        self.apps_selected = session.apps_selected.into_iter().collect();
+        self.set_status(
+            "تمت الترقية لمسؤول واستعادة جلستك السابقة.",
+            "Elevated to Administrator and restored your previous session.",
+            false,
+        );
+    }
+
+    fn restore_relaunch_session_from(
+        &mut self,
+        path: &std::path::Path,
+        now_unix_secs: u64,
+    ) -> bool {
+        if let Some(session) = consume_relaunch_session_at(path, now_unix_secs) {
+            self.apply_relaunch_session(session);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn restore_relaunch_session(&mut self) -> bool {
+        let Some(path) = relaunch_session_path() else {
+            return false;
+        };
+        self.restore_relaunch_session_from(&path, unix_timestamp_now())
+    }
+
+    fn relaunch_as_admin_with<F>(&mut self, session_path: Option<&std::path::Path>, relaunch: F)
+    where
+        F: FnOnce(&str) -> bool,
+    {
+        let saved = session_path
+            .map(|path| {
+                let session = self.capture_relaunch_session(unix_timestamp_now());
+                save_relaunch_session_to(path, &session)
+            })
+            .unwrap_or(false);
+
+        if relaunch(RELAUNCH_ADMIN_ARGS) {
             self.daemon.stop();
             std::process::exit(0);
         } else {
+            if saved {
+                if let Some(path) = session_path {
+                    remove_relaunch_session_at(path);
+                }
+            }
             self.set_status(
                 "تم إلغاء أو فشل طلب الترقية لمسؤول (UAC).",
                 "UAC elevation was cancelled or failed.",
                 true,
             );
         }
+    }
+
+    fn relaunch_as_admin(&mut self) {
+        self.relaunch_as_admin_with(
+            relaunch_session_path().as_deref(),
+            win_tweak_core::relaunch_as_admin_with_args,
+        );
     }
 
     fn is_dns_key(key: &str) -> bool {
@@ -2038,10 +2254,11 @@ impl TweakToolApp {
         } else {
             self.set_status(
                 format!("تعذر تجهيز الخطة: {}", plan.message),
-                plan.message,
+                plan.message.clone(),
                 true,
             );
         }
+        self.plan_review_modal = Some((plan, self.active_tab));
     }
 
     fn start_snapshots_load(&mut self, ctx: &egui::Context, announce: bool) {
@@ -2386,7 +2603,18 @@ impl TweakToolApp {
                         ] {
                             if let Some(p) = presets.get(name) {
                                 let label = this.tr_fmt(&p.name_ar, &p.name_en);
-                                if localized_button(ui, &label).clicked() {
+                                let preset_count = p.keys.len();
+                                let tooltip_ar =
+                                    format!("{} ({} خيار)", p.description_ar, preset_count);
+                                let tooltip_en =
+                                    format!("{} ({} tweaks)", p.description_en, preset_count);
+                                let tooltip = this.tr_wrapped(&tooltip_ar, &tooltip_en, 42);
+                                let resp = localized_button(ui, &label);
+                                ui.ctx().accesskit_node_builder(resp.id, |builder| {
+                                    builder.set_description(tooltip.logical().to_owned());
+                                });
+                                if resp.clicked() {
+                                    this.plan_review_modal = None;
                                     this.selected_keys = p.keys.iter().cloned().collect();
                                     this.set_status(
                                         format!("تم اختيار تجهيز: {}", p.name_ar),
@@ -2394,6 +2622,9 @@ impl TweakToolApp {
                                         false,
                                     );
                                 }
+                                resp.on_hover_ui(|ui| {
+                                    localized_wrapped_label(ui, &tooltip);
+                                });
                             }
                         }
                     };
@@ -2775,6 +3006,37 @@ impl TweakToolApp {
                     }
                 });
 
+                // Dedicated Risk-tier filter bar (All / Safe / Caution / Advanced)
+                if self.active_tab != ActiveTab::Restore || !self.search_query.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let filter_lbl = self.tr_fmt("مستوى الخطورة:", "Risk Filter:");
+                        localized_colored_label(
+                            ui,
+                            egui::Color32::from_rgb(148, 163, 184),
+                            &filter_lbl,
+                        );
+                        for (variant, ar, en) in [
+                            (RiskFilter::All, "الكل", "All"),
+                            (RiskFilter::Safe, "آمن", "Safe"),
+                            (RiskFilter::Caution, "حذر", "Caution"),
+                            (RiskFilter::Advanced, "متقدم", "Advanced"),
+                        ] {
+                            let chip_label = self.tr_fmt(ar, en);
+                            if localized_selectable_label(
+                                ui,
+                                self.risk_filter == variant,
+                                &chip_label,
+                            )
+                            .clicked()
+                            {
+                                self.risk_filter = variant;
+                            }
+                        }
+                    });
+                }
+
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -2785,6 +3047,10 @@ impl TweakToolApp {
             });
         });
 
+        // Floating Pre-Apply Plan Review Modal
+        self.render_plan_review_modal(ctx);
+
+        // Floating Batch Execution Results Modal
         self.render_batch_results_modal(ctx);
     }
 
@@ -3268,9 +3534,12 @@ impl TweakToolApp {
             let matches: Vec<_> = catalog
                 .iter()
                 .filter(|t| {
-                    t.key.to_lowercase().contains(&query)
-                        || t.name_en.to_lowercase().contains(&query)
-                        || t.name_ar.contains(&query)
+                    self.risk_filter.matches(t.risk_tier)
+                        && (t.key.to_lowercase().contains(&query)
+                            || t.name_en.to_lowercase().contains(&query)
+                            || t.name_ar.contains(&query)
+                            || t.description_en.to_lowercase().contains(&query)
+                            || t.description_ar.contains(&query))
                 })
                 .collect();
 
@@ -3325,10 +3594,21 @@ impl TweakToolApp {
 
         // 4. Normal Category Tab Mode
         let target_keys = self.active_tab.keys();
+        let mut rendered_count = 0usize;
         for key in target_keys {
             if let Some(def) = find_tweak(key) {
-                self.render_tweak_card(ui, def);
+                if self.risk_filter.matches(def.risk_tier) {
+                    self.render_tweak_card(ui, def);
+                    rendered_count += 1;
+                }
             }
+        }
+        if !target_keys.is_empty() && rendered_count == 0 {
+            let empty_msg = self.tr_fmt(
+                "لا توجد تعديلات تطابق مستوى الخطورة المحدد في هذه الفئة.",
+                "No tweaks match the selected risk filter in this category.",
+            );
+            localized_colored_label(ui, egui::Color32::from_rgb(148, 163, 184), &empty_msg);
         }
     }
 
@@ -3950,6 +4230,41 @@ impl TweakToolApp {
         }
     }
 
+    fn render_badge_pill(
+        ui: &mut egui::Ui,
+        label: &LocalizedText,
+        fg: egui::Color32,
+        bg: egui::Color32,
+    ) {
+        egui::Frame::none()
+            .fill(bg)
+            .rounding(egui::Rounding::same(10.0))
+            .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+            .show(ui, |ui| {
+                localized_label_styled(ui, label, false, |rt| rt.small().strong().color(fg));
+            });
+    }
+
+    fn risk_tier_badge(&self, tier: RiskTier) -> (LocalizedText, egui::Color32, egui::Color32) {
+        match tier {
+            RiskTier::Safe => (
+                self.tr_fmt("[آمن]", "[Safe]"),
+                egui::Color32::from_rgb(78, 222, 163),
+                egui::Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+            ),
+            RiskTier::Caution => (
+                self.tr_fmt("[حذر]", "[Caution]"),
+                egui::Color32::from_rgb(255, 185, 95),
+                egui::Color32::from_rgba_unmultiplied(226, 145, 0, 38),
+            ),
+            RiskTier::Advanced => (
+                self.tr_fmt("[متقدم]", "[Advanced]"),
+                egui::Color32::from_rgb(255, 180, 171),
+                egui::Color32::from_rgba_unmultiplied(147, 0, 10, 64),
+            ),
+        }
+    }
+
     fn render_tweak_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -3963,6 +4278,14 @@ impl TweakToolApp {
         };
 
         let raw_title = raw_text(self.lang, def.name_ar, def.name_en);
+        let raw_desc = raw_text(self.lang, def.description_ar, def.description_en);
+        let raw_advisory = match self.lang {
+            AppLang::Arabic => def.advisory_ar,
+            AppLang::English => def.advisory_en,
+        };
+
+        let (risk_label, risk_fg, risk_bg) = self.risk_tier_badge(def.risk_tier);
+        let restart_label = self.tr_fmt("[إعادة تشغيل]", "[Restart]");
         let unsupp_label = self.tr_fmt("[غير متاح]", "[Unsupported]");
         let rev_label = if !def.reversible {
             self.tr_fmt("[غير قابل للتراجع]", "[Irreversible]")
@@ -3971,7 +4294,11 @@ impl TweakToolApp {
         };
         let gui_label = self.tr_fmt("[واجهة فقط]", "[GUI Only]");
 
-        let mut badge_parts: Vec<&str> = Vec::with_capacity(3);
+        let mut badge_parts: Vec<&str> = Vec::with_capacity(6);
+        badge_parts.push(risk_label.logical());
+        if def.requires_restart {
+            badge_parts.push(restart_label.logical());
+        }
         if is_unsupported {
             badge_parts.push(unsupp_label.logical());
         }
@@ -3979,20 +4306,21 @@ impl TweakToolApp {
         if def.gui_only {
             badge_parts.push(gui_label.logical());
         }
-        let badge_description = badge_parts.join(" ");
+        let mut accessible_description = format!("{} — {}", badge_parts.join(" "), raw_desc);
+        if let Some(adv) = raw_advisory {
+            accessible_description.push_str(" — ");
+            accessible_description.push_str(adv);
+        }
 
         a11y::tweak_card_group(ui, ("a11y_tweak_card", def.key), raw_title, |ui| {
-            let badge_reserve = if is_unsupported { 110.0 } else { 0.0 }
-                + if !def.reversible { 125.0 } else { 95.0 }
-                + if def.gui_only { 85.0 } else { 0.0 }
-                + 36.0;
-            let max_chars = ((ui.available_width() - badge_reserve) / 8.0).max(26.0) as usize;
+            let max_chars = ((ui.available_width() - 64.0) / 10.0).max(18.0) as usize;
             let title = if self.lang == AppLang::Arabic {
                 LocalizedText::shaped_wrapped(def.name_ar, max_chars)
             } else {
                 LocalizedText::new(wrap_plain_words(def.name_en, max_chars), def.name_en)
             };
 
+            // Row 1: Checkbox + Title (full card width to avoid overlap/clipping at narrow widths)
             ui.horizontal(|ui| {
                 if is_unsupported {
                     let tooltip = self.tr_fmt(
@@ -4004,7 +4332,7 @@ impl TweakToolApp {
                         false,
                         &mut checked,
                         &title,
-                        Some(&badge_description),
+                        Some(&accessible_description),
                     )
                     .on_disabled_hover_ui(|ui| {
                         localized_label(ui, &tooltip);
@@ -4014,7 +4342,7 @@ impl TweakToolApp {
                     true,
                     &mut checked,
                     &title,
-                    Some(&badge_description),
+                    Some(&accessible_description),
                 )
                 .changed()
                 {
@@ -4024,36 +4352,465 @@ impl TweakToolApp {
                         self.selected_keys.remove(def.key);
                     }
                 }
+            });
 
-                // Metadata Badges on the right
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if is_unsupported {
-                        localized_colored_label(
-                            ui,
-                            egui::Color32::from_rgb(239, 68, 68),
-                            &unsupp_label,
+            // Row 2: Indented badge strip + wrapped localized description + optional inline advisory callout
+            ui.add_space(3.0);
+            let wrap_label = self.lang != AppLang::Arabic;
+            egui::Frame::none()
+                .inner_margin(egui::Margin {
+                    left: 22.0,
+                    right: 0.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        Self::render_badge_pill(ui, &risk_label, risk_fg, risk_bg);
+
+                        if def.requires_restart {
+                            Self::render_badge_pill(
+                                ui,
+                                &restart_label,
+                                egui::Color32::from_rgb(123, 208, 255),
+                                egui::Color32::from_rgba_unmultiplied(0, 166, 224, 38),
+                            );
+                        }
+
+                        let (rev_fg, rev_bg) = if !def.reversible {
+                            (
+                                egui::Color32::from_rgb(255, 185, 95),
+                                egui::Color32::from_rgba_unmultiplied(226, 145, 0, 38),
+                            )
+                        } else {
+                            (
+                                egui::Color32::from_rgb(78, 222, 163),
+                                egui::Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+                            )
+                        };
+                        Self::render_badge_pill(ui, &rev_label, rev_fg, rev_bg);
+
+                        if def.gui_only {
+                            Self::render_badge_pill(
+                                ui,
+                                &gui_label,
+                                egui::Color32::from_rgb(123, 208, 255),
+                                egui::Color32::from_rgba_unmultiplied(0, 166, 224, 38),
+                            );
+                        }
+
+                        if is_unsupported {
+                            Self::render_badge_pill(
+                                ui,
+                                &unsupp_label,
+                                egui::Color32::from_rgb(255, 180, 171),
+                                egui::Color32::from_rgba_unmultiplied(147, 0, 10, 64),
+                            );
+                        }
+                    });
+
+                    ui.add_space(3.0);
+                    let desc_max_chars = ((ui.available_width() - 32.0) / 10.0).max(18.0) as usize;
+                    let desc_text =
+                        self.tr_wrapped(def.description_ar, def.description_en, desc_max_chars);
+                    localized_label_styled(ui, &desc_text, wrap_label, |rt| {
+                        rt.color(egui::Color32::from_rgb(187, 202, 191))
+                    });
+
+                    if let (Some(adv_ar), Some(adv_en)) = (def.advisory_ar, def.advisory_en) {
+                        ui.add_space(5.0);
+                        let adv_ar_prefixed = format!("⚠ {}", adv_ar);
+                        let adv_en_prefixed = format!("⚠ {}", adv_en);
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgba_unmultiplied(226, 145, 0, 26))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgba_unmultiplied(255, 185, 95, 85),
+                            ))
+                            .rounding(egui::Rounding::same(6.0))
+                            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                            .show(ui, |ui| {
+                                let adv_max_chars =
+                                    ((ui.available_width() - 28.0) / 10.0).max(16.0) as usize;
+                                let adv_text = self.tr_wrapped(
+                                    &adv_ar_prefixed,
+                                    &adv_en_prefixed,
+                                    adv_max_chars,
+                                );
+                                localized_label_styled(ui, &adv_text, wrap_label, |rt| {
+                                    rt.small().color(egui::Color32::from_rgb(255, 185, 95))
+                                });
+                            });
+                    }
+                });
+        });
+
+        ui.add_space(5.0);
+    }
+
+    fn render_plan_review_modal(&mut self, ctx: &egui::Context) {
+        let Some((plan, modal_tab)) = self.plan_review_modal.clone() else {
+            return;
+        };
+        if self.active_tab != modal_tab {
+            self.plan_review_modal = None;
+            return;
+        }
+
+        let mut close_modal = false;
+        let mut apply_now = false;
+
+        let total_count = plan.items.len();
+        let restart_count = plan.items.iter().filter(|i| i.requires_restart).count();
+        let warning_count = plan
+            .items
+            .iter()
+            .filter(|i| !i.advisories.is_empty() || !i.supported)
+            .count();
+
+        let raw_window_title = raw_text(
+            self.lang,
+            "مراجعة التعديلات المختارة",
+            "Review Selected Changes",
+        );
+
+        egui::Window::new(raw_window_title)
+            .id(egui::Id::new("plan_review_modal"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(540.0)
+            .max_width(680.0)
+            .max_height(440.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(egui::Color32::from_rgb(28, 32, 38))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgb(60, 74, 66),
+                    ))
+                    .rounding(egui::Rounding::same(10.0))
+                    .inner_margin(egui::Margin::same(16.0)),
+            )
+            .show(ctx, |ui| {
+                // Header row with title and accessible close button
+                ui.horizontal(|ui| {
+                    let heading =
+                        self.tr_fmt("مراجعة التعديلات المختارة", "Review Selected Changes");
+                    localized_strong(ui, &heading);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let close_btn = LocalizedText::new(
+                            "✖",
+                            raw_text(self.lang, "إغلاق معاينة الخطة", "Close plan review"),
                         );
+                        if localized_button(ui, &close_btn).clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                let summary = self.tr_lazy(
+                    || {
+                        format!(
+                            "{} خيار محدد · {} يتطلب إعادة تشغيل · {} تنبيه",
+                            total_count, restart_count, warning_count
+                        )
+                    },
+                    || {
+                        format!(
+                            "{} tweak(s) selected · {} require restart · {} advisory item(s)",
+                            total_count, restart_count, warning_count
+                        )
+                    },
+                );
+                localized_colored_label(ui, egui::Color32::from_rgb(187, 202, 191), &summary);
+
+                if !plan.errors.is_empty() {
+                    ui.add_space(8.0);
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgba_unmultiplied(147, 0, 10, 50))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgb(239, 68, 68),
+                        ))
+                        .rounding(egui::Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                        .show(ui, |ui| {
+                            for err in &plan.errors {
+                                let err_text = LocalizedText::plain(err);
+                                localized_label_styled(ui, &err_text, true, |rt| {
+                                    rt.color(egui::Color32::from_rgb(255, 180, 171))
+                                });
+                            }
+                        });
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Scrollable grouped item list: Advanced -> Caution -> Safe
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        if plan.items.is_empty() {
+                            let empty_lbl = self.tr_fmt(
+                                "لم يتم تحديد أي تعديلات بعد.",
+                                "No tweaks are currently selected.",
+                            );
+                            localized_colored_label(
+                                ui,
+                                egui::Color32::from_rgb(148, 163, 184),
+                                &empty_lbl,
+                            );
+                        } else {
+                            let tiers = [RiskTier::Advanced, RiskTier::Caution, RiskTier::Safe];
+                            for tier in tiers {
+                                let group_items: Vec<&PlanItem> = plan
+                                    .items
+                                    .iter()
+                                    .filter(|item| {
+                                        find_tweak(&item.key)
+                                            .map(|d| d.risk_tier)
+                                            .unwrap_or(RiskTier::Caution)
+                                            == tier
+                                    })
+                                    .collect();
+                                if group_items.is_empty() {
+                                    continue;
+                                }
+
+                                let (group_hdr, hdr_color, _) = self.risk_tier_badge(tier);
+                                localized_colored_label(ui, hdr_color, &group_hdr);
+                                ui.add_space(4.0);
+
+                                for item in group_items {
+                                    let def = find_tweak(&item.key);
+                                    let item_title = if let Some(d) = def {
+                                        self.tr_fmt(d.name_ar, d.name_en)
+                                    } else {
+                                        LocalizedText::plain(&item.key)
+                                    };
+                                    let has_warning = !item.supported
+                                        || !item.advisories.is_empty()
+                                        || def.is_some_and(|d| d.advisory_en.is_some());
+
+                                    let (frame_fill, frame_stroke) = if !item.supported {
+                                        (
+                                            egui::Color32::from_rgba_unmultiplied(147, 0, 10, 38),
+                                            egui::Color32::from_rgba_unmultiplied(255, 180, 171, 90),
+                                        )
+                                    } else if has_warning && item.sensitive {
+                                        (
+                                            egui::Color32::from_rgba_unmultiplied(226, 145, 0, 24),
+                                            egui::Color32::from_rgba_unmultiplied(255, 185, 95, 85),
+                                        )
+                                    } else {
+                                        (
+                                            egui::Color32::from_rgb(20, 24, 30),
+                                            egui::Color32::from_rgb(45, 55, 65),
+                                        )
+                                    };
+
+                                    egui::Frame::none()
+                                        .fill(frame_fill)
+                                        .stroke(egui::Stroke::new(1.0, frame_stroke))
+                                        .rounding(egui::Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                localized_strong(ui, &item_title);
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        if !item.supported {
+                                                            let u = self.tr_fmt(
+                                                                "[غير متاح]",
+                                                                "[Unsupported]",
+                                                            );
+                                                            Self::render_badge_pill(
+                                                                ui,
+                                                                &u,
+                                                                egui::Color32::from_rgb(
+                                                                    255, 180, 171,
+                                                                ),
+                                                                egui::Color32::from_rgba_unmultiplied(
+                                                                    147, 0, 10, 64,
+                                                                ),
+                                                            );
+                                                        }
+                                                        if !item.reversible {
+                                                            let ir = self.tr_fmt(
+                                                                "[غير قابل للتراجع]",
+                                                                "[Irreversible]",
+                                                            );
+                                                            Self::render_badge_pill(
+                                                                ui,
+                                                                &ir,
+                                                                egui::Color32::from_rgb(
+                                                                    255, 185, 95,
+                                                                ),
+                                                                egui::Color32::from_rgba_unmultiplied(
+                                                                    226, 145, 0, 38,
+                                                                ),
+                                                            );
+                                                        }
+                                                        if item.requires_restart {
+                                                            let rs = self.tr_fmt(
+                                                                "[إعادة تشغيل]",
+                                                                "[Restart]",
+                                                            );
+                                                            Self::render_badge_pill(
+                                                                ui,
+                                                                &rs,
+                                                                egui::Color32::from_rgb(
+                                                                    123, 208, 255,
+                                                                ),
+                                                                egui::Color32::from_rgba_unmultiplied(
+                                                                    0, 166, 224, 38,
+                                                                ),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+
+                                            for reason in &item.reasons {
+                                                let r_txt = LocalizedText::plain(format!(
+                                                    "✖ {}",
+                                                    reason
+                                                ));
+                                                localized_label_styled(ui, &r_txt, true, |rt| {
+                                                    rt.small().color(egui::Color32::from_rgb(
+                                                        255, 180, 171,
+                                                    ))
+                                                });
+                                            }
+
+                                            for adv in &item.advisories {
+                                                let adv_max_chars =
+                                                    ((ui.available_width() - 24.0) / 9.0)
+                                                        .max(24.0)
+                                                        as usize;
+                                                let localized_adv = if self.lang == AppLang::Arabic
+                                                {
+                                                    if let Some(d) = def {
+                                                        if d.advisory_en == Some(adv.as_str()) {
+                                                            if let Some(ar) = d.advisory_ar {
+                                                                LocalizedText::shaped_wrapped(
+                                                                    format!("⚠ {}", ar),
+                                                                    adv_max_chars,
+                                                                )
+                                                            } else {
+                                                                LocalizedText::plain(format!(
+                                                                    "⚠ {}",
+                                                                    adv
+                                                                ))
+                                                            }
+                                                        } else if adv.contains("restart") {
+                                                            LocalizedText::shaped_wrapped(
+                                                                "⚠ قد يلزم إعادة تشغيل الجهاز لتفعيل هذا التعديل.",
+                                                                adv_max_chars,
+                                                            )
+                                                        } else if adv.contains("cannot be fully undone")
+                                                        {
+                                                            LocalizedText::shaped_wrapped(
+                                                                "⚠ لا يمكن التراجع الكامل عن هذا الإجراء عبر لقطة الإعدادات.",
+                                                                adv_max_chars,
+                                                            )
+                                                        } else if adv.contains("Review the effect") {
+                                                            LocalizedText::shaped_wrapped(
+                                                                "⚠ راجع تأثير هذا التعديل على الأمان والخدمات وتوافق التطبيقات.",
+                                                                adv_max_chars,
+                                                            )
+                                                        } else {
+                                                            LocalizedText::plain(format!(
+                                                                "⚠ {}",
+                                                                adv
+                                                            ))
+                                                        }
+                                                    } else {
+                                                        LocalizedText::plain(format!("⚠ {}", adv))
+                                                    }
+                                                } else {
+                                                    LocalizedText::plain(format!("⚠ {}", adv))
+                                                };
+
+                                                localized_label_styled(
+                                                    ui,
+                                                    &localized_adv,
+                                                    true,
+                                                    |rt| {
+                                                        rt.small().color(egui::Color32::from_rgb(
+                                                            255, 185, 95,
+                                                        ))
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                                ui.add_space(4.0);
+                            }
+                        }
+                    });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                if !self.is_admin {
+                    let admin_note = self.tr_fmt(
+                        "للمعاينة فقط: يتطلب التطبيق الفعلي تشغيل الأداة كمسؤول.",
+                        "Read-only preview: applying changes requires running as Administrator.",
+                    );
+                    localized_colored_label(
+                        ui,
+                        egui::Color32::from_rgb(245, 158, 11),
+                        &admin_note,
+                    );
+                    ui.add_space(6.0);
+                }
+
+                // Footer action buttons
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_apply = self.is_admin
+                        && plan.success
+                        && !self.is_busy
+                        && !plan.items.is_empty();
+                    let apply_label = self.tr_lazy(
+                        || format!("تطبيق المحدد ({})", total_count),
+                        || format!("Apply Selected ({})", total_count),
+                    );
+                    if localized_button_styled(ui, &apply_label, can_apply, |rt| {
+                        rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
+                    })
+                    .clicked()
+                    {
+                        apply_now = true;
+                        close_modal = true;
                     }
 
-                    let rev_color = if !def.reversible {
-                        egui::Color32::from_rgb(245, 158, 11)
-                    } else {
-                        egui::Color32::from_rgb(16, 185, 129)
-                    };
-                    localized_colored_label(ui, rev_color, &rev_label);
-
-                    if def.gui_only {
-                        localized_colored_label(
-                            ui,
-                            egui::Color32::from_rgb(56, 189, 248),
-                            &gui_label,
-                        );
+                    let cancel_label = self.tr_fmt("إلغاء", "Cancel");
+                    if localized_button(ui, &cancel_label).clicked() {
+                        close_modal = true;
                     }
                 });
             });
-        });
 
-        ui.add_space(4.0);
+        if close_modal {
+            self.plan_review_modal = None;
+        }
+        if apply_now {
+            self.apply_selected(ctx);
+        }
     }
 
     fn render_snapshots_view(&mut self, ui: &mut egui::Ui) {
@@ -5272,7 +6029,7 @@ fn wrap_plain_words(text: &str, max_chars: usize) -> String {
     lines.join("\n")
 }
 
-pub fn run_gui() -> eframe::Result<()> {
+pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1040.0, 720.0])
@@ -5346,6 +6103,9 @@ pub fn run_gui() -> eframe::Result<()> {
             cc.egui_ctx.set_fonts(fonts);
             let mut app = TweakToolApp::default();
             app.set_lang(load_lang_pref());
+            if restore_session {
+                app.restore_relaunch_session();
+            }
             set_root_language(&cc.egui_ctx, app.lang.bcp47_code());
             Ok(Box::new(app))
         }),
@@ -6762,6 +7522,177 @@ mod tests {
         assert!(app
             .status_message
             .contains("Startup programs list refreshed successfully"));
+    }
+
+    fn unique_test_session_path(label: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!(
+                "win_tweak_gui_session_{}_{}_{}",
+                label,
+                std::process::id(),
+                id
+            ))
+            .join("relaunch_session.json")
+    }
+
+    #[test]
+    fn test_relaunch_session_round_trip_restores_state_and_deletes_file() {
+        let path = unique_test_session_path("round_trip");
+        let now = 1_700_000_100;
+
+        let mut source = TweakToolApp::default();
+        wait_for_worker_idle(&mut source, std::time::Duration::from_secs(5));
+        source.selected_keys.clear();
+        source.select_key("telemetry");
+        source.select_key("gamemode");
+        source.active_tab = ActiveTab::Gaming;
+        source.theme = AppTheme::CyberNeon;
+        source.search_query = "latency".to_string();
+        source.apps_selected.insert("Git.Git".to_string());
+        source.apps_selected.insert("Discord.Discord".to_string());
+
+        let captured = source.capture_relaunch_session(now);
+        assert!(save_relaunch_session_to(&path, &captured));
+        assert!(path.exists());
+
+        let mut restored = TweakToolApp::default();
+        wait_for_worker_idle(&mut restored, std::time::Duration::from_secs(5));
+        restored.set_lang(AppLang::English);
+
+        assert!(restored.restore_relaunch_session_from(&path, now + 30));
+        assert!(!path.exists(), "session file must be deleted after consume");
+        assert_eq!(restored.active_tab, ActiveTab::Gaming);
+        assert_eq!(restored.theme, AppTheme::CyberNeon);
+        assert_eq!(restored.search_query, "latency");
+        assert_eq!(
+            restored.selected_keys,
+            HashSet::from(["telemetry".to_string(), "gamemode".to_string()])
+        );
+        assert_eq!(
+            restored.apps_selected,
+            HashSet::from(["Git.Git".to_string(), "Discord.Discord".to_string()])
+        );
+        assert!(!restored.status_is_error);
+        assert_eq!(
+            restored.status_message,
+            "Elevated to Administrator and restored your previous session."
+        );
+        restored.set_lang(AppLang::Arabic);
+        assert_eq!(
+            restored.status_message,
+            "تمت الترقية لمسؤول واستعادة جلستك السابقة."
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_relaunch_session_expired_or_malformed_falls_back_and_cleans_up() {
+        let expired_path = unique_test_session_path("expired");
+        let now = 1_700_000_500;
+        let expired = RelaunchSession {
+            selected_keys: vec!["gamemode".to_string()],
+            active_tab: ActiveTab::Network,
+            theme: AppTheme::MidnightOled,
+            search_query: "dns".to_string(),
+            apps_selected: vec!["Git.Git".to_string()],
+            saved_at_unix_secs: now - (RELAUNCH_SESSION_MAX_AGE_SECS + 1),
+        };
+        assert!(save_relaunch_session_to(&expired_path, &expired));
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        let default_keys = app.selected_keys.clone();
+        assert!(!app.restore_relaunch_session_from(&expired_path, now));
+        assert!(
+            !expired_path.exists(),
+            "expired session file must still be deleted"
+        );
+        assert_eq!(app.selected_keys, default_keys);
+        assert_eq!(app.active_tab, ActiveTab::Security);
+        assert_eq!(app.theme, AppTheme::DarkObsidian);
+        assert!(app.search_query.is_empty());
+        assert!(app.apps_selected.is_empty());
+        let _ = std::fs::remove_dir_all(expired_path.parent().unwrap());
+
+        let malformed_path = unique_test_session_path("malformed");
+        std::fs::create_dir_all(malformed_path.parent().unwrap()).unwrap();
+        std::fs::write(&malformed_path, "{ not valid json").unwrap();
+        assert!(!app.restore_relaunch_session_from(&malformed_path, now));
+        assert!(
+            !malformed_path.exists(),
+            "malformed session file must still be deleted"
+        );
+        assert_eq!(app.selected_keys, default_keys);
+        let _ = std::fs::remove_dir_all(malformed_path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_relaunch_session_filters_retired_unknown_and_conflicting_keys() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+
+        let session = RelaunchSession {
+            selected_keys: vec![
+                "msimode".to_string(),
+                "large_system_cache".to_string(),
+                "nonexistent_tweak_key".to_string(),
+                "dns_cf".to_string(),
+                "dns_gg".to_string(),
+                "coreisolation".to_string(),
+                "harden_dma".to_string(),
+                "telemetry".to_string(),
+            ],
+            active_tab: ActiveTab::Hardening,
+            theme: AppTheme::MidnightOled,
+            search_query: String::new(),
+            apps_selected: Vec::new(),
+            saved_at_unix_secs: 1_700_000_000,
+        };
+
+        app.apply_relaunch_session(session);
+        assert!(!app.selected_keys.contains("msimode"));
+        assert!(!app.selected_keys.contains("large_system_cache"));
+        assert!(!app.selected_keys.contains("nonexistent_tweak_key"));
+        assert!(app.selected_keys.contains("telemetry"));
+        assert!(!app.selected_keys.contains("dns_cf"));
+        assert!(app.selected_keys.contains("dns_gg"));
+        assert!(!app.selected_keys.contains("coreisolation"));
+        assert!(app.selected_keys.contains("harden_dma"));
+    }
+
+    #[test]
+    fn test_relaunch_as_admin_cancel_deletes_saved_session() {
+        let path = unique_test_session_path("uac_cancel");
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Cleanup;
+        app.search_query = "cache".to_string();
+
+        let mut saw_file_during_relaunch = false;
+        let mut captured_args = String::new();
+        app.relaunch_as_admin_with(Some(&path), |args| {
+            captured_args = args.to_string();
+            saw_file_during_relaunch = path.exists();
+            false
+        });
+
+        assert_eq!(captured_args, RELAUNCH_ADMIN_ARGS);
+        assert!(
+            saw_file_during_relaunch,
+            "session file must be persisted before ShellExecuteW"
+        );
+        assert!(
+            !path.exists(),
+            "session file must be deleted immediately on UAC cancel"
+        );
+        assert!(app.status_is_error);
+        assert_eq!(app.status_message, "UAC elevation was cancelled or failed.");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

@@ -169,7 +169,9 @@ fn test_performance_and_latency_benchmarks() {
 
     // 5. Journal Transaction & Snapshot Disk Serialization
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let journal_test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let journal_val_name = "WinTweakBench_TxVal";
 
     let mut snap_durations = Vec::new();
     let mut revert_durations = Vec::new();
@@ -182,7 +184,7 @@ fn test_performance_and_latency_benchmarks() {
             .unwrap();
         journal.set_current_key(Some(opt_name.clone()));
         journal
-            .set_reg(test_key, "TxVal", &json!(999), "DWord")
+            .set_reg(journal_test_key, journal_val_name, &json!(999), "DWord")
             .unwrap();
         journal.complete_snapshot("BenchSnapshot", &[]).unwrap();
         snap_durations.push(snap_start.elapsed());
@@ -192,6 +194,7 @@ fn test_performance_and_latency_benchmarks() {
         revert_durations.push(revert_start.elapsed());
         assert_eq!(count, 1);
     }
+    let _ = reg_remove_value(journal_test_key, journal_val_name);
 
     let avg_snap_ms =
         snap_durations.iter().map(|d| d.as_micros()).sum::<u128>() as f64 / 20.0 / 1000.0;
@@ -234,9 +237,10 @@ fn test_performance_and_latency_benchmarks() {
 
 #[test]
 fn test_benchmark_multi_entry_journal_transaction_and_revert() {
-    let test_key = "HKCU:\\Software\\WinTweakTest_BenchBatchTx";
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
     const ENTRY_COUNT: usize = 60;
     let opt = "bench_batch_tx".to_string();
@@ -245,14 +249,14 @@ fn test_benchmark_multi_entry_journal_transaction_and_revert() {
     journal.start_snapshot(std::slice::from_ref(&opt)).unwrap();
     journal.set_current_key(Some(opt.clone()));
     for i in 0..ENTRY_COUNT {
-        let name = format!("BatchVal_{:03}", i);
+        let name = format!("WinTweakBenchBatch_{:03}", i);
         journal
             .set_reg(test_key, &name, &json!(i), "DWord")
             .unwrap();
     }
     // Re-writing same keys under same owner should skip redundant disk rewrites
     for i in 0..10 {
-        let name = format!("BatchVal_{:03}", i);
+        let name = format!("WinTweakBenchBatch_{:03}", i);
         journal
             .set_reg(test_key, &name, &json!(i + 1000), "DWord")
             .unwrap();
@@ -266,7 +270,7 @@ fn test_benchmark_multi_entry_journal_transaction_and_revert() {
         2,
         "60-entry transaction must perform only 2 full snapshot rewrites (start_snapshot + complete_snapshot)"
     );
-    for entry in fs::read_dir(tmp.path()).unwrap() {
+    for entry in fs::read_dir(&snap_dir).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().to_string();
         assert!(
             !name.ends_with(".wal") && !name.ends_with(".tmp"),
@@ -279,7 +283,10 @@ fn test_benchmark_multi_entry_journal_transaction_and_revert() {
     let restored = journal.revert(&[]).unwrap();
     let revert_ms = start_revert.elapsed().as_secs_f64() * 1000.0;
 
-    let _ = reg_remove_key_if_empty(test_key);
+    for i in 0..ENTRY_COUNT {
+        let name = format!("WinTweakBenchBatch_{:03}", i);
+        let _ = reg_remove_value(test_key, &name);
+    }
 
     assert_eq!(restored, 1);
     println!(
@@ -290,9 +297,9 @@ fn test_benchmark_multi_entry_journal_transaction_and_revert() {
 
 #[test]
 fn test_benchmark_multi_snapshot_history_revert_scaling() {
-    let test_key = "HKCU:\\Software\\WinTweakTest_BenchMultiSnapRevert";
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
     let tmp = tempdir().unwrap();
-    let journal = Journal::new(Some(tmp.path().to_path_buf())).unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
 
     const SNAPSHOT_COUNT: usize = 25;
     const ENTRIES_PER_SNAPSHOT: usize = 10;
@@ -302,7 +309,7 @@ fn test_benchmark_multi_snapshot_history_revert_scaling() {
         journal.start_snapshot(std::slice::from_ref(&opt)).unwrap();
         journal.set_current_key(Some(opt));
         for e in 0..ENTRIES_PER_SNAPSHOT {
-            let name = format!("HistVal_{s:02}_{e:02}");
+            let name = format!("WinTweakBenchHist_{s:02}_{e:02}");
             journal
                 .set_reg(test_key, &name, &json!((s * 100 + e) as u32), "DWord")
                 .unwrap();
@@ -317,11 +324,10 @@ fn test_benchmark_multi_snapshot_history_revert_scaling() {
 
     for s in 0..SNAPSHOT_COUNT {
         for e in 0..ENTRIES_PER_SNAPSHOT {
-            let name = format!("HistVal_{s:02}_{e:02}");
+            let name = format!("WinTweakBenchHist_{s:02}_{e:02}");
             let _ = reg_remove_value(test_key, &name);
         }
     }
-    let _ = reg_remove_key_if_empty(test_key);
 
     assert_eq!(restored, SNAPSHOT_COUNT);
     println!(
