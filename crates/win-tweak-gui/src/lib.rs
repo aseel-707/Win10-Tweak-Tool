@@ -8915,7 +8915,8 @@ mod tests {
     #[test]
     fn test_live_state_badges_filters_blocked_banner_and_selection_independence() {
         let mut app = TweakToolApp::default();
-        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(10));
+        // Generous timeout: the startup probe is slow when the whole suite runs in parallel.
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(90));
         app.set_lang(AppLang::English);
         app.active_tab = ActiveTab::Security;
 
