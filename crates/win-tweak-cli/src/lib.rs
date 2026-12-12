@@ -1,9 +1,9 @@
 use clap::Parser;
 use std::path::PathBuf;
-use win_tweak_core::catalog::catalog_slice;
+use win_tweak_core::catalog::{catalog_slice, find_tweak};
 use win_tweak_core::is_elevated;
 use win_tweak_core::journal::Journal;
-use win_tweak_core::operations::invoke_tweak_batch;
+use win_tweak_core::operations::{invoke_tweak_batch, BatchItemStatus, BatchResult};
 use win_tweak_core::plan::{get_catalog_readiness, get_tweak_plan};
 use win_tweak_core::presets::presets_map;
 
@@ -1460,19 +1460,7 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                         .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
                 );
             } else {
-                println!("== Windows Tweak Execution Complete ==");
-                println!(
-                    "Status: {}",
-                    if res.success {
-                        "Success"
-                    } else {
-                        "Completed with errors"
-                    }
-                );
-                println!("{}", res.message);
-                if let Some(snap) = res.snapshot_path {
-                    println!("Transaction snapshot saved: {}", snap.display());
-                }
+                print!("{}", format_batch_result_text(&res));
             }
             if res.success {
                 0
@@ -1495,4 +1483,73 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             1
         }
     }
+}
+
+pub fn format_batch_result_text(res: &BatchResult) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "== Windows Tweak Execution Complete ==");
+    let _ = writeln!(
+        out,
+        "Status: {}",
+        if res.success {
+            "Success"
+        } else {
+            "Completed with errors"
+        }
+    );
+    let _ = writeln!(out, "{}", res.message);
+
+    let applied: Vec<_> = res
+        .results
+        .iter()
+        .filter(|r| r.status == BatchItemStatus::Applied)
+        .collect();
+    let failed: Vec<_> = res
+        .results
+        .iter()
+        .filter(|r| r.status == BatchItemStatus::Failed)
+        .collect();
+    let skipped: Vec<_> = res
+        .results
+        .iter()
+        .filter(|r| r.status == BatchItemStatus::Skipped)
+        .collect();
+
+    if !applied.is_empty() {
+        let _ = writeln!(out, "\nApplied ({}):", applied.len());
+        for item in &applied {
+            let label = find_tweak(&item.key)
+                .map(|def| format!("{} ({})", def.name_en, item.key))
+                .unwrap_or_else(|| item.key.clone());
+            let _ = writeln!(out, "  - {}", label);
+        }
+    }
+
+    if !failed.is_empty() {
+        let _ = writeln!(out, "\nFailed ({}):", failed.len());
+        for item in &failed {
+            let label = find_tweak(&item.key)
+                .map(|def| format!("{} ({})", def.name_en, item.key))
+                .unwrap_or_else(|| item.key.clone());
+            let _ = writeln!(out, "  - {}: {}", label, item.message);
+        }
+    }
+
+    if !skipped.is_empty() {
+        let _ = writeln!(out, "\nSkipped ({}):", skipped.len());
+        for item in &skipped {
+            let label = find_tweak(&item.key)
+                .map(|def| format!("{} ({})", def.name_en, item.key))
+                .unwrap_or_else(|| item.key.clone());
+            let _ = writeln!(out, "  - {}: {}", label, item.message);
+        }
+    }
+
+    if let Some(snap) = &res.snapshot_path {
+        let _ = writeln!(out, "\nTransaction snapshot saved: {}", snap.display());
+    }
+
+    out
 }

@@ -37,7 +37,7 @@ use win_tweak_core::measure_system_responsiveness;
 use win_tweak_core::models::ProfileDiffReport;
 use win_tweak_core::network::benchmark_dns_providers;
 use win_tweak_core::network::DnsBenchmarkResult;
-use win_tweak_core::operations::{invoke_tweak_batch, BatchResult};
+use win_tweak_core::operations::{invoke_tweak_batch, BatchItemStatus, BatchResult};
 use win_tweak_core::plan::{get_tweak_plan, PlanItem, TweakPlan};
 use win_tweak_core::presets::{
     diff_keys, export_profile, import_profile_with_info, presets_map, validate_keys,
@@ -732,6 +732,9 @@ pub struct TweakToolApp {
     status_is_error: bool,
     status_a11y: a11y::StatusLiveState,
     last_snapshot: Option<String>,
+    last_batch_result: Option<BatchResult>,
+    show_batch_results_modal: bool,
+    batch_report_copied_at: Option<std::time::Instant>,
     last_telemetry_refresh: std::time::Instant,
     cpu_banner: String,
     recommendation: PresetRecommendation,
@@ -965,6 +968,9 @@ impl Default for TweakToolApp {
             status_is_error: false,
             status_a11y: a11y::StatusLiveState::new(default_ar, false),
             last_snapshot: None,
+            last_batch_result: None,
+            show_batch_results_modal: false,
+            batch_report_copied_at: None,
             last_telemetry_refresh: std::time::Instant::now(),
             cpu_banner,
             recommendation,
@@ -1151,16 +1157,18 @@ impl TweakToolApp {
                     self.daemon_stopping = false;
                     match result {
                         Ok(res) => {
-                            if let Some(p) = res.snapshot_path {
+                            if let Some(p) = &res.snapshot_path {
                                 self.last_snapshot = Some(p.display().to_string());
-                                self.selected_snapshot_path = Some(p);
+                                self.selected_snapshot_path = Some(p.clone());
                             }
                             if let Some(ctx) = ctx {
                                 self.start_snapshots_load(ctx, false);
                             } else {
                                 self.snapshots = None;
                             }
+                            self.last_batch_result = Some(res.clone());
                             if res.success {
+                                self.show_batch_results_modal = false;
                                 if enable_auto_booster || enable_auto_ram {
                                     if enable_auto_booster {
                                         self.daemon.config.boost_priority = true;
@@ -1183,9 +1191,32 @@ impl TweakToolApp {
                                     false,
                                 );
                             } else {
+                                self.show_batch_results_modal = true;
+                                let applied = res.applied_count();
+                                let failed = res.failed_count();
+                                let skipped = res.skipped_count();
+                                let first_failed = res
+                                    .results
+                                    .iter()
+                                    .find(|r| r.status == BatchItemStatus::Failed);
+                                let (failed_ar, failed_en) = first_failed
+                                    .map(|item| {
+                                        find_tweak(&item.key)
+                                            .map(|def| {
+                                                (def.name_ar.to_string(), def.name_en.to_string())
+                                            })
+                                            .unwrap_or_else(|| (item.key.clone(), item.key.clone()))
+                                    })
+                                    .unwrap_or_else(|| ("تعديل".to_string(), "tweak".to_string()));
                                 self.set_status(
-                                    format!("تعذر إتمام التطبيق:\n{}", res.message),
-                                    res.message,
+                                    format!(
+                                        "توقف تطبيق الدفعة: تم تطبيق {}، فشل {} ({})، تم تخطي {}. راجع نافذة النتائج للتفاصيل.",
+                                        applied, failed, failed_ar, skipped
+                                    ),
+                                    format!(
+                                        "Batch execution halted: {} applied, {} failed ({}), {} skipped. See results modal for details.",
+                                        applied, failed, failed_en, skipped
+                                    ),
                                     true,
                                 );
                             }
@@ -1211,6 +1242,7 @@ impl TweakToolApp {
                     }
                     match result {
                         Ok(count) => {
+                            self.show_batch_results_modal = false;
                             self.set_status(
                                 format!(
                                     "تم استرجاع {} خياراً مسجلاً بنجاح إلى حالتها الأصلية.",
@@ -2338,9 +2370,17 @@ impl TweakToolApp {
         if self.is_busy {
             return;
         }
-        self.is_busy = true;
 
         let ordered_keys = self.ordered_selected_keys();
+
+        self.apply_keys(ctx, ordered_keys);
+    }
+
+    fn apply_keys(&mut self, ctx: &egui::Context, ordered_keys: Vec<String>) {
+        if self.is_busy || ordered_keys.is_empty() {
+            return;
+        }
+        self.is_busy = true;
 
         let enable_auto_booster = ordered_keys.iter().any(|k| k == "autoBooster");
         let enable_auto_ram = ordered_keys.iter().any(|k| k == "autoRamClean");
@@ -2384,6 +2424,77 @@ impl TweakToolApp {
                     enable_auto_booster,
                     enable_auto_ram,
                 });
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.is_busy = false;
+            self.daemon_stopping = false;
+        }
+    }
+
+    fn retry_remaining_batch(&mut self, ctx: &egui::Context) {
+        if self.is_busy || !self.is_admin {
+            return;
+        }
+        let Some(remaining) = self
+            .last_batch_result
+            .as_ref()
+            .map(BatchResult::remaining_keys)
+        else {
+            return;
+        };
+        if remaining.is_empty() {
+            return;
+        }
+        self.apply_keys(ctx, remaining);
+    }
+
+    fn rollback_applied_batch(&mut self, ctx: &egui::Context) {
+        if self.is_busy || !self.is_admin {
+            return;
+        }
+        let Some(rollback_keys) = self
+            .last_batch_result
+            .as_ref()
+            .map(BatchResult::rollback_applied_keys)
+        else {
+            return;
+        };
+        if rollback_keys.is_empty() {
+            return;
+        }
+        self.is_busy = true;
+        let daemon_handle = if self.daemon.is_running() {
+            self.daemon_stopping = true;
+            self.daemon.begin_stop()
+        } else {
+            None
+        };
+        let daemon_snap = Arc::clone(&self.daemon.snapshot);
+        let count = rollback_keys.len();
+        self.set_status(
+            format!("جارٍ التراجع عن {} خيار مطبّق في الدفعة...", count),
+            format!("Rolling back {} applied tweak(s) from batch...", count),
+            false,
+        );
+
+        let journal = Arc::clone(&self.journal);
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+        if std::thread::Builder::new()
+            .name("win-tweak-batch-rollback".to_string())
+            .spawn(move || {
+                if let Some(h) = daemon_handle {
+                    let _ = h.join();
+                    let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
+                    s.running = false;
+                    s.active_games.clear();
+                    s.timer_locked = false;
+                }
+                let result = journal.revert(&rollback_keys).map_err(|e| e.to_string());
+                let timer = query_timer_resolution();
+                let _ = tx.send(WorkerMessage::RestoreComplete { result, timer });
                 ctx_clone.request_repaint();
             })
             .is_err()
@@ -2991,19 +3102,52 @@ impl TweakToolApp {
                     } else {
                         palette.success_fg
                     };
-                    let status_max_chars = ((ui.available_width() - 16.0) / 8.0).max(32.0) as usize;
-                    let shaped_status =
-                        shape_arabic_wrapped(&self.status_message, status_max_chars);
-                    a11y::accessible_status_region(
-                        ui,
-                        "a11y_status_region",
-                        &mut self.status_a11y,
-                        &self.status_message,
-                        shaped_status,
-                        self.status_is_error,
-                        self.is_busy,
-                        color,
-                    );
+                    let has_batch_errors = self
+                        .last_batch_result
+                        .as_ref()
+                        .is_some_and(|res| !res.success);
+                    if has_batch_errors {
+                        let status_max_chars =
+                            ((ui.available_width() - 180.0) / 8.0).max(32.0) as usize;
+                        let shaped_status =
+                            shape_arabic_wrapped(&self.status_message, status_max_chars);
+                        let view_btn_label =
+                            self.tr_fmt("📋 عرض نتائج الدفعة", "📋 View Batch Results");
+                        ui.horizontal_wrapped(|ui| {
+                            a11y::accessible_status_region(
+                                ui,
+                                "a11y_status_region",
+                                &mut self.status_a11y,
+                                &self.status_message,
+                                shaped_status,
+                                self.status_is_error,
+                                self.is_busy,
+                                color,
+                            );
+                            if localized_button_styled(ui, &view_btn_label, true, |rt| {
+                                rt.color(egui::Color32::from_rgb(255, 179, 173))
+                            })
+                            .clicked()
+                            {
+                                self.show_batch_results_modal = true;
+                            }
+                        });
+                    } else {
+                        let status_max_chars =
+                            ((ui.available_width() - 16.0) / 8.0).max(32.0) as usize;
+                        let shaped_status =
+                            shape_arabic_wrapped(&self.status_message, status_max_chars);
+                        a11y::accessible_status_region(
+                            ui,
+                            "a11y_status_region",
+                            &mut self.status_a11y,
+                            &self.status_message,
+                            shaped_status,
+                            self.status_is_error,
+                            self.is_busy,
+                            color,
+                        );
+                    }
                     ui.add_space(6.0);
                 },
             );
@@ -3249,8 +3393,470 @@ impl TweakToolApp {
 
         // Floating Pre-Apply Plan Review Modal
         self.render_plan_review_modal(ctx);
+        // Floating Batch Execution Results Modal
+        self.render_batch_results_modal(ctx);
+
         // Floating Profile Diff Preview Modal
         self.render_profile_diff_modal(ctx);
+    }
+
+    fn format_batch_diagnostic_report(res: &BatchResult, lang: AppLang) -> String {
+        use std::fmt::Write as _;
+
+        let mut report = String::new();
+        let _ = writeln!(
+            report,
+            "Win10-Tweak-Tool - Batch Execution Diagnostic Report"
+        );
+        let _ = writeln!(
+            report,
+            "Summary: {} Applied | {} Failed | {} Skipped",
+            res.applied_count(),
+            res.failed_count(),
+            res.skipped_count()
+        );
+        if let Some(snap) = &res.snapshot_path {
+            let _ = writeln!(report, "Snapshot: {}", snap.display());
+        }
+        let _ = writeln!(
+            report,
+            "------------------------------------------------------------"
+        );
+        for item in &res.results {
+            let display_name = find_tweak(&item.key)
+                .map(|def| {
+                    if lang == AppLang::Arabic {
+                        format!("{} ({})", def.name_ar, def.name_en)
+                    } else {
+                        def.name_en.to_string()
+                    }
+                })
+                .unwrap_or_else(|| item.key.clone());
+            let status = match item.status {
+                BatchItemStatus::Applied => "Applied",
+                BatchItemStatus::Failed => "Failed",
+                BatchItemStatus::Skipped => "Skipped",
+            };
+            let _ = writeln!(
+                report,
+                "[{}] {} (key: {}, reversible: {}) - {}",
+                status, display_name, item.key, item.reversible, item.message
+            );
+        }
+        report
+    }
+
+    fn render_batch_results_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_batch_results_modal {
+            return;
+        }
+        let Some(res) = self.last_batch_result.clone() else {
+            self.show_batch_results_modal = false;
+            return;
+        };
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_batch_results_modal = false;
+            return;
+        }
+
+        let lang = self.lang;
+        let screen_rect = ctx.screen_rect();
+
+        // Dimmed Dark Obsidian backdrop behind the modal
+        egui::Area::new(egui::Id::new("batch_results_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, _response) =
+                    ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(12, 14, 17, 178),
+                );
+            });
+
+        let applied_count = res.applied_count();
+        let failed_count = res.failed_count();
+        let skipped_count = res.skipped_count();
+        let rollback_keys = res.rollback_applied_keys();
+        let remaining_keys = res.remaining_keys();
+        let can_rollback = !rollback_keys.is_empty() && !self.is_busy && self.is_admin;
+        let can_retry = !remaining_keys.is_empty() && !self.is_busy && self.is_admin;
+
+        let modal_width = (screen_rect.width() - 32.0).clamp(480.0, 760.0);
+        let modal_frame = egui::Frame::window(&ctx.style())
+            .fill(egui::Color32::from_rgb(30, 32, 35))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 74, 66)))
+            .rounding(egui::Rounding::same(8.0))
+            .inner_margin(egui::Margin::same(0.0));
+
+        let mut close_clicked = false;
+        let mut copy_clicked = false;
+        let mut rollback_clicked = false;
+        let mut retry_clicked = false;
+
+        let recently_copied = self
+            .batch_report_copied_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
+
+        egui::Window::new("Batch Execution Results")
+            .id(egui::Id::new("batch_execution_results_modal"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .min_width(modal_width)
+            .max_width(modal_width)
+            .frame(modal_frame)
+            .show(ctx, |ui| {
+                // Header bar
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(26, 28, 31))
+                    .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let title =
+                                tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
+                            localized_label_styled(ui, &title, false, |rt| {
+                                rt.strong()
+                                    .size(16.0)
+                                    .color(egui::Color32::from_rgb(226, 226, 230))
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let close_text =
+                                        LocalizedText::new("✕", raw_text(lang, "إغلاق", "Close"));
+                                    if localized_button_styled(ui, &close_text, true, |rt| {
+                                        rt.color(egui::Color32::from_rgb(187, 202, 191))
+                                    })
+                                    .clicked()
+                                    {
+                                        close_clicked = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+
+                ui.separator();
+
+                // Summary bar
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(30, 32, 35))
+                    .inner_margin(egui::Margin::symmetric(16.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let applied_lbl = tr_text_lazy(
+                                lang,
+                                || format!("{} تم تطبيقها", applied_count),
+                                || format!("{} Applied", applied_count),
+                            );
+                            let failed_lbl = tr_text_lazy(
+                                lang,
+                                || format!("{} فشلت", failed_count),
+                                || format!("{} Failed", failed_count),
+                            );
+                            let skipped_lbl = tr_text_lazy(
+                                lang,
+                                || format!("{} تم تخطيها", skipped_count),
+                                || format!("{} Skipped", skipped_count),
+                            );
+                            localized_label_styled(ui, &applied_lbl, false, |rt| {
+                                rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
+                            });
+                            ui.colored_label(egui::Color32::from_rgb(187, 202, 191), "·");
+                            localized_label_styled(ui, &failed_lbl, false, |rt| {
+                                rt.strong().color(egui::Color32::from_rgb(255, 179, 173))
+                            });
+                            ui.colored_label(egui::Color32::from_rgb(187, 202, 191), "·");
+                            localized_label_styled(ui, &skipped_lbl, false, |rt| {
+                                rt.strong().color(egui::Color32::from_rgb(255, 185, 95))
+                            });
+
+                            if let Some(snap_path) = &res.snapshot_path {
+                                let filename = snap_path
+                                    .file_name()
+                                    .and_then(|f| f.to_str())
+                                    .unwrap_or("snapshot.json");
+                                let snap_lbl = tr_text_lazy(
+                                    lang,
+                                    || format!("تم حفظ اللقطة: {}", filename),
+                                    || format!("Snapshot saved: {}", filename),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        localized_label_styled(ui, &snap_lbl, false, |rt| {
+                                            rt.small().color(egui::Color32::from_rgb(187, 202, 191))
+                                        });
+                                    },
+                                );
+                            }
+                        });
+                    });
+
+                ui.separator();
+
+                // 3-column per-tweak table
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(30, 32, 35))
+                    .inner_margin(egui::Margin::same(16.0))
+                    .show(ui, |ui| {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(26, 28, 31))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 74, 66)))
+                            .rounding(egui::Rounding::same(6.0))
+                            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                            .show(ui, |ui| {
+                                let detail_col_width = (modal_width - 360.0).max(180.0);
+                                let detail_max_chars = (detail_col_width / 7.5).max(24.0) as usize;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("batch_results_table_scroll")
+                                    .max_height(300.0)
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("batch_results_table_grid")
+                                            .num_columns(3)
+                                            .spacing([14.0, 10.0])
+                                            .striped(true)
+                                            .min_col_width(90.0)
+                                            .show(ui, |ui| {
+                                                // Header row
+                                                let col_tweak = tr_text(lang, "التعديل", "Tweak");
+                                                let col_status = tr_text(lang, "الحالة", "Status");
+                                                let col_details =
+                                                    tr_text(lang, "التفاصيل", "Details");
+                                                localized_label_styled(
+                                                    ui,
+                                                    &col_tweak,
+                                                    false,
+                                                    |rt| {
+                                                        rt.strong().color(egui::Color32::from_rgb(
+                                                            187, 202, 191,
+                                                        ))
+                                                    },
+                                                );
+                                                localized_label_styled(
+                                                    ui,
+                                                    &col_status,
+                                                    false,
+                                                    |rt| {
+                                                        rt.strong().color(egui::Color32::from_rgb(
+                                                            187, 202, 191,
+                                                        ))
+                                                    },
+                                                );
+                                                localized_label_styled(
+                                                    ui,
+                                                    &col_details,
+                                                    false,
+                                                    |rt| {
+                                                        rt.strong().color(egui::Color32::from_rgb(
+                                                            187, 202, 191,
+                                                        ))
+                                                    },
+                                                );
+                                                ui.end_row();
+
+                                                // Data rows
+                                                for item in &res.results {
+                                                    let tweak_name = find_tweak(&item.key)
+                                                        .map(|def| {
+                                                            tr_text(lang, def.name_ar, def.name_en)
+                                                        })
+                                                        .unwrap_or_else(|| {
+                                                            LocalizedText::plain(item.key.clone())
+                                                        });
+                                                    localized_label_styled(
+                                                        ui,
+                                                        &tweak_name,
+                                                        false,
+                                                        |rt| {
+                                                            rt.strong().color(
+                                                                egui::Color32::from_rgb(
+                                                                    226, 226, 230,
+                                                                ),
+                                                            )
+                                                        },
+                                                    );
+
+                                                    // Status badge pill
+                                                    let (badge_text, fg, bg, border) = match item
+                                                        .status
+                                                    {
+                                                        BatchItemStatus::Applied => (
+                                                            tr_text(lang, "تم التطبيق", "Applied"),
+                                                            egui::Color32::from_rgb(78, 222, 163),
+                                                            egui::Color32::from_rgba_unmultiplied(
+                                                                16, 185, 129, 38,
+                                                            ),
+                                                            egui::Color32::from_rgba_unmultiplied(
+                                                                78, 222, 163, 77,
+                                                            ),
+                                                        ),
+                                                        BatchItemStatus::Failed => (
+                                                            tr_text(lang, "فشل", "Failed"),
+                                                            egui::Color32::from_rgb(255, 179, 173),
+                                                            egui::Color32::from_rgba_unmultiplied(
+                                                                147, 0, 10, 77,
+                                                            ),
+                                                            egui::Color32::from_rgba_unmultiplied(
+                                                                255, 179, 173, 102,
+                                                            ),
+                                                        ),
+                                                        BatchItemStatus::Skipped => (
+                                                            tr_text(lang, "تم التخطي", "Skipped"),
+                                                            egui::Color32::from_rgb(255, 185, 95),
+                                                            egui::Color32::from_rgba_unmultiplied(
+                                                                238, 152, 0, 38,
+                                                            ),
+                                                            egui::Color32::from_rgba_unmultiplied(
+                                                                255, 185, 95, 77,
+                                                            ),
+                                                        ),
+                                                    };
+
+                                                    egui::Frame::none()
+                                                        .fill(bg)
+                                                        .stroke(egui::Stroke::new(1.0, border))
+                                                        .rounding(egui::Rounding::same(4.0))
+                                                        .inner_margin(egui::Margin::symmetric(
+                                                            8.0, 2.0,
+                                                        ))
+                                                        .show(ui, |ui| {
+                                                            localized_label_styled(
+                                                                ui,
+                                                                &badge_text,
+                                                                false,
+                                                                |rt| rt.small().color(fg),
+                                                            );
+                                                        });
+
+                                                    // Details column
+                                                    let (detail_text, detail_color) = match item
+                                                        .status
+                                                    {
+                                                        BatchItemStatus::Applied => (
+                                                            tr_text_wrapped(
+                                                                lang,
+                                                                "تم التطبيق بنجاح",
+                                                                "Applied successfully",
+                                                                detail_max_chars,
+                                                            ),
+                                                            egui::Color32::from_rgb(187, 202, 191),
+                                                        ),
+                                                        BatchItemStatus::Failed => (
+                                                            LocalizedText::plain(
+                                                                item.message.clone(),
+                                                            ),
+                                                            egui::Color32::from_rgb(255, 179, 173),
+                                                        ),
+                                                        BatchItemStatus::Skipped => (
+                                                            tr_text_wrapped(
+                                                                lang,
+                                                                "تم التخطي بعد فشل سابق",
+                                                                &item.message,
+                                                                detail_max_chars,
+                                                            ),
+                                                            egui::Color32::from_rgb(187, 202, 191),
+                                                        ),
+                                                    };
+
+                                                    ui.scope(|ui| {
+                                                        ui.set_max_width(detail_col_width);
+                                                        localized_label_styled(
+                                                            ui,
+                                                            &detail_text,
+                                                            true,
+                                                            |rt| rt.color(detail_color),
+                                                        );
+                                                    });
+
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    });
+                            });
+                    });
+
+                ui.separator();
+
+                // Footer action bar
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(26, 28, 31))
+                    .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let copy_label = if recently_copied {
+                                tr_text(lang, "✓ تم النسخ إلى الحافظة", "✓ Copied to Clipboard")
+                            } else {
+                                tr_text(lang, "📋 نسخ تقرير التشخيص", "📋 Copy Diagnostic Report")
+                            };
+                            if localized_button_styled(ui, &copy_label, true, |rt| {
+                                rt.color(egui::Color32::from_rgb(226, 226, 230))
+                            })
+                            .clicked()
+                            {
+                                copy_clicked = true;
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let retry_count = remaining_keys.len();
+                                    let retry_label = tr_text_lazy(
+                                        lang,
+                                        || format!("إعادة محاولة المتبقي ({})", retry_count),
+                                        || format!("Retry Remaining ({})", retry_count),
+                                    );
+                                    if localized_button_styled(ui, &retry_label, can_retry, |rt| {
+                                        rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
+                                    })
+                                    .clicked()
+                                    {
+                                        retry_clicked = true;
+                                    }
+
+                                    let rollback_count = rollback_keys.len();
+                                    let rollback_label = tr_text_lazy(
+                                        lang,
+                                        || format!("التراجع عن المطبّق ({})", rollback_count),
+                                        || format!("Rollback Applied ({})", rollback_count),
+                                    );
+                                    if localized_button_styled(
+                                        ui,
+                                        &rollback_label,
+                                        can_rollback,
+                                        |rt| rt.color(egui::Color32::from_rgb(255, 179, 173)),
+                                    )
+                                    .clicked()
+                                    {
+                                        rollback_clicked = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+
+        if close_clicked {
+            self.show_batch_results_modal = false;
+        }
+        if copy_clicked {
+            let report = Self::format_batch_diagnostic_report(&res, lang);
+            ctx.copy_text(report);
+            self.batch_report_copied_at = Some(std::time::Instant::now());
+        }
+        if rollback_clicked {
+            self.rollback_applied_batch(ctx);
+        }
+        if retry_clicked {
+            self.retry_remaining_batch(ctx);
+        }
     }
 
     fn render_profile_diff_modal(&mut self, ctx: &egui::Context) {
@@ -8442,6 +9048,162 @@ mod tests {
         assert!(app
             .status_message
             .contains("Restore newer dependent options first"));
+    }
+
+    #[test]
+    fn test_batch_results_modal_opens_on_failure_and_renders_en_and_ar() {
+        use std::path::PathBuf;
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_admin = true;
+        app.is_busy = true;
+
+        let failed_batch = BatchResult {
+            success: false,
+            results: vec![
+                BatchResultItem {
+                    key: "safe".to_string(),
+                    status: BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                },
+                BatchResultItem {
+                    key: "telemetry".to_string(),
+                    status: BatchItemStatus::Failed,
+                    success: false,
+                    message: "Access denied writing HKLM\\SYSTEM\\DeviceGuard".to_string(),
+                    reversible: true,
+                },
+                BatchResultItem {
+                    key: "copilot".to_string(),
+                    status: BatchItemStatus::Skipped,
+                    success: false,
+                    message: "Skipped after earlier failure".to_string(),
+                    reversible: true,
+                },
+            ],
+            snapshot_path: Some(PathBuf::from("C:\\Snapshots\\snapshot_20261211_103012.json")),
+            message: "Applied 1, Failed 1, Skipped 1.\ntelemetry: Access denied writing HKLM\\SYSTEM\\DeviceGuard".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        };
+
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Ok(failed_batch),
+            enable_auto_booster: false,
+            enable_auto_ram: false,
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.show_batch_results_modal);
+        assert!(app.last_batch_result.is_some());
+        assert!(app.status_message.contains("1 applied, 1 failed"));
+
+        let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
+        let size = egui::vec2(1280.0, 800.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // Warmup frame so TopBottomPanel::bottom caches its PanelState height and the centered
+        // modal caches its AreaState rect before asserting positions and clicking.
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        // Render in English
+        let out_en = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out_en.shapes, "Batch Execution Results").is_some());
+        assert!(find_text_center(&out_en.shapes, "1 Applied").is_some());
+        assert!(find_text_center(&out_en.shapes, "1 Failed").is_some());
+        assert!(find_text_center(&out_en.shapes, "1 Skipped").is_some());
+        assert!(find_text_center(
+            &out_en.shapes,
+            "Snapshot saved: snapshot_20261211_103012.json"
+        )
+        .is_some());
+        assert!(find_text_center(
+            &out_en.shapes,
+            "Access denied writing HKLM\\SYSTEM\\DeviceGuard"
+        )
+        .is_some());
+        assert!(find_text_center(&out_en.shapes, "Rollback Applied (1)").is_some());
+        assert!(find_text_center(&out_en.shapes, "Retry Remaining (2)").is_some());
+        assert!(find_text_center(&out_en.shapes, "📋 View Batch Results").is_some());
+
+        // Click Copy Diagnostic Report and verify clipboard text
+        let copy_pos = find_text_center(&out_en.shapes, "📋 Copy Diagnostic Report")
+            .expect("Copy Diagnostic Report button must be rendered");
+        let copy_out = click_at(&ctx, &mut app, size, copy_pos);
+        assert!(copy_out
+            .platform_output
+            .copied_text
+            .contains("Summary: 1 Applied | 1 Failed | 1 Skipped"));
+        assert!(copy_out
+            .platform_output
+            .copied_text
+            .contains("Access denied writing HKLM\\SYSTEM\\DeviceGuard"));
+
+        // Switch to Arabic and verify Arabic modal title and status message
+        app.set_lang(AppLang::Arabic);
+        assert!(app.status_message.contains("توقف تطبيق الدفعة"));
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let out_ar = ctx.run(input, |ctx| app.render_ui(ctx));
+        let shaped_ar_title = bidi::shape_arabic("نتائج تنفيذ الدفعة");
+        assert!(find_text_center(&out_ar.shapes, &shaped_ar_title).is_some());
+    }
+
+    #[test]
+    fn test_batch_results_modal_recovery_guards_when_non_reversible_or_busy() {
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_admin = true;
+        app.is_busy = false;
+
+        // Only a non-reversible tweak succeeded before failure
+        app.last_batch_result = Some(BatchResult {
+            success: false,
+            results: vec![
+                BatchResultItem {
+                    key: "cleanup".to_string(),
+                    status: BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: false,
+                },
+                BatchResultItem {
+                    key: "telemetry".to_string(),
+                    status: BatchItemStatus::Failed,
+                    success: false,
+                    message: "Denied".to_string(),
+                    reversible: true,
+                },
+            ],
+            snapshot_path: None,
+            message: "Applied 1, Failed 1, Skipped 0.\ntelemetry: Denied".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        });
+        app.show_batch_results_modal = true;
+
+        let ctx = egui::Context::default();
+        // Rollback must be a no-op because zero reversible tweaks were applied
+        app.rollback_applied_batch(&ctx);
+        assert!(!app.is_busy);
+
+        // When busy, retry must also be a no-op
+        app.is_busy = true;
+        app.set_status("مشغول", "Busy", false);
+        app.retry_remaining_batch(&ctx);
+        assert_eq!(app.status_message, "Busy");
     }
 
     #[test]
