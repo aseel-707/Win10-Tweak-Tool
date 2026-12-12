@@ -2136,51 +2136,18 @@ impl Journal {
             }
         }
 
-        // Restore DNS entries in a single batched netsh invocation
+        // Restore DNS entries in a single batched netsh invocation with per-adapter error isolation
         let mut dns_entries: Vec<crate::models::DnsSnapshotEntry> =
             snapshot.dns.values().cloned().collect();
         dns_entries.reverse();
-
-        let mut pending_dns_restore: Vec<(
-            crate::models::DnsSnapshotEntry,
-            crate::network::DnsBatchTarget,
-        )> = Vec::new();
-        for entry in dns_entries {
-            if !should_restore(&entry.owners) {
-                continue;
-            }
-
-            match crate::network::resolve_dns_entry_target(&entry) {
-                Ok(target) => pending_dns_restore.push((entry, target)),
-                Err(e) => {
-                    for o in &entry.owners {
-                        failed_keys.insert(o.clone());
-                    }
-                    errors.push(format!(
-                        "DNS restore error for {}: {}",
-                        entry.interface_alias, e
-                    ));
-                }
-            }
-        }
-
-        if !pending_dns_restore.is_empty() {
-            let targets: Vec<crate::network::DnsBatchTarget> = pending_dns_restore
-                .iter()
-                .map(|(_, target)| target.clone())
-                .collect();
-            if let Err(e) = crate::network::apply_ipv4_dns_batch(&targets) {
-                for (entry, _) in &pending_dns_restore {
-                    for o in &entry.owners {
-                        failed_keys.insert(o.clone());
-                    }
-                    errors.push(format!(
-                        "DNS restore error for {}: {}",
-                        entry.interface_alias, e
-                    ));
-                }
-            }
-        }
+        restore_dns_entries_with(
+            dns_entries,
+            should_restore,
+            crate::network::resolve_dns_entry_target,
+            crate::network::apply_ipv4_dns_batch_results,
+            &mut failed_keys,
+            &mut errors,
+        );
 
         // Restore DoH entries
         let mut doh_entries: Vec<crate::models::DohSnapshotEntry> =
@@ -2540,6 +2507,73 @@ impl Journal {
     }
 }
 
+fn restore_dns_entries_with<FShould, FResolve, FApply>(
+    dns_entries: Vec<crate::models::DnsSnapshotEntry>,
+    should_restore: FShould,
+    mut resolve_target: FResolve,
+    mut apply_batch: FApply,
+    failed_keys: &mut std::collections::HashSet<String>,
+    errors: &mut Vec<String>,
+) where
+    FShould: Fn(&[String]) -> bool,
+    FResolve: FnMut(&crate::models::DnsSnapshotEntry) -> Result<crate::network::DnsBatchTarget>,
+    FApply: FnMut(&[crate::network::DnsBatchTarget]) -> Vec<Result<()>>,
+{
+    let mut pending_dns_restore: Vec<(
+        crate::models::DnsSnapshotEntry,
+        crate::network::DnsBatchTarget,
+    )> = Vec::new();
+    for entry in dns_entries {
+        if !should_restore(&entry.owners) {
+            continue;
+        }
+
+        match resolve_target(&entry) {
+            Ok(target) => pending_dns_restore.push((entry, target)),
+            Err(e) => {
+                for o in &entry.owners {
+                    failed_keys.insert(o.clone());
+                }
+                errors.push(format!(
+                    "DNS restore error for {}: {}",
+                    entry.interface_alias, e
+                ));
+            }
+        }
+    }
+
+    if !pending_dns_restore.is_empty() {
+        let targets: Vec<crate::network::DnsBatchTarget> = pending_dns_restore
+            .iter()
+            .map(|(_, target)| target.clone())
+            .collect();
+        let mut results = apply_batch(&targets).into_iter();
+        for (entry, _) in &pending_dns_restore {
+            match results.next() {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    for o in &entry.owners {
+                        failed_keys.insert(o.clone());
+                    }
+                    errors.push(format!(
+                        "DNS restore error for {}: {}",
+                        entry.interface_alias, e
+                    ));
+                }
+                None => {
+                    for o in &entry.owners {
+                        failed_keys.insert(o.clone());
+                    }
+                    errors.push(format!(
+                        "DNS restore error for {}: missing batch result",
+                        entry.interface_alias
+                    ));
+                }
+            }
+        }
+    }
+}
+
 fn restore_power_snapshot_with<FShould, FRestore, FActivate, FDelete>(
     power: &crate::models::PowerSnapshot,
     should_restore: FShould,
@@ -2876,5 +2910,78 @@ mod power_rollback_tests {
         assert!(failed_keys.contains("cpu_unpark"));
         assert!(failed_keys.contains("cpu_pcores"));
         assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn test_dns_batch_restore_records_only_failing_adapters() {
+        use crate::models::DnsSnapshotEntry;
+        use crate::network::DnsBatchTarget;
+
+        let entries = vec![
+            DnsSnapshotEntry {
+                interface_alias: "Ethernet".to_string(),
+                interface_guid: "11111111-1111-1111-1111-111111111111".to_string(),
+                address_family: "IPv4".to_string(),
+                server_addresses: vec!["1.1.1.1".to_string()],
+                automatic: false,
+                owners: vec!["dns_cf".to_string()],
+            },
+            DnsSnapshotEntry {
+                interface_alias: "Wi-Fi".to_string(),
+                interface_guid: "22222222-2222-2222-2222-222222222222".to_string(),
+                address_family: "IPv4".to_string(),
+                server_addresses: vec![],
+                automatic: true,
+                owners: vec!["dns_gg".to_string()],
+            },
+            DnsSnapshotEntry {
+                interface_alias: "USB-LAN".to_string(),
+                interface_guid: "33333333-3333-3333-3333-333333333333".to_string(),
+                address_family: "IPv4".to_string(),
+                server_addresses: vec!["9.9.9.9".to_string()],
+                automatic: false,
+                owners: vec!["dns_quad9".to_string()],
+            },
+        ];
+
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+
+        restore_dns_entries_with(
+            entries,
+            |_| true,
+            |entry| {
+                let index = match entry.interface_alias.as_str() {
+                    "Ethernet" => 12,
+                    "Wi-Fi" => 19,
+                    "USB-LAN" => 24,
+                    _ => unreachable!(),
+                };
+                Ok(DnsBatchTarget {
+                    index,
+                    automatic: entry.automatic,
+                    servers: entry.server_addresses.clone(),
+                })
+            },
+            |targets| {
+                assert_eq!(targets.len(), 3);
+                vec![
+                    Ok(()),
+                    Err(TweakError::Network(
+                        "Wi-Fi adapter disconnected".to_string(),
+                    )),
+                    Ok(()),
+                ]
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        assert!(!failed_keys.contains("dns_cf"));
+        assert!(failed_keys.contains("dns_gg"));
+        assert!(!failed_keys.contains("dns_quad9"));
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("DNS restore error for Wi-Fi"));
+        assert!(errors[0].contains("Wi-Fi adapter disconnected"));
     }
 }
