@@ -1023,6 +1023,46 @@ pub(crate) fn apply_ipv4_dns_batch(targets: &[DnsBatchTarget]) -> Result<()> {
     run_netsh_script_checked(&lines)
 }
 
+fn apply_ipv4_dns_batch_results_with<F>(
+    targets: &[DnsBatchTarget],
+    mut run_script: F,
+) -> Vec<Result<()>>
+where
+    F: FnMut(&[String]) -> Result<()>,
+{
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    if targets.len() == 1 {
+        let res =
+            build_ipv4_dns_netsh_lines(targets[0].index, targets[0].automatic, &targets[0].servers)
+                .and_then(|lines| run_script(&lines));
+        return vec![res];
+    }
+
+    // Fast path: run all adapters in a single batched netsh invocation when all targets are valid.
+    if let Ok(lines) = build_ipv4_dns_netsh_script_lines(targets) {
+        if run_script(&lines).is_ok() {
+            return (0..targets.len()).map(|_| Ok(())).collect();
+        }
+    }
+
+    // Fallback: isolate per-adapter results so a failure on one adapter does not taint others.
+    targets
+        .iter()
+        .map(|target| {
+            let lines =
+                build_ipv4_dns_netsh_lines(target.index, target.automatic, &target.servers)?;
+            run_script(&lines)
+        })
+        .collect()
+}
+
+pub(crate) fn apply_ipv4_dns_batch_results(targets: &[DnsBatchTarget]) -> Vec<Result<()>> {
+    apply_ipv4_dns_batch_results_with(targets, run_netsh_script_checked)
+}
+
 fn set_ipv4_dns(guid: uuid::Uuid, automatic: bool, servers: &[String]) -> Result<()> {
     validate_ipv4_dns(automatic, servers)?;
     let index = interface_index_from_guid(guid)?;
@@ -1533,5 +1573,85 @@ mod dns_baseline_tests {
             build_ipv4_dns_netsh_script_lines(&bad_target),
             Err(TweakError::Safety(_))
         ));
+    }
+
+    #[test]
+    fn batched_ipv4_dns_restore_isolates_per_adapter_failures() {
+        let targets = vec![
+            DnsBatchTarget {
+                index: 12,
+                automatic: false,
+                servers: vec!["1.1.1.1".into(), "1.0.0.1".into()],
+            },
+            DnsBatchTarget {
+                index: 19,
+                automatic: true,
+                servers: vec![],
+            },
+            DnsBatchTarget {
+                index: 24,
+                automatic: false,
+                servers: vec!["8.8.8.8".into()],
+            },
+        ];
+
+        // Happy path: all adapters succeed in a single batched invocation
+        let mut happy_calls = 0usize;
+        let happy_results = apply_ipv4_dns_batch_results_with(&targets, |lines| {
+            happy_calls += 1;
+            assert_eq!(lines.len(), 4);
+            Ok(())
+        });
+        assert_eq!(happy_calls, 1);
+        assert_eq!(happy_results.len(), 3);
+        assert!(happy_results.iter().all(Result::is_ok));
+
+        // Partial failure: adapter 19 fails in batch -> fallback isolates only adapter 19 as Err
+        let mut partial_calls: Vec<Vec<String>> = Vec::new();
+        let partial_results = apply_ipv4_dns_batch_results_with(&targets, |lines| {
+            partial_calls.push(lines.to_vec());
+            if lines.iter().any(|l| l.contains("name=19")) {
+                Err(TweakError::Network("adapter 19 disconnected".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(partial_calls.len(), 4); // 1 batch + 3 isolated retries
+        assert!(partial_results[0].is_ok());
+        assert!(partial_results[1].is_err());
+        assert!(partial_results[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("adapter 19 disconnected"));
+        assert!(partial_results[2].is_ok());
+
+        // Single-adapter failure runs once without redundant retry
+        let mut single_calls = 0usize;
+        let single_results = apply_ipv4_dns_batch_results_with(&targets[1..2], |_| {
+            single_calls += 1;
+            Err(TweakError::Network("single adapter error".into()))
+        });
+        assert_eq!(single_calls, 1);
+        assert_eq!(single_results.len(), 1);
+        assert!(single_results[0].is_err());
+
+        // Mixed valid + invalid target in multi-adapter batch: only invalid target fails
+        let mixed = vec![
+            targets[0].clone(),
+            DnsBatchTarget {
+                index: 99,
+                automatic: false,
+                servers: vec!["not-an-ip".into()],
+            },
+        ];
+        let mut mixed_calls = 0usize;
+        let mixed_results = apply_ipv4_dns_batch_results_with(&mixed, |_| {
+            mixed_calls += 1;
+            Ok(())
+        });
+        assert_eq!(mixed_calls, 1);
+        assert!(mixed_results[0].is_ok());
+        assert!(matches!(mixed_results[1], Err(TweakError::Safety(_))));
     }
 }

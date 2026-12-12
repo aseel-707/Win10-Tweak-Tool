@@ -339,6 +339,31 @@ impl Default for Snapshot {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct SnapshotSummary {
+    pub filename: String,
+    pub path: std::path::PathBuf,
+    pub created_at: Option<String>,
+    pub version: Option<u32>,
+    pub status: String,
+    pub options: Vec<String>,
+    pub restored_keys: Vec<String>,
+    pub pending_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SnapshotSummary {
+    pub fn is_corrupt(&self) -> bool {
+        self.error.is_some()
+    }
+
+    pub fn supports_selective_restore(&self) -> bool {
+        !self.is_corrupt() && self.version == Some(3)
+    }
+}
+
 pub fn canonical_registry_id(path: &str, name: &str) -> String {
     let trimmed = if path.len() >= "microsoft.powershell.core\\registry::".len()
         && path.as_bytes()[.."microsoft.powershell.core\\registry::".len()]
