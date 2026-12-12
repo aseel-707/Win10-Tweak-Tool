@@ -9,6 +9,7 @@ use win_tweak_core::plan::{PlanItem, TweakPlan};
 
 use crate::a11y;
 use crate::bidi::LocalizedText;
+use crate::theme::ThemePalette;
 use crate::widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_colored_label, localized_label_styled, localized_strong, localized_tab,
@@ -115,6 +116,7 @@ pub(crate) enum ModalAction {
 
 #[derive(Clone, Copy)]
 struct ModalPalette {
+    theme_palette: ThemePalette,
     backdrop: egui::Color32,
     header_fill: egui::Color32,
     border: egui::Color32,
@@ -134,8 +136,10 @@ struct ModalPalette {
 }
 
 fn modal_palette(theme: AppTheme) -> ModalPalette {
+    let theme_palette = theme.palette();
     match theme {
         AppTheme::DarkObsidian => ModalPalette {
+            theme_palette,
             backdrop: egui::Color32::from_rgba_unmultiplied(8, 11, 16, 195),
             header_fill: egui::Color32::from_rgb(13, 17, 23),
             border: egui::Color32::from_rgb(56, 68, 77),
@@ -154,6 +158,7 @@ fn modal_palette(theme: AppTheme) -> ModalPalette {
             primary_btn_text: egui::Color32::from_rgb(0, 33, 19),
         },
         AppTheme::MidnightOled => ModalPalette {
+            theme_palette,
             backdrop: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 215),
             header_fill: egui::Color32::from_rgb(4, 4, 4),
             border: egui::Color32::from_rgb(48, 48, 48),
@@ -172,6 +177,7 @@ fn modal_palette(theme: AppTheme) -> ModalPalette {
             primary_btn_text: egui::Color32::from_rgb(0, 0, 0),
         },
         AppTheme::CyberNeon => ModalPalette {
+            theme_palette,
             backdrop: egui::Color32::from_rgba_unmultiplied(6, 9, 18, 205),
             header_fill: egui::Color32::from_rgb(12, 18, 32),
             border: egui::Color32::from_rgb(76, 29, 149),
@@ -539,7 +545,7 @@ fn render_plan_review_window(
                                     Role::TabList,
                                     tablist_name,
                                     |ui| {
-                                        sub_card_frame().show(ui, |ui| {
+                                        sub_card_frame(&palette.theme_palette).show(ui, |ui| {
                                             ui.horizontal_wrapped(|ui| {
                                                 let adv_tab_label = tr_text_lazy(
                                                     lang,
@@ -714,7 +720,7 @@ fn render_plan_warning_banner(
 
     if !has_warnings {
         if restart > 0 {
-            sub_card_frame().show(ui, |ui| {
+            sub_card_frame(&palette.theme_palette).show(ui, |ui| {
                 let info = tr_text_lazy(
                     lang,
                     || {
@@ -806,7 +812,7 @@ fn render_advisories_tab(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if !plan.errors.is_empty() {
-                panel_card_frame(ui).show(ui, |ui| {
+                panel_card_frame(ui, &palette.theme_palette).show(ui, |ui| {
                     let err_hdr = tr_text(
                         lang,
                         "❌ أخطاء التحقق من الخطة",
@@ -847,7 +853,7 @@ fn render_plan_item_card(
     max_chars: usize,
 ) {
     let def = find_tweak(&item.key);
-    sub_card_frame().show(ui, |ui| {
+    sub_card_frame(&palette.theme_palette).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             let title = if let Some(d) = def {
                 tr_text(lang, d.name_ar, d.name_en)
@@ -917,7 +923,7 @@ fn render_diffs_tab(
     let report = match diff_result {
         Some(Ok(r)) => r,
         Some(Err(err)) => {
-            panel_card_frame(ui).show(ui, |ui| {
+            panel_card_frame(ui, &palette.theme_palette).show(ui, |ui| {
                 let msg = tr_text_lazy(
                     lang,
                     || format!("تعذر حساب فروقات السجل: {}", err),
@@ -951,7 +957,7 @@ fn render_diffs_tab(
     let filtered = filter_diff_items(report, *show_changed_only, diff_search);
 
     // Scrollable Monospace Diff Table
-    sub_card_frame().show(ui, |ui| {
+    sub_card_frame(&palette.theme_palette).show(ui, |ui| {
         egui::ScrollArea::vertical()
             .id_salt("plan_diffs_table_scroll")
             .max_height(210.0)
@@ -1062,7 +1068,7 @@ fn render_diffs_tab(
     // Collapsible Non-Registry System Operations section
     if !report.uncovered_operations.is_empty() {
         ui.add_space(8.0);
-        sub_card_frame().show(ui, |ui| {
+        sub_card_frame(&palette.theme_palette).show(ui, |ui| {
             let ops_count = report.uncovered_operations.len();
             let chevron = if *ops_expanded { "▾" } else { "▸" };
             let ops_header = tr_text_lazy(
@@ -1222,7 +1228,7 @@ fn render_restore_confirm_window(
 
                             ui.add_space(10.0);
 
-                            panel_card_frame(ui).show(ui, |ui| {
+                            panel_card_frame(ui, &palette.theme_palette).show(ui, |ui| {
                                 let snap_hdr = tr_text(
                                     lang,
                                     "📁 مسار آخر لقطة استرجاع:",
