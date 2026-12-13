@@ -356,7 +356,7 @@ fn test_profile_diff_preview_dry_run_exact_changes_and_no_side_effects() {
     let tmp = tempdir().unwrap();
     let profile_path = tmp.path().join("diff_gaming.json");
 
-    // 1. Overlapping keys: safe sets MenuShowDelay="100", performance overrides with "0"
+    // 1. Overlapping keys: safe and performance both set MenuShowDelay="0"; the last writer wins
     let overlap_keys = vec!["safe".to_string(), "performance".to_string()];
     export_profile(&profile_path, &overlap_keys).unwrap();
 

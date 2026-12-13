@@ -18,6 +18,25 @@ pub fn parse_bcd_enum_value(stdout: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Maps a boolean BCD value token to the canonical `"yes"` / `"no"` accepted by `bcdedit /set`.
+/// Returns `None` for anything else (for example a localized `bcdedit /enum` value).
+pub fn normalize_bcd_boolean(value: &str) -> Option<&'static str> {
+    let v = value.trim();
+    if v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("on")
+    {
+        Some("yes")
+    } else if v.eq_ignore_ascii_case("no")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("off")
+    {
+        Some("no")
+    } else {
+        None
+    }
+}
+
 /// Strictly read-only query of a BCD element under `{current}` via `bcdedit /enum {current}`.
 pub fn query_bcd_value(name: &str) -> Result<Option<String>> {
     if !crate::is_valid_bcd_element(name) {
@@ -108,6 +127,11 @@ pub fn delete_bcd_value(name: &str) -> Result<()> {
             name
         )));
     }
+    // Check presence first instead of matching the "element not found" error text of
+    // `/deletevalue`, which is localized on non-English Windows.
+    if query_bcd_value(name)?.is_none() {
+        return Ok(());
+    }
     let bcdedit = crate::get_system32_exe("bcdedit.exe")?;
     let output = Command::new(&bcdedit)
         .args(["/deletevalue", "{current}", name])
@@ -144,7 +168,20 @@ pub fn delete_bcd_value(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_bcd_enum_value;
+    use super::{normalize_bcd_boolean, parse_bcd_enum_value};
+
+    #[test]
+    fn test_normalize_bcd_boolean_canonical_and_unknown() {
+        for v in ["Yes", "yes", "TRUE", "on", " Yes "] {
+            assert_eq!(normalize_bcd_boolean(v), Some("yes"));
+        }
+        for v in ["No", "false", "OFF"] {
+            assert_eq!(normalize_bcd_boolean(v), Some("no"));
+        }
+        for v in ["", "Ja", "نعم", "OptIn"] {
+            assert_eq!(normalize_bcd_boolean(v), None);
+        }
+    }
 
     #[test]
     fn test_parse_bcd_enum_value_matches_case_insensitively() {
