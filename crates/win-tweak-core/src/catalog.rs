@@ -7,6 +7,13 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+/// "Open PowerShell as Administrator" verb command. `Start-Process -Verb RunAs` ignores
+/// `-WorkingDirectory` (the elevated shell always opens in System32), so the current folder is
+/// handed to the elevated shell as an `-EncodedCommand` `Set-Location`. The folder comes from
+/// `Get-Location` inside PowerShell (never `%V`/`%1` interpolation) and single quotes are
+/// doubled, so folder names cannot inject commands.
+const OPEN_PS_ADMIN_COMMAND: &str = r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$c = 'Set-Location -LiteralPath ''' + ((Get-Location).ProviderPath -replace '''', '''''') + ''''; Start-Process -FilePath \"$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe\" -Verb RunAs -ArgumentList '-NoExit', '-EncodedCommand', ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)))""#;
+
 fn apply_service_startup_batch(j: &Journal, services: &[&str], startup_type: u32) -> Result<()> {
     for &s in services {
         let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", s);
@@ -109,10 +116,15 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
+            // AllowTelemetry and MenuShowDelay use the same values as the `telemetry`,
+            // `performance` and `visual_effects_perf` tweaks. Different values made presets
+            // overwrite each other, leaving `safe` permanently Partial (and re-raising
+            // telemetry to 1 when `safe` ran after `telemetry`). On Home/Pro editions
+            // AllowTelemetry=0 is enforced as 1 (Required) anyway.
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection",
                 "AllowTelemetry",
-                &json!(1),
+                &json!(0),
                 "DWord",
             )?;
             j.set_reg(
@@ -142,7 +154,7 @@ static CATALOG: &[TweakDefinition] = &[
             j.set_reg(
                 "HKCU:\\Control Panel\\Desktop",
                 "MenuShowDelay",
-                &json!("100"),
+                &json!("0"),
                 "String",
             )?;
             j.set_reg(
@@ -1281,7 +1293,7 @@ static CATALOG: &[TweakDefinition] = &[
             j.set_reg(
                     "HKCU:\\Software\\Classes\\Directory\\shell\\OpenPSAdmin\\command",
                     "",
-                    &json!("\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -Command \"Start-Process -FilePath \\\"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\\\" -WorkingDirectory (Get-Location).Path -ArgumentList '-NoExit' -Verb RunAs\""),
+                    &json!(OPEN_PS_ADMIN_COMMAND),
                     "ExpandString",
                 )?;
             j.set_reg(
@@ -1299,7 +1311,7 @@ static CATALOG: &[TweakDefinition] = &[
             j.set_reg(
                     "HKCU:\\Software\\Classes\\Directory\\Background\\shell\\OpenPSAdmin\\command",
                     "",
-                    &json!("\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -Command \"Start-Process -FilePath \\\"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\\\" -WorkingDirectory (Get-Location).Path -ArgumentList '-NoExit' -Verb RunAs\""),
+                    &json!(OPEN_PS_ADMIN_COMMAND),
                     "ExpandString",
                 )?;
             j.set_reg(
@@ -1550,7 +1562,10 @@ static CATALOG: &[TweakDefinition] = &[
             j.set_reg(
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Kernel DMA Protection",
                 "DeviceEnumerationPolicy",
-                &json!(0),
+                // 1 = "Only after user logs in": incompatible external DMA devices are blocked
+                // while the PC is locked, as the description states. 0 ("Block all") would
+                // permanently disable incompatible docks, eGPUs and Thunderbolt devices.
+                &json!(1),
                 "DWord",
             )?;
             Ok(())
@@ -1637,6 +1652,12 @@ static CATALOG: &[TweakDefinition] = &[
                 "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection",
                 "DisableRealtimeMonitoring",
                 &json!(0),
+                "DWord",
+            )?;
+            j.set_reg(
+                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+                "PUAProtection",
+                &json!(1),
                 "DWord",
             )?;
             Ok(())

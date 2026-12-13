@@ -206,6 +206,10 @@ pub const ALLOWED_REGISTRY_ENTRIES: &[(&str, &str)] = &[
         "CEIPEnable",
     ),
     (
+        r"HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender",
+        "PUAProtection",
+    ),
+    (
         r"HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Policy Manager",
         "AllowCloudProtection",
     ),

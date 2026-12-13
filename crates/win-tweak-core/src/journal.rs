@@ -1155,23 +1155,22 @@ impl Journal {
                 }
 
                 let text = String::from_utf8_lossy(&output.stdout);
-                let mut found = false;
-                let mut found_val = None;
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    let mut iter = trimmed.split_whitespace();
-                    if let Some(first) = iter.next() {
-                        if first.eq_ignore_ascii_case(name) {
-                            found = true;
-                            let rest: Vec<&str> = iter.collect();
-                            if !rest.is_empty() {
-                                found_val = Some(rest.join(" "));
-                            }
-                            break;
+                let parsed = crate::bcd::parse_bcd_enum_value(&text, name);
+                let exists = parsed.is_some();
+                let value = match parsed.filter(|v| !v.is_empty()) {
+                    None => None,
+                    Some(raw) => match crate::bcd::normalize_bcd_boolean(&raw) {
+                        Some(canonical) => Some(canonical.to_string()),
+                        None => {
+                            // A localized value (e.g. not "Yes"/"No") could not be passed back
+                            // to `bcdedit /set` on rollback, so refuse before changing anything.
+                            return Err(TweakError::Bcd(format!(
+                                "Cannot record the current value of BCD element {name} ('{raw}'); \
+                                 refusing to change it because it could not be restored"
+                            )));
                         }
-                    }
-                }
-                let (exists, value) = (found, found_val);
+                    },
+                };
 
                 let entry = BcdSnapshotEntry {
                     name: name.to_string(),
@@ -2123,6 +2122,7 @@ impl Journal {
 
             if entry.exists {
                 if let Some(val) = &entry.value {
+                    let val = crate::bcd::normalize_bcd_boolean(val).unwrap_or(val.as_str());
                     if let Err(e) = crate::bcd::set_bcd_value(&entry.name, val) {
                         for o in &entry.owners {
                             failed_keys.insert(o.clone());
