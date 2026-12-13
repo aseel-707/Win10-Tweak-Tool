@@ -627,17 +627,40 @@ ECN Capability                      : disabled \r\n";
         assert!(win_tweak_core::network::enable_rss_checked().is_err());
     }
 
-    // Dry-run gaming_nic tuning must record TcpAckFrequency & TCPNoDelay without running netsh
+    // Dry-run gaming_nic tuning must record per-adapter TcpAckFrequency & TCPNoDelay without
+    // running netsh, and must never target the global Tcpip\Parameters key (ignored by Windows).
     let dry = Journal::new_dry_run();
     dry.set_current_key(Some("gaming_nic".to_string()));
     win_tweak_core::network::apply_gaming_nic_tuning(&dry).unwrap();
     let diffs = dry.get_recorded_diffs();
-    assert!(diffs
-        .iter()
-        .any(|d| d.name == "TcpAckFrequency" && d.proposed_value == json!(1)));
-    assert!(diffs
-        .iter()
-        .any(|d| d.name == "TCPNoDelay" && d.proposed_value == json!(1)));
+    let interfaces_prefix =
+        r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{";
+    for d in &diffs {
+        if d.name == "TcpAckFrequency" || d.name == "TCPNoDelay" {
+            assert!(
+                d.path.starts_with(interfaces_prefix) && d.path.ends_with('}'),
+                "gaming_nic must write {} per adapter, got path {}",
+                d.name,
+                d.path
+            );
+            assert_eq!(d.proposed_value, json!(1));
+            assert!(win_tweak_core::allowlist::is_allowed_registry_target(
+                &d.path, &d.name
+            ));
+        }
+    }
+    if !win_tweak_core::network::get_active_network_interfaces().is_empty() {
+        assert!(diffs.iter().any(|d| d.name == "TcpAckFrequency"));
+        assert!(diffs.iter().any(|d| d.name == "TCPNoDelay"));
+    }
+    assert!(!win_tweak_core::allowlist::is_allowed_registry_target(
+        r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{not-a-guid}",
+        "TcpAckFrequency"
+    ));
+    assert!(!win_tweak_core::allowlist::is_allowed_registry_target(
+        r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{11111111-2222-3333-4444-555555555555}",
+        "NameServer"
+    ));
 }
 
 #[test]

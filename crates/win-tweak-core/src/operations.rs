@@ -81,6 +81,23 @@ impl BatchResult {
     }
 }
 
+fn push_skipped_remaining(results: &mut Vec<BatchResultItem>, remaining: &[String]) {
+    for remaining_key in remaining {
+        let remaining_reversible = find_tweak(remaining_key)
+            .map(|d| d.reversible)
+            .unwrap_or(false);
+        results.push(BatchResultItem {
+            key: remaining_key.clone(),
+            status: BatchItemStatus::Skipped,
+            success: false,
+            message: "Skipped after earlier failure".to_string(),
+            reversible: remaining_reversible,
+            verified: false,
+            block_cause: None,
+        });
+    }
+}
+
 pub fn invoke_tweak_batch(keys: &[String], gui: bool, journal: &Journal) -> Result<BatchResult> {
     invoke_tweak_batch_impl(keys, gui, journal, |def, j| (def.apply)(j), true)
 }
@@ -202,6 +219,7 @@ where
                                 verified: false,
                                 block_cause: Some(cause),
                             });
+                            push_skipped_remaining(&mut results, &keys[idx + 1..]);
                             break;
                         }
                         _ => {
@@ -216,6 +234,7 @@ where
                                 verified: false,
                                 block_cause: Some(cause),
                             });
+                            push_skipped_remaining(&mut results, &keys[idx + 1..]);
                             break;
                         }
                     }
@@ -237,20 +256,7 @@ where
                     verified: false,
                     block_cause,
                 });
-                for remaining_key in &keys[idx + 1..] {
-                    let remaining_reversible = find_tweak(remaining_key)
-                        .map(|d| d.reversible)
-                        .unwrap_or(false);
-                    results.push(BatchResultItem {
-                        key: remaining_key.clone(),
-                        status: BatchItemStatus::Skipped,
-                        success: false,
-                        message: "Skipped after earlier failure".to_string(),
-                        reversible: remaining_reversible,
-                        verified: false,
-                        block_cause: None,
-                    });
-                }
+                push_skipped_remaining(&mut results, &keys[idx + 1..]);
                 break; // Stop batch after failure; durable journal remains available
             }
         }

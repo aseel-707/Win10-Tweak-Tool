@@ -600,9 +600,9 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
                     };
                 }
             };
-            // fsutil behavior set DisableDeleteNotify 0 writes NtfsDisableDeleteNotify = 0
+            // fsutil behavior set DisableDeleteNotify 0 writes DisableDeleteNotification = 0
             let trim_path = "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem";
-            let trim_val = crate::registry::reg_get_raw(trim_path, "NtfsDisableDeleteNotify")
+            let trim_val = crate::registry::reg_get_raw(trim_path, "DisableDeleteNotification")
                 .ok()
                 .flatten();
             let current_trim = trim_val.as_ref().map(|(_, v)| format_json_value(v));
@@ -614,7 +614,7 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
                 .unwrap_or(true); // Absent defaults to TRIM enabled (0) on Windows 10/11
             entries.push(TweakProbeEntry {
                 scope: "System".to_string(),
-                target: "TRIM (NtfsDisableDeleteNotify)".to_string(),
+                target: "TRIM (DisableDeleteNotification)".to_string(),
                 current: current_trim.or_else(|| Some("0 (Default)".to_string())),
                 expected: "0".to_string(),
                 matched: trim_matched,

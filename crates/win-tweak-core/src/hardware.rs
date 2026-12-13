@@ -744,7 +744,7 @@ pub fn get_hardware_diagnostics() -> HardwareDiagnostics {
 
     let trim_val = crate::registry::reg_get_raw(
         "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
-        "DisableDeleteNotify",
+        "DisableDeleteNotification",
     );
     let trim_enabled = match trim_val {
         Ok(Some((_, v))) => v.as_u64().unwrap_or(1) == 0,

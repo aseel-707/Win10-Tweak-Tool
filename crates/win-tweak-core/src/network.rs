@@ -894,20 +894,23 @@ pub fn apply_tcp_latency_engine(journal: &Journal) -> Result<()> {
 }
 
 /// Applies Gaming NIC Adapter optimizations (disables delayed ACKs & Nagle algorithm)
+///
+/// `TcpAckFrequency` / `TCPNoDelay` are per-interface values: Windows only reads them from
+/// `Tcpip\Parameters\Interfaces\{GUID}`, so writing them to the global `Tcpip\Parameters`
+/// key has no effect. They are written for every active IPv4 hardware adapter.
 pub fn apply_gaming_nic_tuning(journal: &Journal) -> Result<()> {
-    journal.set_reg(
-        "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-        "TcpAckFrequency",
-        &json!(1),
-        "DWord",
-    )?;
+    let interfaces = active_interfaces()?;
+    if interfaces.is_empty() && !journal.is_dry_run() {
+        return Err(TweakError::Network(
+            "No active network adapters found".into(),
+        ));
+    }
 
-    journal.set_reg(
-        "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-        "TCPNoDelay",
-        &json!(1),
-        "DWord",
-    )?;
+    for iface in &interfaces {
+        let reg_path = ipv4_interface_reg_path(iface.guid);
+        journal.set_reg(&reg_path, "TcpAckFrequency", &json!(1), "DWord")?;
+        journal.set_reg(&reg_path, "TCPNoDelay", &json!(1), "DWord")?;
+    }
 
     if journal.is_dry_run() {
         return Ok(());
