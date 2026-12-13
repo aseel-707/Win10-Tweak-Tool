@@ -163,7 +163,7 @@ pub(crate) fn set_scheme_values(scheme: &str, settings: &[(&str, &str, u32)]) ->
     }
     let scheme_id = parse_guid(scheme)?;
 
-    use windows::Win32::System::Power::PowerWriteACValueIndex;
+    use windows::Win32::System::Power::{PowerWriteACValueIndex, PowerWriteDCValueIndex};
 
     for &(subgroup, setting, value) in settings {
         if !crate::is_valid_guid(subgroup) || !crate::is_valid_guid(setting) {
@@ -184,6 +184,21 @@ pub(crate) fn set_scheme_values(scheme: &str, settings: &[(&str, &str, u32)]) ->
                 subgroup,
                 setting,
                 std::io::Error::from_raw_os_error(status.0 as i32)
+            )));
+        }
+
+        // Write the DC (battery) index as well: the live-state probe and the post-write
+        // read-back verification require both AC and DC to match, and laptops on battery
+        // would otherwise silently keep the old value.
+        let dc_status = unsafe {
+            PowerWriteDCValueIndex(None, &scheme_id, Some(&group_id), Some(&setting_id), value)
+        };
+        if dc_status != 0 {
+            return Err(TweakError::Power(format!(
+                "Cannot write DC power value for {}/{}: {}",
+                subgroup,
+                setting,
+                std::io::Error::from_raw_os_error(dc_status as i32)
             )));
         }
     }

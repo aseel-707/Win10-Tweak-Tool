@@ -428,6 +428,20 @@ pub fn canonicalize_registry_path(path: &str) -> Option<String> {
     Some(format!("{hive}{trimmed}"))
 }
 
+/// Returns true iff `canon_path` is exactly
+/// `HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{<GUID>}`.
+fn is_tcpip_interface_path(canon_path: &str) -> bool {
+    let Some(rest) = strip_ascii_prefix_ci(
+        canon_path,
+        r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\",
+    ) else {
+        return false;
+    };
+    rest.strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+        .is_some_and(crate::is_valid_guid)
+}
+
 /// Returns true iff `(path, value_name)` is explicitly permitted by the tweak catalog
 /// or belongs to the managed Startup Run keys with a valid non-empty value name.
 pub fn is_allowed_registry_target(path: &str, value_name: &str) -> bool {
@@ -444,6 +458,14 @@ pub fn is_allowed_registry_target(path: &str, value_name: &str) -> bool {
             canon_path.eq_ignore_ascii_case(allowed_path)
                 && value_name.eq_ignore_ascii_case(allowed_name)
         })
+    {
+        return true;
+    }
+
+    // Per-adapter TCP tuning written by the `gaming_nic` tweak
+    if (value_name.eq_ignore_ascii_case("TcpAckFrequency")
+        || value_name.eq_ignore_ascii_case("TCPNoDelay"))
+        && is_tcpip_interface_path(&canon_path)
     {
         return true;
     }

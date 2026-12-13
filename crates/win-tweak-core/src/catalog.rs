@@ -10,8 +10,19 @@ use std::sync::OnceLock;
 fn apply_service_startup_batch(j: &Journal, services: &[&str], startup_type: u32) -> Result<()> {
     for &s in services {
         let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", s);
-        if !j.is_dry_run() && !crate::registry::reg_get_raw_with_key_status(&reg_path, "Start")?.0 {
-            continue;
+        if !j.is_dry_run() {
+            let (exists, current) =
+                crate::registry::reg_get_raw_with_key_status(&reg_path, "Start")?;
+            if !exists {
+                continue;
+            }
+            // Never loosen a service: a service that is already more restricted than the
+            // target (e.g. RemoteRegistry/RemoteAccess are Disabled (4) by default) must not
+            // be switched to Manual (3), which would allow it to be started again.
+            let current_start = current.and_then(|(_, v)| v.as_u64());
+            if current_start.is_some_and(|c| (u64::from(startup_type) + 1..=4).contains(&c)) {
+                continue;
+            }
         }
         if let Err(e) = j.set_service_startup(s, startup_type) {
             let msg = e.to_string();
@@ -1102,8 +1113,8 @@ static CATALOG: &[TweakDefinition] = &[
         gui_only: false,
         risk_tier: RiskTier::Caution,
         requires_restart: true,
-        description_en: "Disables NIC power saving and interrupt moderation delays for lower gaming ping jitter.",
-        description_ar: "يعطل توفير الطاقة وتأخير بطاقة الشبكة لتقليل تذبذب الاتصال أثناء اللعب.",
+        description_en: "Disables delayed TCP ACKs and Nagle batching on active network adapters and enables RSS for lower gaming ping jitter.",
+        description_ar: "يعطل تأخير إشعارات TCP وتجميع الحزم (Nagle) على بطاقات الشبكة النشطة ويفعّل RSS لتقليل تذبذب الاتصال أثناء اللعب.",
         advisory_en: None,
         advisory_ar: None,
         apply: |j| crate::network::apply_gaming_nic_tuning(j),
