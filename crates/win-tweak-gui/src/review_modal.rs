@@ -112,31 +112,32 @@ pub(crate) enum ModalAction {
 }
 
 #[derive(Clone, Copy)]
-struct ModalPalette {
-    backdrop: egui::Color32,
-    header_fill: egui::Color32,
-    border: egui::Color32,
-    accent_primary: egui::Color32,
-    accent_secondary: egui::Color32,
-    muted_text: egui::Color32,
-    warn_text: egui::Color32,
-    warn_fill: egui::Color32,
-    warn_border: egui::Color32,
-    error_text: egui::Color32,
-    error_fill: egui::Color32,
-    error_border: egui::Color32,
-    proposed_fill: egui::Color32,
-    proposed_border: egui::Color32,
-    primary_btn_fill: egui::Color32,
-    primary_btn_text: egui::Color32,
-    card_fill: egui::Color32,
-    inner_card_fill: egui::Color32,
+pub(crate) struct ModalPalette {
+    pub(crate) backdrop: egui::Color32,
+    pub(crate) header_fill: egui::Color32,
+    pub(crate) border: egui::Color32,
+    pub(crate) accent_primary: egui::Color32,
+    pub(crate) accent_secondary: egui::Color32,
+    pub(crate) muted_text: egui::Color32,
+    pub(crate) warn_text: egui::Color32,
+    pub(crate) warn_fill: egui::Color32,
+    pub(crate) warn_border: egui::Color32,
+    pub(crate) error_text: egui::Color32,
+    pub(crate) error_fill: egui::Color32,
+    pub(crate) error_border: egui::Color32,
+    pub(crate) proposed_fill: egui::Color32,
+    pub(crate) proposed_border: egui::Color32,
+    pub(crate) primary_btn_fill: egui::Color32,
+    pub(crate) primary_btn_text: egui::Color32,
+    pub(crate) card_fill: egui::Color32,
+    pub(crate) inner_card_fill: egui::Color32,
 }
 
 fn panel_card_frame(ui: &egui::Ui, palette: ModalPalette) -> egui::Frame {
     egui::Frame::group(ui.style())
         .rounding(egui::Rounding::same(8.0))
         .fill(palette.card_fill)
+        .stroke(egui::Stroke::new(1.0, palette.border))
         .inner_margin(egui::Margin::symmetric(12.0, 10.0))
 }
 
@@ -146,68 +147,33 @@ fn sub_card_frame(palette: ModalPalette) -> egui::Frame {
         .rounding(egui::Rounding::same(6.0))
         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
 }
-fn modal_palette(theme: AppTheme) -> ModalPalette {
-    match theme {
-        AppTheme::DarkObsidian => ModalPalette {
-            backdrop: egui::Color32::from_rgba_unmultiplied(8, 11, 16, 195),
-            header_fill: egui::Color32::from_rgb(13, 17, 23),
-            border: egui::Color32::from_rgb(56, 68, 77),
-            accent_primary: egui::Color32::from_rgb(78, 222, 163),
-            accent_secondary: egui::Color32::from_rgb(123, 208, 255),
-            muted_text: egui::Color32::from_rgb(148, 163, 184),
-            warn_text: egui::Color32::from_rgb(255, 185, 95),
-            warn_fill: egui::Color32::from_rgba_unmultiplied(245, 158, 11, 26),
-            warn_border: egui::Color32::from_rgb(217, 119, 6),
-            error_text: egui::Color32::from_rgb(252, 165, 165),
-            error_fill: egui::Color32::from_rgba_unmultiplied(239, 68, 68, 30),
-            error_border: egui::Color32::from_rgb(220, 38, 38),
-            proposed_fill: egui::Color32::from_rgba_unmultiplied(16, 185, 129, 36),
-            proposed_border: egui::Color32::from_rgb(16, 185, 129),
-            primary_btn_fill: egui::Color32::from_rgb(16, 185, 129),
-            primary_btn_text: egui::Color32::from_rgb(0, 33, 19),
-            card_fill: AppTheme::DarkObsidian.palette().card_fill,
-            inner_card_fill: AppTheme::DarkObsidian.palette().inner_card_fill,
-        },
-        AppTheme::MidnightOled => ModalPalette {
-            backdrop: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 215),
-            header_fill: egui::Color32::from_rgb(4, 4, 4),
-            border: egui::Color32::from_rgb(48, 48, 48),
-            accent_primary: egui::Color32::from_rgb(0, 255, 136),
-            accent_secondary: egui::Color32::from_rgb(96, 210, 255),
-            muted_text: egui::Color32::from_rgb(165, 165, 165),
-            warn_text: egui::Color32::from_rgb(255, 196, 86),
-            warn_fill: egui::Color32::from_rgba_unmultiplied(245, 158, 11, 28),
-            warn_border: egui::Color32::from_rgb(245, 158, 11),
-            error_text: egui::Color32::from_rgb(255, 130, 130),
-            error_fill: egui::Color32::from_rgba_unmultiplied(239, 68, 68, 34),
-            error_border: egui::Color32::from_rgb(239, 68, 68),
-            proposed_fill: egui::Color32::from_rgba_unmultiplied(0, 255, 136, 30),
-            proposed_border: egui::Color32::from_rgb(0, 255, 136),
-            primary_btn_fill: egui::Color32::from_rgb(0, 255, 136),
-            primary_btn_text: egui::Color32::from_rgb(0, 0, 0),
-            card_fill: AppTheme::MidnightOled.palette().card_fill,
-            inner_card_fill: AppTheme::MidnightOled.palette().inner_card_fill,
-        },
-        AppTheme::CyberNeon => ModalPalette {
-            backdrop: egui::Color32::from_rgba_unmultiplied(6, 9, 18, 205),
-            header_fill: egui::Color32::from_rgb(12, 18, 32),
-            border: egui::Color32::from_rgb(76, 29, 149),
-            accent_primary: egui::Color32::from_rgb(52, 211, 153),
-            accent_secondary: egui::Color32::from_rgb(0, 240, 255),
-            muted_text: egui::Color32::from_rgb(148, 197, 224),
-            warn_text: egui::Color32::from_rgb(253, 186, 116),
-            warn_fill: egui::Color32::from_rgba_unmultiplied(245, 158, 11, 30),
-            warn_border: egui::Color32::from_rgb(245, 158, 11),
-            error_text: egui::Color32::from_rgb(253, 164, 175),
-            error_fill: egui::Color32::from_rgba_unmultiplied(244, 63, 94, 34),
-            error_border: egui::Color32::from_rgb(244, 63, 94),
-            proposed_fill: egui::Color32::from_rgba_unmultiplied(52, 211, 153, 34),
-            proposed_border: egui::Color32::from_rgb(52, 211, 153),
-            primary_btn_fill: egui::Color32::from_rgb(168, 85, 247),
-            primary_btn_text: egui::Color32::from_rgb(255, 255, 255),
-            card_fill: AppTheme::CyberNeon.palette().card_fill,
-            inner_card_fill: AppTheme::CyberNeon.palette().inner_card_fill,
-        },
+
+pub(crate) fn modal_palette(theme: AppTheme) -> ModalPalette {
+    let p = theme.palette();
+    let backdrop_alpha = match theme {
+        AppTheme::DarkObsidian => 195,
+        AppTheme::MidnightOled => 215,
+        AppTheme::CyberNeon => 205,
+    };
+    ModalPalette {
+        backdrop: crate::theme::ThemePalette::tint(p.panel_fill, backdrop_alpha),
+        header_fill: p.panel_fill,
+        border: p.inactive_border,
+        accent_primary: p.success_fg,
+        accent_secondary: p.info_fg,
+        muted_text: p.text_muted,
+        warn_text: p.warning_fg,
+        warn_fill: crate::theme::ThemePalette::tint(p.warning_fg, 28),
+        warn_border: p.warning_fg,
+        error_text: p.danger_fg,
+        error_fill: crate::theme::ThemePalette::tint(p.danger_fg, 30),
+        error_border: p.danger_fg,
+        proposed_fill: crate::theme::ThemePalette::tint(p.success_fg, 32),
+        proposed_border: p.success_fg,
+        primary_btn_fill: p.active_bg,
+        primary_btn_text: p.active_fg,
+        card_fill: p.card_fill,
+        inner_card_fill: p.inner_card_fill,
     }
 }
 
