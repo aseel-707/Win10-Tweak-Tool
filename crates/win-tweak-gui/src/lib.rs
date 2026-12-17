@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use widgets::{
-    localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
+    localized_button, localized_button_styled, localized_checkbox,
     localized_checkbox_with_description, localized_colored_label, localized_heading_level,
     localized_heading_styled, localized_icon_button, localized_label, localized_label_styled,
     localized_labeled_combo_box, localized_labeled_text_edit_singleline,
