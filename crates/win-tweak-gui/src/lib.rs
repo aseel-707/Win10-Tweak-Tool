@@ -3867,7 +3867,7 @@ impl TweakToolApp {
         report
     }
 
-    const BATCH_BADGE_BG_ALPHA: u8 = 18;
+    const BATCH_BADGE_BG_ALPHA: u8 = 36;
 
     fn batch_status_badge_style(
         palette: ThemePalette,
@@ -5541,7 +5541,7 @@ impl TweakToolApp {
         }
     }
 
-    const LIVE_BADGE_BG_ALPHA: u8 = 18;
+    const LIVE_BADGE_BG_ALPHA: u8 = 36;
 
     fn format_live_badge(
         lang: AppLang,
@@ -9467,15 +9467,20 @@ mod tests {
                     mp.inner_card_fill,
                 ),
             ] {
-                let blended_bg = theme::composite_over(fill, base);
-                let ratio = theme::contrast_ratio(fg, blended_bg);
-                assert!(
-                    ratio >= 4.5,
-                    "{:?}: {} contrast {:.2} < 4.5",
-                    theme,
-                    label,
-                    ratio
-                );
+                for (pipeline, blended_bg) in [
+                    ("gamma", theme::composite_over(fill, base)),
+                    ("linear", theme::composite_over_linear(fill, base)),
+                ] {
+                    let ratio = theme::contrast_ratio(fg, blended_bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{:?}: {} ({} framebuffer) contrast {:.2} < 4.5",
+                        theme,
+                        label,
+                        pipeline,
+                        ratio
+                    );
+                }
             }
         }
     }
@@ -9554,19 +9559,24 @@ mod tests {
                     if *has_block { Some(&apply_block) } else { None },
                     *probing,
                 );
-                let pill_bg = theme::composite_over(
-                    ThemePalette::tint(fg, TweakToolApp::LIVE_BADGE_BG_ALPHA),
-                    p.card_fill,
-                );
-                let ratio = theme::contrast_ratio(fg, pill_bg);
-                assert!(
-                    ratio >= 4.5,
-                    "{:?}: live badge '{}' (alpha {}) contrast {:.2} < 4.5",
-                    theme,
-                    case_name,
-                    TweakToolApp::LIVE_BADGE_BG_ALPHA,
-                    ratio
-                );
+                for alpha in [24_u8, TweakToolApp::LIVE_BADGE_BG_ALPHA] {
+                    let tint = ThemePalette::tint(fg, alpha);
+                    for (pipeline, pill_bg) in [
+                        ("gamma", theme::composite_over(tint, p.card_fill)),
+                        ("linear", theme::composite_over_linear(tint, p.card_fill)),
+                    ] {
+                        let ratio = theme::contrast_ratio(fg, pill_bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{:?}: live badge '{}' (alpha {}, {} framebuffer) contrast {:.2} < 4.5",
+                            theme,
+                            case_name,
+                            alpha,
+                            pipeline,
+                            ratio
+                        );
+                    }
+                }
             }
         }
     }
@@ -9601,15 +9611,23 @@ mod tests {
             // Status badge pills over inner_card_fill (text >= 4.5:1, border >= 3.0:1)
             for (status_name, status) in statuses {
                 let (fg, bg, border) = TweakToolApp::batch_status_badge_style(p, status);
-                let blended_bg = theme::composite_over(bg, p.inner_card_fill);
-                let text_ratio = theme::contrast_ratio(fg, blended_bg);
-                assert!(
-                    text_ratio >= 4.5,
-                    "{:?}: batch status '{}' badge text contrast {:.2} < 4.5",
-                    theme,
-                    status_name,
-                    text_ratio
-                );
+                for (pipeline, blended_bg) in [
+                    ("gamma", theme::composite_over(bg, p.inner_card_fill)),
+                    (
+                        "linear",
+                        theme::composite_over_linear(bg, p.inner_card_fill),
+                    ),
+                ] {
+                    let text_ratio = theme::contrast_ratio(fg, blended_bg);
+                    assert!(
+                        text_ratio >= 4.5,
+                        "{:?}: batch status '{}' badge text ({} framebuffer) contrast {:.2} < 4.5",
+                        theme,
+                        status_name,
+                        pipeline,
+                        text_ratio
+                    );
+                }
                 let border_ratio = theme::contrast_ratio(border, p.inner_card_fill);
                 assert!(
                     border_ratio >= 3.0,
