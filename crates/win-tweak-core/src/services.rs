@@ -187,27 +187,32 @@ pub(crate) fn set_service_startup_handle(
         )));
     }
 
-    // Post-write read-back verification of service Start value in live registry (never cached)
-    if let Ok(Some((_, val))) = crate::registry::reg_get_raw(&reg_path, "Start") {
-        let actual = val.as_u64().map(|v| v as u32);
-        if actual != Some(startup_type) {
-            let cause =
-                crate::registry::classify_write_block(&reg_path, None, true, crate::is_elevated());
-            return Err(TweakError::WriteBlocked {
+    // A successful SCM call is not proof of the persisted startup type.
+    match verify_service_start_readback(
+        crate::registry::reg_get_raw(&reg_path, "Start"),
+        startup_type,
+    ) {
+        StartReadback::Verified => Ok(()),
+        StartReadback::Mismatch(actual) => {
+            let cause = crate::registry::classify_write_block(
+                &reg_path,
+                None,
+                true,
+                crate::is_elevated(),
+            );
+            Err(TweakError::WriteBlocked {
                 cause,
                 target: format!("Service\\{name}\\Start"),
                 detail: format!(
-                    "Service {} startup reverted by {} (expected {}, read back {:?})",
-                    name,
-                    cause.description_en(),
-                    startup_type,
-                    actual
+                    "Service {name} startup did not persist (expected {startup_type}, read back {actual}; {})",
+                    cause.description_en()
                 ),
-            });
+            })
         }
+        StartReadback::Unavailable(detail) => Err(TweakError::Service(format!(
+            "Could not verify startup configuration for {name}: {detail}"
+        ))),
     }
-
-    Ok(())
 }
 
 pub(crate) fn start_service_handle(handle: SC_HANDLE, name: &str) -> Result<()> {
@@ -266,6 +271,30 @@ fn map_open_service_access_denied(name: &str, action: &str, err: TweakError) -> 
         classify_scm_access_denied(name, action)
     } else {
         err
+    }
+}
+
+enum StartReadback {
+    Verified,
+    Mismatch(u64),
+    Unavailable(String),
+}
+
+fn verify_service_start_readback(
+    readback: Result<Option<(String, serde_json::Value)>>,
+    expected: u32,
+) -> StartReadback {
+    match readback {
+        Ok(Some((kind, value))) if kind == "DWord" => match value.as_u64() {
+            Some(actual) if actual == u64::from(expected) => StartReadback::Verified,
+            Some(actual) => StartReadback::Mismatch(actual),
+            None => StartReadback::Unavailable("Start is not an unsigned value".to_string()),
+        },
+        Ok(Some((kind, _))) => {
+            StartReadback::Unavailable(format!("Start has type {kind}, expected DWord"))
+        }
+        Ok(None) => StartReadback::Unavailable("Start is missing".to_string()),
+        Err(error) => StartReadback::Unavailable(format!("could not read Start: {error}")),
     }
 }
 
@@ -340,7 +369,9 @@ impl ServiceManager {
     ) -> Result<()> {
         validate_service_write_target(name)?;
         validate_startup_type(name, startup_type)?;
-        Self::open_connect()?.set_startup(name, startup_type)
+        Self::open_connect()
+            .map_err(|error| classify_service_open_error(name, error))?
+            .set_startup(name, startup_type)
     }
 
     pub fn query_service_delayed_autostart(name: &str) -> Result<bool> {
@@ -466,7 +497,10 @@ pub fn stop_service(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_win32_error_code, open_service, validate_service_write_target, ServiceManager};
+    use super::{
+        is_win32_error_code, open_service, validate_service_write_target,
+        verify_service_start_readback, ServiceManager, StartReadback,
+    };
     use crate::allowlist::ALLOWED_SERVICE_NAMES;
     use crate::error::TweakError;
 
@@ -547,6 +581,31 @@ mod tests {
             assert!(validate_service_write_target(svc).is_ok());
             assert!(validate_service_write_target(&svc.to_ascii_lowercase()).is_ok());
             assert!(validate_service_write_target(&svc.to_ascii_uppercase()).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_service_start_readback_requires_exact_dword() {
+        let read = |kind: &str, value: u64| Ok(Some((kind.to_string(), serde_json::json!(value))));
+        assert!(matches!(
+            verify_service_start_readback(read("DWord", 2), 2),
+            StartReadback::Verified
+        ));
+        for wrong in [3, u64::from(u32::MAX) + 3] {
+            assert!(matches!(
+                verify_service_start_readback(read("DWord", wrong), 2),
+                StartReadback::Mismatch(actual) if actual == wrong
+            ));
+        }
+        for unavailable in [
+            read("QWord", 2),
+            Ok(None),
+            Err(TweakError::Registry("invalid DWord length".to_string())),
+        ] {
+            assert!(matches!(
+                verify_service_start_readback(unavailable, 2),
+                StartReadback::Unavailable(_)
+            ));
         }
     }
 

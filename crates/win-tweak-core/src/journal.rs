@@ -906,6 +906,18 @@ impl Journal {
     }
 
     pub fn save_registry_original_state(&self, path: &str, name: &str) -> Result<()> {
+        self.save_registry_original_state_with(path, name, reg_get_raw_with_key_status)
+    }
+
+    fn save_registry_original_state_with<F>(
+        &self,
+        path: &str,
+        name: &str,
+        read_baseline: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&str, &str) -> Result<(bool, Option<(crate::registry::RegValueKind, Value)>)>,
+    {
         if self.should_skip_capture() {
             return Ok(());
         }
@@ -914,18 +926,21 @@ impl Journal {
             let record = if let Some(entry) = snapshot.find_registry_entry_mut(path, name) {
                 if add_owner(&mut entry.owners, current_key) {
                     Some(WalRecord::AddRegistryOwner {
-                        path: path.to_string(),
-                        name: name.to_string(),
+                        path: entry.path.clone(),
+                        name: entry.name.clone(),
                         owner: current_key.unwrap().to_string(),
                     })
                 } else {
                     None
                 }
             } else {
-                let (key_existed, raw_opt) = reg_get_raw_with_key_status(path, name)?;
+                let (key_existed, raw_opt) = read_baseline(path, name)?;
 
                 let (exists, kind, value) = match raw_opt {
-                    Some((k, v)) => (true, Some(k), Some(v)),
+                    Some((k, v)) => {
+                        crate::registry::encode_reg_value(path, name, &v, &k)?;
+                        (true, Some(k), Some(v))
+                    }
                     None => (false, None, None),
                 };
 
@@ -1202,7 +1217,8 @@ impl Journal {
         if self.is_dry_run() {
             return Ok(());
         }
-        let scm = crate::services::ServiceManager::open_connect()?;
+        let scm = crate::services::ServiceManager::open_connect()
+            .map_err(|error| crate::services::classify_service_open_error(name, error))?;
         self.set_service_startup_with_scm(name, startup_type, &scm, None)
     }
 
@@ -3425,6 +3441,73 @@ mod power_rollback_tests {
         assert!(diffs[0].will_change);
         assert_eq!(cache.lock().unwrap().cached_key_count(), 0);
         assert_eq!(cache.lock().unwrap().cached_value_count(), 1);
+    }
+
+    #[test]
+    fn test_save_registry_original_state_rejects_unencodable_baseline_without_mutating_snapshot_or_wal(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snapshots");
+        let journal = Journal::new(Some(snap_dir)).unwrap();
+        let snap_path = journal.start_snapshot(&["test_opt".to_string()]).unwrap();
+        let wal_path = PathBuf::from(format!("{}.wal", snap_path.display()));
+        journal.set_current_key(Some("test_opt".to_string()));
+
+        let path = r"HKCU:\Software\WinTweakTest\BaselineValidation";
+        let name = "UnsupportedVal";
+
+        // 1. Unencodable kind/value pair must fail before snapshot or WAL mutation.
+        let err = journal
+            .save_registry_original_state_with(path, name, |_, _| {
+                Ok((true, Some(("Unknown".to_string(), Value::Null))))
+            })
+            .unwrap_err();
+        match err {
+            TweakError::Registry(msg) => {
+                assert!(msg.contains("Unknown"), "msg: {msg}");
+                assert!(msg.contains(path), "msg: {msg}");
+                assert!(msg.contains(name), "msg: {msg}");
+            }
+            other => panic!("expected TweakError::Registry, got {:?}", other),
+        }
+
+        // 2. Reader decoding error (e.g. REG_NONE / malformed REG_DWORD) must also fail closed.
+        let err = journal
+            .save_registry_original_state_with(path, name, |_, _| {
+                Err(TweakError::Registry(format!(
+                    "Failed to decode registry value {}\\{}: Unsupported registry value type: 0",
+                    path, name
+                )))
+            })
+            .unwrap_err();
+        assert!(matches!(err, TweakError::Registry(_)));
+
+        // Neither in-memory snapshot nor WAL file should have recorded anything.
+        {
+            let active = journal.active_snapshot.lock().unwrap();
+            assert!(active.as_ref().unwrap().snapshot.registry.is_empty());
+        }
+        let wal_contents = fs::read_to_string(&wal_path).unwrap();
+        assert!(
+            wal_contents.trim().is_empty(),
+            "WAL should remain empty after rejected baselines, got: {wal_contents}"
+        );
+
+        // 3. Supported baseline succeeds and records into snapshot and WAL.
+        journal
+            .save_registry_original_state_with(path, "SupportedVal", |_, _| {
+                Ok((true, Some(("DWord".to_string(), serde_json::json!(42u32)))))
+            })
+            .unwrap();
+        {
+            let active = journal.active_snapshot.lock().unwrap();
+            assert_eq!(active.as_ref().unwrap().snapshot.registry.len(), 1);
+        }
+        let wal_contents = fs::read_to_string(&wal_path).unwrap();
+        assert!(
+            !wal_contents.trim().is_empty(),
+            "WAL should contain the valid registry baseline record"
+        );
     }
 
     #[test]
