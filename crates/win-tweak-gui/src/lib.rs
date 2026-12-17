@@ -37,10 +37,11 @@ use win_tweak_core::get_hardware_profile;
 use win_tweak_core::is_elevated;
 use win_tweak_core::journal::Journal;
 use win_tweak_core::maintenance::{
-    export_html_benchmark_report, export_system_report, install_directx_runtimes,
-    install_selected_winget_apps, install_visual_cpp_all_in_one, repair_audio_and_network,
+    export_html_benchmark_report, export_system_report, install_curated_winget_apps,
+    install_directx_runtimes, install_visual_cpp_all_in_one, repair_audio_and_network,
     repair_microsoft_store, repair_spooler, repair_system_files, repair_windows_update,
     test_disk_health, test_winget_available, upgrade_all_winget_apps, DiskHealthInfo,
+    CURATED_WINGET_SOURCE,
 };
 use win_tweak_core::measure_system_responsiveness;
 use win_tweak_core::models::ProfileDiffReport;
@@ -7837,9 +7838,9 @@ impl TweakToolApp {
             ui.add_space(12.0);
 
             // Section 2: Popular WinGet Apps Checklist
-            let apps_header = self.tr_fmt(
-                "حزم وتطبيقات ويندوز الشائعة (WinGet):",
-                "Popular Applications (WinGet):",
+            let apps_header = self.tr_lazy(
+                || format!("تطبيقات ويندوز الشائعة (المصدر: {}):", CURATED_WINGET_SOURCE),
+                || format!("Popular Windows Apps (Source: {}):", CURATED_WINGET_SOURCE),
             );
             localized_label_with_icon_styled(
                 ui,
@@ -7913,12 +7914,18 @@ impl TweakToolApp {
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                let sel_count = self.apps_selected.len();
+                let selected_catalog_ids = || {
+                    available_apps
+                        .iter()
+                        .map(|(id, _, _)| *id)
+                        .filter(|id| self.apps_selected.contains(*id))
+                };
+                let sel_count = selected_catalog_ids().count();
                 let install_sel_text = self.tr_lazy(
                     || format!("تثبيت التطبيقات المحددة ({})", sel_count),
                     || format!("Install Selected ({})", sel_count),
                 );
-                let can_install = can_admin_action && winget_ok && !self.apps_selected.is_empty();
+                let can_install = can_admin_action && winget_ok && sel_count != 0;
                 if localized_button_with_icon_styled(
                     ui,
                     VectorIcon::Download,
@@ -7929,7 +7936,7 @@ impl TweakToolApp {
                 )
                 .clicked()
                 {
-                    let ids: Vec<String> = self.apps_selected.iter().cloned().collect();
+                    let ids: Vec<String> = selected_catalog_ids().map(str::to_owned).collect();
                     pending_action = Some(AppAction::InstallSelected(ids));
                 }
 
@@ -7993,7 +8000,7 @@ impl TweakToolApp {
                         ActiveBackgroundTask::AppsAction,
                         "جارٍ تثبيت التطبيقات المختارة عبر WinGet...",
                         "Installing selected applications via WinGet...",
-                        move || match install_selected_winget_apps(&ids) {
+                        move || match install_curated_winget_apps(&ids) {
                             Ok(msg) => {
                                 ("تم تثبيت التطبيقات المختارة بنجاح.".to_string(), msg, false)
                             }
