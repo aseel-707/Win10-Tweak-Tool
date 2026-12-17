@@ -17,3 +17,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Both published GUI entry points need to recover from background worker panics.
+[profile.release-gui]
+inherits = "release"
+panic = "unwind"
