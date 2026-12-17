@@ -464,7 +464,7 @@ fn test_cli_list_snapshots_json_includes_valid_and_corrupt_entries() {
     let backup_dir = scratch.path().join("WindowsTweakTool_Backup");
     let _journal = win_tweak_core::Journal::new(Some(backup_dir.clone())).unwrap();
 
-    let v3_snap = Snapshot {
+    let mut v3_snap = Snapshot {
         version: 3,
         created_at: "2026-12-09T21:15:04Z".to_string(),
         status: "PartiallyRestored".to_string(),
@@ -472,6 +472,19 @@ fn test_cli_list_snapshots_json_includes_valid_and_corrupt_entries() {
         restored_keys: vec!["gamemode".to_string()],
         ..Default::default()
     };
+    v3_snap.registry.insert(
+        "hkcu\\software\\microsoft\\windows\\currentversion\\run_disabled|wintweaktest_clilistsnapshots"
+            .to_string(),
+        win_tweak_core::RegistrySnapshotEntry {
+            path: r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled".to_string(),
+            name: "WinTweakTest_CliListSnapshots".to_string(),
+            key_existed: false,
+            exists: false,
+            kind: None,
+            value: None,
+            owners: vec!["timerres".to_string()],
+        },
+    );
     std::fs::write(
         backup_dir.join("snapshot_20261209_211504.json"),
         serde_json::to_string_pretty(&v3_snap).unwrap(),
