@@ -1,6 +1,6 @@
 use crate::catalog::{catalog_slice, find_tweak};
 use crate::error::{Result, TweakError};
-use crate::journal::Journal;
+use crate::journal::{Journal, SnapshotAbortGuard};
 use crate::models::{TweakLiveStatus, WriteBlockCause};
 use crate::plan::get_tweak_plan;
 use serde::{Deserialize, Serialize};
@@ -153,8 +153,6 @@ where
         return Err(TweakError::Catalog(msg));
     }
 
-    let snapshot_path = journal.start_snapshot(keys)?;
-
     let restore_point_note = if !journal.is_dry_run()
         && crate::is_elevated()
         && plan.items.iter().any(|i| i.sensitive)
@@ -170,6 +168,9 @@ where
     } else {
         None
     };
+
+    let snapshot_path = journal.start_snapshot(keys)?;
+    let mut tx_guard = SnapshotAbortGuard::new(journal);
 
     let mut results = Vec::with_capacity(keys.len());
     let mut has_failure = false;
@@ -306,6 +307,7 @@ where
             (captured && r.reversible).then(|| r.key.clone())
         });
     journal.complete_snapshot(status, &notes)?;
+    tx_guard.disarm();
 
     let verified_count = results.iter().filter(|r| r.success && r.verified).count();
     let blocked_count = results
