@@ -970,7 +970,8 @@ fn test_non_exempt_snapshots_still_block_older_full_restore() {
             },
         ),
         (
-            "v3 InProgress",
+            // Empty v3 InProgress snapshots are exempt; non-empty ones must still block.
+            "v3 InProgress (non-empty)",
             with_unrestored_baseline(win_tweak_core::models::Snapshot {
                 version: 3,
                 status: "InProgress".to_string(),

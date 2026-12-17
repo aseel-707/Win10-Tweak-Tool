@@ -244,22 +244,6 @@ fn has_unrestored_owner(owners: &[String], restored_keys: &HashSet<&str>) -> boo
     owners.iter().any(|o| !restored_keys.contains(o.as_str()))
 }
 
-fn snapshot_key_owns_baseline(snapshot: &Snapshot, key: &str) -> bool {
-    let owns = |owners: &[String]| owners.iter().any(|o| o == key);
-    snapshot.registry.values().any(|e| owns(&e.owners))
-        || snapshot.services.values().any(|e| owns(&e.owners))
-        || snapshot.dns.values().any(|e| owns(&e.owners))
-        || snapshot.doh.values().any(|e| owns(&e.owners))
-        || snapshot.bcd.values().any(|e| owns(&e.owners))
-        || snapshot.file_moves.values().any(|e| owns(&e.owners))
-        || snapshot.appx.values().any(|e| owns(&e.owners))
-        || snapshot.tcp.as_ref().is_some_and(|e| owns(&e.owners))
-        || snapshot
-            .power
-            .as_ref()
-            .is_some_and(|p| owns(&p.owners) || p.settings.values().any(|e| owns(&e.owners)))
-}
-
 fn snapshot_has_unrestored_baseline(snapshot: &Snapshot) -> bool {
     if snapshot.status == "Restored" {
         return false;
@@ -681,10 +665,14 @@ impl Journal {
         for (filename, path) in files {
             match Self::read_json_snapshot(&path) {
                 Ok(snap) => {
+                    let is_v3_in_progress = snap.version == 3 && snap.status == "InProgress";
                     let pending_keys: Vec<String> = snap
                         .options
                         .iter()
-                        .filter(|o| !snap.restored_keys.contains(o))
+                        .filter(|o| {
+                            !snap.restored_keys.contains(o)
+                                && (!is_v3_in_progress || snap.key_has_captured_entries(o))
+                        })
                         .cloned()
                         .collect();
                     summaries.push(SnapshotSummary {
@@ -817,20 +805,20 @@ impl Journal {
             return (false, Vec::new());
         };
         let s = &mut state.snapshot;
-        let failed_captured = failed.is_some_and(|key| snapshot_key_owns_baseline(s, key));
+        let failed_captured = failed.is_some_and(|key| s.key_has_captured_entries(key));
         if failed.is_some() {
             s.options.truncate(applied + usize::from(failed_captured));
         }
         let applied_end = applied.min(s.options.len());
         let zero_baseline_applied: Vec<String> = s.options[..applied_end]
             .iter()
-            .filter(|k| !snapshot_key_owns_baseline(s, k))
+            .filter(|k| !s.key_has_captured_entries(k))
             .cloned()
             .collect();
         let retained: Vec<String> = s
             .options
             .iter()
-            .filter(|k| snapshot_key_owns_baseline(s, k))
+            .filter(|k| s.key_has_captured_entries(k))
             .cloned()
             .collect();
         s.options = retained;
@@ -1284,30 +1272,15 @@ impl Journal {
                     None
                 }
             } else {
-                let bcd = crate::get_system32_exe("bcdedit.exe")?;
-                let output = std::process::Command::new(bcd)
-                    .args(["/enum", "{current}"])
-                    .output()
-                    .map_err(|e| TweakError::Bcd(format!("Failed to execute bcdedit: {}", e)))?;
-
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(TweakError::Bcd(format!(
-                        "bcdedit /enum {{current}} failed: {}",
-                        stderr
-                    )));
-                }
-
-                let text = String::from_utf8_lossy(&output.stdout);
-                let parsed = crate::bcd::parse_bcd_enum_value(&text, name);
+                let parsed = crate::bcd::query_bcd_value(name)?;
                 let exists = parsed.is_some();
                 let value = match parsed.filter(|v| !v.is_empty()) {
                     None => None,
                     Some(raw) => match crate::bcd::normalize_bcd_boolean(&raw) {
                         Some(canonical) => Some(canonical.to_string()),
                         None => {
-                            // A localized value (e.g. not "Yes"/"No") could not be passed back
-                            // to `bcdedit /set` on rollback, so refuse before changing anything.
+                            // Refuse to record any non-canonical value that could not be passed
+                            // back to `bcdedit /set` on rollback.
                             return Err(TweakError::Bcd(format!(
                                 "Cannot record the current value of BCD element {name} ('{raw}'); \
                                  refusing to change it because it could not be restored"
@@ -1697,7 +1670,7 @@ impl Journal {
                 || snapshot.restored_keys.contains(key)
                 || (snapshot.version == 3
                     && snapshot.status == "InProgress"
-                    && !snapshot_key_owns_baseline(snapshot, key))
+                    && !snapshot.key_has_captured_entries(key))
             {
                 return Err(TweakError::Journal(format!(
                     "Option is not pending in this snapshot: {key}"
@@ -2027,9 +2000,9 @@ impl Journal {
         selected_keys: &HashSet<&str>,
     ) -> Result<()> {
         // A restored snapshot, or any v3 snapshot with no unrestored baselines
-        // (such as an empty failed batch, an irreversible-only snapshot, or a legacy v3
-        // snapshot whose only pending options own no baselines), has nothing to undo
-        // and must not block restoring an older snapshot.
+        // (such as an empty failed or interrupted batch, an irreversible-only snapshot,
+        // or a legacy v3 snapshot whose only pending options own no baselines), has
+        // nothing to undo and must not block restoring an older snapshot.
         if newer_snap.status == "Restored"
             || (newer_snap.version == 3 && !snapshot_has_unrestored_baseline(newer_snap))
         {
@@ -2478,11 +2451,24 @@ impl Journal {
             );
         }
 
+        if snapshot.version == 3 && snapshot.status == "InProgress" {
+            let captured_options: Vec<String> = snapshot
+                .options
+                .iter()
+                .filter(|k| snapshot.key_has_captured_entries(k))
+                .cloned()
+                .collect();
+            snapshot.options = captured_options;
+        }
+
         // Mark restored keys
         let candidate_keys = if keys.is_empty() {
             snapshot.options.clone()
         } else {
-            keys.to_vec()
+            keys.iter()
+                .filter(|k| snapshot.options.contains(k))
+                .cloned()
+                .collect()
         };
 
         if !errors.is_empty() && (failed_keys.is_empty() || snapshot.version < 3) {
@@ -2494,18 +2480,28 @@ impl Journal {
             }
         }
 
+        // Selective restores do not visit ownerless baselines. Keep those
+        // snapshots pending until a successful full restore.
         let all_restored = if snapshot.version == 3 {
-            !snapshot_has_unrestored_baseline(&snapshot)
+            let baselines_pending = if keys.is_empty() {
+                !errors.is_empty()
+            } else {
+                snapshot_has_unrestored_baseline(&snapshot)
+            };
+            !baselines_pending
                 && snapshot
                     .options
                     .iter()
-                    .filter(|o| snapshot_key_owns_baseline(&snapshot, o))
+                    .filter(|o| snapshot.key_has_captured_entries(o))
                     .all(|o| snapshot.restored_keys.contains(o))
         } else {
-            snapshot
-                .options
-                .iter()
-                .all(|o| snapshot.restored_keys.contains(o))
+            let ownerless_pending =
+                snapshot.has_ownerless_entries() && (!keys.is_empty() || !errors.is_empty());
+            !ownerless_pending
+                && snapshot
+                    .options
+                    .iter()
+                    .all(|o| snapshot.restored_keys.contains(o))
         };
         if all_restored {
             snapshot.status = "Restored".to_string();
@@ -2623,7 +2619,7 @@ impl Journal {
                 .iter()
                 .filter(|o| {
                     !snap.restored_keys.contains(o)
-                        && (snap.version != 3 || snapshot_key_owns_baseline(&snap, o))
+                        && (snap.version != 3 || snap.key_has_captured_entries(o))
                 })
                 .cloned()
                 .collect();
@@ -2671,11 +2667,7 @@ impl Journal {
                     snapshot: Box::new(updated_snap),
                 });
             }
-            restored_count += if restore_unowned_v3 {
-                1
-            } else {
-                selected.len()
-            };
+            restored_count += selected.len().max(usize::from(restore_unowned_v3));
 
             remaining.retain(|k| !selected.contains(k));
             if !keys.is_empty() && remaining.is_empty() {
@@ -3496,5 +3488,105 @@ mod power_rollback_tests {
         }
         Journal::validate_snapshot_for_restore(&snap, &["storage_latency".to_string()])
             .expect("Both storage_latency registry entries must pass allowlist validation");
+    }
+
+    #[test]
+    fn test_check_newer_snapshot_overlap_exemption_matrix() {
+        use crate::models::FileMoveSnapshotEntry;
+
+        let older = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["older_opt".to_string()],
+            ..Default::default()
+        };
+        let empty_keys: Vec<String> = Vec::new();
+        let empty_selected: HashSet<&str> = HashSet::new();
+
+        // Exempt: Restored, empty v3 CompletedWithErrors, and empty v3 InProgress.
+        for (label, newer) in [
+            (
+                "v3 Restored",
+                Snapshot {
+                    version: 3,
+                    status: "Restored".to_string(),
+                    options: vec!["startup_item:Demo".to_string()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "empty v3 CompletedWithErrors",
+                Snapshot {
+                    version: 3,
+                    status: "CompletedWithErrors".to_string(),
+                    options: vec!["startup_item:Demo".to_string()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "empty v3 InProgress",
+                Snapshot {
+                    version: 3,
+                    status: "InProgress".to_string(),
+                    options: vec!["startup_item:Demo".to_string()],
+                    ..Default::default()
+                },
+            ),
+        ] {
+            Journal::check_newer_snapshot_overlap(
+                &older,
+                &newer,
+                "snapshot_20260102_000001.json",
+                &empty_keys,
+                &empty_selected,
+            )
+            .unwrap_or_else(|e| panic!("Expected {label} to be exempt, got error: {e}"));
+        }
+
+        // Non-exempt: v2 CompletedWithErrors, non-empty v3 InProgress, and non-empty v3 Completed.
+        let mut non_empty_in_progress = Snapshot {
+            version: 3,
+            status: "InProgress".to_string(),
+            options: vec!["startup_item:Demo".to_string()],
+            ..Default::default()
+        };
+        non_empty_in_progress.file_moves.insert(
+            "demo".to_string(),
+            FileMoveSnapshotEntry {
+                source: "demo.lnk".to_string(),
+                destination: "demo.lnk.disabled".to_string(),
+                owners: vec!["startup_item:Demo".to_string()],
+            },
+        );
+        let mut non_empty_completed = non_empty_in_progress.clone();
+        non_empty_completed.status = "Completed".to_string();
+
+        for (label, newer) in [
+            (
+                "v2 CompletedWithErrors",
+                Snapshot {
+                    version: 2,
+                    status: "CompletedWithErrors".to_string(),
+                    options: vec!["startup_item:Demo".to_string()],
+                    ..Default::default()
+                },
+            ),
+            ("non-empty v3 InProgress", non_empty_in_progress),
+            ("non-empty v3 Completed", non_empty_completed),
+        ] {
+            let err = Journal::check_newer_snapshot_overlap(
+                &older,
+                &newer,
+                "snapshot_20260102_000001.json",
+                &empty_keys,
+                &empty_selected,
+            )
+            .expect_err(&format!("Expected {label} to block older full restore"))
+            .to_string();
+            assert!(
+                err.contains("Restore newer snapshot first"),
+                "Expected {label} error message, got: {err}"
+            );
+        }
     }
 }
