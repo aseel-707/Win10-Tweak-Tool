@@ -8727,7 +8727,7 @@ impl TweakToolApp {
         let mut newly_selected_path: Option<std::path::PathBuf> = None;
 
         // Top Header: Title, Subtitle, Refresh & Restore Point actions
-        let heading = tr_text(
+        let heading = raw_text(
             lang,
             "نظام اللقطات والاسترجاع الآمن (Snapshots & Rollback)",
             "Safe Snapshots & System Rollback",
@@ -15272,6 +15272,7 @@ mod tests {
             options: vec!["telemetry".to_string()],
             pending_keys: vec!["telemetry".to_string()],
             restored_keys: Vec::new(),
+            has_pending_ownerless: false,
             error: None,
         }]);
         app.selected_snapshot_path = Some(snap_path.clone());
