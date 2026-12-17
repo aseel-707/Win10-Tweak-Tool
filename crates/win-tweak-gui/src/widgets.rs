@@ -693,6 +693,66 @@ pub fn localized_labeled_combo_box<R>(
     .inner
 }
 
+fn fit_hint_text_for_width(ui: &egui::Ui, hint: &LocalizedText, desired_width: f32) -> String {
+    let max_width = (desired_width - 8.0).max(24.0);
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let measure = |text: &str| -> f32 {
+        ui.fonts(|fonts| {
+            fonts
+                .layout_no_wrap(text.to_owned(), font_id.clone(), egui::Color32::TRANSPARENT)
+                .size()
+                .x
+        })
+    };
+
+    if measure(hint.visual()) <= max_width {
+        return hint.visual().to_owned();
+    }
+
+    let logical = hint
+        .logical()
+        .trim_end_matches("...")
+        .trim_end_matches('…')
+        .trim_end();
+    let is_arabic = needs_arabic_shaping(logical);
+    let char_indices: Vec<usize> = logical.char_indices().map(|(idx, _)| idx).collect();
+
+    let mut lo = 0usize;
+    let mut hi = char_indices.len();
+    let mut best = String::new();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let end_byte = if mid == char_indices.len() {
+            logical.len()
+        } else {
+            char_indices[mid]
+        };
+        let prefix = logical[..end_byte].trim_end();
+        let candidate_logical = if prefix.is_empty() {
+            "...".to_owned()
+        } else {
+            format!("{prefix}...")
+        };
+        let candidate_visual = if is_arabic {
+            crate::shape_arabic(&candidate_logical)
+        } else {
+            candidate_logical
+        };
+        if measure(&candidate_visual) <= max_width {
+            best = candidate_visual;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    if best.is_empty() {
+        "...".to_owned()
+    } else {
+        best
+    }
+}
+
 fn render_localized_text_edit_singleline(
     ui: &mut egui::Ui,
     value: &mut String,
@@ -706,11 +766,16 @@ fn render_localized_text_edit_singleline(
     } else {
         egui::Align::Min
     };
+    let fitted_hint = if value.is_empty() {
+        fit_hint_text_for_width(ui, hint, desired_width)
+    } else {
+        hint.visual().to_owned()
+    };
 
     // Keep the native galley in logical order: TextEdit applies its cursor
     // offsets directly to the underlying buffer.
     egui::TextEdit::singleline(value)
-        .hint_text(hint.visual())
+        .hint_text(fitted_hint)
         .desired_width(desired_width)
         .horizontal_align(align)
         .show(ui)
