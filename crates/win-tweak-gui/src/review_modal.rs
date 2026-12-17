@@ -14,7 +14,7 @@ use crate::widgets::{
     localized_colored_label, localized_label_styled, localized_strong, localized_tab,
     localized_text_edit_singleline, localized_wrapped_label,
 };
-use crate::{raw_text, tr_text, tr_text_lazy, tr_text_wrapped, AppLang, AppTheme};
+use crate::{raw_text, tr_text, tr_text_lazy, tr_text_wrapped, AppLang, ThemePalette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReviewModalTab {
@@ -110,106 +110,6 @@ pub(crate) enum ModalAction {
     ConfirmRestore,
 }
 
-#[derive(Clone, Copy)]
-struct ModalPalette {
-    backdrop: egui::Color32,
-    header_fill: egui::Color32,
-    border: egui::Color32,
-    accent_primary: egui::Color32,
-    accent_secondary: egui::Color32,
-    muted_text: egui::Color32,
-    warn_text: egui::Color32,
-    warn_fill: egui::Color32,
-    warn_border: egui::Color32,
-    error_text: egui::Color32,
-    error_fill: egui::Color32,
-    error_border: egui::Color32,
-    proposed_fill: egui::Color32,
-    proposed_border: egui::Color32,
-    primary_btn_fill: egui::Color32,
-    primary_btn_text: egui::Color32,
-    card_fill: egui::Color32,
-    inner_card_fill: egui::Color32,
-}
-
-fn panel_card_frame(ui: &egui::Ui, palette: ModalPalette) -> egui::Frame {
-    egui::Frame::group(ui.style())
-        .rounding(egui::Rounding::same(8.0))
-        .fill(palette.card_fill)
-        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-}
-
-fn sub_card_frame(palette: ModalPalette) -> egui::Frame {
-    egui::Frame::none()
-        .fill(palette.inner_card_fill)
-        .rounding(egui::Rounding::same(6.0))
-        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-}
-fn modal_palette(theme: AppTheme) -> ModalPalette {
-    match theme {
-        AppTheme::DarkObsidian => ModalPalette {
-            backdrop: egui::Color32::from_rgba_unmultiplied(8, 11, 16, 195),
-            header_fill: egui::Color32::from_rgb(13, 17, 23),
-            border: egui::Color32::from_rgb(56, 68, 77),
-            accent_primary: egui::Color32::from_rgb(78, 222, 163),
-            accent_secondary: egui::Color32::from_rgb(123, 208, 255),
-            muted_text: egui::Color32::from_rgb(148, 163, 184),
-            warn_text: egui::Color32::from_rgb(255, 185, 95),
-            warn_fill: egui::Color32::from_rgba_unmultiplied(245, 158, 11, 26),
-            warn_border: egui::Color32::from_rgb(217, 119, 6),
-            error_text: egui::Color32::from_rgb(252, 165, 165),
-            error_fill: egui::Color32::from_rgba_unmultiplied(239, 68, 68, 30),
-            error_border: egui::Color32::from_rgb(220, 38, 38),
-            proposed_fill: egui::Color32::from_rgba_unmultiplied(16, 185, 129, 36),
-            proposed_border: egui::Color32::from_rgb(16, 185, 129),
-            primary_btn_fill: egui::Color32::from_rgb(16, 185, 129),
-            primary_btn_text: egui::Color32::from_rgb(0, 33, 19),
-            card_fill: AppTheme::DarkObsidian.palette().card_fill,
-            inner_card_fill: AppTheme::DarkObsidian.palette().inner_card_fill,
-        },
-        AppTheme::MidnightOled => ModalPalette {
-            backdrop: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 215),
-            header_fill: egui::Color32::from_rgb(4, 4, 4),
-            border: egui::Color32::from_rgb(48, 48, 48),
-            accent_primary: egui::Color32::from_rgb(0, 255, 136),
-            accent_secondary: egui::Color32::from_rgb(96, 210, 255),
-            muted_text: egui::Color32::from_rgb(165, 165, 165),
-            warn_text: egui::Color32::from_rgb(255, 196, 86),
-            warn_fill: egui::Color32::from_rgba_unmultiplied(245, 158, 11, 28),
-            warn_border: egui::Color32::from_rgb(245, 158, 11),
-            error_text: egui::Color32::from_rgb(255, 130, 130),
-            error_fill: egui::Color32::from_rgba_unmultiplied(239, 68, 68, 34),
-            error_border: egui::Color32::from_rgb(239, 68, 68),
-            proposed_fill: egui::Color32::from_rgba_unmultiplied(0, 255, 136, 30),
-            proposed_border: egui::Color32::from_rgb(0, 255, 136),
-            primary_btn_fill: egui::Color32::from_rgb(0, 255, 136),
-            primary_btn_text: egui::Color32::from_rgb(0, 0, 0),
-            card_fill: AppTheme::MidnightOled.palette().card_fill,
-            inner_card_fill: AppTheme::MidnightOled.palette().inner_card_fill,
-        },
-        AppTheme::CyberNeon => ModalPalette {
-            backdrop: egui::Color32::from_rgba_unmultiplied(6, 9, 18, 205),
-            header_fill: egui::Color32::from_rgb(12, 18, 32),
-            border: egui::Color32::from_rgb(76, 29, 149),
-            accent_primary: egui::Color32::from_rgb(52, 211, 153),
-            accent_secondary: egui::Color32::from_rgb(0, 240, 255),
-            muted_text: egui::Color32::from_rgb(148, 197, 224),
-            warn_text: egui::Color32::from_rgb(253, 186, 116),
-            warn_fill: egui::Color32::from_rgba_unmultiplied(245, 158, 11, 30),
-            warn_border: egui::Color32::from_rgb(245, 158, 11),
-            error_text: egui::Color32::from_rgb(253, 164, 175),
-            error_fill: egui::Color32::from_rgba_unmultiplied(244, 63, 94, 34),
-            error_border: egui::Color32::from_rgb(244, 63, 94),
-            proposed_fill: egui::Color32::from_rgba_unmultiplied(52, 211, 153, 34),
-            proposed_border: egui::Color32::from_rgb(52, 211, 153),
-            primary_btn_fill: egui::Color32::from_rgb(168, 85, 247),
-            primary_btn_text: egui::Color32::from_rgb(255, 255, 255),
-            card_fill: AppTheme::CyberNeon.palette().card_fill,
-            inner_card_fill: AppTheme::CyberNeon.palette().inner_card_fill,
-        },
-    }
-}
-
 fn format_diff_value(value: &impl std::fmt::Display) -> String {
     let raw = value.to_string();
     if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
@@ -300,14 +200,13 @@ pub(crate) fn filter_diff_items<'a>(
 pub(crate) fn render_pending_restart_banner(
     ui: &mut egui::Ui,
     lang: AppLang,
-    theme: AppTheme,
+    palette: ThemePalette,
     pending_restart_keys: &mut Vec<String>,
 ) {
     if pending_restart_keys.is_empty() {
         return;
     }
 
-    let palette = modal_palette(theme);
     let count = pending_restart_keys.len();
     let banner_name = raw_text(
         lang,
@@ -323,8 +222,8 @@ pub(crate) fn render_pending_restart_banner(
         banner_name,
         |ui| {
             egui::Frame::none()
-                .fill(palette.warn_fill)
-                .stroke(egui::Stroke::new(1.0, palette.warn_border))
+                .fill(palette.warning_fill)
+                .stroke(egui::Stroke::new(1.0, palette.warning_border))
                 .rounding(egui::Rounding::same(8.0))
                 .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                 .show(ui, |ui| {
@@ -345,7 +244,7 @@ pub(crate) fn render_pending_restart_banner(
                             },
                         );
                         localized_label_styled(ui, &heading, true, |rt| {
-                            rt.strong().color(palette.warn_text)
+                            rt.strong().color(palette.warning_fg)
                         });
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -374,7 +273,7 @@ pub(crate) fn render_pending_restart_banner(
                     let max_chars = ((ui.available_width() - 24.0) / 7.5).max(36.0) as usize;
                     let list_text = tr_text_wrapped(lang, &list_str, &list_str, max_chars);
                     localized_label_styled(ui, &list_text, true, |rt| {
-                        rt.size(12.0).color(palette.muted_text)
+                        rt.size(12.0).color(palette.text_muted)
                     });
                 });
         },
@@ -391,11 +290,10 @@ pub(crate) fn render_active_modal(
     ctx: &egui::Context,
     modal: &mut ActiveModal,
     lang: AppLang,
-    theme: AppTheme,
+    palette: ThemePalette,
     is_admin: bool,
     is_busy: bool,
 ) -> ModalAction {
-    let palette = modal_palette(theme);
     let screen_rect = ctx.screen_rect();
 
     // Dimmed modal backdrop blocking interaction with background shell
@@ -405,7 +303,7 @@ pub(crate) fn render_active_modal(
         .interactable(true)
         .show(ctx, |ui| {
             let (rect, _resp) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
-            ui.painter().rect_filled(rect, 0.0, palette.backdrop);
+            ui.painter().rect_filled(rect, 0.0, palette.modal_backdrop);
         });
 
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -414,7 +312,7 @@ pub(crate) fn render_active_modal(
 
     match modal {
         ActiveModal::PlanReview(state) => {
-            render_plan_review_window(ctx, state, lang, theme, palette, is_admin, is_busy)
+            render_plan_review_window(ctx, state, lang, palette, is_admin, is_busy)
         }
         ActiveModal::RestoreConfirm(state) => {
             render_restore_confirm_window(ctx, state, lang, palette, is_admin, is_busy)
@@ -427,8 +325,7 @@ fn render_plan_review_window(
     ctx: &egui::Context,
     state: &mut PlanReviewModalState,
     lang: AppLang,
-    _theme: AppTheme,
-    palette: ModalPalette,
+    palette: ThemePalette,
     is_admin: bool,
     is_busy: bool,
 ) -> ModalAction {
@@ -452,7 +349,7 @@ fn render_plan_review_window(
         .frame(
             egui::Frame::window(&ctx.style())
                 .rounding(egui::Rounding::same(10.0))
-                .stroke(egui::Stroke::new(1.0, palette.border))
+                .stroke(egui::Stroke::new(1.0, palette.modal_border))
                 .inner_margin(egui::Margin::same(0.0)),
         )
         .show(ctx, |ui| {
@@ -464,7 +361,7 @@ fn render_plan_review_window(
                 |ui| {
                     // ---- Modal Header ----
                     egui::Frame::none()
-                        .fill(palette.header_fill)
+                        .fill(palette.modal_header_fill)
                         .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -518,7 +415,7 @@ fn render_plan_review_window(
                                         "Analyzing execution plan and computing dry-run registry diffs...",
                                     );
                                     localized_label_styled(ui, &loading_msg, true, |rt| {
-                                        rt.color(palette.accent_secondary)
+                                        rt.color(palette.info_fg)
                                     });
                                 });
                                 ui.add_space(24.0);
@@ -557,7 +454,7 @@ fn render_plan_review_window(
                                     Role::TabList,
                                     tablist_name,
                                     |ui| {
-                                        sub_card_frame(palette).show(ui, |ui| {
+                                        palette.inner_card_frame().show(ui, |ui| {
                                             ui.horizontal_wrapped(|ui| {
                                                 let adv_tab_label = tr_text_lazy(
                                                     lang,
@@ -641,7 +538,7 @@ fn render_plan_review_window(
                     let can_confirm = !state.loading && plan_ready && is_admin && !is_busy;
 
                     egui::Frame::none()
-                        .fill(palette.header_fill)
+                        .fill(palette.modal_header_fill)
                         .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -670,9 +567,9 @@ fn render_plan_review_window(
                                             let btn = egui::Button::new(
                                                 egui::RichText::new(confirm_label.visual())
                                                     .strong()
-                                                    .color(palette.primary_btn_text),
+                                                    .color(palette.active_fg),
                                             )
-                                            .fill(palette.primary_btn_fill);
+                                            .fill(palette.active_bg);
                                             let r = ui.add(btn);
                                             a11y::set_accessible_name(
                                                 ui.ctx(),
@@ -710,7 +607,7 @@ fn render_plan_review_window(
                                     "⚠️ صلاحيات المسؤول مطلوبة للتطبيق. يمكنك معاينة الخطة والفروقات فقط.",
                                     "⚠️ Administrator privileges are required to apply changes. Read-only preview mode.",
                                 );
-                                localized_colored_label(ui, palette.warn_text, &admin_note);
+                                localized_colored_label(ui, palette.warning_fg, &admin_note);
                             }
                         });
                 },
@@ -724,7 +621,7 @@ fn render_plan_warning_banner(
     ui: &mut egui::Ui,
     plan: &TweakPlan,
     lang: AppLang,
-    palette: ModalPalette,
+    palette: ThemePalette,
 ) {
     let (unsupported, irreversible, sensitive, restart) = plan_warning_summary(plan);
     let has_errors = !plan.success || unsupported > 0 || !plan.errors.is_empty();
@@ -732,7 +629,7 @@ fn render_plan_warning_banner(
 
     if !has_warnings {
         if restart > 0 {
-            sub_card_frame(palette).show(ui, |ui| {
+            palette.inner_card_frame().show(ui, |ui| {
                 let info = tr_text_lazy(
                     lang,
                     || {
@@ -748,16 +645,24 @@ fn render_plan_warning_banner(
                         )
                     },
                 );
-                localized_colored_label(ui, palette.accent_secondary, &info);
+                localized_colored_label(ui, palette.info_fg, &info);
             });
         }
         return;
     }
 
     let (fill, border, text_color) = if has_errors {
-        (palette.error_fill, palette.error_border, palette.error_text)
+        (
+            palette.danger_fill,
+            palette.danger_border,
+            palette.danger_fg,
+        )
     } else {
-        (palette.warn_fill, palette.warn_border, palette.warn_text)
+        (
+            palette.warning_fill,
+            palette.warning_border,
+            palette.warning_fg,
+        )
     };
 
     let banner_msg = if has_errors {
@@ -814,7 +719,7 @@ fn render_advisories_tab(
     ui: &mut egui::Ui,
     plan: &TweakPlan,
     lang: AppLang,
-    palette: ModalPalette,
+    palette: ThemePalette,
 ) {
     let max_chars = ((ui.available_width() - 48.0) / 7.5).max(36.0) as usize;
 
@@ -824,17 +729,17 @@ fn render_advisories_tab(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if !plan.errors.is_empty() {
-                panel_card_frame(ui, palette).show(ui, |ui| {
+                palette.card_frame(ui.style()).show(ui, |ui| {
                     let err_hdr = tr_text(
                         lang,
                         "❌ أخطاء التحقق من الخطة",
                         "❌ Plan Validation Errors",
                     );
-                    localized_colored_label(ui, palette.error_text, &err_hdr);
+                    localized_colored_label(ui, palette.danger_fg, &err_hdr);
                     ui.add_space(4.0);
                     for err in &plan.errors {
                         let line = localize_plan_notice(lang, err, None, max_chars);
-                        localized_label_styled(ui, &line, true, |rt| rt.color(palette.error_text));
+                        localized_label_styled(ui, &line, true, |rt| rt.color(palette.danger_fg));
                     }
                 });
                 ui.add_space(8.0);
@@ -846,7 +751,7 @@ fn render_advisories_tab(
                     "لم يتم تحديد أي تعديلات للمعاينة.",
                     "No tweaks selected for review.",
                 );
-                localized_colored_label(ui, palette.muted_text, &empty_lbl);
+                localized_colored_label(ui, palette.text_muted, &empty_lbl);
                 return;
             }
 
@@ -861,11 +766,11 @@ fn render_plan_item_card(
     ui: &mut egui::Ui,
     item: &PlanItem,
     lang: AppLang,
-    palette: ModalPalette,
+    palette: ThemePalette,
     max_chars: usize,
 ) {
     let def = find_tweak(&item.key);
-    sub_card_frame(palette).show(ui, |ui| {
+    palette.inner_card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             let title = if let Some(d) = def {
                 tr_text(lang, d.name_ar, d.name_en)
@@ -877,15 +782,15 @@ fn render_plan_item_card(
                 egui::RichText::new(format!("[{}]", item.key))
                     .monospace()
                     .size(11.5)
-                    .color(palette.accent_secondary),
+                    .color(palette.info_fg),
             );
 
             if let Some(d) = def {
                 let (risk_lbl, risk_color) = match d.risk_tier {
-                    RiskTier::Safe => (tr_text(lang, "[آمن]", "[Safe]"), palette.accent_primary),
-                    RiskTier::Caution => (tr_text(lang, "[حذر]", "[Caution]"), palette.warn_text),
+                    RiskTier::Safe => (tr_text(lang, "[آمن]", "[Safe]"), palette.success_fg),
+                    RiskTier::Caution => (tr_text(lang, "[حذر]", "[Caution]"), palette.warning_fg),
                     RiskTier::Advanced => {
-                        (tr_text(lang, "[متقدم]", "[Advanced]"), palette.error_text)
+                        (tr_text(lang, "[متقدم]", "[Advanced]"), palette.danger_fg)
                     }
                 };
                 localized_colored_label(ui, risk_color, &risk_lbl);
@@ -893,32 +798,32 @@ fn render_plan_item_card(
 
             if !item.supported {
                 let b = tr_text(lang, "⛔ غير مدعوم", "⛔ Unsupported");
-                localized_colored_label(ui, palette.error_text, &b);
+                localized_colored_label(ui, palette.danger_fg, &b);
             }
             if !item.reversible {
                 let b = tr_text(lang, "⚠️ غير قابل للتراجع", "⚠️ Irreversible");
-                localized_colored_label(ui, palette.warn_text, &b);
+                localized_colored_label(ui, palette.warning_fg, &b);
             } else {
                 let b = tr_text(lang, "↩️ قابل للاسترجاع", "↩️ Reversible");
-                localized_colored_label(ui, palette.accent_primary, &b);
+                localized_colored_label(ui, palette.success_fg, &b);
             }
             if item.sensitive {
                 let b = tr_text(lang, "🔒 حساس", "🔒 Sensitive");
-                localized_colored_label(ui, palette.warn_text, &b);
+                localized_colored_label(ui, palette.warning_fg, &b);
             }
             if item.requires_restart {
                 let b = tr_text(lang, "🔄 يتطلب إعادة تشغيل", "🔄 Restart Required");
-                localized_colored_label(ui, palette.accent_secondary, &b);
+                localized_colored_label(ui, palette.info_fg, &b);
             }
         });
 
         for reason in &item.reasons {
             let txt = localize_plan_notice(lang, reason, def, max_chars);
-            localized_label_styled(ui, &txt, true, |rt| rt.size(12.0).color(palette.error_text));
+            localized_label_styled(ui, &txt, true, |rt| rt.size(12.0).color(palette.danger_fg));
         }
         for adv in &item.advisories {
             let txt = localize_plan_notice(lang, adv, def, max_chars);
-            localized_label_styled(ui, &txt, true, |rt| rt.size(12.0).color(palette.muted_text));
+            localized_label_styled(ui, &txt, true, |rt| rt.size(12.0).color(palette.text_muted));
         }
     });
 }
@@ -930,18 +835,18 @@ fn render_diffs_tab(
     diff_search: &mut String,
     ops_expanded: &mut bool,
     lang: AppLang,
-    palette: ModalPalette,
+    palette: ThemePalette,
 ) {
     let report = match diff_result {
         Some(Ok(r)) => r,
         Some(Err(err)) => {
-            panel_card_frame(ui, palette).show(ui, |ui| {
+            palette.card_frame(ui.style()).show(ui, |ui| {
                 let msg = tr_text_lazy(
                     lang,
                     || format!("تعذر حساب فروقات السجل: {}", err),
                     || format!("Unable to compute registry diffs: {}", err),
                 );
-                localized_label_styled(ui, &msg, true, |rt| rt.color(palette.error_text));
+                localized_label_styled(ui, &msg, true, |rt| rt.color(palette.danger_fg));
             });
             return;
         }
@@ -969,7 +874,7 @@ fn render_diffs_tab(
     let filtered = filter_diff_items(report, *show_changed_only, diff_search);
 
     // Scrollable Monospace Diff Table
-    sub_card_frame(palette).show(ui, |ui| {
+    palette.inner_card_frame().show(ui, |ui| {
         egui::ScrollArea::vertical()
             .id_salt("plan_diffs_table_scroll")
             .max_height(210.0)
@@ -981,7 +886,7 @@ fn render_diffs_tab(
                         "لا توجد فروقات سجل مطابقة للتصفية الحالية.",
                         "No registry diffs match the current filter.",
                     );
-                    localized_colored_label(ui, palette.muted_text, &empty);
+                    localized_colored_label(ui, palette.text_muted, &empty);
                 } else {
                     egui::Grid::new("plan_registry_diffs_grid")
                         .num_columns(4)
@@ -996,16 +901,16 @@ fn render_diffs_tab(
                             let h_prop = tr_text(lang, "المقترح", "PROPOSED");
 
                             localized_label_styled(ui, &h_tweak, false, |rt| {
-                                rt.strong().size(11.5).color(palette.muted_text)
+                                rt.strong().size(11.5).color(palette.text_muted)
                             });
                             localized_label_styled(ui, &h_path, false, |rt| {
-                                rt.strong().size(11.5).color(palette.muted_text)
+                                rt.strong().size(11.5).color(palette.text_muted)
                             });
                             localized_label_styled(ui, &h_cur, false, |rt| {
-                                rt.strong().size(11.5).color(palette.muted_text)
+                                rt.strong().size(11.5).color(palette.text_muted)
                             });
                             localized_label_styled(ui, &h_prop, false, |rt| {
-                                rt.strong().size(11.5).color(palette.muted_text)
+                                rt.strong().size(11.5).color(palette.text_muted)
                             });
                             ui.end_row();
 
@@ -1014,7 +919,7 @@ fn render_diffs_tab(
                                     egui::RichText::new(&item.tweak_key)
                                         .monospace()
                                         .size(12.0)
-                                        .color(palette.accent_secondary),
+                                        .color(palette.info_fg),
                                 );
 
                                 let val_name = if item.name.is_empty() {
@@ -1036,13 +941,13 @@ fn render_diffs_tab(
                                             egui::RichText::new(format_diff_value(v))
                                                 .monospace()
                                                 .size(12.0)
-                                                .color(palette.muted_text),
+                                                .color(palette.text_muted),
                                         );
                                     }
                                     None => {
                                         let not_set = tr_text(lang, "<غير محدد>", "<Not Set>");
                                         localized_label_styled(ui, &not_set, false, |rt| {
-                                            rt.italics().size(12.0).color(palette.muted_text)
+                                            rt.italics().size(12.0).color(palette.text_muted)
                                         });
                                     }
                                 }
@@ -1050,8 +955,8 @@ fn render_diffs_tab(
                                 let prop_str = format_diff_value(&item.proposed_value);
                                 if item.will_change {
                                     egui::Frame::none()
-                                        .fill(palette.proposed_fill)
-                                        .stroke(egui::Stroke::new(1.0, palette.proposed_border))
+                                        .fill(palette.success_fill)
+                                        .stroke(egui::Stroke::new(1.0, palette.success_border))
                                         .rounding(egui::Rounding::same(4.0))
                                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                                         .show(ui, |ui| {
@@ -1059,7 +964,7 @@ fn render_diffs_tab(
                                                 egui::RichText::new(prop_str)
                                                     .monospace()
                                                     .size(12.0)
-                                                    .color(palette.accent_primary),
+                                                    .color(palette.success_fg),
                                             );
                                         });
                                 } else {
@@ -1067,7 +972,7 @@ fn render_diffs_tab(
                                         egui::RichText::new(prop_str)
                                             .monospace()
                                             .size(12.0)
-                                            .color(palette.muted_text),
+                                            .color(palette.text_muted),
                                     );
                                 }
                                 ui.end_row();
@@ -1080,7 +985,7 @@ fn render_diffs_tab(
     // Collapsible Non-Registry System Operations section
     if !report.uncovered_operations.is_empty() {
         ui.add_space(8.0);
-        sub_card_frame(palette).show(ui, |ui| {
+        palette.inner_card_frame().show(ui, |ui| {
             let ops_count = report.uncovered_operations.len();
             let chevron = if *ops_expanded { "▾" } else { "▸" };
             let ops_header = tr_text_lazy(
@@ -1099,7 +1004,7 @@ fn render_diffs_tab(
                         "PowerShell & Service Tasks",
                     );
                     localized_label_styled(ui, &subtitle, false, |rt| {
-                        rt.size(11.5).color(palette.muted_text)
+                        rt.size(11.5).color(palette.text_muted)
                     });
                 });
             });
@@ -1119,13 +1024,13 @@ fn render_diffs_tab(
                                             .monospace()
                                             .strong()
                                             .size(12.0)
-                                            .color(palette.warn_text),
+                                            .color(palette.warning_fg),
                                     );
                                     ui.label(
                                         egui::RichText::new(desc.trim())
                                             .monospace()
                                             .size(12.0)
-                                            .color(palette.muted_text),
+                                            .color(palette.text_muted),
                                     );
                                 });
                             } else {
@@ -1133,7 +1038,7 @@ fn render_diffs_tab(
                                     egui::RichText::new(op)
                                         .monospace()
                                         .size(12.0)
-                                        .color(palette.muted_text),
+                                        .color(palette.text_muted),
                                 );
                             }
                         }
@@ -1147,7 +1052,7 @@ fn render_restore_confirm_window(
     ctx: &egui::Context,
     state: &RestoreConfirmModalState,
     lang: AppLang,
-    palette: ModalPalette,
+    palette: ThemePalette,
     is_admin: bool,
     is_busy: bool,
 ) -> ModalAction {
@@ -1173,7 +1078,7 @@ fn render_restore_confirm_window(
         .frame(
             egui::Frame::window(&ctx.style())
                 .rounding(egui::Rounding::same(10.0))
-                .stroke(egui::Stroke::new(1.0, palette.border))
+                .stroke(egui::Stroke::new(1.0, palette.modal_border))
                 .inner_margin(egui::Margin::same(0.0)),
         )
         .show(ctx, |ui| {
@@ -1185,7 +1090,7 @@ fn render_restore_confirm_window(
                 |ui| {
                     // Header
                     egui::Frame::none()
-                        .fill(palette.header_fill)
+                        .fill(palette.modal_header_fill)
                         .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -1222,8 +1127,8 @@ fn render_restore_confirm_window(
                             let max_chars = ((modal_width - 56.0) / 7.5).max(32.0) as usize;
 
                             egui::Frame::none()
-                                .fill(palette.warn_fill)
-                                .stroke(egui::Stroke::new(1.0, palette.warn_border))
+                                .fill(palette.warning_fill)
+                                .stroke(egui::Stroke::new(1.0, palette.warning_border))
                                 .rounding(egui::Rounding::same(8.0))
                                 .inner_margin(egui::Margin::symmetric(12.0, 9.0))
                                 .show(ui, |ui| {
@@ -1234,13 +1139,13 @@ fn render_restore_confirm_window(
                                         max_chars,
                                     );
                                     localized_label_styled(ui, &warn, true, |rt| {
-                                        rt.strong().color(palette.warn_text)
+                                        rt.strong().color(palette.warning_fg)
                                     });
                                 });
 
                             ui.add_space(10.0);
 
-                            panel_card_frame(ui, palette).show(ui, |ui| {
+                            palette.card_frame(ui.style()).show(ui, |ui| {
                                 let snap_hdr = tr_text(
                                     lang,
                                     "📁 مسار آخر لقطة استرجاع:",
@@ -1255,7 +1160,7 @@ fn render_restore_confirm_window(
                                             egui::RichText::new(path)
                                                 .monospace()
                                                 .size(12.0)
-                                                .color(palette.accent_secondary),
+                                                .color(palette.info_fg),
                                         )
                                         .wrap(),
                                     );
@@ -1267,7 +1172,7 @@ fn render_restore_confirm_window(
                                         max_chars,
                                     );
                                     localized_label_styled(ui, &fallback, true, |rt| {
-                                        rt.color(palette.muted_text)
+                                        rt.color(palette.text_muted)
                                     });
                                 }
 
@@ -1297,7 +1202,7 @@ fn render_restore_confirm_window(
                     // Footer
                     let can_restore = is_admin && !is_busy;
                     egui::Frame::none()
-                        .fill(palette.header_fill)
+                        .fill(palette.modal_header_fill)
                         .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                         .show(ui, |ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1307,9 +1212,9 @@ fn render_restore_confirm_window(
                                     let btn = egui::Button::new(
                                         egui::RichText::new(confirm_label.visual())
                                             .strong()
-                                            .color(palette.primary_btn_text),
+                                            .color(palette.active_fg),
                                     )
-                                    .fill(palette.warn_border);
+                                    .fill(palette.warning_border);
                                     let r = ui.add(btn);
                                     a11y::set_accessible_name(
                                         ui.ctx(),
@@ -1339,7 +1244,7 @@ fn render_restore_confirm_window(
                                     "⚠️ صلاحيات المسؤول مطلوبة لاسترجاع الإعدادات.",
                                     "⚠️ Administrator privileges are required to restore settings.",
                                 );
-                                localized_colored_label(ui, palette.warn_text, &admin_note);
+                                localized_colored_label(ui, palette.warning_fg, &admin_note);
                             }
                         });
                 },

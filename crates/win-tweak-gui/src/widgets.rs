@@ -277,6 +277,63 @@ pub fn localized_labeled_combo_box<R>(
     .inner
 }
 
+/// Renders a labeled ComboBox whose selected text uses `selected_text.visual()` for painting
+/// while exposing `selected_text.logical()` to AccessKit so Arabic Presentation Forms-B never leak.
+pub fn localized_labeled_combo_box_text<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    label: &LocalizedText,
+    selected_text: &LocalizedText,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    ui.horizontal(|ui| {
+        let label_response = localized_label(ui, label);
+        let combo = egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(selected_text.visual())
+            .show_ui(ui, add_contents);
+
+        let response = combo.response.labelled_by(label_response.id);
+        let logical_label = label.logical();
+        let logical_value = selected_text.logical();
+        response.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(
+                egui::WidgetType::ComboBox,
+                ui.is_enabled(),
+                logical_label,
+            );
+            info.current_text_value = Some(logical_value.to_owned());
+            info
+        });
+        ui.ctx().accesskit_node_builder(response.id, |builder| {
+            builder.set_name(logical_label.to_owned());
+            builder.set_value(logical_value.to_owned());
+        });
+
+        egui::InnerResponse {
+            inner: combo.inner,
+            response,
+        }
+    })
+    .inner
+}
+
+/// Renders a selectable value inside a ComboBox or list displaying `text.visual()` while
+/// exposing `text.logical()` to AccessKit and clipboard actions.
+pub fn localized_selectable_value<Value: PartialEq>(
+    ui: &mut egui::Ui,
+    current_value: &mut Value,
+    selected_value: Value,
+    text: &LocalizedText,
+) -> egui::Response {
+    let selected = *current_value == selected_value;
+    let mut response = localized_selectable_label(ui, selected, text);
+    if response.clicked() && *current_value != selected_value {
+        *current_value = selected_value;
+        response.mark_changed();
+    }
+    response
+}
+
 /// Renders a single-line text input whose visual hint uses `hint.visual` and whose
 /// AccessKit accessible name uses `hint.logical`.
 pub fn localized_text_edit_singleline(

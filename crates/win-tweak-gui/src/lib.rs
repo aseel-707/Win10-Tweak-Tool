@@ -24,9 +24,10 @@ use sysinfo::System;
 use widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_checkbox_with_description, localized_colored_label, localized_heading,
-    localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box,
-    localized_labeled_text_edit_singleline, localized_selectable_label, localized_strong,
-    localized_tab, localized_text_edit_singleline, localized_wrapped_label, set_root_language,
+    localized_icon_button, localized_label, localized_label_styled,
+    localized_labeled_combo_box_text, localized_labeled_text_edit_singleline,
+    localized_selectable_label, localized_selectable_value, localized_strong, localized_tab,
+    localized_text_edit_singleline, localized_wrapped_label, set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
 use win_tweak_core::get_hardware_profile;
@@ -851,6 +852,73 @@ fn save_lang_pref(lang: AppLang) {
             AppLang::Arabic => "ar",
         };
         let _ = std::fs::write(path, code);
+    }
+}
+
+fn theme_pref_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|d| {
+        std::path::PathBuf::from(d)
+            .join("WindowsTweakTool")
+            .join("theme.txt")
+    })
+}
+
+fn parse_theme_pref(s: &str) -> Option<AppTheme> {
+    match s.trim() {
+        "system" => Some(AppTheme::System),
+        "fluent_light" => Some(AppTheme::FluentLight),
+        "dark_obsidian" => Some(AppTheme::DarkObsidian),
+        "midnight_oled" => Some(AppTheme::MidnightOled),
+        "cyber_neon" => Some(AppTheme::CyberNeon),
+        _ => None,
+    }
+}
+
+fn theme_pref_code(theme: AppTheme) -> &'static str {
+    match theme {
+        AppTheme::System => "system",
+        AppTheme::FluentLight => "fluent_light",
+        AppTheme::DarkObsidian => "dark_obsidian",
+        AppTheme::MidnightOled => "midnight_oled",
+        AppTheme::CyberNeon => "cyber_neon",
+    }
+}
+
+fn load_theme_pref_from(path: &std::path::Path) -> AppTheme {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| parse_theme_pref(&s))
+        .unwrap_or(AppTheme::System)
+}
+
+/// Saved choice first; otherwise follow the Windows system light/dark theme.
+fn load_theme_pref() -> AppTheme {
+    theme_pref_path()
+        .map(|p| load_theme_pref_from(&p))
+        .unwrap_or(AppTheme::System)
+}
+
+fn save_theme_pref_to(path: &std::path::Path, theme: AppTheme) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, theme_pref_code(theme));
+}
+
+fn save_theme_pref(theme: AppTheme) {
+    // Best-effort: a failed write only means the default System theme is used next launch.
+    if let Some(path) = theme_pref_path() {
+        save_theme_pref_to(&path, theme);
+    }
+}
+
+fn theme_display_label(lang: AppLang, theme: AppTheme) -> LocalizedText {
+    match theme {
+        AppTheme::System => tr_text(lang, "النظام", "System"),
+        AppTheme::FluentLight => tr_text(lang, "فاتح فلوينت", "Fluent Light"),
+        AppTheme::DarkObsidian => tr_text(lang, "أوبسيديان داكن", "Dark Obsidian"),
+        AppTheme::MidnightOled => tr_text(lang, "داكن منتصف الليل", "Midnight OLED"),
+        AppTheme::CyberNeon => tr_text(lang, "سايبر نيون", "Cyber Neon"),
     }
 }
 
@@ -2307,16 +2375,24 @@ impl TweakToolApp {
         }
     }
 
+    fn resolved_theme(&self) -> AppTheme {
+        match self.theme {
+            AppTheme::System => self.applied_theme.unwrap_or(AppTheme::DarkObsidian),
+            concrete => concrete,
+        }
+    }
+
     fn palette(&self) -> ThemePalette {
-        self.theme.palette()
+        self.resolved_theme().palette()
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
-        if self.applied_theme == Some(self.theme) {
+        let resolved = self.theme.resolve(ctx.system_theme());
+        if self.applied_theme == Some(resolved) {
             return;
         }
-        ctx.set_visuals(self.palette().to_visuals());
-        self.applied_theme = Some(self.theme);
+        ctx.set_visuals(resolved.palette().to_visuals());
+        self.applied_theme = Some(resolved);
     }
 
     fn capture_relaunch_session(&self, saved_at_unix_secs: u64) -> RelaunchSession {
@@ -3122,34 +3198,29 @@ impl TweakToolApp {
 
                         // Theme selector
                         let theme_label = this.tr_fmt("المظهر:", "Theme:");
-                        let selected_theme_text = match this.theme {
-                            AppTheme::DarkObsidian => "Dark Obsidian",
-                            AppTheme::MidnightOled => "Midnight OLED",
-                            AppTheme::CyberNeon => "Cyber Neon",
-                        };
-                        localized_labeled_combo_box(
+                        let selected_theme_label = theme_display_label(this.lang, this.theme);
+                        let prev_theme = this.theme;
+                        localized_labeled_combo_box_text(
                             ui,
                             "theme_selector",
                             &theme_label,
-                            selected_theme_text,
+                            &selected_theme_label,
                             |ui| {
-                                ui.selectable_value(
-                                    &mut this.theme,
-                                    AppTheme::DarkObsidian,
-                                    "Dark Obsidian",
-                                );
-                                ui.selectable_value(
-                                    &mut this.theme,
-                                    AppTheme::MidnightOled,
-                                    "Midnight OLED",
-                                );
-                                ui.selectable_value(
-                                    &mut this.theme,
-                                    AppTheme::CyberNeon,
-                                    "Cyber Neon",
-                                );
+                                for option in AppTheme::ALL_OPTIONS {
+                                    let option_label = theme_display_label(this.lang, option);
+                                    localized_selectable_value(
+                                        ui,
+                                        &mut this.theme,
+                                        option,
+                                        &option_label,
+                                    );
+                                }
                             },
                         );
+                        if this.theme != prev_theme {
+                            save_theme_pref(this.theme);
+                            this.apply_theme(ui.ctx());
+                        }
 
                         // Admin / Privilege Indicator
                         let palette = this.palette();
@@ -3508,7 +3579,7 @@ impl TweakToolApp {
                                 color,
                             );
                             if localized_button_styled(ui, &view_btn_label, true, |rt| {
-                                rt.color(egui::Color32::from_rgb(255, 179, 173))
+                                rt.color(palette.danger_fg)
                             })
                             .clicked()
                             {
@@ -3689,7 +3760,7 @@ impl TweakToolApp {
                 render_pending_restart_banner(
                     ui,
                     self.lang,
-                    self.theme,
+                    self.palette(),
                     &mut self.pending_restart_keys,
                 );
                 // Top Toolbar: Search Bar + Select All / Deselect All
@@ -3784,12 +3855,13 @@ impl TweakToolApp {
         });
 
         // ---------------- MODAL OVERLAYS: Plan Review, Rollback Confirm & Profile Diff ----------------
+        let modal_palette = self.palette();
         let modal_action = if let Some(ref mut modal) = self.active_modal {
             render_active_modal(
                 ctx,
                 modal,
                 self.lang,
-                self.theme,
+                modal_palette,
                 self.is_admin,
                 self.is_busy,
             )
@@ -3882,9 +3954,10 @@ impl TweakToolApp {
         }
 
         let lang = self.lang;
+        let palette = self.palette();
         let screen_rect = ctx.screen_rect();
 
-        // Dimmed Dark Obsidian backdrop behind the modal
+        // Dimmed backdrop behind the modal
         egui::Area::new(egui::Id::new("batch_results_modal_backdrop"))
             .order(egui::Order::Middle)
             .fixed_pos(screen_rect.min)
@@ -3892,11 +3965,7 @@ impl TweakToolApp {
             .show(ctx, |ui| {
                 let (rect, _response) =
                     ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(12, 14, 17, 178),
-                );
+                ui.painter().rect_filled(rect, 0.0, palette.modal_backdrop);
             });
 
         let applied_count = res.applied_count();
@@ -3912,8 +3981,8 @@ impl TweakToolApp {
 
         let modal_width = (screen_rect.width() - 32.0).clamp(480.0, 760.0);
         let modal_frame = egui::Frame::window(&ctx.style())
-            .fill(egui::Color32::from_rgb(30, 32, 35))
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 74, 66)))
+            .fill(palette.window_fill)
+            .stroke(egui::Stroke::new(1.0, palette.modal_border))
             .rounding(egui::Rounding::same(8.0))
             .inner_margin(egui::Margin::same(0.0));
 
@@ -3939,16 +4008,14 @@ impl TweakToolApp {
             .show(ctx, |ui| {
                 // Header bar
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(26, 28, 31))
+                    .fill(palette.modal_header_fill)
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let title =
                                 tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
                             localized_label_styled(ui, &title, false, |rt| {
-                                rt.strong()
-                                    .size(16.0)
-                                    .color(egui::Color32::from_rgb(226, 226, 230))
+                                rt.strong().size(16.0).color(palette.text_primary)
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -3956,7 +4023,7 @@ impl TweakToolApp {
                                     let close_text =
                                         LocalizedText::new("✕", raw_text(lang, "إغلاق", "Close"));
                                     if localized_button_styled(ui, &close_text, true, |rt| {
-                                        rt.color(egui::Color32::from_rgb(187, 202, 191))
+                                        rt.color(palette.text_muted)
                                     })
                                     .clicked()
                                     {
@@ -3971,7 +4038,7 @@ impl TweakToolApp {
 
                 // Summary bar
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(30, 32, 35))
+                    .fill(palette.window_fill)
                     .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -3991,15 +4058,15 @@ impl TweakToolApp {
                                 || format!("{} Skipped", skipped_count),
                             );
                             localized_label_styled(ui, &applied_lbl, false, |rt| {
-                                rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
+                                rt.strong().color(palette.success_fg)
                             });
-                            ui.colored_label(egui::Color32::from_rgb(187, 202, 191), "·");
+                            ui.colored_label(palette.text_muted, "·");
                             localized_label_styled(ui, &failed_lbl, false, |rt| {
-                                rt.strong().color(egui::Color32::from_rgb(255, 179, 173))
+                                rt.strong().color(palette.danger_fg)
                             });
-                            ui.colored_label(egui::Color32::from_rgb(187, 202, 191), "·");
+                            ui.colored_label(palette.text_muted, "·");
                             localized_label_styled(ui, &skipped_lbl, false, |rt| {
-                                rt.strong().color(egui::Color32::from_rgb(255, 185, 95))
+                                rt.strong().color(palette.warning_fg)
                             });
 
                             if let Some(snap_path) = &res.snapshot_path {
@@ -4016,7 +4083,7 @@ impl TweakToolApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         localized_label_styled(ui, &snap_lbl, false, |rt| {
-                                            rt.small().color(egui::Color32::from_rgb(187, 202, 191))
+                                            rt.small().color(palette.text_muted)
                                         });
                                     },
                                 );
@@ -4028,12 +4095,12 @@ impl TweakToolApp {
 
                 // 3-column per-tweak table
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(30, 32, 35))
+                    .fill(palette.window_fill)
                     .inner_margin(egui::Margin::same(16.0))
                     .show(ui, |ui| {
                         egui::Frame::none()
-                            .fill(egui::Color32::from_rgb(26, 28, 31))
-                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 74, 66)))
+                            .fill(palette.inner_card_fill)
+                            .stroke(egui::Stroke::new(1.0, palette.inactive_border))
                             .rounding(egui::Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                             .show(ui, |ui| {
@@ -4058,31 +4125,19 @@ impl TweakToolApp {
                                                     ui,
                                                     &col_tweak,
                                                     false,
-                                                    |rt| {
-                                                        rt.strong().color(egui::Color32::from_rgb(
-                                                            187, 202, 191,
-                                                        ))
-                                                    },
+                                                    |rt| rt.strong().color(palette.text_muted),
                                                 );
                                                 localized_label_styled(
                                                     ui,
                                                     &col_status,
                                                     false,
-                                                    |rt| {
-                                                        rt.strong().color(egui::Color32::from_rgb(
-                                                            187, 202, 191,
-                                                        ))
-                                                    },
+                                                    |rt| rt.strong().color(palette.text_muted),
                                                 );
                                                 localized_label_styled(
                                                     ui,
                                                     &col_details,
                                                     false,
-                                                    |rt| {
-                                                        rt.strong().color(egui::Color32::from_rgb(
-                                                            187, 202, 191,
-                                                        ))
-                                                    },
+                                                    |rt| rt.strong().color(palette.text_muted),
                                                 );
                                                 ui.end_row();
 
@@ -4100,11 +4155,7 @@ impl TweakToolApp {
                                                         &tweak_name,
                                                         false,
                                                         |rt| {
-                                                            rt.strong().color(
-                                                                egui::Color32::from_rgb(
-                                                                    226, 226, 230,
-                                                                ),
-                                                            )
+                                                            rt.strong().color(palette.text_primary)
                                                         },
                                                     );
 
@@ -4114,32 +4165,29 @@ impl TweakToolApp {
                                                     {
                                                         BatchItemStatus::Applied => (
                                                             tr_text(lang, "تم التطبيق", "Applied"),
-                                                            egui::Color32::from_rgb(78, 222, 163),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                16, 185, 129, 38,
-                                                            ),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                78, 222, 163, 77,
+                                                            palette.success_fg,
+                                                            palette.success_fill,
+                                                            ThemePalette::tint(
+                                                                palette.success_border,
+                                                                120,
                                                             ),
                                                         ),
                                                         BatchItemStatus::Failed => (
                                                             tr_text(lang, "فشل", "Failed"),
-                                                            egui::Color32::from_rgb(255, 179, 173),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                147, 0, 10, 77,
-                                                            ),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                255, 179, 173, 102,
+                                                            palette.danger_fg,
+                                                            palette.danger_fill,
+                                                            ThemePalette::tint(
+                                                                palette.danger_border,
+                                                                120,
                                                             ),
                                                         ),
                                                         BatchItemStatus::Skipped => (
                                                             tr_text(lang, "تم التخطي", "Skipped"),
-                                                            egui::Color32::from_rgb(255, 185, 95),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                238, 152, 0, 38,
-                                                            ),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                255, 185, 95, 77,
+                                                            palette.warning_fg,
+                                                            palette.warning_fill,
+                                                            ThemePalette::tint(
+                                                                palette.warning_border,
+                                                                120,
                                                             ),
                                                         ),
                                                     };
@@ -4161,34 +4209,33 @@ impl TweakToolApp {
                                                         });
 
                                                     // Details column
-                                                    let (detail_text, detail_color) = match item
-                                                        .status
-                                                    {
-                                                        BatchItemStatus::Applied => (
-                                                            tr_text_wrapped(
-                                                                lang,
-                                                                "تم التطبيق بنجاح",
-                                                                "Applied successfully",
-                                                                detail_max_chars,
+                                                    let (detail_text, detail_color) =
+                                                        match item.status {
+                                                            BatchItemStatus::Applied => (
+                                                                tr_text_wrapped(
+                                                                    lang,
+                                                                    "تم التطبيق بنجاح",
+                                                                    "Applied successfully",
+                                                                    detail_max_chars,
+                                                                ),
+                                                                palette.text_muted,
                                                             ),
-                                                            egui::Color32::from_rgb(187, 202, 191),
-                                                        ),
-                                                        BatchItemStatus::Failed => (
-                                                            LocalizedText::plain(
-                                                                item.message.clone(),
+                                                            BatchItemStatus::Failed => (
+                                                                LocalizedText::plain(
+                                                                    item.message.clone(),
+                                                                ),
+                                                                palette.danger_fg,
                                                             ),
-                                                            egui::Color32::from_rgb(255, 179, 173),
-                                                        ),
-                                                        BatchItemStatus::Skipped => (
-                                                            tr_text_wrapped(
-                                                                lang,
-                                                                "تم التخطي بعد فشل سابق",
-                                                                &item.message,
-                                                                detail_max_chars,
+                                                            BatchItemStatus::Skipped => (
+                                                                tr_text_wrapped(
+                                                                    lang,
+                                                                    "تم التخطي بعد فشل سابق",
+                                                                    &item.message,
+                                                                    detail_max_chars,
+                                                                ),
+                                                                palette.text_muted,
                                                             ),
-                                                            egui::Color32::from_rgb(187, 202, 191),
-                                                        ),
-                                                    };
+                                                        };
 
                                                     ui.scope(|ui| {
                                                         ui.set_max_width(detail_col_width);
@@ -4211,7 +4258,7 @@ impl TweakToolApp {
 
                 // Footer action bar
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(26, 28, 31))
+                    .fill(palette.modal_header_fill)
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -4221,7 +4268,7 @@ impl TweakToolApp {
                                 tr_text(lang, "📋 نسخ تقرير التشخيص", "📋 Copy Diagnostic Report")
                             };
                             if localized_button_styled(ui, &copy_label, true, |rt| {
-                                rt.color(egui::Color32::from_rgb(226, 226, 230))
+                                rt.color(palette.text_primary)
                             })
                             .clicked()
                             {
@@ -4238,7 +4285,7 @@ impl TweakToolApp {
                                         || format!("Retry Remaining ({})", retry_count),
                                     );
                                     if localized_button_styled(ui, &retry_label, can_retry, |rt| {
-                                        rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
+                                        rt.strong().color(palette.success_fg)
                                     })
                                     .clicked()
                                     {
@@ -4255,7 +4302,7 @@ impl TweakToolApp {
                                         ui,
                                         &rollback_label,
                                         can_rollback,
-                                        |rt| rt.color(egui::Color32::from_rgb(255, 179, 173)),
+                                        |rt| rt.color(palette.danger_fg),
                                     )
                                     .clicked()
                                     {
@@ -4813,6 +4860,7 @@ impl TweakToolApp {
         }
         let total_cnt = scope_keys.len();
 
+        let palette = self.palette();
         let toolbar_name = raw_text(
             self.lang,
             "شريط حالة النظام والفلترة",
@@ -4829,11 +4877,7 @@ impl TweakToolApp {
                         ui.spinner();
                         let scanning =
                             self.tr_fmt("جارٍ فحص حالة النظام...", "Scanning system state...");
-                        localized_colored_label(
-                            ui,
-                            egui::Color32::from_rgb(148, 163, 184),
-                            &scanning,
-                        );
+                        localized_colored_label(ui, palette.text_muted, &scanning);
                     } else {
                         let summary_text = self.tr_lazy(
                             || {
@@ -4849,11 +4893,7 @@ impl TweakToolApp {
                                 )
                             },
                         );
-                        localized_colored_label(
-                            ui,
-                            egui::Color32::from_rgb(187, 202, 191),
-                            &summary_text,
-                        );
+                        localized_colored_label(ui, palette.text_muted, &summary_text);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4863,7 +4903,7 @@ impl TweakToolApp {
                             self.tr_fmt("🔄 تحديث الحالة", "🔄 Refresh State")
                         };
                         if localized_button_styled(ui, &refresh_lbl, can_refresh, |rt| {
-                            rt.color(egui::Color32::from_rgb(56, 189, 248))
+                            rt.color(palette.info_fg)
                         })
                         .clicked()
                         {
@@ -5557,6 +5597,7 @@ impl TweakToolApp {
 
     fn format_live_badge(
         lang: AppLang,
+        palette: &ThemePalette,
         state: Option<&TweakLiveState>,
         apply_block: Option<&(WriteBlockCause, String)>,
         probing: bool,
@@ -5567,7 +5608,7 @@ impl TweakToolApp {
                 || format!("محظور ({})", cause.short_label_ar()),
                 || format!("Blocked ({})", cause.short_label_en()),
             );
-            return (lbl, egui::Color32::from_rgb(239, 68, 68));
+            return (lbl, palette.danger_fg);
         }
 
         let Some(st) = state else {
@@ -5576,7 +5617,7 @@ impl TweakToolApp {
             } else {
                 tr_text(lang, "غير مفحوص", "Not Scanned")
             };
-            return (lbl, egui::Color32::from_rgb(148, 163, 184));
+            return (lbl, palette.text_muted);
         };
 
         let scope = st.scope.as_label();
@@ -5587,7 +5628,7 @@ impl TweakToolApp {
                     || format!("نشط ({})", scope),
                     || format!("Active ({})", scope),
                 ),
-                egui::Color32::from_rgb(16, 185, 129),
+                palette.success_fg,
             ),
             TweakLiveStatus::Partial => (
                 tr_text_lazy(
@@ -5595,7 +5636,7 @@ impl TweakToolApp {
                     || format!("جزئي ({}/{})", st.matched_checks, st.total_checks),
                     || format!("Partial ({}/{} keys)", st.matched_checks, st.total_checks),
                 ),
-                egui::Color32::from_rgb(245, 158, 11),
+                palette.warning_fg,
             ),
             TweakLiveStatus::Inactive => (
                 tr_text_lazy(
@@ -5603,12 +5644,11 @@ impl TweakToolApp {
                     || format!("غير نشط ({})", scope),
                     || format!("Inactive ({})", scope),
                 ),
-                egui::Color32::from_rgb(148, 163, 184),
+                palette.text_muted,
             ),
-            TweakLiveStatus::ActionOnly => (
-                tr_text(lang, "إجراء فوري", "Action Only"),
-                egui::Color32::from_rgb(56, 189, 248),
-            ),
+            TweakLiveStatus::ActionOnly => {
+                (tr_text(lang, "إجراء فوري", "Action Only"), palette.info_fg)
+            }
             TweakLiveStatus::Blocked => {
                 let cause = st
                     .block_cause
@@ -5619,13 +5659,10 @@ impl TweakToolApp {
                         || format!("محظور ({})", cause.short_label_ar()),
                         || format!("Blocked ({})", cause.short_label_en()),
                     ),
-                    egui::Color32::from_rgb(239, 68, 68),
+                    palette.danger_fg,
                 )
             }
-            TweakLiveStatus::Error => (
-                tr_text(lang, "خطأ فحص", "Probe Error"),
-                egui::Color32::from_rgb(239, 68, 68),
-            ),
+            TweakLiveStatus::Error => (tr_text(lang, "خطأ فحص", "Probe Error"), palette.danger_fg),
         }
     }
 
@@ -5678,10 +5715,12 @@ impl TweakToolApp {
         };
 
         let lang = self.lang;
+        let palette = self.palette();
         let live_state = self.live_states.get(def.key).cloned();
         let apply_block = self.last_apply_blocks.get(def.key).cloned();
         let (live_badge, live_color) = Self::format_live_badge(
             lang,
+            &palette,
             live_state.as_ref(),
             apply_block.as_ref(),
             self.live_state_probing,
@@ -5786,12 +5825,7 @@ impl TweakToolApp {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         ui.spacing_mut().item_spacing.y = 3.0;
 
-                        let live_bg = egui::Color32::from_rgba_unmultiplied(
-                            live_color.r(),
-                            live_color.g(),
-                            live_color.b(),
-                            36,
-                        );
+                        let live_bg = ThemePalette::tint(live_color, 36);
                         let live_frame = egui::Frame::none()
                             .fill(live_bg)
                             .rounding(egui::Rounding::same(10.0))
@@ -5838,9 +5872,9 @@ impl TweakToolApp {
                                             mark, entry.scope, entry.target, cur, entry.expected
                                         );
                                         let color = if entry.matched {
-                                            egui::Color32::from_rgb(16, 185, 129)
+                                            palette.success_fg
                                         } else {
-                                            egui::Color32::from_rgb(245, 158, 11)
+                                            palette.warning_fg
                                         };
                                         ui.colored_label(
                                             color,
@@ -5941,10 +5975,10 @@ impl TweakToolApp {
                     if let Some(detail) = blocked_banner_detail {
                         ui.add_space(5.0);
                         egui::Frame::none()
-                            .fill(egui::Color32::from_rgba_unmultiplied(147, 0, 10, 64))
+                            .fill(palette.danger_fill)
                             .stroke(egui::Stroke::new(
                                 1.0,
-                                egui::Color32::from_rgba_unmultiplied(239, 68, 68, 110),
+                                ThemePalette::tint(palette.danger_border, 120),
                             ))
                             .rounding(egui::Rounding::same(4.0))
                             .inner_margin(egui::Margin::symmetric(8.0, 4.0))
@@ -5958,9 +5992,7 @@ impl TweakToolApp {
                                     alert_max,
                                 );
                                 localized_label_styled(ui, &alert_text, wrap_label, |rt| {
-                                    rt.small()
-                                        .monospace()
-                                        .color(egui::Color32::from_rgb(255, 180, 171))
+                                    rt.small().monospace().color(palette.danger_fg)
                                 });
                             });
                     }
@@ -7236,6 +7268,7 @@ pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
             cc.egui_ctx.set_fonts(fonts);
             let mut app = TweakToolApp::default();
             app.set_lang(load_lang_pref());
+            app.theme = load_theme_pref();
             if restore_session {
                 app.restore_relaunch_session();
             }
@@ -9242,11 +9275,7 @@ mod tests {
             ..Default::default()
         };
 
-        let themes = [
-            AppTheme::DarkObsidian,
-            AppTheme::MidnightOled,
-            AppTheme::CyberNeon,
-        ];
+        let themes = AppTheme::ALL;
         let langs = [AppLang::Arabic, AppLang::English];
 
         for theme in themes {
@@ -9330,6 +9359,7 @@ mod tests {
                 ("inner_card_fill", p.inner_card_fill),
                 ("inactive_bg", p.inactive_bg),
                 ("hovered_bg", p.hovered_bg),
+                ("modal_header_fill", p.modal_header_fill),
             ];
 
             // WCAG 2.2 AA 1.4.3: Normal text >= 4.5:1 across all surfaces
@@ -9358,6 +9388,7 @@ mod tests {
                     ("inactive_border", p.inactive_border),
                     ("hovered_border", p.hovered_border),
                     ("focus_stroke", p.focus_stroke),
+                    ("modal_border", p.modal_border),
                 ] {
                     let ratio = theme::contrast_ratio(stroke_color, bg);
                     assert!(
@@ -9394,6 +9425,7 @@ mod tests {
             let p = theme.palette();
             let visuals = ctx.style().visuals.clone();
 
+            assert_eq!(visuals.dark_mode, !p.is_light);
             assert_eq!(visuals.panel_fill, p.panel_fill);
             assert_eq!(visuals.window_fill, p.window_fill);
             assert_eq!(visuals.extreme_bg_color, p.inner_card_fill);
@@ -9409,6 +9441,92 @@ mod tests {
             assert_eq!(visuals.selection.bg_fill, p.active_bg);
             assert_eq!(visuals.selection.stroke.width, 2.0_f32);
             assert_eq!(visuals.selection.stroke.color, p.focus_stroke);
+        }
+    }
+
+    #[test]
+    fn test_system_theme_resolution_and_runtime_switching() {
+        assert_eq!(
+            AppTheme::System.resolve(Some(egui::Theme::Light)),
+            AppTheme::FluentLight
+        );
+        assert_eq!(
+            AppTheme::System.resolve(Some(egui::Theme::Dark)),
+            AppTheme::DarkObsidian
+        );
+        assert_eq!(AppTheme::System.resolve(None), AppTheme::DarkObsidian);
+
+        for concrete in AppTheme::ALL {
+            assert_eq!(concrete.resolve(Some(egui::Theme::Light)), concrete);
+            assert_eq!(concrete.resolve(Some(egui::Theme::Dark)), concrete);
+            assert_eq!(concrete.resolve(None), concrete);
+        }
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.theme = AppTheme::System;
+        let ctx = egui::Context::default();
+
+        // Headless default (None) resolves to DarkObsidian
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.apply_theme(ctx));
+        assert_eq!(app.applied_theme, Some(AppTheme::DarkObsidian));
+        assert!(ctx.style().visuals.dark_mode);
+
+        // Switching OS theme to Light updates visuals to FluentLight
+        let light_input = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        let _ = ctx.run(light_input, |ctx| app.apply_theme(ctx));
+        assert_eq!(app.applied_theme, Some(AppTheme::FluentLight));
+        assert!(!ctx.style().visuals.dark_mode);
+        assert_eq!(
+            ctx.style().visuals.panel_fill,
+            AppTheme::FluentLight.palette().panel_fill
+        );
+
+        // Switching OS theme back to Dark updates visuals to DarkObsidian
+        let dark_input = egui::RawInput {
+            system_theme: Some(egui::Theme::Dark),
+            ..Default::default()
+        };
+        let _ = ctx.run(dark_input, |ctx| app.apply_theme(ctx));
+        assert_eq!(app.applied_theme, Some(AppTheme::DarkObsidian));
+        assert!(ctx.style().visuals.dark_mode);
+        assert_eq!(
+            ctx.style().visuals.panel_fill,
+            AppTheme::DarkObsidian.palette().panel_fill
+        );
+    }
+
+    #[test]
+    fn test_theme_pref_save_load_and_relaunch_session_round_trip_all_variants() {
+        let pref_path = unique_test_session_path("theme_pref").with_file_name("theme.txt");
+        assert_eq!(load_theme_pref_from(&pref_path), AppTheme::System);
+
+        for theme in AppTheme::ALL_OPTIONS {
+            save_theme_pref_to(&pref_path, theme);
+            assert_eq!(load_theme_pref_from(&pref_path), theme);
+            assert_eq!(parse_theme_pref(theme_pref_code(theme)), Some(theme));
+        }
+
+        std::fs::write(&pref_path, "invalid_theme").unwrap();
+        assert_eq!(load_theme_pref_from(&pref_path), AppTheme::System);
+        let _ = std::fs::remove_dir_all(pref_path.parent().unwrap());
+
+        for theme in AppTheme::ALL_OPTIONS {
+            let session = RelaunchSession {
+                selected_keys: vec!["telemetry".to_string()],
+                active_tab: ActiveTab::Gaming,
+                theme,
+                search_query: String::new(),
+                apps_selected: Vec::new(),
+                saved_at_unix_secs: 1_700_000_000,
+            };
+            let json = serde_json::to_string(&session).expect("serialize RelaunchSession");
+            let parsed: RelaunchSession =
+                serde_json::from_str(&json).expect("deserialize RelaunchSession");
+            assert_eq!(parsed.theme, theme);
         }
     }
 
