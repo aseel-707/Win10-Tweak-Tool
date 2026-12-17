@@ -35,6 +35,10 @@ enum WalRecord {
         key: String,
         entry: crate::models::FileMoveSnapshotEntry,
     },
+    AddFileMoveOwner {
+        source: String,
+        owner: String,
+    },
     Service {
         key: String,
         entry: ServiceSnapshotEntry,
@@ -104,6 +108,13 @@ impl WalRecord {
             }
             Self::FileMove { key, entry } => {
                 snapshot.file_moves.insert(key.clone(), entry.clone());
+            }
+            Self::AddFileMoveOwner { source, owner } => {
+                if let Some(entry) = find_file_move_entry_mut(snapshot, source) {
+                    if !entry.owners.contains(owner) {
+                        entry.owners.push(owner.clone());
+                    }
+                }
             }
             Self::Service { key, entry } => {
                 snapshot.services.insert(key.clone(), entry.clone());
@@ -234,6 +245,67 @@ fn initial_owners(current_key: Option<&str>) -> Vec<String> {
     current_key
         .map(|key| vec![key.to_string()])
         .unwrap_or_default()
+}
+
+fn normalize_windows_path(path: &str) -> String {
+    // Whitespace can be part of a filename; do not collapse distinct journal entries.
+    let stripped = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix("//?/"))
+        .unwrap_or(path);
+    stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn file_move_paths_overlap(a_src: &str, a_dst: &str, b_src: &str, b_dst: &str) -> bool {
+    let matches = |x: &str, y: &str| !x.is_empty() && x == y;
+    matches(a_src, b_src) || matches(a_src, b_dst) || matches(a_dst, b_src) || matches(a_dst, b_dst)
+}
+
+fn find_file_move_entry_mut<'a>(
+    snapshot: &'a mut Snapshot,
+    source: &str,
+) -> Option<&'a mut crate::models::FileMoveSnapshotEntry> {
+    if snapshot.file_moves.contains_key(source) {
+        return snapshot.file_moves.get_mut(source);
+    }
+    let target = normalize_windows_path(source);
+    snapshot.file_moves.iter_mut().find_map(|(k, v)| {
+        if normalize_windows_path(k) == target || normalize_windows_path(&v.source) == target {
+            Some(v)
+        } else {
+            None
+        }
+    })
+}
+
+fn record_file_move_in_snapshot(
+    snapshot: &mut Snapshot,
+    source: &str,
+    destination: &str,
+    current_key: Option<&str>,
+) -> Option<WalRecord> {
+    if let Some(entry) = find_file_move_entry_mut(snapshot, source) {
+        if add_owner(&mut entry.owners, current_key) {
+            Some(WalRecord::AddFileMoveOwner {
+                source: source.to_string(),
+                owner: current_key.unwrap().to_string(),
+            })
+        } else {
+            None
+        }
+    } else {
+        let entry = crate::models::FileMoveSnapshotEntry {
+            source: source.to_string(),
+            destination: destination.to_string(),
+            owners: initial_owners(current_key),
+        };
+        let key = source.to_string();
+        snapshot.file_moves.insert(key.clone(), entry.clone());
+        Some(WalRecord::FileMove { key, entry })
+    }
 }
 
 fn has_selected_owner(owners: &[String], selected_keys: &HashSet<&str>) -> bool {
@@ -406,6 +478,29 @@ fn check_newer_snapshot_overlaps(
         |entry| &entry.owners,
         |entry| newer_snap.find_doh_entry(&entry.server_address),
         |entry| format!("DoH {}", entry.server_address),
+    )?;
+
+    // 9. Check FileMove overlaps
+    check_collection_overlaps(
+        snapshot.file_moves.values(),
+        selected_keys,
+        newer_restored_keys,
+        newer_filename,
+        |entry| &entry.owners,
+        |entry| {
+            let entry_src = normalize_windows_path(&entry.source);
+            let entry_dst = normalize_windows_path(&entry.destination);
+            newer_snap.file_moves.values().find(|newer| {
+                has_unrestored_owner(&newer.owners, newer_restored_keys)
+                    && file_move_paths_overlap(
+                        &entry_src,
+                        &entry_dst,
+                        &normalize_windows_path(&newer.source),
+                        &normalize_windows_path(&newer.destination),
+                    )
+            })
+        },
+        |entry| format!("FileMove {}", entry.source),
     )?;
 
     Ok(())
@@ -936,14 +1031,8 @@ impl Journal {
         }
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
-            let entry = crate::models::FileMoveSnapshotEntry {
-                source: source.to_string(),
-                destination: destination.to_string(),
-                owners: initial_owners(current_key),
-            };
-            let key = source.to_string();
-            snapshot.file_moves.insert(key.clone(), entry.clone());
-            Ok((vec![WalRecord::FileMove { key, entry }], ()))
+            let record = record_file_move_in_snapshot(snapshot, source, destination, current_key);
+            Ok((record.into_iter().collect(), ()))
         })
     }
 
@@ -3446,6 +3535,320 @@ mod power_rollback_tests {
             .find_registry_entry(r"HKCU\Software\WinTweakWalAlias", "SharedVal")
             .expect("Entry must be found across aliases");
         assert_eq!(recovered.owners, vec!["opt_a", "opt_b"]);
+    }
+
+    #[test]
+    fn test_check_newer_snapshot_overlaps_blocks_matching_file_moves_case_insensitively() {
+        use crate::models::FileMoveSnapshotEntry;
+
+        let mut older = Snapshot {
+            status: "Completed".to_string(),
+            options: vec!["startup_a".to_string()],
+            ..Default::default()
+        };
+        older.file_moves.insert(
+            r"C:\Users\Alice\Startup\App.lnk".to_string(),
+            FileMoveSnapshotEntry {
+                source: r"C:\Users\Alice\Startup\App.lnk".to_string(),
+                destination: r"C:\Users\Alice\Startup\App.lnk.disabled".to_string(),
+                owners: vec!["startup_a".to_string()],
+            },
+        );
+
+        let mut newer = Snapshot {
+            status: "Completed".to_string(),
+            options: vec!["startup_b".to_string()],
+            ..Default::default()
+        };
+        newer.file_moves.insert(
+            r"\\?\c:/users/alice/startup/app.lnk".to_string(),
+            FileMoveSnapshotEntry {
+                source: r"\\?\c:/users/alice/startup/app.lnk".to_string(),
+                destination: r"\\?\c:/users/alice/startup/app.lnk.disabled".to_string(),
+                owners: vec!["startup_b".to_string()],
+            },
+        );
+
+        let selected: HashSet<&str> = ["startup_a"].into_iter().collect();
+        let newer_restored: HashSet<&str> = HashSet::new();
+
+        let err = check_newer_snapshot_overlaps(
+            &older,
+            &newer,
+            &selected,
+            &newer_restored,
+            "snapshot_newer.json",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Restore newer dependent options first: snapshot_newer.json (FileMove"),
+            "unexpected error: {msg}"
+        );
+
+        // Once the newer owner is restored, selective restore of the older snapshot is allowed.
+        let newer_restored_done: HashSet<&str> = ["startup_b"].into_iter().collect();
+        check_newer_snapshot_overlaps(
+            &older,
+            &newer,
+            &selected,
+            &newer_restored_done,
+            "snapshot_newer.json",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_check_newer_snapshot_overlaps_blocks_reversed_file_move_and_allows_unrelated() {
+        use crate::models::FileMoveSnapshotEntry;
+
+        let mut older = Snapshot {
+            status: "Completed".to_string(),
+            options: vec!["disable_app".to_string()],
+            ..Default::default()
+        };
+        older.file_moves.insert(
+            r"C:\Startup\App.lnk".to_string(),
+            FileMoveSnapshotEntry {
+                source: r"C:\Startup\App.lnk".to_string(),
+                destination: r"C:\Startup\App.lnk.disabled".to_string(),
+                owners: vec!["disable_app".to_string()],
+            },
+        );
+
+        // Newer snapshot re-enables the same file (destination <-> source swapped)
+        let mut newer_reversed = Snapshot {
+            status: "Completed".to_string(),
+            options: vec!["enable_app".to_string()],
+            ..Default::default()
+        };
+        newer_reversed.file_moves.insert(
+            r"c:\startup\app.lnk.disabled".to_string(),
+            FileMoveSnapshotEntry {
+                source: r"c:\startup\app.lnk.disabled".to_string(),
+                destination: r"c:\startup\app.lnk".to_string(),
+                owners: vec!["enable_app".to_string()],
+            },
+        );
+
+        let selected: HashSet<&str> = ["disable_app"].into_iter().collect();
+        let none_restored: HashSet<&str> = HashSet::new();
+        assert!(check_newer_snapshot_overlaps(
+            &older,
+            &newer_reversed,
+            &selected,
+            &none_restored,
+            "snapshot_newer.json",
+        )
+        .is_err());
+
+        // Newer snapshot moving a different file must not block selective restore
+        let mut newer_unrelated = Snapshot {
+            status: "Completed".to_string(),
+            options: vec!["disable_other".to_string()],
+            ..Default::default()
+        };
+        newer_unrelated.file_moves.insert(
+            r"C:\Startup\Other.lnk".to_string(),
+            FileMoveSnapshotEntry {
+                source: r"C:\Startup\Other.lnk".to_string(),
+                destination: r"C:\Startup\Other.lnk.disabled".to_string(),
+                owners: vec!["disable_other".to_string()],
+            },
+        );
+
+        check_newer_snapshot_overlaps(
+            &older,
+            &newer_unrelated,
+            &selected,
+            &none_restored,
+            "snapshot_newer.json",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_file_move_paths_preserve_filename_whitespace() {
+        let plain = r"C:\Startup\example";
+        let with_nbsp = "C:\\Startup\\example\u{00a0}";
+        let normalized_plain = normalize_windows_path(plain);
+        let normalized_nbsp = normalize_windows_path(with_nbsp);
+        assert_ne!(normalized_plain, normalized_nbsp);
+        assert!(!file_move_paths_overlap(
+            &normalized_plain,
+            "",
+            &normalized_nbsp,
+            ""
+        ));
+    }
+
+    #[test]
+    fn test_record_file_move_in_snapshot_preserves_baseline_merges_owners_and_replays_wal() {
+        let mut snap = Snapshot::default();
+        let mut wal_records = Vec::new();
+
+        let r1 = record_file_move_in_snapshot(
+            &mut snap,
+            r"C:\Startup\Demo.lnk",
+            r"C:\Startup\Demo.lnk.disabled",
+            Some("opt_first"),
+        );
+        wal_records.extend(r1);
+
+        // Repeat with different casing/separators, different destination, and a new owner
+        let r2 = record_file_move_in_snapshot(
+            &mut snap,
+            r"c:/startup/demo.lnk",
+            r"c:/startup/demo.lnk.second",
+            Some("opt_second"),
+        );
+        wal_records.extend(r2);
+
+        // Repeat with already-present owner: must not duplicate owner or emit WAL record
+        let r3 = record_file_move_in_snapshot(
+            &mut snap,
+            r"\\?\C:\Startup\Demo.lnk",
+            r"\\?\C:\Startup\Demo.lnk.third",
+            Some("opt_first"),
+        );
+        assert!(r3.is_none());
+
+        assert_eq!(snap.file_moves.len(), 1);
+        let entry = snap.file_moves.get(r"C:\Startup\Demo.lnk").unwrap();
+        assert_eq!(entry.source, r"C:\Startup\Demo.lnk");
+        assert_eq!(entry.destination, r"C:\Startup\Demo.lnk.disabled");
+        assert_eq!(
+            entry.owners,
+            vec!["opt_first".to_string(), "opt_second".to_string()]
+        );
+
+        // Replaying the WAL records onto a fresh snapshot must produce the exact same state
+        let mut replayed = Snapshot::default();
+        for rec in &wal_records {
+            rec.apply(&mut replayed);
+        }
+        assert_eq!(replayed.file_moves, snap.file_moves);
+    }
+
+    #[test]
+    fn test_journal_record_file_move_preserves_baseline_and_merges_owners_across_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snapshots");
+        let journal = Journal::new(Some(snap_dir)).unwrap();
+
+        let snap_path = journal
+            .start_snapshot(&["opt_a".to_string(), "opt_b".to_string()])
+            .unwrap();
+        journal.set_current_key(Some("opt_a".to_string()));
+        journal
+            .record_file_move(r"C:\Startup\Demo.lnk", r"C:\Startup\Demo.lnk.disabled")
+            .unwrap();
+
+        journal.set_current_key(Some("opt_b".to_string()));
+        journal
+            .record_file_move(r"c:/startup/demo.lnk", r"c:/startup/demo.lnk.alt")
+            .unwrap();
+
+        // Duplicate call with same owner must remain deduplicated
+        journal
+            .record_file_move(r"C:\Startup\Demo.lnk", r"C:\Startup\Demo.lnk.other")
+            .unwrap();
+
+        // Verify WAL replay before completing the snapshot
+        let replayed = Journal::read_json_snapshot(&snap_path).unwrap();
+        assert_eq!(replayed.file_moves.len(), 1);
+        let replayed_entry = replayed.file_moves.get(r"C:\Startup\Demo.lnk").unwrap();
+        assert_eq!(replayed_entry.source, r"C:\Startup\Demo.lnk");
+        assert_eq!(replayed_entry.destination, r"C:\Startup\Demo.lnk.disabled");
+        assert_eq!(
+            replayed_entry.owners,
+            vec!["opt_a".to_string(), "opt_b".to_string()]
+        );
+
+        journal.complete_snapshot("Completed", &[]).unwrap();
+
+        let completed = Journal::read_json_snapshot(&snap_path).unwrap();
+        assert_eq!(completed.file_moves, replayed.file_moves);
+    }
+
+    #[test]
+    fn test_journal_selective_restore_blocks_overlapping_newer_file_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let startup_dir = dir.path().join("Startup");
+        fs::create_dir_all(&startup_dir).unwrap();
+        let snap_dir = dir.path().join("snapshots");
+        let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+
+        let src = startup_dir.join("Demo.lnk");
+        let dst = startup_dir.join("Demo.lnk.disabled");
+        fs::write(&dst, b"disabled").unwrap();
+
+        // Older snapshot moving Demo.lnk -> Demo.lnk.disabled
+        let older_tmp = journal
+            .start_snapshot(&["startup_old".to_string()])
+            .unwrap();
+        journal.set_current_key(Some("startup_old".to_string()));
+        journal
+            .record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())
+            .unwrap();
+        journal.complete_snapshot("Completed", &[]).unwrap();
+        let older_path = snap_dir.join("snapshot_20261201_000001.json");
+        fs::rename(&older_tmp, &older_path).unwrap();
+
+        // Newer snapshot moving the same file (with different case/separators) alongside an
+        // unrelated option so restoring `startup_new` leaves the snapshot PartiallyRestored
+        // and still exercises `check_newer_snapshot_overlaps`.
+        let newer_tmp = journal
+            .start_snapshot(&["startup_new".to_string(), "other_opt".to_string()])
+            .unwrap();
+        journal.set_current_key(Some("startup_new".to_string()));
+        let src_variant = src
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let dst_variant = dst
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        journal
+            .record_file_move(&src_variant, &dst_variant)
+            .unwrap();
+        journal.complete_snapshot("Completed", &[]).unwrap();
+        let newer_path = snap_dir.join("snapshot_20261202_000001.json");
+        fs::rename(&newer_tmp, &newer_path).unwrap();
+
+        // Out-of-order selective restore of older snapshot must be blocked
+        let err = journal
+            .restore_snapshot_with_startup_dir(
+                &older_path,
+                &["startup_old".to_string()],
+                &startup_dir,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Restore newer dependent options first"),
+            "expected newer-snapshot overlap error, got: {err}"
+        );
+        assert!(dst.exists() && !src.exists());
+
+        // Restoring the newer snapshot first unblocks selective restore of the older snapshot
+        journal
+            .restore_snapshot_with_startup_dir(
+                &newer_path,
+                &["startup_new".to_string()],
+                &startup_dir,
+            )
+            .unwrap();
+        assert!(src.exists() && !dst.exists());
+
+        journal
+            .restore_snapshot_with_startup_dir(
+                &older_path,
+                &["startup_old".to_string()],
+                &startup_dir,
+            )
+            .unwrap();
     }
 
     #[test]
