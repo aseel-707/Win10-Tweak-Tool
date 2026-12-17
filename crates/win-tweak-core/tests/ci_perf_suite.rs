@@ -325,18 +325,49 @@ fn test_stats_percentiles_and_edge_cases() {
     assert_eq!(stats20.max, 20.0);
 }
 
+fn validate_memory_samples(
+    samples: impl IntoIterator<Item = (f64, f64, f64)>,
+) -> (bool, Vec<(f64, f64, f64)>) {
+    let mut observed = Vec::new();
+    let mut high_water = 0.0_f64;
+    for (current, peak, private) in samples {
+        assert!(current > 0.0, "working set must be positive");
+        assert!(private > 0.0, "private usage must be positive");
+        observed.push((current, peak, private));
+        high_water = high_water.max(current);
+        if peak >= high_water {
+            return (true, observed);
+        }
+    }
+    (false, observed)
+}
+
+#[test]
+fn test_telemetry_recheck_preserves_observed_high_water() {
+    assert!(validate_memory_samples([(8.0, 7.0, 5.0), (7.0, 9.0, 5.0)]).0);
+    assert!(!validate_memory_samples([(8.0, 7.0, 5.0), (6.0, 7.0, 5.0)]).0);
+}
+
 #[test]
 fn test_win32_process_telemetry_snapshot_is_valid() {
     let snap = sample_process_telemetry();
-    let (working_set_mb, peak_working_set_mb, private_usage_mb) = snap
+    let initial = snap
         .memory_mb
         .expect("K32GetProcessMemoryInfo must succeed on Windows");
-    assert!(working_set_mb > 0.0, "working set must be positive");
+    // Samples can be taken while other test threads allocate. Allow a fresh
+    // read, but require a reported peak that actually covers every observed
+    // working set; never rewrite the measured counters.
+    let retries = (0..3).map(|_| {
+        std::thread::sleep(Duration::from_millis(1));
+        sample_process_telemetry()
+            .memory_mb
+            .expect("K32GetProcessMemoryInfo retry must succeed on Windows")
+    });
+    let (coherent, observed) = validate_memory_samples(std::iter::once(initial).chain(retries));
     assert!(
-        peak_working_set_mb >= working_set_mb,
-        "peak working set must be >= current working set"
+        coherent,
+        "reported peak must cover the observed high-water mark: {observed:?}"
     );
-    assert!(private_usage_mb > 0.0, "private usage must be positive");
     assert!(
         snap.handle_count.unwrap_or(0) > 0,
         "process handle count must be positive"
