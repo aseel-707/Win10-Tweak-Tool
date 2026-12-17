@@ -3867,6 +3867,8 @@ impl TweakToolApp {
         report
     }
 
+    const BATCH_BADGE_BG_ALPHA: u8 = 18;
+
     fn batch_status_badge_style(
         palette: ThemePalette,
         status: BatchItemStatus,
@@ -3874,17 +3876,17 @@ impl TweakToolApp {
         match status {
             BatchItemStatus::Applied => (
                 palette.success_fg,
-                ThemePalette::tint(palette.success_fg, 36),
+                ThemePalette::tint(palette.success_fg, Self::BATCH_BADGE_BG_ALPHA),
                 palette.success_fg,
             ),
             BatchItemStatus::Failed => (
                 palette.danger_fg,
-                ThemePalette::tint(palette.danger_fg, 36),
+                ThemePalette::tint(palette.danger_fg, Self::BATCH_BADGE_BG_ALPHA),
                 palette.danger_fg,
             ),
             BatchItemStatus::Skipped => (
                 palette.warning_fg,
-                ThemePalette::tint(palette.warning_fg, 36),
+                ThemePalette::tint(palette.warning_fg, Self::BATCH_BADGE_BG_ALPHA),
                 palette.warning_fg,
             ),
         }
@@ -5539,7 +5541,7 @@ impl TweakToolApp {
         }
     }
 
-    const LIVE_BADGE_BG_ALPHA: u8 = 36;
+    const LIVE_BADGE_BG_ALPHA: u8 = 18;
 
     fn format_live_badge(
         lang: AppLang,
@@ -9552,18 +9554,19 @@ mod tests {
                     if *has_block { Some(&apply_block) } else { None },
                     *probing,
                 );
-                for alpha in [24_u8, TweakToolApp::LIVE_BADGE_BG_ALPHA] {
-                    let pill_bg = theme::composite_over(ThemePalette::tint(fg, alpha), p.card_fill);
-                    let ratio = theme::contrast_ratio(fg, pill_bg);
-                    assert!(
-                        ratio >= 4.5,
-                        "{:?}: live badge '{}' (alpha {}) contrast {:.2} < 4.5",
-                        theme,
-                        case_name,
-                        alpha,
-                        ratio
-                    );
-                }
+                let pill_bg = theme::composite_over(
+                    ThemePalette::tint(fg, TweakToolApp::LIVE_BADGE_BG_ALPHA),
+                    p.card_fill,
+                );
+                let ratio = theme::contrast_ratio(fg, pill_bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{:?}: live badge '{}' (alpha {}) contrast {:.2} < 4.5",
+                    theme,
+                    case_name,
+                    TweakToolApp::LIVE_BADGE_BG_ALPHA,
+                    ratio
+                );
             }
         }
     }

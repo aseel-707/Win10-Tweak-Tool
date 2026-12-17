@@ -192,19 +192,17 @@ pub fn relative_luminance(color: egui::Color32) -> f64 {
 }
 
 /// Composites a premultiplied `egui::Color32` foreground over an opaque background
-/// using standard Porter-Duff `source-over` blending in sRGB space.
+/// in linear space, matching `egui-wgpu`'s Porter-Duff `source-over` GPU blending.
 pub fn composite_over(fg: egui::Color32, bg: egui::Color32) -> egui::Color32 {
-    let inv_alpha = 1.0 - f64::from(fg.a()) / 255.0;
-    let r = (f64::from(fg.r()) + f64::from(bg.r()) * inv_alpha)
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    let g = (f64::from(fg.g()) + f64::from(bg.g()) * inv_alpha)
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    let b = (f64::from(fg.b()) + f64::from(bg.b()) * inv_alpha)
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    egui::Color32::from_rgb(r, g, b)
+    let src = egui::Rgba::from(fg);
+    let dst = egui::Rgba::from(bg);
+    let inv_alpha = 1.0 - src.a();
+    egui::Color32::from(egui::Rgba::from_rgba_premultiplied(
+        (src.r() + dst.r() * inv_alpha).clamp(0.0, 1.0),
+        (src.g() + dst.g() * inv_alpha).clamp(0.0, 1.0),
+        (src.b() + dst.b() * inv_alpha).clamp(0.0, 1.0),
+        1.0,
+    ))
 }
 
 /// Computes the WCAG 2.2 contrast ratio between two sRGB colors in `[1.0, 21.0]`.
