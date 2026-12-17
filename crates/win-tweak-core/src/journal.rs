@@ -638,8 +638,9 @@ impl Journal {
                         })
                         .cloned()
                         .collect();
-                    let has_pending_ownerless =
-                        snap.version == 3 && snap.status != "Restored" && snap.has_ownerless_entries();
+                    let has_pending_ownerless = snap.version == 3
+                        && snap.status != "Restored"
+                        && snap.has_ownerless_entries();
                     summaries.push(SnapshotSummary {
                         filename,
                         path,
