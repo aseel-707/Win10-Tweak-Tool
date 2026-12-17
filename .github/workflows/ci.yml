@@ -70,8 +70,96 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
+      - name: Run workspace tests and collect performance baseline
+        env:
+          WIN_TWEAK_BENCH_JSON: ${{ github.workspace }}\target\perf-baseline.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path $env:WIN_TWEAK_BENCH_JSON) {
+            Remove-Item -Force $env:WIN_TWEAK_BENCH_JSON
+          }
+          cargo test --workspace --locked
+
+      - name: Validate and summarize performance baseline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $baselinePath = Join-Path $PWD 'target\perf-baseline.json'
+          if (-not (Test-Path $baselinePath)) {
+            throw "Performance baseline JSON was not generated at $baselinePath"
+          }
+          $data = Get-Content -Raw -Path $baselinePath | ConvertFrom-Json
+          if ($data.schema_version -ne 1) {
+            throw "Unexpected baseline schema_version: $($data.schema_version)"
+          }
+
+          $required = @(
+            'hardware_detect_cold',
+            'hardware_get_cached',
+            'probe_all_tweaks',
+            'audit_anticheat_compliance',
+            'get_startup_programs',
+            'list_snapshots_in_dir',
+            'daemon_idle_cycle',
+            'gui_frames_all_tabs_en',
+            'gui_frames_all_tabs_ar',
+            'gui_arabic_rtl_shaping_uncached',
+            'gui_idle_immediate_repaints'
+          )
+          $present = @($data.metrics | ForEach-Object { $_.name })
+          $missing = @($required | Where-Object { $_ -notin $present })
+          if ($missing.Count -gt 0) {
+            throw "Missing required performance baseline metrics: $($missing -join ', ')"
+          }
+
+          # Soft warning thresholds (p95) surfaced in the job summary for reviewer visibility
+          $softThresholds = @{
+            'hardware_detect_cold'            = 2000.0
+            'probe_all_tweaks'                = 8000.0
+            'audit_anticheat_compliance'      = 2000.0
+            'get_startup_programs'            = 2000.0
+            'list_snapshots_in_dir'           = 1000.0
+            'daemon_idle_cycle'               = 1500.0
+            'gui_frames_all_tabs_en'          = 100.0
+            'gui_frames_all_tabs_ar'          = 150.0
+            'gui_arabic_rtl_shaping_uncached' = 10000.0
+            'gui_idle_immediate_repaints'     = 0.0
+          }
+
+          $lines = @(
+            '## Windows Performance Baseline'
+            ''
+            "- **Schema version**: ``$($data.schema_version)``"
+            "- **Commit**: ``$($data.commit_sha)``"
+            "- **Metrics recorded**: ``$($data.metrics.Count)``"
+            ''
+            '| Metric | Suite | Unit | Samples | p50 | p95 | max | Working Set (MB) | Status |'
+            '|---|---|---|---:|---:|---:|---:|---:|---|'
+          )
+          $warnings = 0
+          foreach ($m in $data.metrics) {
+            $status = 'OK'
+            if ($softThresholds.ContainsKey($m.name) -and [double]$m.p95 -gt [double]$softThresholds[$m.name]) {
+              $status = "WARN (> $($softThresholds[$m.name]))"
+              $warnings++
+            }
+            $lines += "| ``$($m.name)`` | $($m.suite) | $($m.unit) | $($m.sample_count) | $($m.p50) | $($m.p95) | $($m.max) | $($m.memory.working_set_mb) | $status |"
+          }
+          if ($warnings -gt 0) {
+            $lines += ''
+            $lines += "> [!WARNING]"
+            $lines += "> $warnings metric(s) exceeded soft p95 review thresholds. Inspect the uploaded ``perf-baseline-windows`` artifact for details."
+          }
+          $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload performance baseline artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-baseline-windows
+          path: target/perf-baseline.json
+          if-no-files-found: warn
 
   build-and-smoke:
     name: build-and-smoke
@@ -104,8 +192,11 @@ jobs:
             Add-Content -Path $env:GITHUB_PATH -Value $sdkDir
           }
 
-      - name: Build release binary
-        run: cargo build --release --locked -p win-tweak-tool
+      - name: Build GUI release binary
+        run: cargo build --profile release-gui --locked -p win-tweak-tool
+
+      - name: Verify recovery in a GUI release process
+        run: cargo run --profile release-gui --locked -p win-tweak-gui --features worker-panic-smoke --example worker_panic_smoke
 
       - name: Run read-only CLI smoke checks
         shell: pwsh
@@ -113,7 +204,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
 
-          $exe = Join-Path $PWD 'target\release\win-tweak-tool.exe'
+          $exe = Join-Path $PWD 'target\release-gui\win-tweak-tool.exe'
           if (-not (Test-Path $exe)) {
             throw "Release binary not found: $exe"
           }
