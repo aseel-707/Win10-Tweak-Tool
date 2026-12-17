@@ -6263,6 +6263,7 @@ impl TweakToolApp {
         }
     }
 
+    #[cfg(test)]
     const LIVE_BADGE_BG_ALPHA: u8 = 36;
 
     fn format_live_badge(
@@ -12431,9 +12432,12 @@ mod tests {
         minimized: bool,
         focused: bool,
     ) -> egui::FullOutput {
-        let mut out = ctx.run(viewport_raw_input(time, Some(minimized), Some(focused)), |ctx| {
-            app.render_ui(ctx);
-        });
+        let mut out = ctx.run(
+            viewport_raw_input(time, Some(minimized), Some(focused)),
+            |ctx| {
+                app.render_ui(ctx);
+            },
+        );
         // egui may owe an immediate pass after input or an animation. Do not
         // mistake it for a periodic timer; fail the caller if it never settles.
         for step in 1..=5 {
@@ -12443,7 +12447,11 @@ mod tests {
                 break;
             }
             out = ctx.run(
-                viewport_raw_input(time + 0.01 * f64::from(step), Some(minimized), Some(focused)),
+                viewport_raw_input(
+                    time + 0.01 * f64::from(step),
+                    Some(minimized),
+                    Some(focused),
+                ),
                 |ctx| app.render_ui(ctx),
             );
         }
