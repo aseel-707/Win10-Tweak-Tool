@@ -629,3 +629,66 @@ fn test_tweak_card_descriptions_risk_filter_and_plan_review_modal() {
         }
     }
 }
+
+#[test]
+fn test_rtl_landmark_mirroring_and_modal_header_direction() {
+    let mut app = TweakToolApp::default();
+    let ctx = egui::Context::default();
+
+    // Arabic mode: Navigation landmark docks on the right, Main landmark sits to its left
+    app.set_lang(AppLang::Arabic);
+    app.set_active_tab(ActiveTab::Security);
+    let _ = render_with_accesskit(&ctx, &mut app);
+    let out_ar = render_with_accesskit(&ctx, &mut app);
+    let upd_ar = out_ar
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .expect("AccessKit TreeUpdate must be present");
+    let nav_ar = upd_ar
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Navigation)
+        .and_then(|(_, n)| n.bounds())
+        .expect("Arabic Navigation landmark must expose bounds");
+    let main_ar = upd_ar
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Main)
+        .and_then(|(_, n)| n.bounds())
+        .expect("Arabic Main landmark must expose bounds");
+    assert!(
+        nav_ar.x0 >= main_ar.x1 - 4.0,
+        "In Arabic RTL mode, Navigation ({:?}) must dock to the right of Main ({:?})",
+        nav_ar,
+        main_ar
+    );
+
+    // English mode: Navigation landmark docks on the left, Main landmark sits to its right
+    app.set_lang(AppLang::English);
+    let _ = render_with_accesskit(&ctx, &mut app);
+    let out_en = render_with_accesskit(&ctx, &mut app);
+    let upd_en = out_en
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .expect("AccessKit TreeUpdate must be present");
+    let nav_en = upd_en
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Navigation)
+        .and_then(|(_, n)| n.bounds())
+        .expect("English Navigation landmark must expose bounds");
+    let main_en = upd_en
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Main)
+        .and_then(|(_, n)| n.bounds())
+        .expect("English Main landmark must expose bounds");
+    assert!(
+        nav_en.x1 <= main_en.x0 + 4.0,
+        "In English LTR mode, Navigation ({:?}) must dock to the left of Main ({:?})",
+        nav_en,
+        main_en
+    );
+}

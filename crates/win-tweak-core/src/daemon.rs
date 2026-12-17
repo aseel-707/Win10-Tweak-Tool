@@ -86,7 +86,11 @@ impl Default for DaemonConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::DaemonConfig;
+    use super::{
+        get_process_creation_time, get_process_name, run_daemon_single_cycle, AutoHandle,
+        BoostedProcessInfo, DaemonConfig, DaemonEvent, DaemonState,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     #[test]
     fn defaults_avoid_background_trimming_and_timer_lock() {
@@ -94,6 +98,80 @@ mod tests {
         assert_eq!(config.poll_interval_ms, 5000);
         assert!(!config.trim_working_sets);
         assert!(!config.lock_timer_resolution);
+    }
+
+    #[test]
+    fn liveness_check_evicts_reused_pid_with_mismatched_name() {
+        let pid = std::process::id();
+        let fake_game = "reused_pid_fake_game.exe".to_string();
+
+        let mut state = DaemonState::default();
+        state.active_boosted.insert(
+            pid,
+            BoostedProcessInfo {
+                pid,
+                name: fake_game.clone(),
+                original_priority: 0,
+            },
+        );
+        state.boosted_creation_times.insert(pid, 12345);
+
+        let config = DaemonConfig {
+            known_games: Vec::new(),
+            boost_priority: false,
+            trim_working_sets: false,
+            lock_timer_resolution: false,
+            ..DaemonConfig::default()
+        };
+
+        let events = run_daemon_single_cycle(&mut state, &config);
+        assert!(events.contains(&DaemonEvent::GameExited {
+            pid,
+            name: fake_game,
+        }));
+        assert!(!state.active_boosted.contains_key(&pid));
+        assert!(!state.boosted_creation_times.contains_key(&pid));
+    }
+
+    #[test]
+    fn liveness_check_evicts_reused_pid_with_mismatched_creation_time() {
+        let pid = std::process::id();
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .expect("must be able to open current process");
+        let guard = AutoHandle::new(handle).expect("current process handle must be valid");
+        let real_name =
+            get_process_name(guard.raw()).expect("must query current process image name");
+        let real_ctime = get_process_creation_time(guard.raw())
+            .expect("must query current process creation time");
+
+        let mut state = DaemonState::default();
+        state.active_boosted.insert(
+            pid,
+            BoostedProcessInfo {
+                pid,
+                name: real_name.clone(),
+                original_priority: 0,
+            },
+        );
+        state
+            .boosted_creation_times
+            .insert(pid, real_ctime.wrapping_sub(1));
+
+        let config = DaemonConfig {
+            known_games: Vec::new(),
+            boost_priority: false,
+            trim_working_sets: false,
+            lock_timer_resolution: false,
+            ..DaemonConfig::default()
+        };
+
+        let events = run_daemon_single_cycle(&mut state, &config);
+        assert!(events.contains(&DaemonEvent::GameExited {
+            pid,
+            name: real_name,
+        }));
+        assert!(!state.active_boosted.contains_key(&pid));
+        assert!(!state.boosted_creation_times.contains_key(&pid));
     }
 }
 
@@ -323,19 +401,28 @@ pub fn run_daemon_single_cycle(state: &mut DaemonState, config: &DaemonConfig) -
     // 1. Check existing boosted processes for exit
     let current_boosted_pids: Vec<u32> = state.active_boosted.keys().cloned().collect();
     for pid in current_boosted_pids {
-        let is_running = unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-            if let Ok(h) = handle {
+        let expected_name = state
+            .active_boosted
+            .get(&pid)
+            .map(|info| info.name.as_str());
+        let expected_ctime = state.boosted_creation_times.get(&pid).copied();
+
+        let is_running = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        {
+            Ok(h) => {
                 if let Some(guard) = AutoHandle::new(h) {
                     let mut exit_code = 0u32;
-                    let exit_res = GetExitCodeProcess(guard.raw(), &mut exit_code);
-                    exit_res.is_ok() && exit_code == 259 // STILL_ACTIVE = 259
+                    let exit_res = unsafe { GetExitCodeProcess(guard.raw(), &mut exit_code) };
+                    let still_active = exit_res.is_ok() && exit_code == 259; // STILL_ACTIVE = 259
+                    still_active
+                        && get_process_name(guard.raw()).as_deref() == expected_name
+                        && expected_ctime
+                            .is_none_or(|ct| get_process_creation_time(guard.raw()) == Some(ct))
                 } else {
                     false
                 }
-            } else {
-                false
             }
+            Err(_) => false,
         };
 
         if !is_running {
