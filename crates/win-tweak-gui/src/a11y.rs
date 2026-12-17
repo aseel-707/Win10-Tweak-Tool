@@ -58,6 +58,9 @@ pub(crate) fn landmark_region<R>(
         .accesskit_node_builder(id, |builder| {
             builder.set_role(role);
             builder.set_name(logical_name.into());
+            if role == Role::Dialog {
+                builder.set_modal();
+            }
         })
         .is_some();
 
@@ -80,6 +83,17 @@ pub(crate) fn landmark_region<R>(
     });
 
     result
+}
+
+/// Wraps a modal dialog body in a semantic AccessKit `Role::Dialog` container with
+/// `is_modal() == true` and a logical unshaped accessible name.
+pub(crate) fn dialog_region<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    logical_name: impl Into<String>,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    landmark_region(ui, id_salt, Role::Dialog, logical_name, add_contents)
 }
 
 /// Renders a tweak card inside a visual `egui::Frame::group` wrapped in a semantic
