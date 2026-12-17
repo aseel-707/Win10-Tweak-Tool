@@ -196,10 +196,9 @@ pub struct CliArgs {
 
     #[arg(
         long = "daemon-interval",
-        default_value_t = DEFAULT_DAEMON_INTERVAL_MS,
         help = "Auto-boost daemon polling interval in milliseconds"
     )]
-    pub daemon_interval: u64,
+    pub daemon_interval: Option<u64>,
 
     #[arg(
         long = "daemon-once",
@@ -309,7 +308,7 @@ fn resolve_cli_action(args: &CliArgs) -> Result<CliAction, CliUsageError> {
             || args.restore_point
             || args.daemon
             || args.daemon_once
-            || args.daemon_interval != DEFAULT_DAEMON_INTERVAL_MS
+            || args.daemon_interval.is_some()
             || args.export_profile.is_some()
             || args.repair.is_some()
             || args.upgrade_apps
@@ -339,7 +338,7 @@ fn resolve_cli_action(args: &CliArgs) -> Result<CliAction, CliUsageError> {
         });
     }
 
-    if args.daemon_interval != DEFAULT_DAEMON_INTERVAL_MS && !(args.daemon || args.daemon_once) {
+    if args.daemon_interval.is_some() && !(args.daemon || args.daemon_once) {
         return Err(CliUsageError {
             prefix: "Error",
             message: "--daemon-interval can only be used with --daemon or --daemon-once."
@@ -406,7 +405,7 @@ fn resolve_cli_action(args: &CliArgs) -> Result<CliAction, CliUsageError> {
             label,
             CliAction::Daemon {
                 once: args.daemon_once,
-                interval_ms: args.daemon_interval,
+                interval_ms: args.daemon_interval.unwrap_or(DEFAULT_DAEMON_INTERVAL_MS),
             },
         ));
     }

@@ -229,7 +229,7 @@ fn test_cli_run_daemon_once_returns_code_0() {
     .unwrap();
     assert!(args.daemon);
     assert!(args.daemon_once);
-    assert_eq!(args.daemon_interval, 1000);
+    assert_eq!(args.daemon_interval, Some(1000));
     let code = win_tweak_cli::run_cli_with_args(args);
     assert_eq!(code, 0, "Daemon single cycle must succeed with code 0");
 }
@@ -618,6 +618,8 @@ fn test_cli_rejects_gui_flags_standalone_and_combined_without_side_effects() {
     use std::process::Command;
 
     let scratch = tempdir().unwrap();
+    let backup_dir = win_tweak_core::Journal::default_dir();
+    let backup_existed = backup_dir.exists();
 
     for args in [
         vec!["--gui"],
@@ -646,7 +648,7 @@ fn test_cli_rejects_gui_flags_standalone_and_combined_without_side_effects() {
             stderr
         );
         assert!(
-            !scratch.path().join("WindowsTweakTool_Backup").exists(),
+            backup_dir.exists() == backup_existed,
             "Rejected {:?} must not create backup directory",
             args
         );
@@ -675,7 +677,7 @@ fn test_cli_rejects_gui_flags_standalone_and_combined_without_side_effects() {
             report
         );
         assert!(
-            !scratch.path().join("WindowsTweakTool_Backup").exists(),
+            backup_dir.exists() == backup_existed,
             "Rejected JSON {:?} must not create backup directory",
             args
         );
@@ -687,6 +689,8 @@ fn test_cli_rejects_conflicting_primary_actions_and_invalid_modifiers() {
     use std::process::Command;
 
     let scratch = tempdir().unwrap();
+    let backup_dir = win_tweak_core::Journal::default_dir();
+    let backup_existed = backup_dir.exists();
     let export_path = scratch.path().join("should_not_exist.json");
     let export_arg = export_path.to_str().unwrap();
 
@@ -702,6 +706,8 @@ fn test_cli_rejects_conflicting_primary_actions_and_invalid_modifiers() {
         vec!["--flush-ram", "--clean-caches"],
         vec!["--restore-point", "--gaming"],
         vec!["--check", "--daemon-interval", "1000"],
+        vec!["--check", "--daemon-interval", "5000"],
+        vec!["--safe", "--plan", "--daemon-interval", "5000"],
     ];
 
     for args in conflict_cases {
@@ -729,7 +735,7 @@ fn test_cli_rejects_conflicting_primary_actions_and_invalid_modifiers() {
             args
         );
         assert!(
-            !scratch.path().join("WindowsTweakTool_Backup").exists(),
+            backup_dir.exists() == backup_existed,
             "Conflicting invocation {:?} must not create backup directory",
             args
         );
@@ -760,7 +766,7 @@ fn test_cli_rejects_conflicting_primary_actions_and_invalid_modifiers() {
             args
         );
         assert!(
-            !scratch.path().join("WindowsTweakTool_Backup").exists(),
+            backup_dir.exists() == backup_existed,
             "Conflicting JSON invocation {:?} must not create backup directory",
             args
         );
