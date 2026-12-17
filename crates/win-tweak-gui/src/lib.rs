@@ -32,7 +32,7 @@ use widgets::{
     localized_selectable_label, localized_strong, localized_tab, localized_warning_button,
     localized_wrapped_label_styled, set_root_language,
 };
-use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
+use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier, TweakDefinition};
 use win_tweak_core::get_hardware_profile;
 use win_tweak_core::is_elevated;
 use win_tweak_core::journal::Journal;
@@ -4256,36 +4256,55 @@ impl TweakToolApp {
                     ui.add_space(if is_compact { 4.0 } else { 6.0 });
                     let rtl = self.lang.is_rtl();
                     let render_secondary_actions = |ui: &mut egui::Ui, this: &mut Self| {
-                        let palette = this.palette();
-                        // Quick Flush RAM (Secondary Utility)
+                        // Quick Flush RAM
                         let flush_label = this.tr_fmt("🧹 تفريغ الرام (Flush RAM)", "🧹 Flush RAM");
-                        if localized_secondary_button(ui, &flush_label, !this.is_busy, &palette)
-                            .clicked()
+                        if localized_secondary_button(
+                            ui,
+                            &flush_label,
+                            !this.is_busy,
+                            &this.palette(),
+                        )
+                        .clicked()
                         {
                             this.start_flush_ram(ctx);
                         }
 
-                        // Quick Disk Health (Secondary Utility)
+                        // Quick Disk Health
                         let disk_label =
                             this.tr_fmt("💾 صحة القرص (Disk Health)", "💾 Disk Health");
-                        if localized_secondary_button(ui, &disk_label, !this.is_busy, &palette)
-                            .clicked()
+                        if localized_secondary_button(
+                            ui,
+                            &disk_label,
+                            !this.is_busy,
+                            &this.palette(),
+                        )
+                        .clicked()
                         {
                             this.start_disk_health_check(ctx);
                         }
 
-                        // Quick HTML Report (Secondary Utility)
+                        // Quick HTML Report
                         let html_label = this.tr_fmt("📊 تقرير HTML", "📊 HTML Report");
-                        if localized_secondary_button(ui, &html_label, !this.is_busy, &palette)
-                            .clicked()
+                        if localized_secondary_button(
+                            ui,
+                            &html_label,
+                            !this.is_busy,
+                            &this.palette(),
+                        )
+                        .clicked()
                         {
                             this.start_report_export(ctx, true);
                         }
 
-                        // Quick Text Report (Secondary Utility)
+                        // Quick Text Report
                         let txt_label = this.tr_fmt("📄 تقرير نصي", "📄 Text Report");
-                        if localized_secondary_button(ui, &txt_label, !this.is_busy, &palette)
-                            .clicked()
+                        if localized_secondary_button(
+                            ui,
+                            &txt_label,
+                            !this.is_busy,
+                            &this.palette(),
+                        )
+                        .clicked()
                         {
                             this.start_report_export(ctx, false);
                         }
@@ -4339,7 +4358,7 @@ impl TweakToolApp {
                             self.open_plan_review(ctx, false);
                         }
 
-                        // Rollback / Restore Button (Warning Accent)
+                        // Rollback / Restore Button
                         let rollback_label = if is_compact {
                             self.tr_fmt("⏮️ استرجاع", "⏮️ Restore")
                         } else {
@@ -4364,7 +4383,7 @@ impl TweakToolApp {
                             } else {
                                 self.tr_fmt("⋯ المزيد ▸", "⋯ More ▸")
                             };
-                            let resp = localized_secondary_button(ui, &more_label, true, &palette);
+                            let resp = localized_button(ui, &more_label);
                             ui.ctx().accesskit_node_builder(resp.id, |builder| {
                                 builder.set_expanded(self.compact_more_actions_open);
                             });
@@ -4468,9 +4487,6 @@ impl TweakToolApp {
                                                 [egui::Rect::NOTHING; ActiveTab::ALL.len()];
                                             let mut focused_tab_idx: Option<usize> = None;
 
-                                            let palette = self.palette();
-                                            let rtl = self.lang == AppLang::Arabic;
-
                                             for (idx, tab) in
                                                 ActiveTab::ALL.iter().copied().enumerate()
                                             {
@@ -4484,7 +4500,7 @@ impl TweakToolApp {
                                                     .filter(|k| self.selected_keys.contains(**k))
                                                     .count();
 
-                                                let label_text = if rtl {
+                                                let label_text = if self.lang == AppLang::Arabic {
                                                     if !tab_keys.is_empty() && selected_in_tab > 0 {
                                                         LocalizedText::shaped(format!(
                                                             "{} ({})",
@@ -4507,8 +4523,8 @@ impl TweakToolApp {
                                                 let resp = localized_tab(
                                                     ui,
                                                     is_active,
-                                                    rtl,
-                                                    &palette,
+                                                    self.lang.is_rtl(),
+                                                    &self.palette(),
                                                     &label_text,
                                                 );
                                                 tab_ids[idx] = resp.id;
@@ -4660,6 +4676,20 @@ impl TweakToolApp {
                                 || format!("({} of {} tweaks)", selected_in_tab, tab_len),
                             );
                             localized_colored_label(ui, this.palette().text_muted, &stats_badge);
+                        } else if !this.search_query.trim().is_empty() {
+                            let match_count = this.search_matches().len();
+                            let total_count = catalog_slice().len();
+                            let match_badge = this.tr_lazy(
+                                || format!("({} مطابقة من {})", match_count, total_count),
+                                || {
+                                    if match_count == 1 {
+                                        format!("(1 match of {})", total_count)
+                                    } else {
+                                        format!("({} matches of {})", match_count, total_count)
+                                    }
+                                },
+                            );
+                            localized_colored_label(ui, this.palette().text_muted, &match_badge);
                         }
                     });
 
@@ -4691,7 +4721,8 @@ impl TweakToolApp {
                     }
 
                     ui.add_space(if is_compact { 4.0 } else { 6.0 });
-                    if this.active_tab != ActiveTab::Restore {
+                    if this.active_tab != ActiveTab::Restore || !this.search_query.trim().is_empty()
+                    {
                         this.render_live_state_toolbar(ui);
                     }
                     ui.separator();
@@ -4925,12 +4956,10 @@ impl TweakToolApp {
             |ui| {
                 let title = tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
                 localized_label_styled(ui, &title, false, |rt| {
-                    let rt = rt.strong().color(palette.text_primary);
-                    if is_compact_modal {
-                        rt.size(14.5)
-                    } else {
-                        rt.text_style(named_text_style(TEXT_STYLE_SUBTITLE))
-                    }
+                    rt.strong()
+                        .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
+                        .size(if is_compact_modal { 14.5 } else { 16.0 })
+                        .color(palette.text_primary)
                 });
             },
             |ui| {
@@ -5541,8 +5570,8 @@ impl TweakToolApp {
                             let filter_label = tr_text(lang, "تصفية:", "Filter:");
                             let filter_hint = tr_text(
                                 lang,
-                                "تصفية حسب المفتاح أو مسار السجل...",
-                                "Filter by key or registry path...",
+                                "تصفية باسم التعديل أو المفتاح أو المسار...",
+                                "Filter by tweak name, key, or path...",
                             );
                             let search_w = (modal_w - 260.0).clamp(110.0, 260.0);
                             localized_labeled_text_edit_singleline(
@@ -5565,28 +5594,17 @@ impl TweakToolApp {
 
                         ui.add_space(6.0);
 
-                        // Scrollable diff rows + Non-Registry Operations
+                        // Keep #68's normalized bilingual predicate in both viewport layouts.
                         let reserved_h = if retired_count > 0 { 260.0 } else { 230.0 };
                         let scroll_max_h = (modal_h - reserved_h).max(56.0);
-                        let query_lower = state.filter_query.trim().to_ascii_lowercase();
+                        let filtered_items = review_modal::filter_diff_items(
+                            report,
+                            state.changes_only,
+                            &state.filter_query,
+                        );
                         let render_rows = |ui: &mut egui::Ui| {
-                            let mut shown_rows = 0usize;
-                            for item in &report.items {
-                                if state.changes_only && !item.will_change {
-                                    continue;
-                                }
-                                if !query_lower.is_empty() {
-                                    let matches = item
-                                        .tweak_key
-                                        .to_ascii_lowercase()
-                                        .contains(&query_lower)
-                                        || item.path.to_ascii_lowercase().contains(&query_lower)
-                                        || item.name.to_ascii_lowercase().contains(&query_lower);
-                                    if !matches {
-                                        continue;
-                                    }
-                                }
-                                shown_rows += 1;
+                            let shown_rows = filtered_items.len();
+                            for item in &filtered_items {
                                 let cur_str = match &item.current_value {
                                     Some(v) => v.to_string(),
                                     None => "<Not Set>".to_string(),
@@ -5754,34 +5772,197 @@ impl eframe::App for TweakToolApp {
     }
 }
 
-impl TweakToolApp {
-    fn render_content(&mut self, ui: &mut egui::Ui) {
-        let catalog = catalog_slice();
+pub(crate) fn tweak_matches_normalized_query(
+    def: &TweakDefinition,
+    normalized_query: &str,
+) -> bool {
+    if normalized_query.is_empty() {
+        return true;
+    }
+    bidi::normalize_search_text(def.key).contains(normalized_query)
+        || bidi::normalize_search_text(def.name_en).contains(normalized_query)
+        || bidi::normalize_search_text(def.name_ar).contains(normalized_query)
+        || bidi::normalize_search_text(def.description_en).contains(normalized_query)
+        || bidi::normalize_search_text(def.description_ar).contains(normalized_query)
+}
 
-        // 1. Search Mode: display matching tweaks across all categories
-        if !self.search_query.trim().is_empty() {
-            let query = self.search_query.trim().to_lowercase();
-            let matches: Vec<_> = catalog
-                .iter()
-                .filter(|t| {
-                    self.risk_filter.matches(t.risk_tier)
+impl TweakToolApp {
+    /// Returns catalog tweaks matching `search_query` and `risk_filter` (before `live_state_filter`),
+    /// shared by both search rendering and the live-state toolbar counters.
+    pub(crate) fn search_matches_before_live_filter(&self) -> Vec<&'static TweakDefinition> {
+        let normalized_query = bidi::normalize_search_text(&self.search_query);
+        catalog_slice()
+            .iter()
+            .filter(|t| {
+                self.risk_filter.matches(t.risk_tier)
+                    && tweak_matches_normalized_query(t, &normalized_query)
+            })
+            .collect()
+    }
+
+    /// Returns catalog tweaks matching `search_query`, `risk_filter`, and `live_state_filter`.
+    pub(crate) fn search_matches(&self) -> Vec<&'static TweakDefinition> {
+        self.search_matches_before_live_filter()
+            .into_iter()
+            .filter(|t| {
+                self.live_state_filter
+                    .matches(self.effective_live_status(t.key))
+            })
+            .collect()
+    }
+
+    /// Resets search query, risk filter, and live-state filter back to defaults.
+    pub fn reset_all_filters(&mut self) {
+        self.search_query.clear();
+        self.risk_filter = RiskFilter::All;
+        self.live_state_filter = LiveStateFilter::All;
+    }
+
+    /// Counts tweaks matching active `risk_filter` and `live_state_filter` across tabs other than `self.active_tab`.
+    pub fn count_matching_tweaks_in_other_tabs(&self) -> usize {
+        ActiveTab::ALL
+            .iter()
+            .filter(|&&tab| tab != self.active_tab && tab != ActiveTab::Restore)
+            .flat_map(|tab| tab.keys().iter().copied())
+            .filter(|key| {
+                find_tweak(key).is_some_and(|def| {
+                    self.risk_filter.matches(def.risk_tier)
                         && self
                             .live_state_filter
-                            .matches(self.effective_live_status(t.key))
-                        && (t.key.to_lowercase().contains(&query)
-                            || t.name_en.to_lowercase().contains(&query)
-                            || t.name_ar.contains(&query)
-                            || t.description_en.to_lowercase().contains(&query)
-                            || t.description_ar.contains(&query))
+                            .matches(self.effective_live_status(def.key))
                 })
-                .collect();
+            })
+            .count()
+    }
+
+    fn active_filters_summary(&self) -> String {
+        let mut parts_ar: Vec<String> = Vec::new();
+        let mut parts_en: Vec<String> = Vec::new();
+
+        let trimmed_query = self.search_query.trim();
+        if !trimmed_query.is_empty() {
+            parts_ar.push(format!("البحث: \"{}\"", trimmed_query));
+            parts_en.push(format!("Search: \"{}\"", trimmed_query));
+        }
+
+        if self.risk_filter != RiskFilter::All {
+            let (ar, en) = match self.risk_filter {
+                RiskFilter::All => ("الكل", "All"),
+                RiskFilter::Safe => ("آمن", "Safe"),
+                RiskFilter::Caution => ("حذر", "Caution"),
+                RiskFilter::Advanced => ("متقدم", "Advanced"),
+            };
+            parts_ar.push(format!("الخطورة: {}", ar));
+            parts_en.push(format!("Risk: {}", en));
+        }
+
+        if self.live_state_filter != LiveStateFilter::All {
+            let (ar, en) = match self.live_state_filter {
+                LiveStateFilter::All => ("الكل", "All"),
+                LiveStateFilter::Active => ("مطبّق", "Active"),
+                LiveStateFilter::Inactive => ("غير مطبّق", "Inactive"),
+                LiveStateFilter::Blocked => ("محظور/خطأ", "Blocked"),
+                LiveStateFilter::ActionOnly => ("إجراء فقط", "Action Only"),
+                LiveStateFilter::Unscanned => ("غير مفحوص", "Unscanned"),
+            };
+            parts_ar.push(format!("الحالة: {}", ar));
+            parts_en.push(format!("Status: {}", en));
+        }
+
+        let ar_summary = if parts_ar.is_empty() {
+            "الفلاتر النشطة: لا يوجد".to_string()
+        } else {
+            format!("الفلاتر النشطة: {}", parts_ar.join(" • "))
+        };
+        let en_summary = if parts_en.is_empty() {
+            "Active filters: None".to_string()
+        } else {
+            format!("Active filters: {}", parts_en.join(" • "))
+        };
+
+        if self.lang == AppLang::Arabic {
+            ar_summary
+        } else {
+            en_summary
+        }
+    }
+
+    fn render_empty_filter_state(&mut self, ui: &mut egui::Ui, is_search_mode: bool) {
+        let palette = self.palette();
+        let mut reset_clicked = false;
+
+        egui::Frame::none()
+            .fill(palette.card_fill)
+            .stroke(egui::Stroke::new(1.0, palette.inactive_border))
+            .rounding(egui::Rounding::same(8.0))
+            .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width().max(240.0));
+
+                let headline = if is_search_mode {
+                    raw_text(
+                        self.lang,
+                        "لم يتم العثور على أي تعديل يطابق بحثك والفلاتر المحددة.",
+                        "No tweaks match your search and active filters.",
+                    )
+                } else {
+                    raw_text(
+                        self.lang,
+                        "لا توجد تعديلات تطابق الفلاتر المحددة في هذه الفئة.",
+                        "No tweaks match the selected filters in this category.",
+                    )
+                };
+                localized_wrapped_label_styled(ui, headline, |rt| {
+                    rt.strong().color(palette.text_primary)
+                });
+
+                ui.add_space(4.0);
+                let summary = self.active_filters_summary();
+                localized_wrapped_label_styled(ui, &summary, |rt| rt.color(palette.text_muted));
+
+                if !is_search_mode {
+                    let other_matches = self.count_matching_tweaks_in_other_tabs();
+                    let cross_tab_ar = if other_matches > 0 {
+                        format!(
+                            "يوجد {} تعديل يطابق هذه الفلاتر في التبويبات الأخرى.",
+                            other_matches
+                        )
+                    } else {
+                        "لا توجد تعديلات مطابقة في التبويبات الأخرى أيضاً.".to_string()
+                    };
+                    let cross_tab_en = if other_matches == 1 {
+                        "1 matching tweak exists in other tabs.".to_string()
+                    } else if other_matches > 1 {
+                        format!("{} matching tweaks exist in other tabs.", other_matches)
+                    } else {
+                        "No matching tweaks exist in other tabs either.".to_string()
+                    };
+                    let cross_tab_msg = raw_text(self.lang, &cross_tab_ar, &cross_tab_en);
+                    ui.add_space(4.0);
+                    localized_wrapped_label_styled(ui, cross_tab_msg, |rt| {
+                        rt.color(palette.info_fg)
+                    });
+                }
+
+                ui.add_space(8.0);
+                let reset_btn = self.tr_fmt("إعادة تعيين جميع الفلاتر", "Reset All Filters");
+                if localized_button(ui, &reset_btn).clicked() {
+                    reset_clicked = true;
+                }
+            });
+
+        if reset_clicked {
+            self.reset_all_filters();
+        }
+    }
+
+    fn render_content(&mut self, ui: &mut egui::Ui) {
+        // 1. Search Mode: display matching tweaks across all categories
+        if !self.search_query.trim().is_empty() {
+            let matches = self.search_matches();
 
             if matches.is_empty() {
-                let no_results = self.tr_fmt(
-                    "لم يتم العثور على أي تعديل يطابق بحثك أو الفلتر المحدد.",
-                    "No tweaks matching your search or selected status filter.",
-                );
-                localized_label(ui, &no_results);
+                self.render_empty_filter_state(ui, true);
                 return;
             }
 
@@ -5841,16 +6022,7 @@ impl TweakToolApp {
             }
         }
         if !target_keys.is_empty() && rendered_count == 0 {
-            let empty_max_chars = ((ui.available_width() - 24.0) / 9.5).max(20.0) as usize;
-            let empty_msg = tr_text_wrapped(
-                self.lang,
-                "لا توجد تعديلات تطابق الفلتر المحدد في هذه الفئة.",
-                "No tweaks match the selected filter in this category.",
-                empty_max_chars,
-            );
-            localized_label_styled(ui, &empty_msg, true, |rt| {
-                rt.color(self.palette().text_muted)
-            });
+            self.render_empty_filter_state(ui, false);
         }
     }
 
@@ -5860,17 +6032,8 @@ impl TweakToolApp {
 
         // Compute counts for the currently visible scope (search or active tab)
         let scope_keys: Vec<&'static str> = if !self.search_query.trim().is_empty() {
-            let query = self.search_query.trim().to_lowercase();
-            catalog_slice()
-                .iter()
-                .filter(|t| {
-                    self.risk_filter.matches(t.risk_tier)
-                        && (t.key.to_lowercase().contains(&query)
-                            || t.name_en.to_lowercase().contains(&query)
-                            || t.name_ar.contains(&query)
-                            || t.description_en.to_lowercase().contains(&query)
-                            || t.description_ar.contains(&query))
-                })
+            self.search_matches_before_live_filter()
+                .into_iter()
                 .map(|t| t.key)
                 .collect()
         } else {
@@ -8196,8 +8359,7 @@ impl TweakToolApp {
                     repair_title_max,
                 );
                 localized_label_styled(ui, &title, true, |rt| {
-                    rt.strong()
-                        .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
+                    rt.strong().text_style(named_text_style(TEXT_STYLE_SUBTITLE))
                 });
                 ui.add_space(4.0);
 
@@ -13244,6 +13406,198 @@ mod tests {
             repaints.load(Ordering::SeqCst) >= 1,
             "startup init threads should call request_repaint() on completion"
         );
+    }
+
+    #[test]
+    fn test_arabic_unvocalized_search_matches_catalog_and_toolbar_parity() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+
+        for (query, expected_key) in [
+            ("يسرع", "safe"),
+            ("يفعل وضع الالعاب", "gamemode"),
+            ("تلقائيا", "autoBooster"),
+            ("حاليا", "msimode"),
+            ("المساعدة عن بعد", "harden_remote"),
+            ("المسرعة بالعتاد", "hags_boost"),
+        ] {
+            app.search_query = query.to_string();
+            app.risk_filter = RiskFilter::All;
+            app.live_state_filter = LiveStateFilter::All;
+
+            let matches = app.search_matches();
+            let toolbar_matches = app.search_matches_before_live_filter();
+            assert_eq!(
+                matches.iter().map(|t| t.key).collect::<Vec<_>>(),
+                toolbar_matches.iter().map(|t| t.key).collect::<Vec<_>>(),
+                "Search results and live-state toolbar must share identical match sets for {:?}",
+                query
+            );
+            assert!(
+                matches.iter().any(|t| t.key == expected_key),
+                "Unvocalized Arabic query {:?} must match catalog key {:?}",
+                query,
+                expected_key
+            );
+        }
+
+        // English case-insensitive parity check
+        app.search_query = "GAME MODE".to_string();
+        let en_matches = app.search_matches();
+        let en_toolbar = app.search_matches_before_live_filter();
+        assert_eq!(
+            en_matches.iter().map(|t| t.key).collect::<Vec<_>>(),
+            en_toolbar.iter().map(|t| t.key).collect::<Vec<_>>()
+        );
+        assert!(en_matches.iter().any(|t| t.key == "gamemode"));
+    }
+
+    #[test]
+    fn test_diff_filters_match_normalized_arabic_and_english_tweak_names() {
+        let diff_report = win_tweak_core::ProfileDiffReport {
+            profile_path: None,
+            total_options: 2,
+            checksum_verified: None,
+            expected_checksum: None,
+            calculated_checksum: None,
+            items: vec![
+                win_tweak_core::RegistryDiffItem {
+                    tweak_key: "gamemode".to_string(),
+                    path: "HKCU:\\Software\\Microsoft\\GameBar".to_string(),
+                    name: "AutoGameModeEnabled".to_string(),
+                    kind: "DWord".to_string(),
+                    current_value: Some(serde_json::json!(0)),
+                    proposed_value: serde_json::json!(1),
+                    will_change: true,
+                },
+                win_tweak_core::RegistryDiffItem {
+                    tweak_key: "harden_remote".to_string(),
+                    path: "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Remote Assistance"
+                        .to_string(),
+                    name: "fAllowToGetHelp".to_string(),
+                    kind: "DWord".to_string(),
+                    current_value: Some(serde_json::json!(1)),
+                    proposed_value: serde_json::json!(0),
+                    will_change: true,
+                },
+            ],
+            changes_count: 2,
+            unchanged_count: 0,
+            uncovered_operations: Vec::new(),
+        };
+
+        // Unvocalized Arabic tweak title matches
+        let ar_game = review_modal::filter_diff_items(&diff_report, false, "وضع الالعاب");
+        assert_eq!(ar_game.len(), 1);
+        assert_eq!(ar_game[0].tweak_key, "gamemode");
+
+        let ar_remote = review_modal::filter_diff_items(&diff_report, false, "الوصول الاداري");
+        assert_eq!(ar_remote.len(), 1);
+        assert_eq!(ar_remote[0].tweak_key, "harden_remote");
+
+        // English tweak title matches
+        let en_game = review_modal::filter_diff_items(&diff_report, false, "enable game mode");
+        assert_eq!(en_game.len(), 1);
+        assert_eq!(en_game[0].tweak_key, "gamemode");
+
+        // Registry path and ASCII key still match
+        let by_path = review_modal::filter_diff_items(&diff_report, false, "GameBar");
+        assert_eq!(by_path.len(), 1);
+        assert_eq!(by_path[0].tweak_key, "gamemode");
+    }
+
+    #[test]
+    fn test_restore_tab_shows_live_state_toolbar_and_match_badge_during_search() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Restore;
+        app.search_query = "gamemode".to_string();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+
+        // Risk filter bar, live-state toolbar, and match count badge must all be visible
+        assert!(
+            find_text_center(&out.shapes, "Risk Filter:").is_some(),
+            "Risk filter bar must remain visible on Restore tab during search"
+        );
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.name() == Some("Live System State & Filter Toolbar")),
+            "Live-state toolbar must remain visible on Restore tab during search"
+        );
+        assert!(
+            find_text_center(&out.shapes, "match of").is_some()
+                || find_text_center(&out.shapes, "matches of").is_some(),
+            "Search match count badge must be rendered while searching"
+        );
+    }
+
+    #[test]
+    fn test_empty_search_and_category_states_reset_filters_and_report_cross_tab_matches() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Security;
+
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1280.0, 800.0);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // 1. Search empty state: reset button clears query, risk filter, and live-state filter
+        app.search_query = "zzz_nonexistent_tweak_query".to_string();
+        app.risk_filter = RiskFilter::Advanced;
+        app.live_state_filter = LiveStateFilter::Active;
+
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let reset_pos = find_text_center(&out.shapes, "Reset All Filters")
+            .expect("Search empty state must render Reset All Filters button");
+        let _ = click_at(&ctx, &mut app, size, reset_pos);
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.risk_filter, RiskFilter::All);
+        assert_eq!(app.live_state_filter, LiveStateFilter::All);
+
+        // 2. Category empty state: reports cross-tab matches and resets filters on click
+        app.active_tab = ActiveTab::Apps; // Apps has only Safe/Caution tweaks, no Advanced tweaks
+        app.risk_filter = RiskFilter::Advanced;
+        app.live_state_filter = LiveStateFilter::All;
+        assert!(
+            app.count_matching_tweaks_in_other_tabs() > 0,
+            "Other tabs must contain Advanced tweaks"
+        );
+
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        assert!(
+            find_text_center(&out.shapes, "in other tabs.").is_some(),
+            "Category empty state must report cross-tab match count"
+        );
+        let reset_pos = find_text_center(&out.shapes, "Reset All Filters")
+            .expect("Category empty state must render Reset All Filters button");
+        let _ = click_at(&ctx, &mut app, size, reset_pos);
+        assert_eq!(app.risk_filter, RiskFilter::All);
+        assert_eq!(app.live_state_filter, LiveStateFilter::All);
     }
 
     #[test]
