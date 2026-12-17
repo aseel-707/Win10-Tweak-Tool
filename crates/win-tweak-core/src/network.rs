@@ -1051,25 +1051,9 @@ fn apply_ipv4_dns_batch_results_with<F>(
 where
     F: FnMut(&[String]) -> Result<()>,
 {
-    if targets.is_empty() {
-        return Vec::new();
-    }
-
-    if targets.len() == 1 {
-        let res =
-            build_ipv4_dns_netsh_lines(targets[0].index, targets[0].automatic, &targets[0].servers)
-                .and_then(|lines| run_script(&lines));
-        return vec![res];
-    }
-
-    // Fast path: run all adapters in a single batched netsh invocation when all targets are valid.
-    if let Ok(lines) = build_ipv4_dns_netsh_script_lines(targets) {
-        if run_script(&lines).is_ok() {
-            return (0..targets.len()).map(|_| Ok(())).collect();
-        }
-    }
-
-    // Fallback: isolate per-adapter results so a failure on one adapter does not taint others.
+    // Direct argv execution is already one process per command. Group by
+    // adapter on the first pass so a failure cannot cause unrelated writes
+    // to be replayed, and keep each adapter's full result for the journal.
     targets
         .iter()
         .map(|target| {
@@ -1829,7 +1813,7 @@ mod dns_baseline_tests {
     }
 
     #[test]
-    fn batched_ipv4_dns_argv_failure_triggers_per_adapter_fallback() {
+    fn ipv4_dns_argv_failure_does_not_repeat_or_block_other_adapters() {
         let targets = vec![
             DnsBatchTarget {
                 index: 12,
@@ -1872,10 +1856,16 @@ mod dns_baseline_tests {
             .contains("adapter 19 unavailable"));
         assert!(results[2].is_ok());
 
-        // Batch pass: 2 commands for adapter 12 + 1 failing command for adapter 19 (fail-fast skips adapter 24)
-        // Fallback pass: 2 commands for adapter 12 + 1 failing command for adapter 19 + 1 command for adapter 24
-        assert_eq!(invoked_argvs.len(), 7);
-        assert!(invoked_argvs[2].contains(&"name=19".to_string()));
-        assert!(invoked_argvs[6].contains(&"name=24".to_string()));
+        // Two commands for adapter 12, one failure on 19, then one command for 24.
+        assert_eq!(invoked_argvs.len(), 4);
+        let args_for_adapter = |name: &str| {
+            invoked_argvs
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == name))
+                .count()
+        };
+        assert_eq!(args_for_adapter("name=12"), 2);
+        assert_eq!(args_for_adapter("name=19"), 1);
+        assert_eq!(args_for_adapter("name=24"), 1);
     }
 }
