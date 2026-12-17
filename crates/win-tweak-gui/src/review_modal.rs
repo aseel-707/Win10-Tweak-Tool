@@ -1102,8 +1102,13 @@ fn render_diffs_tab(
                     );
                     localized_colored_label(ui, palette.muted_text, &empty);
                 } else {
-                    let min_col_w = if is_narrow { 56.0 } else { 70.0 };
-                    let col_gap = if is_narrow { 8.0 } else { 12.0 };
+                    let min_col_w = if is_narrow { 52.0 } else { 70.0 };
+                    let col_gap = if is_narrow { 6.0 } else { 12.0 };
+                    let path_col_w = if is_narrow {
+                        (avail_w - 220.0).clamp(110.0, 220.0)
+                    } else {
+                        (avail_w - 300.0).clamp(180.0, 360.0)
+                    };
                     egui::Grid::new("plan_registry_diffs_grid")
                         .num_columns(4)
                         .striped(true)
@@ -1144,12 +1149,15 @@ fn render_diffs_tab(
                                     item.name.as_str()
                                 };
                                 let full_path = format!("{}\\{}", item.path, val_name);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(full_path).monospace().size(12.0),
-                                    )
-                                    .wrap(),
-                                );
+                                ui.scope(|ui| {
+                                    ui.set_max_width(path_col_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(full_path).monospace().size(12.0),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
 
                                 match &item.current_value {
                                     Some(v) => {

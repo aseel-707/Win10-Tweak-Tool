@@ -3682,7 +3682,7 @@ impl TweakToolApp {
                         .is_some_and(|res| !res.success);
                     if has_batch_errors {
                         let status_max_chars =
-                            ((ui.available_width() - 180.0) / 8.5).max(24.0) as usize;
+                            ((ui.available_width() - 180.0) / 9.5).max(20.0) as usize;
                         let shaped_status =
                             shape_arabic_wrapped(&self.status_message, status_max_chars);
                         let view_btn_label =
@@ -3708,7 +3708,7 @@ impl TweakToolApp {
                         });
                     } else {
                         let status_max_chars =
-                            ((ui.available_width() - 16.0) / 8.5).max(24.0) as usize;
+                            ((ui.available_width() - 16.0) / 9.5).max(20.0) as usize;
                         let shaped_status =
                             shape_arabic_wrapped(&self.status_message, status_max_chars);
                         a11y::accessible_status_region(
@@ -4315,12 +4315,18 @@ impl TweakToolApp {
                             .rounding(egui::Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                             .show(ui, |ui| {
+                                let tweak_col_width = if is_compact_modal {
+                                    ((modal_width - pad_x * 2.0) * 0.34).clamp(100.0, 160.0)
+                                } else {
+                                    180.0
+                                };
+                                let tweak_max_chars = (tweak_col_width / 9.0).max(14.0) as usize;
                                 let detail_col_width = if is_compact_modal {
-                                    (modal_width - 250.0).max(120.0)
+                                    (modal_width - pad_x * 2.0 - tweak_col_width - 110.0).max(120.0)
                                 } else {
                                     (modal_width - 360.0).max(180.0)
                                 };
-                                let detail_max_chars = (detail_col_width / 8.0).max(18.0) as usize;
+                                let detail_max_chars = (detail_col_width / 9.0).max(16.0) as usize;
                                 egui::ScrollArea::both()
                                     .id_salt("batch_results_table_scroll")
                                     .max_height(table_max_h)
@@ -4379,23 +4385,31 @@ impl TweakToolApp {
                                                 for item in &res.results {
                                                     let tweak_name = find_tweak(&item.key)
                                                         .map(|def| {
-                                                            tr_text(lang, def.name_ar, def.name_en)
+                                                            tr_text_wrapped(
+                                                                lang,
+                                                                def.name_ar,
+                                                                def.name_en,
+                                                                tweak_max_chars,
+                                                            )
                                                         })
                                                         .unwrap_or_else(|| {
                                                             LocalizedText::plain(item.key.clone())
                                                         });
-                                                    localized_label_styled(
-                                                        ui,
-                                                        &tweak_name,
-                                                        false,
-                                                        |rt| {
-                                                            rt.strong().color(
-                                                                egui::Color32::from_rgb(
-                                                                    226, 226, 230,
-                                                                ),
-                                                            )
-                                                        },
-                                                    );
+                                                    ui.scope(|ui| {
+                                                        ui.set_max_width(tweak_col_width);
+                                                        localized_label_styled(
+                                                            ui,
+                                                            &tweak_name,
+                                                            true,
+                                                            |rt| {
+                                                                rt.strong().color(
+                                                                    egui::Color32::from_rgb(
+                                                                        226, 226, 230,
+                                                                    ),
+                                                                )
+                                                            },
+                                                        );
+                                                    });
 
                                                     // Status badge pill
                                                     let (badge_text, fg, bg, border) = match item
@@ -5100,11 +5114,16 @@ impl TweakToolApp {
             }
         }
         if !target_keys.is_empty() && rendered_count == 0 {
-            let empty_msg = self.tr_fmt(
+            let empty_max_chars = ((ui.available_width() - 24.0) / 9.5).max(20.0) as usize;
+            let empty_msg = tr_text_wrapped(
+                self.lang,
                 "لا توجد تعديلات تطابق الفلتر المحدد في هذه الفئة.",
                 "No tweaks match the selected filter in this category.",
+                empty_max_chars,
             );
-            localized_colored_label(ui, self.palette().text_muted, &empty_msg);
+            localized_label_styled(ui, &empty_msg, true, |rt| {
+                rt.color(self.palette().text_muted)
+            });
         }
     }
 
@@ -5303,21 +5322,24 @@ impl TweakToolApp {
 
         let Some(report) = self.anticheat_report.as_ref() else {
             panel_card_frame(ui, &palette).show(ui, |ui| {
-                let title = tr_text(
+                let loading_max_chars = ((ui.available_width() - 28.0) / 9.5).max(20.0) as usize;
+                let title = tr_text_wrapped(
                     lang,
                     "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
                     "🛡️ Anti-Cheat Compliance Audit",
+                    loading_max_chars,
                 );
-                localized_strong(ui, &title);
+                localized_label_styled(ui, &title, true, |rt| rt.strong());
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    let loading = tr_text(
+                    let loading = tr_text_wrapped(
                         lang,
                         "جارٍ فحص حالة الإقلاع الآمن ومكافحة الغش في الخلفية...",
                         "Scanning SecureBoot and Anti-Cheat compliance in background...",
+                        loading_max_chars.saturating_sub(4).max(18),
                     );
-                    localized_colored_label(ui, palette.text_muted, &loading);
+                    localized_label_styled(ui, &loading, true, |rt| rt.color(palette.text_muted));
                 });
             });
             ui.add_space(8.0);
@@ -5326,11 +5348,12 @@ impl TweakToolApp {
         let timer = self.timer_info.as_ref();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
-            let title = tr_text(
+            let outer_max_chars = ((ui.available_width() - 16.0) / 9.0).max(22.0) as usize;
+            let title = tr_text_wrapped(
                 lang,
                 "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
                 "🛡️ Anti-Cheat Compliance Audit",
+                outer_max_chars,
             );
             let score_color = if report.is_fully_compliant {
                 palette.success_fg
@@ -5423,22 +5446,23 @@ impl TweakToolApp {
                     localized_label_styled(ui, &timer_str, false, |rt| {
                         rt.small().color(timer_color)
                     });
-                    ui.label(" | ");
+                    ui.add(egui::Label::new(" | ").extend());
                 }
 
-                let engines_str = tr_text(
+                let engines_str = tr_text_wrapped(
                     lang,
                     "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
                     "Targets: Vanguard • EAC • BattlEye • Ricochet",
+                    outer_max_chars,
                 );
-                localized_label_styled(ui, &engines_str, false, |rt| {
+                localized_label_styled(ui, &engines_str, true, |rt| {
                     rt.small().color(palette.text_muted)
                 });
             });
 
             ui.add_space(6.0);
             sub_card_frame(&palette).show(ui, |ui| {
-                let inner_max_chars = ((ui.available_width() - 12.0) / 8.0).max(30.0) as usize;
+                let inner_max_chars = ((ui.available_width() - 16.0) / 9.0).max(20.0) as usize;
                 for (idx, item) in report.checks.iter().enumerate() {
                     if idx > 0 {
                         ui.add_space(4.0);
@@ -5555,10 +5579,12 @@ impl TweakToolApp {
         let mut toggle_clicked = false;
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
-            let title = self.tr_fmt(
+            let outer_max_chars = ((ui.available_width() - 16.0) / 9.0).max(22.0) as usize;
+            let title = tr_text_wrapped(
+                self.lang,
                 "⚡ محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
                 "⚡ Auto-Boost Background Optimizer",
+                outer_max_chars,
             );
             let (btn_label, btn_color) = if is_stopping {
                 (
@@ -5754,11 +5780,12 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
-            let title = tr_text(
+            let outer_max_chars = ((ui.available_width() - 16.0) / 9.0).max(22.0) as usize;
+            let title = tr_text_wrapped(
                 lang,
                 "⚡ فحص استجابة النظام وتأخير النواة (DPC Latency Monitor)",
                 "⚡ System Responsiveness & DPC Latency Monitor",
+                outer_max_chars,
             );
             let btn_text = tr_text(lang, "⚡ بدء القياس الآن", "⚡ Run Test Now");
 
@@ -5817,15 +5844,15 @@ impl TweakToolApp {
                     );
                     localized_colored_label(ui, score_color, &score_text);
 
-                    ui.label(" | ");
+                    ui.add(egui::Label::new(" | ").extend());
 
                     let max_text = format!("Max Spike: {:.1} µs", report.max_latency_us);
-                    ui.label(max_text);
+                    ui.add(egui::Label::new(max_text).extend());
 
-                    ui.label(" | ");
+                    ui.add(egui::Label::new(" | ").extend());
 
                     let avg_text = format!("Avg: {:.1} µs", report.avg_latency_us);
-                    ui.label(avg_text);
+                    ui.add(egui::Label::new(avg_text).extend());
                 });
 
                 let msg = tr_text_wrapped(
@@ -5851,10 +5878,12 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let title = tr_text(
+            let dns_max_chars = ((ui.available_width() - 16.0) / 9.0).max(22.0) as usize;
+            let title = tr_text_wrapped(
                 lang,
                 "🌐 اختبار سرعة استجابة سيرفرات DNS (DNS Latency Benchmark)",
                 "🌐 DNS Latency & Ping Benchmark",
+                dns_max_chars,
             );
             let btn_text = tr_text(lang, "🌐 فحص واختيار الأسرع", "🌐 Benchmark All DNS");
 
@@ -6350,11 +6379,13 @@ impl TweakToolApp {
         let mut newly_selected_path: Option<std::path::PathBuf> = None;
 
         // Top Header: Title, Subtitle, Refresh & Restore Point actions
-        let max_chars = ((ui.available_width() - 24.0) / 8.5).max(24.0) as usize;
-        let heading = tr_text(
+        let max_chars = ((ui.available_width() - 24.0) / 9.5).max(20.0) as usize;
+        let heading_max_chars = ((ui.available_width() - 24.0) / 11.0).max(18.0) as usize;
+        let heading = tr_text_wrapped(
             lang,
             "💾 نظام اللقطات والاسترجاع الآمن (Snapshots & Rollback)",
             "💾 Safe Snapshots & System Rollback",
+            heading_max_chars,
         );
         let subtitle = tr_text_wrapped(
             lang,
@@ -6933,12 +6964,14 @@ impl TweakToolApp {
             let disabled_count = total.saturating_sub(enabled_count);
 
             panel_card_frame(ui, &palette).show(ui, |ui| {
-                let title = tr_text(
+                let startup_title_max = ((ui.available_width() - 20.0) / 10.5).max(18.0) as usize;
+                let title = tr_text_wrapped(
                     lang,
                     "🚀 إدارة برامج بدء التشغيل (Startup Programs)",
                     "🚀 Startup Programs & Auto-Run Management",
+                    startup_title_max,
                 );
-                localized_label_styled(ui, &title, false, |rt| rt.strong().size(16.0));
+                localized_label_styled(ui, &title, true, |rt| rt.strong().size(16.0));
                 ui.add_space(4.0);
 
                 let summary = tr_text_lazy(
@@ -7139,11 +7172,14 @@ impl TweakToolApp {
             ui.add_space(8.0);
 
             // Section 1: Runtimes
-            let runtimes_header = self.tr_fmt(
+            let apps_hdr_max = ((ui.available_width() - 20.0) / 10.0).max(18.0) as usize;
+            let runtimes_header = tr_text_wrapped(
+                self.lang,
                 "🧱 حزم التشغيل الأساسية (Essential Runtimes):",
                 "🧱 Essential Runtimes:",
+                apps_hdr_max,
             );
-            localized_label_styled(ui, &runtimes_header, false, |rt| rt.heading().size(14.0));
+            localized_label_styled(ui, &runtimes_header, true, |rt| rt.heading().size(14.0));
             ui.add_space(4.0);
 
             ui.horizontal_wrapped(|ui| {
