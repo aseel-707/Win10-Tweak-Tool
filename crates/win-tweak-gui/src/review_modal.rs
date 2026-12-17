@@ -13,9 +13,10 @@ use crate::layout;
 use crate::modal_shell::{ModalFocusController, ModalKind, ModalShell, ModalShellConfig};
 use crate::theme::{named_text_style, TEXT_STYLE_SUBTITLE, TEXT_STYLE_TITLE};
 use crate::widgets::{
-    localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
-    localized_colored_label, localized_inline_tab, localized_label_styled,
-    localized_labeled_text_edit_singleline, localized_strong, localized_wrapped_label_styled,
+    localized_button, localized_button_styled, localized_button_styled_fill, localized_checkbox,
+    localized_checkbox_enabled, localized_colored_label, localized_inline_tab,
+    localized_label_styled, localized_labeled_text_edit_singleline, localized_strong,
+    localized_wrapped_heading_styled, localized_wrapped_label_styled,
 };
 use crate::{raw_text, tr_text, tr_text_lazy, AppLang, ThemePalette};
 
@@ -467,7 +468,7 @@ fn render_plan_review_window(
         },
         |ui| {
             ui.set_max_width((modal_width - pad_x * 2.0 - 44.0).max(1.0));
-            localized_wrapped_label_styled(ui, &title, |rt| {
+            localized_wrapped_heading_styled(ui, &title, 2, |rt| {
                 rt.strong()
                     .text_style(named_text_style(TEXT_STYLE_TITLE))
                     .size(title_size)
@@ -723,19 +724,13 @@ fn render_plan_review_window(
 
                     let render_confirm_btn = |ui: &mut egui::Ui| -> egui::Response {
                         if can_confirm {
-                            let btn = egui::Button::new(
-                                egui::RichText::new(confirm_label.visual())
-                                    .strong()
-                                    .color(palette.primary_btn_fg),
+                            localized_button_styled_fill(
+                                ui,
+                                &confirm_label,
+                                true,
+                                Some(palette.primary_btn_fill),
+                                |rt| rt.strong().color(palette.primary_btn_fg),
                             )
-                            .fill(palette.primary_btn_fill);
-                            let r = ui.add(btn);
-                            a11y::set_accessible_name(
-                                ui.ctx(),
-                                r.id,
-                                confirm_label.logical(),
-                            );
-                            r
                         } else {
                             localized_button_styled(ui, &confirm_label, false, |rt| {
                                 rt.strong()
@@ -1186,102 +1181,277 @@ fn render_diffs_tab(
                         let min_col_w = 70.0;
                         let col_gap = 12.0;
                         let path_col_w = (avail_w - 310.0).clamp(150.0, 360.0);
-                        egui::Grid::new("plan_registry_diffs_grid")
-                            .num_columns(4)
-                            .striped(true)
-                            .spacing([col_gap, 6.0])
-                            .min_col_width(min_col_w)
-                            .show(ui, |ui| {
-                                let h_tweak = tr_text(lang, "التعديل", "TWEAK");
-                                let h_path =
-                                    tr_text(lang, "مسار السجل والقيمة", "REGISTRY PATH & VALUE");
-                                let h_cur = tr_text(lang, "الحالي", "CURRENT");
-                                let h_prop = tr_text(lang, "المقترح", "PROPOSED");
-
-                                localized_label_styled(ui, &h_tweak, false, |rt| {
-                                    rt.strong().size(11.5).color(palette.text_muted)
-                                });
-                                localized_label_styled(ui, &h_path, false, |rt| {
-                                    rt.strong().size(11.5).color(palette.text_muted)
-                                });
-                                localized_label_styled(ui, &h_cur, false, |rt| {
-                                    rt.strong().size(11.5).color(palette.text_muted)
-                                });
-                                localized_label_styled(ui, &h_prop, false, |rt| {
-                                    rt.strong().size(11.5).color(palette.text_muted)
-                                });
-                                ui.end_row();
-
-                                for item in filtered {
-                                    ui.label(
-                                        egui::RichText::new(&item.tweak_key)
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(palette.info_fg),
-                                    );
-
-                                    let full_path = if item.name.is_empty() {
-                                        tr_text_lazy(
+                        let table_name = raw_text(lang, "فروقات السجل", "Registry Diffs");
+                        let row_count = filtered.len() + 1;
+                        a11y::table_container(
+                            ui,
+                            "a11y_plan_registry_diffs_table",
+                            table_name,
+                            row_count,
+                            4,
+                            |ui| {
+                                egui::Grid::new("plan_registry_diffs_grid")
+                                    .num_columns(4)
+                                    .striped(true)
+                                    .spacing([col_gap, 6.0])
+                                    .min_col_width(min_col_w)
+                                    .show(ui, |ui| {
+                                        let h_tweak = tr_text(lang, "التعديل", "TWEAK");
+                                        let h_path = tr_text(
                                             lang,
-                                            || format!("{}\\(افتراضي)", item.path),
-                                            || format!("{}\\(Default)", item.path),
-                                        )
-                                    } else {
-                                        LocalizedText::plain(format!(
-                                            "{}\\{}",
-                                            item.path, item.name
-                                        ))
-                                    };
-                                    ui.scope(|ui| {
-                                        ui.set_max_width(path_col_w);
-                                        localized_label_styled(ui, &full_path, true, |rt| {
-                                            rt.monospace().size(12.0)
-                                        });
-                                    });
+                                            "مسار السجل والقيمة",
+                                            "REGISTRY PATH & VALUE",
+                                        );
+                                        let h_cur = tr_text(lang, "الحالي", "CURRENT");
+                                        let h_prop = tr_text(lang, "المقترح", "PROPOSED");
 
-                                    match &item.current_value {
-                                        Some(v) => {
-                                            ui.label(
-                                                egui::RichText::new(format_diff_value(v))
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .color(palette.text_muted),
+                                        a11y::table_row(ui, ("a11y_diffs_row", 0usize), 0, |ui| {
+                                            a11y::table_column_header(
+                                                ui,
+                                                ("a11y_diffs_hdr", 0usize),
+                                                0,
+                                                h_tweak.logical(),
+                                                |ui| {
+                                                    localized_label_styled(
+                                                        ui,
+                                                        &h_tweak,
+                                                        false,
+                                                        |rt| {
+                                                            rt.strong()
+                                                                .size(11.5)
+                                                                .color(palette.text_muted)
+                                                        },
+                                                    )
+                                                },
+                                            );
+                                            a11y::table_column_header(
+                                                ui,
+                                                ("a11y_diffs_hdr", 1usize),
+                                                1,
+                                                h_path.logical(),
+                                                |ui| {
+                                                    localized_label_styled(
+                                                        ui,
+                                                        &h_path,
+                                                        false,
+                                                        |rt| {
+                                                            rt.strong()
+                                                                .size(11.5)
+                                                                .color(palette.text_muted)
+                                                        },
+                                                    )
+                                                },
+                                            );
+                                            a11y::table_column_header(
+                                                ui,
+                                                ("a11y_diffs_hdr", 2usize),
+                                                2,
+                                                h_cur.logical(),
+                                                |ui| {
+                                                    localized_label_styled(
+                                                        ui,
+                                                        &h_cur,
+                                                        false,
+                                                        |rt| {
+                                                            rt.strong()
+                                                                .size(11.5)
+                                                                .color(palette.text_muted)
+                                                        },
+                                                    )
+                                                },
+                                            );
+                                            a11y::table_column_header(
+                                                ui,
+                                                ("a11y_diffs_hdr", 3usize),
+                                                3,
+                                                h_prop.logical(),
+                                                |ui| {
+                                                    localized_label_styled(
+                                                        ui,
+                                                        &h_prop,
+                                                        false,
+                                                        |rt| {
+                                                            rt.strong()
+                                                                .size(11.5)
+                                                                .color(palette.text_muted)
+                                                        },
+                                                    )
+                                                },
+                                            );
+                                            ui.end_row();
+                                        });
+
+                                        for (idx, item) in filtered.iter().enumerate() {
+                                            let row_index = idx + 1;
+                                            a11y::table_row(
+                                                ui,
+                                                ("a11y_diffs_row", row_index),
+                                                row_index,
+                                                |ui| {
+                                                    a11y::table_cell(
+                                                        ui,
+                                                        ("a11y_diffs_cell", row_index, 0usize),
+                                                        row_index,
+                                                        0,
+                                                        item.tweak_key.as_str(),
+                                                        |ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    &item.tweak_key,
+                                                                )
+                                                                .monospace()
+                                                                .size(12.0)
+                                                                .color(palette.info_fg),
+                                                            )
+                                                        },
+                                                    );
+
+                                                    let full_path = if item.name.is_empty() {
+                                                        tr_text_lazy(
+                                                            lang,
+                                                            || format!("{}\\(افتراضي)", item.path),
+                                                            || format!("{}\\(Default)", item.path),
+                                                        )
+                                                    } else {
+                                                        LocalizedText::plain(format!(
+                                                            "{}\\{}",
+                                                            item.path, item.name
+                                                        ))
+                                                    };
+                                                    a11y::table_cell(
+                                                        ui,
+                                                        ("a11y_diffs_cell", row_index, 1usize),
+                                                        row_index,
+                                                        1,
+                                                        full_path.logical(),
+                                                        |ui| {
+                                                            ui.scope(|ui| {
+                                                                ui.set_max_width(path_col_w);
+                                                                localized_label_styled(
+                                                                    ui,
+                                                                    &full_path,
+                                                                    true,
+                                                                    |rt| rt.monospace().size(12.0),
+                                                                );
+                                                            })
+                                                            .response
+                                                        },
+                                                    );
+
+                                                    match &item.current_value {
+                                                        Some(v) => {
+                                                            let cur_str = format_diff_value(v);
+                                                            a11y::table_cell(
+                                                                ui,
+                                                                (
+                                                                    "a11y_diffs_cell",
+                                                                    row_index,
+                                                                    2usize,
+                                                                ),
+                                                                row_index,
+                                                                2,
+                                                                cur_str.as_str(),
+                                                                |ui| {
+                                                                    ui.label(
+                                                                        egui::RichText::new(
+                                                                            &cur_str,
+                                                                        )
+                                                                        .monospace()
+                                                                        .size(12.0)
+                                                                        .color(palette.text_muted),
+                                                                    )
+                                                                },
+                                                            );
+                                                        }
+                                                        None => {
+                                                            let not_set = tr_text(
+                                                                lang,
+                                                                "<غير محدد>",
+                                                                "<Not Set>",
+                                                            );
+                                                            a11y::table_cell(
+                                                                ui,
+                                                                (
+                                                                    "a11y_diffs_cell",
+                                                                    row_index,
+                                                                    2usize,
+                                                                ),
+                                                                row_index,
+                                                                2,
+                                                                not_set.logical(),
+                                                                |ui| {
+                                                                    localized_label_styled(
+                                                                        ui,
+                                                                        &not_set,
+                                                                        false,
+                                                                        |rt| {
+                                                                            rt.italics()
+                                                                                .size(12.0)
+                                                                                .color(
+                                                                                    palette
+                                                                                        .text_muted,
+                                                                                )
+                                                                        },
+                                                                    )
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+
+                                                    let prop_str =
+                                                        format_diff_value(&item.proposed_value);
+                                                    a11y::table_cell(
+                                                        ui,
+                                                        ("a11y_diffs_cell", row_index, 3usize),
+                                                        row_index,
+                                                        3,
+                                                        prop_str.as_str(),
+                                                        |ui| {
+                                                            if item.will_change {
+                                                                egui::Frame::none()
+                                                                    .fill(palette.success_fill)
+                                                                    .stroke(egui::Stroke::new(
+                                                                        1.0,
+                                                                        palette.success_border,
+                                                                    ))
+                                                                    .rounding(egui::Rounding::same(
+                                                                        4.0,
+                                                                    ))
+                                                                    .inner_margin(
+                                                                        egui::Margin::symmetric(
+                                                                            6.0, 2.0,
+                                                                        ),
+                                                                    )
+                                                                    .show(ui, |ui| {
+                                                                        ui.label(
+                                                                            egui::RichText::new(
+                                                                                &prop_str,
+                                                                            )
+                                                                            .monospace()
+                                                                            .size(12.0)
+                                                                            .color(
+                                                                                palette.success_fg,
+                                                                            ),
+                                                                        );
+                                                                    })
+                                                                    .response
+                                                            } else {
+                                                                ui.label(
+                                                                    egui::RichText::new(&prop_str)
+                                                                        .monospace()
+                                                                        .size(12.0)
+                                                                        .color(palette.text_muted),
+                                                                )
+                                                            }
+                                                        },
+                                                    );
+                                                    ui.end_row();
+                                                },
                                             );
                                         }
-                                        None => {
-                                            let not_set = tr_text(lang, "<غير محدد>", "<Not Set>");
-                                            localized_label_styled(ui, &not_set, false, |rt| {
-                                                rt.italics().size(12.0).color(palette.text_muted)
-                                            });
-                                        }
-                                    }
-
-                                    let prop_str = format_diff_value(&item.proposed_value);
-                                    if item.will_change {
-                                        egui::Frame::none()
-                                            .fill(palette.success_fill)
-                                            .stroke(egui::Stroke::new(1.0, palette.success_border))
-                                            .rounding(egui::Rounding::same(4.0))
-                                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(prop_str)
-                                                        .monospace()
-                                                        .size(12.0)
-                                                        .color(palette.success_fg),
-                                                );
-                                            });
-                                    } else {
-                                        ui.label(
-                                            egui::RichText::new(prop_str)
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(palette.text_muted),
-                                        );
-                                    }
-                                    ui.end_row();
-                                }
-                            });
+                                    });
+                            },
+                        );
                     }
                 });
         }
@@ -1415,7 +1585,7 @@ fn render_restore_confirm_window(
             );
 
             ui.set_max_width((modal_width - pad_x * 2.0 - 44.0).max(1.0));
-            localized_wrapped_label_styled(ui, title, |rt| {
+            localized_wrapped_heading_styled(ui, title, 2, |rt| {
                 rt.strong()
                     .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
                     .size(title_size)
@@ -1517,15 +1687,13 @@ fn render_restore_confirm_window(
                     layout::trailing_controls_row(ui, rtl, |ui| {
                         let confirm_label = tr_text(lang, "تأكيد والاسترجاع", "Confirm & Restore");
                         let confirm_resp = if can_restore {
-                            let btn = egui::Button::new(
-                                egui::RichText::new(confirm_label.visual())
-                                    .strong()
-                                    .color(palette.warn_btn_fg),
+                            localized_button_styled_fill(
+                                ui,
+                                &confirm_label,
+                                true,
+                                Some(palette.warn_btn_fill),
+                                |rt| rt.strong().color(palette.warn_btn_fg),
                             )
-                            .fill(palette.warn_btn_fill);
-                            let r = ui.add(btn);
-                            a11y::set_accessible_name(ui.ctx(), r.id, confirm_label.logical());
-                            r
                         } else {
                             localized_button_styled(ui, &confirm_label, false, |rt| rt.strong())
                         };

@@ -2,9 +2,8 @@ use crate::error::{Result, TweakError};
 use crate::journal::Journal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,7 +190,7 @@ pub(crate) struct ActiveInterface {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DnsBatchTarget {
+pub struct DnsBatchTarget {
     pub index: u32,
     pub automatic: bool,
     pub servers: Vec<String>,
@@ -445,63 +444,49 @@ fn run_netsh_checked(args: &[&str]) -> Result<()> {
     }
 }
 
-fn run_netsh_script_checked(lines: &[String]) -> Result<()> {
-    if lines.is_empty() {
-        return Ok(());
-    }
-    if lines.iter().any(|line| {
-        line.is_empty() || line.contains('\0') || line.contains('\r') || line.contains('\n')
-    }) {
+fn parse_netsh_script_line_args(line: &str) -> Result<Vec<&str>> {
+    if line.is_empty()
+        || line.chars().any(char::is_control)
+        || line.contains('"')
+        || line.contains('\'')
+    {
         return Err(TweakError::Safety(
             "Invalid netsh script command line".into(),
         ));
     }
 
-    let netsh = crate::get_system32_exe("netsh.exe")?;
-    let mut child = Command::new(netsh)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| TweakError::Network(format!("Failed to spawn netsh batch script: {e}")))?;
-
-    let mut script = lines.join("\r\n");
-    script.push_str("\r\n");
-
-    let mut write_err: Option<std::io::Error> = None;
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(script.as_bytes()) {
-            if e.kind() != std::io::ErrorKind::BrokenPipe {
-                write_err = Some(e);
-            }
-        }
+    let args: Vec<&str> = line.split_whitespace().collect();
+    if args.is_empty() {
+        return Err(TweakError::Safety(
+            "Invalid netsh script command line".into(),
+        ));
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| TweakError::Network(format!("Failed waiting for netsh batch script: {e}")))?;
+    Ok(args)
+}
 
-    if output.status.success() && write_err.is_none() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else if let Some(e) = write_err {
-            e.to_string()
-        } else {
-            String::new()
-        };
-        Err(TweakError::Network(format!(
-            "netsh batch script ({} commands) failed ({}): {}",
-            lines.len(),
-            output.status,
-            detail
-        )))
+fn run_netsh_script_lines_with<F>(lines: &[String], mut run_cmd: F) -> Result<()>
+where
+    F: FnMut(&[&str]) -> Result<()>,
+{
+    if lines.is_empty() {
+        return Ok(());
     }
+
+    let parsed_commands = lines
+        .iter()
+        .map(|line| parse_netsh_script_line_args(line))
+        .collect::<Result<Vec<_>>>()?;
+
+    for args in parsed_commands {
+        run_cmd(&args)?;
+    }
+
+    Ok(())
+}
+
+fn run_netsh_script_checked(lines: &[String]) -> Result<()> {
+    run_netsh_script_lines_with(lines, run_netsh_checked)
 }
 
 fn is_english_ui_language_id(lang_id: u16) -> bool {
@@ -1155,25 +1140,9 @@ fn apply_ipv4_dns_batch_results_with<F>(
 where
     F: FnMut(&[String]) -> Result<()>,
 {
-    if targets.is_empty() {
-        return Vec::new();
-    }
-
-    if targets.len() == 1 {
-        let res =
-            build_ipv4_dns_netsh_lines(targets[0].index, targets[0].automatic, &targets[0].servers)
-                .and_then(|lines| run_script(&lines));
-        return vec![res];
-    }
-
-    // Fast path: run all adapters in a single batched netsh invocation when all targets are valid.
-    if let Ok(lines) = build_ipv4_dns_netsh_script_lines(targets) {
-        if run_script(&lines).is_ok() {
-            return (0..targets.len()).map(|_| Ok(())).collect();
-        }
-    }
-
-    // Fallback: isolate per-adapter results so a failure on one adapter does not taint others.
+    // Direct argv execution is already one process per command. Group by
+    // adapter on the first pass so a failure cannot cause unrelated writes
+    // to be replayed, and keep each adapter's full result for the journal.
     targets
         .iter()
         .map(|target| {
@@ -1200,7 +1169,9 @@ pub fn restore_dns_interface(alias: &str, automatic: bool, servers: &[String]) -
     set_ipv4_dns(adapter_guid(alias)?, automatic, servers)
 }
 
-pub(crate) fn validate_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Result<()> {
+pub(crate) fn validate_dns_entry_static(
+    entry: &crate::models::DnsSnapshotEntry,
+) -> Result<uuid::Uuid> {
     if !entry.address_family.eq_ignore_ascii_case("IPv4")
         || !crate::is_valid_powershell_safe_str(&entry.interface_alias)
     {
@@ -1219,7 +1190,6 @@ pub(crate) fn validate_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Res
             entry.interface_guid
         ))
     })?;
-    verify_existing_adapter_guid(guid)?;
     if !entry.owners.is_empty()
         && !entry
             .owners
@@ -1231,7 +1201,8 @@ pub(crate) fn validate_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Res
             entry.owners
         )));
     }
-    validate_ipv4_dns(entry.automatic, &entry.server_addresses)
+    validate_ipv4_dns(entry.automatic, &entry.server_addresses)?;
+    Ok(guid)
 }
 
 pub(crate) fn validate_doh_entry(entry: &crate::models::DohSnapshotEntry) -> Result<()> {
@@ -1262,12 +1233,9 @@ pub(crate) fn validate_doh_entry(entry: &crate::models::DohSnapshotEntry) -> Res
     Ok(())
 }
 
-pub(crate) fn resolve_dns_entry_target(
-    entry: &crate::models::DnsSnapshotEntry,
-) -> Result<DnsBatchTarget> {
-    validate_dns_entry(entry)?;
-    let guid = uuid::Uuid::parse_str(&entry.interface_guid)
-        .map_err(|e| TweakError::Network(e.to_string()))?;
+pub fn resolve_dns_entry_target(entry: &crate::models::DnsSnapshotEntry) -> Result<DnsBatchTarget> {
+    let guid = validate_dns_entry_static(entry)?;
+    verify_existing_adapter_guid(guid)?;
     let index = interface_index_from_guid(guid)?;
     Ok(DnsBatchTarget {
         index,
@@ -1889,18 +1857,17 @@ mod dns_baseline_tests {
             },
         ];
 
-        // Happy path: all adapters succeed in a single batched invocation
-        let mut happy_calls = 0usize;
+        // Happy path: all adapters succeed via one grouped invocation per adapter
+        let mut happy_call_lens: Vec<usize> = Vec::new();
         let happy_results = apply_ipv4_dns_batch_results_with(&targets, |lines| {
-            happy_calls += 1;
-            assert_eq!(lines.len(), 4);
+            happy_call_lens.push(lines.len());
             Ok(())
         });
-        assert_eq!(happy_calls, 1);
+        assert_eq!(happy_call_lens, vec![2, 1, 1]);
         assert_eq!(happy_results.len(), 3);
         assert!(happy_results.iter().all(Result::is_ok));
 
-        // Partial failure: adapter 19 fails in batch -> fallback isolates only adapter 19 as Err
+        // Partial failure: adapter 19 fails -> isolates only adapter 19 as Err without replaying others
         let mut partial_calls: Vec<Vec<String>> = Vec::new();
         let partial_results = apply_ipv4_dns_batch_results_with(&targets, |lines| {
             partial_calls.push(lines.to_vec());
@@ -1910,7 +1877,7 @@ mod dns_baseline_tests {
                 Ok(())
             }
         });
-        assert_eq!(partial_calls.len(), 4); // 1 batch + 3 isolated retries
+        assert_eq!(partial_calls.len(), 3); // 1 per-adapter invocation, no redundant replay
         assert!(partial_results[0].is_ok());
         assert!(partial_results[1].is_err());
         assert!(partial_results[1]
@@ -1947,5 +1914,180 @@ mod dns_baseline_tests {
         assert_eq!(mixed_calls, 1);
         assert!(mixed_results[0].is_ok());
         assert!(matches!(mixed_results[1], Err(TweakError::Safety(_))));
+    }
+
+    #[test]
+    fn netsh_script_lines_execute_directly_via_argv_and_fail_fast() {
+        // Empty input succeeds without invoking netsh.
+        let mut empty_calls = 0usize;
+        run_netsh_script_lines_with(&[], |_| {
+            empty_calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(empty_calls, 0);
+
+        let lines = vec![
+            "interface ipv4 set dnsservers name=12 source=static address=1.1.1.1 validate=no"
+                .to_string(),
+            "interface ipv4 add dnsservers name=12 address=1.0.0.1 index=2 validate=no".to_string(),
+            "interface ipv4 set dnsservers name=19 source=dhcp".to_string(),
+        ];
+
+        // Happy path passes tokenized argv slices in order.
+        let mut recorded_args: Vec<Vec<String>> = Vec::new();
+        run_netsh_script_lines_with(&lines, |args| {
+            recorded_args.push(args.iter().map(|s| (*s).to_string()).collect());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            recorded_args,
+            vec![
+                vec![
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "dnsservers",
+                    "name=12",
+                    "source=static",
+                    "address=1.1.1.1",
+                    "validate=no",
+                ],
+                vec![
+                    "interface",
+                    "ipv4",
+                    "add",
+                    "dnsservers",
+                    "name=12",
+                    "address=1.0.0.1",
+                    "index=2",
+                    "validate=no",
+                ],
+                vec![
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "dnsservers",
+                    "name=19",
+                    "source=dhcp"
+                ],
+            ]
+        );
+
+        // Mid-batch failure stops immediately and propagates the error without running later lines.
+        let mut executed_before_fail = 0usize;
+        let err = run_netsh_script_lines_with(&lines, |args| {
+            executed_before_fail += 1;
+            if args.contains(&"address=1.0.0.1") {
+                Err(TweakError::Network("secondary DNS failed".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(executed_before_fail, 2);
+        assert!(matches!(err, TweakError::Network(_)));
+        assert!(err.to_string().contains("secondary DNS failed"));
+    }
+
+    #[test]
+    fn netsh_script_lines_reject_malformed_commands_before_execution() {
+        let malformed_cases = [
+            "",
+            "   ",
+            "interface ipv4 set dnsservers name=12\0source=dhcp",
+            "interface ipv4 set dnsservers name=12\rsource=dhcp",
+            "interface ipv4 set dnsservers name=12\nsource=dhcp",
+            "interface ipv4 set dnsservers\tname=12 source=dhcp",
+            "interface ipv4 set dnsservers name=\"Ethernet\" source=dhcp",
+            "interface ipv4 set dnsservers name='Ethernet' source=dhcp",
+        ];
+
+        for bad_line in malformed_cases {
+            assert!(
+                matches!(
+                    parse_netsh_script_line_args(bad_line),
+                    Err(TweakError::Safety(_))
+                ),
+                "expected Safety error for malformed line: {bad_line:?}"
+            );
+
+            // Place a valid line before the malformed line to verify all lines are validated first.
+            let batch = vec![
+                "interface ipv4 set dnsservers name=12 source=dhcp".to_string(),
+                bad_line.to_string(),
+            ];
+            let mut executed = 0usize;
+            let res = run_netsh_script_lines_with(&batch, |_| {
+                executed += 1;
+                Ok(())
+            });
+            assert!(
+                matches!(res, Err(TweakError::Safety(_))),
+                "expected Safety error for batch containing: {bad_line:?}"
+            );
+            assert_eq!(
+                executed, 0,
+                "no command should execute when any line in batch is malformed: {bad_line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv4_dns_argv_failure_does_not_repeat_or_block_other_adapters() {
+        let targets = vec![
+            DnsBatchTarget {
+                index: 12,
+                automatic: false,
+                servers: vec!["1.1.1.1".into(), "1.0.0.1".into()],
+            },
+            DnsBatchTarget {
+                index: 19,
+                automatic: true,
+                servers: vec![],
+            },
+            DnsBatchTarget {
+                index: 24,
+                automatic: false,
+                servers: vec!["8.8.8.8".into()],
+            },
+        ];
+
+        let mut invoked_argvs: Vec<Vec<String>> = Vec::new();
+        let results = apply_ipv4_dns_batch_results_with(&targets, |lines| {
+            run_netsh_script_lines_with(lines, |args| {
+                invoked_argvs.push(args.iter().map(|s| (*s).to_string()).collect());
+                if args.contains(&"name=19") {
+                    Err(TweakError::Network(
+                        "netsh failed (exit code: 1): adapter 19 unavailable".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        });
+
+        assert_eq!(results.len(), 3);
+        assert!(results[0].is_ok());
+        assert!(results[1].is_err());
+        assert!(results[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("adapter 19 unavailable"));
+        assert!(results[2].is_ok());
+
+        // Two commands for adapter 12, one failure on 19, then one command for 24.
+        assert_eq!(invoked_argvs.len(), 4);
+        let args_for_adapter = |name: &str| {
+            invoked_argvs
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == name))
+                .count()
+        };
+        assert_eq!(args_for_adapter("name=12"), 2);
+        assert_eq!(args_for_adapter("name=19"), 1);
+        assert_eq!(args_for_adapter("name=24"), 1);
     }
 }
