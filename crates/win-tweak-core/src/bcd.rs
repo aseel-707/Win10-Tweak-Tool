@@ -15,7 +15,6 @@ use windows::Win32::System::Registry::{
 
 const MAX_RESIZE_RETRIES: usize = 16;
 
-
 /// Parsed raw output of `bcdedit.exe /enum {current} /v` that can be shared across probes and audits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BcdCurrentSnapshot {
