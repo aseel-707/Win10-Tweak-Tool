@@ -45,8 +45,9 @@ pub use error::{Result, TweakError};
 pub use hardware::{
     detect_cpu_architecture, detect_hardware_profile, detect_system_capabilities,
     get_hardware_diagnostics, get_hardware_profile, measure_system_responsiveness,
-    recommend_preset, CpuArchitectureInfo, CpuVendor, DpcLatencyReport, HardwareDiagnostics,
-    HardwareProfile, LatencyRating, PresetRecommendation, SystemCapabilities,
+    recommend_preset, CpuArchitectureInfo, CpuTimesSample, CpuVendor, DpcLatencyReport,
+    HardwareDiagnostics, HardwareProfile, LatencyRating, PresetRecommendation, SystemCapabilities,
+    SystemTelemetrySampler, SystemTelemetrySnapshot,
 };
 pub use journal::Journal;
 pub use maintenance::{

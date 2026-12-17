@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -6,6 +7,7 @@ use windows::Win32::System::SystemInformation::{
     GetLogicalProcessorInformationEx, GetSystemFirmwareTable, GlobalMemoryStatusEx, RelationCache,
     RelationProcessorCore, MEMORYSTATUSEX, RSMB, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
+use windows::Win32::System::Threading::GetSystemTimes;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum CpuVendor {
@@ -361,6 +363,129 @@ pub fn detect_system_capabilities() -> SystemCapabilities {
         is_on_battery,
         windows_build,
         is_windows_11,
+    }
+}
+
+/// Scalar system telemetry snapshot sampled directly from Win32 APIs.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SystemTelemetrySnapshot {
+    pub total_memory_bytes: u64,
+    pub used_memory_bytes: u64,
+    pub cpu_usage_percent: f32,
+}
+
+/// Raw 100-nanosecond tick counters returned by Win32 `GetSystemTimes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuTimesSample {
+    pub idle: u64,
+    pub kernel: u64,
+    pub user: u64,
+}
+
+impl CpuTimesSample {
+    #[inline]
+    fn filetime_to_u64(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+    }
+
+    /// Computes CPU usage percentage in `[0.0, 100.0]` from a previous `GetSystemTimes` sample.
+    ///
+    /// Win32 `GetSystemTimes` reports `kernel` inclusive of `idle`.
+    /// Returns `0.0` on zero delta or counter regression without division by zero or underflow.
+    pub fn cpu_usage_percent_since(self, previous: Self) -> f32 {
+        let idle_delta = self.idle.saturating_sub(previous.idle);
+        let kernel_delta = self.kernel.saturating_sub(previous.kernel);
+        let user_delta = self.user.saturating_sub(previous.user);
+        let total_delta = kernel_delta.saturating_add(user_delta);
+        if total_delta == 0 {
+            return 0.0;
+        }
+        let busy_delta = total_delta.saturating_sub(idle_delta);
+        ((busy_delta as f64 / total_delta as f64) * 100.0).clamp(0.0, 100.0) as f32
+    }
+}
+
+fn query_memory_bytes() -> Option<(u64, u64)> {
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..MEMORYSTATUSEX::default()
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
+        let total = mem.ullTotalPhys;
+        let used = total.saturating_sub(mem.ullAvailPhys);
+        Some((total, used))
+    } else {
+        None
+    }
+}
+
+fn query_system_cpu_times() -> Option<CpuTimesSample> {
+    let mut idle = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    if unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_ok() {
+        Some(CpuTimesSample {
+            idle: CpuTimesSample::filetime_to_u64(idle),
+            kernel: CpuTimesSample::filetime_to_u64(kernel),
+            user: CpuTimesSample::filetime_to_u64(user),
+        })
+    } else {
+        None
+    }
+}
+
+/// Lightweight Win32 telemetry sampler backed by `GlobalMemoryStatusEx` and `GetSystemTimes`.
+#[derive(Debug, Clone, Default)]
+pub struct SystemTelemetrySampler {
+    prev_cpu_times: Option<CpuTimesSample>,
+    last_snapshot: SystemTelemetrySnapshot,
+}
+
+impl SystemTelemetrySampler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Refreshes memory and CPU usage via Win32 `GlobalMemoryStatusEx` and `GetSystemTimes`.
+    ///
+    /// The first call initializes the `GetSystemTimes` baseline and reports `0.0%` CPU.
+    pub fn refresh(&mut self) -> SystemTelemetrySnapshot {
+        if let Some((total, used)) = query_memory_bytes() {
+            self.last_snapshot.total_memory_bytes = total;
+            self.last_snapshot.used_memory_bytes = used;
+        }
+        if let Some(sample) = query_system_cpu_times() {
+            self.last_snapshot.cpu_usage_percent = self.update_cpu_times(sample);
+        }
+        self.last_snapshot
+    }
+
+    /// Updates the internal CPU baseline with an explicit `CpuTimesSample` and returns
+    /// the computed CPU usage percentage (`0.0` on the first sample or zero delta).
+    pub fn update_cpu_times(&mut self, sample: CpuTimesSample) -> f32 {
+        let pct = match self.prev_cpu_times {
+            Some(prev) => sample.cpu_usage_percent_since(prev),
+            None => 0.0,
+        };
+        self.prev_cpu_times = Some(sample);
+        self.last_snapshot.cpu_usage_percent = pct;
+        pct
+    }
+
+    pub fn snapshot(&self) -> SystemTelemetrySnapshot {
+        self.last_snapshot
+    }
+
+    pub fn total_memory(&self) -> u64 {
+        self.last_snapshot.total_memory_bytes
+    }
+
+    pub fn used_memory(&self) -> u64 {
+        self.last_snapshot.used_memory_bytes
+    }
+
+    pub fn cpu_usage(&self) -> f32 {
+        self.last_snapshot.cpu_usage_percent
     }
 }
 
@@ -926,5 +1051,99 @@ mod tests {
         assert_eq!(parsed.sticks_count, 1);
         assert_eq!(parsed.configured_clock_mhz, 0);
         assert_eq!(parsed.max_speed_mhz, 0);
+    }
+
+    #[test]
+    fn test_system_telemetry_first_sample_and_zero_delta_return_zero() {
+        let mut sampler = SystemTelemetrySampler::new();
+        let t0 = CpuTimesSample {
+            idle: 1_000,
+            kernel: 2_000,
+            user: 500,
+        };
+        assert_eq!(sampler.update_cpu_times(t0), 0.0);
+        assert_eq!(sampler.cpu_usage(), 0.0);
+
+        // Identical sample -> zero delta -> 0.0% without division by zero
+        assert_eq!(sampler.update_cpu_times(t0), 0.0);
+        assert_eq!(sampler.cpu_usage(), 0.0);
+    }
+
+    #[test]
+    fn test_system_telemetry_cpu_delta_math() {
+        let mut sampler = SystemTelemetrySampler::new();
+        let t0 = CpuTimesSample {
+            idle: 100,
+            kernel: 200,
+            user: 50,
+        };
+        assert_eq!(sampler.update_cpu_times(t0), 0.0);
+
+        // +500 idle, +700 kernel (includes 500 idle + 200 busy kernel), +300 user => total=1000, busy=500 => 50%
+        let t1 = CpuTimesSample {
+            idle: 600,
+            kernel: 900,
+            user: 350,
+        };
+        let pct_50 = sampler.update_cpu_times(t1);
+        assert!((pct_50 - 50.0).abs() < 0.01, "expected ~50%, got {pct_50}");
+
+        // +0 idle, +400 kernel, +600 user => 100% busy
+        let t2 = CpuTimesSample {
+            idle: 600,
+            kernel: 1_300,
+            user: 950,
+        };
+        let pct_100 = sampler.update_cpu_times(t2);
+        assert!(
+            (pct_100 - 100.0).abs() < 0.01,
+            "expected ~100%, got {pct_100}"
+        );
+
+        // +1000 idle, +1000 kernel (all idle), +0 user => 0% busy
+        let t3 = CpuTimesSample {
+            idle: 1_600,
+            kernel: 2_300,
+            user: 950,
+        };
+        let pct_0 = sampler.update_cpu_times(t3);
+        assert!(pct_0.abs() < 0.01, "expected 0%, got {pct_0}");
+    }
+
+    #[test]
+    fn test_system_telemetry_handles_underflow_and_idle_exceeding_total() {
+        // Counter regression: curr < prev must not panic or underflow
+        let prev = CpuTimesSample {
+            idle: 5_000,
+            kernel: 10_000,
+            user: 2_000,
+        };
+        let regressed = CpuTimesSample {
+            idle: 1_000,
+            kernel: 2_000,
+            user: 500,
+        };
+        assert_eq!(regressed.cpu_usage_percent_since(prev), 0.0);
+
+        // Idle delta exceeds kernel+user delta (clock jitter) -> clamped to 0.0
+        let jitter = CpuTimesSample {
+            idle: 6_000,
+            kernel: 10_200,
+            user: 2_100,
+        };
+        assert_eq!(jitter.cpu_usage_percent_since(prev), 0.0);
+    }
+
+    #[test]
+    fn test_system_telemetry_sampler_live_refresh() {
+        let mut sampler = SystemTelemetrySampler::new();
+        let snap1 = sampler.refresh();
+        assert!(snap1.total_memory_bytes > 0);
+        assert!(snap1.used_memory_bytes <= snap1.total_memory_bytes);
+        assert_eq!(snap1.cpu_usage_percent, 0.0);
+
+        let snap2 = sampler.refresh();
+        assert!(snap2.total_memory_bytes > 0);
+        assert!((0.0..=100.0).contains(&snap2.cpu_usage_percent));
     }
 }
