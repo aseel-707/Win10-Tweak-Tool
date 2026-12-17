@@ -13,10 +13,14 @@ use crate::layout;
 use crate::modal_shell::{
     ModalFocusController, ModalKind, ModalShell, ModalShellConfig, ModalSize,
 };
+use crate::theme::{
+    named_text_style, TEXT_STYLE_CAPTION, TEXT_STYLE_MONO_SMALL, TEXT_STYLE_SUBTITLE,
+    TEXT_STYLE_TITLE,
+};
 use crate::widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
-    localized_colored_label, localized_label_styled, localized_labeled_text_edit_singleline,
-    localized_strong, localized_tab, localized_wrapped_label_styled,
+    localized_colored_label, localized_inline_tab, localized_label_styled,
+    localized_labeled_text_edit_singleline, localized_strong, localized_wrapped_label_styled,
 };
 use crate::{raw_text, tr_text, tr_text_lazy, AppLang, AppTheme, ThemePalette};
 
@@ -266,24 +270,40 @@ pub(crate) fn plan_warning_summary(plan: &TweakPlan) -> (usize, usize, usize, us
     (unsupported, irreversible, sensitive, restart)
 }
 
+pub(crate) fn diff_item_matches_normalized_query(
+    item: &RegistryDiffItem,
+    normalized_query: &str,
+) -> bool {
+    if normalized_query.is_empty() {
+        return true;
+    }
+    if crate::bidi::normalize_search_text(&item.tweak_key).contains(normalized_query)
+        || crate::bidi::normalize_search_text(&item.path).contains(normalized_query)
+        || crate::bidi::normalize_search_text(&item.name).contains(normalized_query)
+    {
+        return true;
+    }
+    if let Some(def) = find_tweak(&item.tweak_key) {
+        if crate::bidi::normalize_search_text(def.name_ar).contains(normalized_query)
+            || crate::bidi::normalize_search_text(def.name_en).contains(normalized_query)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn filter_diff_items<'a>(
     report: &'a ProfileDiffReport,
     show_changed_only: bool,
     query: &str,
 ) -> Vec<&'a RegistryDiffItem> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = crate::bidi::normalize_search_text(query);
     report
         .items
         .iter()
         .filter(|item| !show_changed_only || item.will_change)
-        .filter(|item| {
-            if q.is_empty() {
-                return true;
-            }
-            item.tweak_key.to_ascii_lowercase().contains(&q)
-                || item.path.to_ascii_lowercase().contains(&q)
-                || item.name.to_ascii_lowercase().contains(&q)
-        })
+        .filter(|item| diff_item_matches_normalized_query(item, &q))
         .collect()
 }
 
@@ -362,7 +382,7 @@ pub(crate) fn render_pending_restart_banner(
                         .collect();
                     let list_str = names.join(" • ");
                     localized_wrapped_label_styled(ui, &list_str, |rt| {
-                        rt.size(12.0).color(palette.muted_text)
+                        rt.small().color(palette.muted_text)
                     });
                 });
         },
@@ -471,7 +491,9 @@ fn render_plan_review_window(
             },
         },
         |ui| {
-            localized_label_styled(ui, &title, false, |rt| rt.strong().size(17.0));
+            localized_label_styled(ui, &title, false, |rt| {
+                rt.strong().text_style(named_text_style(TEXT_STYLE_TITLE))
+            });
         },
         |ui| {
             // ---- Modal Body ----
@@ -569,8 +591,11 @@ fn render_plan_review_window(
                                         .into_iter()
                                         .enumerate()
                                         {
-                                            let resp =
-                                                localized_tab(ui, state.active_tab == tab, label);
+                                            let resp = localized_inline_tab(
+                                                ui,
+                                                state.active_tab == tab,
+                                                label,
+                                            );
                                             tab_ids[idx] = resp.id;
                                             if resp.has_focus() {
                                                 focused_tab_idx = Some(idx);
@@ -862,8 +887,7 @@ fn render_plan_item_card(ui: &mut egui::Ui, item: &PlanItem, lang: AppLang, pale
             localized_strong(ui, &title);
             ui.label(
                 egui::RichText::new(format!("[{}]", item.key))
-                    .monospace()
-                    .size(11.5)
+                    .text_style(named_text_style(TEXT_STYLE_MONO_SMALL))
                     .color(palette.accent_secondary),
             );
 
@@ -901,11 +925,11 @@ fn render_plan_item_card(ui: &mut egui::Ui, item: &PlanItem, lang: AppLang, pale
 
         for reason in &item.reasons {
             let txt = localize_plan_notice_raw(lang, reason, def);
-            localized_wrapped_label_styled(ui, txt, |rt| rt.size(12.0).color(palette.error_text));
+            localized_wrapped_label_styled(ui, txt, |rt| rt.small().color(palette.error_text));
         }
         for adv in &item.advisories {
             let txt = localize_plan_notice_raw(lang, adv, def);
-            localized_wrapped_label_styled(ui, txt, |rt| rt.size(12.0).color(palette.muted_text));
+            localized_wrapped_label_styled(ui, txt, |rt| rt.small().color(palette.muted_text));
         }
     });
 }
@@ -946,8 +970,8 @@ fn render_diffs_tab(
         let filter_label = tr_text(lang, "تصفية:", "Filter:");
         let search_hint = tr_text(
             lang,
-            "🔍 تصفية مسارات السجل أو مفاتيح التعديلات...",
-            "🔍 Filter registry paths or tweak keys...",
+            "🔍 تصفية باسم التعديل أو المفتاح أو المسار...",
+            "🔍 Filter by tweak name, key, or path...",
         );
         localized_labeled_text_edit_singleline(ui, diff_search, &filter_label, &search_hint, 240.0);
     });
@@ -984,16 +1008,24 @@ fn render_diffs_tab(
                             let h_prop = tr_text(lang, "المقترح", "PROPOSED");
 
                             localized_label_styled(ui, &h_tweak, false, |rt| {
-                                rt.strong().size(11.5).color(palette.muted_text)
+                                rt.strong()
+                                    .text_style(named_text_style(TEXT_STYLE_CAPTION))
+                                    .color(palette.muted_text)
                             });
                             localized_label_styled(ui, &h_path, false, |rt| {
-                                rt.strong().size(11.5).color(palette.muted_text)
+                                rt.strong()
+                                    .text_style(named_text_style(TEXT_STYLE_CAPTION))
+                                    .color(palette.muted_text)
                             });
                             localized_label_styled(ui, &h_cur, false, |rt| {
-                                rt.strong().size(11.5).color(palette.muted_text)
+                                rt.strong()
+                                    .text_style(named_text_style(TEXT_STYLE_CAPTION))
+                                    .color(palette.muted_text)
                             });
                             localized_label_styled(ui, &h_prop, false, |rt| {
-                                rt.strong().size(11.5).color(palette.muted_text)
+                                rt.strong()
+                                    .text_style(named_text_style(TEXT_STYLE_CAPTION))
+                                    .color(palette.muted_text)
                             });
                             ui.end_row();
 
@@ -1001,7 +1033,6 @@ fn render_diffs_tab(
                                 ui.label(
                                     egui::RichText::new(&item.tweak_key)
                                         .monospace()
-                                        .size(12.0)
                                         .color(palette.accent_secondary),
                                 );
 
@@ -1014,23 +1045,20 @@ fn render_diffs_tab(
                                 } else {
                                     LocalizedText::plain(format!("{}\\{}", item.path, item.name))
                                 };
-                                localized_label_styled(ui, &full_path, true, |rt| {
-                                    rt.monospace().size(12.0)
-                                });
+                                localized_label_styled(ui, &full_path, true, |rt| rt.monospace());
 
                                 match &item.current_value {
                                     Some(v) => {
                                         ui.label(
                                             egui::RichText::new(format_diff_value(v))
                                                 .monospace()
-                                                .size(12.0)
                                                 .color(palette.muted_text),
                                         );
                                     }
                                     None => {
                                         let not_set = tr_text(lang, "<غير محدد>", "<Not Set>");
                                         localized_label_styled(ui, &not_set, false, |rt| {
-                                            rt.italics().size(12.0).color(palette.muted_text)
+                                            rt.italics().small().color(palette.muted_text)
                                         });
                                     }
                                 }
@@ -1046,7 +1074,6 @@ fn render_diffs_tab(
                                             ui.label(
                                                 egui::RichText::new(prop_str)
                                                     .monospace()
-                                                    .size(12.0)
                                                     .color(palette.accent_primary),
                                             );
                                         });
@@ -1054,7 +1081,6 @@ fn render_diffs_tab(
                                     ui.label(
                                         egui::RichText::new(prop_str)
                                             .monospace()
-                                            .size(12.0)
                                             .color(palette.muted_text),
                                     );
                                 }
@@ -1087,7 +1113,8 @@ fn render_diffs_tab(
                         "PowerShell & Service Tasks",
                     );
                     localized_label_styled(ui, &subtitle, false, |rt| {
-                        rt.size(11.5).color(palette.muted_text)
+                        rt.text_style(named_text_style(TEXT_STYLE_CAPTION))
+                            .color(palette.muted_text)
                     });
                 });
             });
@@ -1106,13 +1133,11 @@ fn render_diffs_tab(
                                         egui::RichText::new(format!("{}:", key.trim()))
                                             .monospace()
                                             .strong()
-                                            .size(12.0)
                                             .color(palette.warn_text),
                                     );
                                     ui.label(
                                         egui::RichText::new(desc.trim())
                                             .monospace()
-                                            .size(12.0)
                                             .color(palette.muted_text),
                                     );
                                 });
@@ -1120,7 +1145,6 @@ fn render_diffs_tab(
                                 ui.label(
                                     egui::RichText::new(op)
                                         .monospace()
-                                        .size(12.0)
                                         .color(palette.muted_text),
                                 );
                             }
@@ -1187,7 +1211,10 @@ fn render_restore_confirm_window(
             },
         },
         |ui| {
-            localized_label_styled(ui, &title, false, |rt| rt.strong().size(16.5));
+            localized_label_styled(ui, &title, false, |rt| {
+                rt.strong()
+                    .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
+            });
         },
         |ui| {
             // Body

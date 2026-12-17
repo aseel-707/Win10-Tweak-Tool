@@ -480,6 +480,7 @@ mod tests {
             (2560.0_f32, 1440.0_f32),
         ];
         let scales = [1.0_f32, 1.25_f32, 1.5_f32, 2.0_f32];
+        let ar_security = shape_arabic("الأمان");
         let ar_gaming = shape_arabic("الألعاب");
 
         for (w, h) in viewports {
@@ -498,13 +499,13 @@ mod tests {
                 let out_ar = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
                 assert!(!out_ar.shapes.is_empty());
                 if logical_size.x >= 500.0 {
+                    let right_edge = Some((logical_size.x - 380.0, logical_size.x));
                     assert!(
-                        find_text_center_filtered(
-                            &out_ar.shapes,
-                            &ar_gaming,
-                            Some((logical_size.x - 380.0, logical_size.x)),
-                        )
-                        .is_some(),
+                        find_text_center_filtered(&out_ar.shapes, &ar_gaming, right_edge)
+                            .or_else(|| {
+                                find_text_center_filtered(&out_ar.shapes, &ar_security, right_edge)
+                            })
+                            .is_some(),
                         "Arabic sidebar must dock on right edge at {}x{} @ {}x",
                         w,
                         h,

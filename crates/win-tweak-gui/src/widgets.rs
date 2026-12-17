@@ -118,6 +118,166 @@ pub fn localized_button_styled(
     response
 }
 
+fn paint_action_focus(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    fill: egui::Color32,
+    enabled: bool,
+) {
+    if enabled && response.has_focus() {
+        let black = egui::Color32::BLACK;
+        let white = egui::Color32::WHITE;
+        let inner = if crate::theme::contrast_ratio(black, fill)
+            >= crate::theme::contrast_ratio(white, fill)
+        {
+            black
+        } else {
+            white
+        };
+        let outer = if inner == black { white } else { black };
+        ui.painter().rect_stroke(
+            response.rect.shrink(1.0),
+            egui::Rounding::same(5.0),
+            egui::Stroke::new(1.0, outer),
+        );
+        ui.painter().rect_stroke(
+            response.rect.shrink(2.0),
+            egui::Rounding::same(4.0),
+            egui::Stroke::new(1.0, inner),
+        );
+    }
+}
+
+/// Renders a high-contrast primary Fluent accent button (e.g. Apply Selected).
+pub fn localized_primary_button(
+    ui: &mut egui::Ui,
+    text: &LocalizedText,
+    enabled: bool,
+    palette: &crate::theme::ThemePalette,
+) -> egui::Response {
+    let (fill, stroke, text_color) = if enabled {
+        (
+            palette.active_bg,
+            egui::Stroke::new(1.5, palette.active_bg),
+            palette.active_fg,
+        )
+    } else {
+        (
+            palette.inactive_bg,
+            egui::Stroke::new(1.0, palette.inactive_border),
+            palette.text_muted,
+        )
+    };
+    let rich = egui::RichText::new(text.visual())
+        .strong()
+        .color(text_color);
+    let btn = egui::Button::new(rich)
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(egui::Rounding::same(6.0));
+    let response = if enabled {
+        ui.add(btn)
+    } else {
+        ui.add_enabled(false, btn)
+    };
+    paint_action_focus(ui, &response, fill, enabled);
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::Button,
+        enabled,
+        None,
+        text.logical(),
+    );
+    response
+}
+
+/// Renders a distinct warning-accent button (e.g. Restore Defaults / Rollback, Run as Admin).
+pub fn localized_warning_button(
+    ui: &mut egui::Ui,
+    text: &LocalizedText,
+    enabled: bool,
+    palette: &crate::theme::ThemePalette,
+) -> egui::Response {
+    let (fill, stroke, text_color) = if enabled {
+        (
+            palette.warning_button_fill(),
+            egui::Stroke::new(1.5, palette.warning_fg),
+            palette.warning_fg,
+        )
+    } else {
+        (
+            palette.inactive_bg,
+            egui::Stroke::new(1.0, palette.inactive_border),
+            palette.text_muted,
+        )
+    };
+    let rich = egui::RichText::new(text.visual())
+        .strong()
+        .color(text_color);
+    let btn = egui::Button::new(rich)
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(egui::Rounding::same(6.0));
+    let response = if enabled {
+        ui.add(btn)
+    } else {
+        ui.add_enabled(false, btn)
+    };
+    paint_action_focus(ui, &response, fill, enabled);
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::Button,
+        enabled,
+        None,
+        text.logical(),
+    );
+    response
+}
+
+/// Renders a visually secondary utility button (e.g. Preview Plan, Flush RAM, Disk Health, Reports).
+pub fn localized_secondary_button(
+    ui: &mut egui::Ui,
+    text: &LocalizedText,
+    enabled: bool,
+    palette: &crate::theme::ThemePalette,
+) -> egui::Response {
+    let (fill, stroke, text_color) = if enabled {
+        (
+            palette.inactive_bg,
+            egui::Stroke::new(1.0, palette.inactive_border),
+            palette.text_primary,
+        )
+    } else {
+        (
+            palette.inactive_bg,
+            egui::Stroke::new(1.0, palette.inactive_border),
+            palette.text_muted,
+        )
+    };
+    let rich = egui::RichText::new(text.visual()).color(text_color);
+    let btn = egui::Button::new(rich)
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(egui::Rounding::same(6.0));
+    let response = if enabled {
+        ui.add(btn)
+    } else {
+        ui.add_enabled(false, btn)
+    };
+    paint_action_focus(ui, &response, fill, enabled);
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::Button,
+        enabled,
+        None,
+        text.logical(),
+    );
+    response
+}
+
 /// Renders a checkbox displaying `text.visual` while exposing `text.logical`
 /// to AccessKit and clipboard actions.
 pub fn localized_checkbox(
@@ -211,13 +371,135 @@ fn selectable_label_localized(
     }
 }
 
-/// Renders a category navigation tab with `Role::Tab`, explicit `selected` state,
-/// `text.visual` for rendering, and `text.logical` for AccessKit and clipboard copy.
+/// Renders a full-width Fluent category navigation tab with `Role::Tab`, explicit `selected`
+/// state, a leading 3px vertical accent pill on the start edge (left in LTR, right in RTL),
+/// subtle active surface fill, `text.visual` for rendering, and `text.logical` for AccessKit
+/// and clipboard copy.
 ///
 /// For Arabic text in wrapping containers (such as the resizable sidebar), measures and wraps
 /// logical lines with `egui::Fonts` and disables `egui` LTR re-wrapping so shaped Arabic
 /// never inverts or splits unexpectedly across font metrics.
-pub fn localized_tab(ui: &mut egui::Ui, selected: bool, text: &LocalizedText) -> egui::Response {
+pub fn localized_tab(
+    ui: &mut egui::Ui,
+    selected: bool,
+    rtl: bool,
+    palette: &crate::theme::ThemePalette,
+    text: &LocalizedText,
+) -> egui::Response {
+    const PILL_WIDTH: f32 = 3.0;
+    const PILL_EDGE_INSET: f32 = 2.0;
+    const START_PAD: f32 = 12.0;
+    const END_PAD: f32 = 8.0;
+    const V_PAD: f32 = 6.0;
+
+    let row_width = ui.available_width().max(40.0);
+    let text_max_width = (row_width - START_PAD - END_PAD).max(40.0);
+    let (visual_text, wrap_mode, wrap_width) = if needs_arabic_shaping(text.logical()) {
+        let visual = if ui.wrap_mode() == egui::TextWrapMode::Wrap {
+            let font_id = egui::TextStyle::Button.resolve(ui.style());
+            ui.fonts(|fonts| {
+                shape_arabic_wrapped_for_fonts(text.logical(), fonts, &font_id, text_max_width)
+            })
+        } else {
+            text.visual().to_owned()
+        };
+        (visual, egui::TextWrapMode::Extend, f32::INFINITY)
+    } else if rtl {
+        (
+            text.visual().to_owned(),
+            egui::TextWrapMode::Extend,
+            f32::INFINITY,
+        )
+    } else {
+        (
+            text.visual().to_owned(),
+            egui::TextWrapMode::Wrap,
+            text_max_width,
+        )
+    };
+    let rich = if selected {
+        egui::RichText::new(visual_text)
+            .strong()
+            .color(palette.text_primary)
+    } else {
+        egui::RichText::new(visual_text).color(palette.text_primary)
+    };
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(wrap_mode),
+        wrap_width,
+        egui::TextStyle::Button,
+    );
+    let row_height = (galley.size().y + V_PAD * 2.0).max(MIN_TARGET_SIZE.y + 4.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(row_width, row_height), egui::Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            palette.nav_tab_active_fill()
+        } else if response.hovered() {
+            palette.hovered_bg
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let stroke = if response.has_focus() {
+            egui::Stroke::new(2.0, palette.focus_stroke)
+        } else if response.hovered() && !selected {
+            egui::Stroke::new(1.0, palette.hovered_border)
+        } else {
+            egui::Stroke::NONE
+        };
+
+        ui.painter()
+            .rect(rect, egui::Rounding::same(6.0), fill, stroke);
+
+        if selected {
+            let pill_v_inset = 5.0_f32.min((rect.height() - 10.0).max(2.0) * 0.5);
+            let pill_x0 = if rtl {
+                rect.max.x - PILL_EDGE_INSET - PILL_WIDTH
+            } else {
+                rect.min.x + PILL_EDGE_INSET
+            };
+            let pill_rect = egui::Rect::from_min_max(
+                egui::pos2(pill_x0, rect.min.y + pill_v_inset),
+                egui::pos2(pill_x0 + PILL_WIDTH, rect.max.y - pill_v_inset),
+            );
+            ui.painter()
+                .rect_filled(pill_rect, egui::Rounding::same(1.5), palette.active_bg);
+        }
+
+        let text_x = if rtl {
+            (rect.max.x - START_PAD - galley.size().x).max(rect.min.x + END_PAD)
+        } else {
+            rect.min.x + START_PAD
+        };
+        let text_y = rect.center().y - galley.size().y * 0.5;
+        ui.painter()
+            .galley(egui::pos2(text_x, text_y), galley, palette.text_primary);
+    }
+
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::SelectableLabel,
+        true,
+        Some(selected),
+        text.logical(),
+    );
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_role(egui::accesskit::Role::Tab);
+        builder.set_selected(selected);
+    });
+    response
+}
+
+/// Renders an inline horizontal tab (e.g. inside modal tab strips) with `Role::Tab`,
+/// explicit `selected` state, `text.visual` for rendering, and `text.logical` for AccessKit.
+pub fn localized_inline_tab(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: &LocalizedText,
+) -> egui::Response {
     let response = selectable_label_localized(ui, selected, text);
     apply_logical_accessibility_and_copy(
         ui,
@@ -418,25 +700,46 @@ pub fn localized_labeled_combo_box<R>(
     .inner
 }
 
-/// Renders a single-line text input whose visual hint uses `hint.visual` and whose
-/// AccessKit accessible name uses `hint.logical`.
+fn render_localized_text_edit_singleline(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &LocalizedText,
+    desired_width: f32,
+) -> egui::text_edit::TextEditOutput {
+    let is_rtl =
+        crate::bidi::starts_with_rtl(value) || crate::bidi::starts_with_rtl(hint.logical());
+    let align = if is_rtl {
+        egui::Align::Max
+    } else {
+        egui::Align::Min
+    };
+
+    // Keep the native galley in logical order: TextEdit applies its cursor
+    // offsets directly to the underlying buffer.
+    egui::TextEdit::singleline(value)
+        .hint_text(hint.visual())
+        .desired_width(desired_width)
+        .horizontal_align(align)
+        .show(ui)
+}
+
+/// Renders a single-line text input with a localized hint and accessible name.
+/// The editable value stays in logical Unicode order so selection and editing
+/// address the same text as the native layout.
 pub fn localized_text_edit_singleline(
     ui: &mut egui::Ui,
     value: &mut String,
     hint: &LocalizedText,
     desired_width: f32,
 ) -> egui::Response {
-    let response = ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(hint.visual())
-            .desired_width(desired_width),
-    );
-    crate::a11y::set_accessible_name(ui.ctx(), response.id, hint.logical());
-    response
+    let output = render_localized_text_edit_singleline(ui, value, hint, desired_width);
+    crate::a11y::set_accessible_name(ui.ctx(), output.response.id, hint.logical());
+    output.response
 }
 
 /// Renders a single-line text input paired with a persistent visible bilingual label
-/// linked via `labelled_by`, keeping `hint` as supplemental guidance.
+/// linked via `labelled_by`, keeping `hint` as supplemental guidance and the
+/// editable value in logical Unicode order.
 pub fn localized_labeled_text_edit_singleline(
     ui: &mut egui::Ui,
     value: &mut String,
@@ -445,13 +748,8 @@ pub fn localized_labeled_text_edit_singleline(
     desired_width: f32,
 ) -> egui::Response {
     let label_response = localized_label(ui, label);
-    let response = ui
-        .add(
-            egui::TextEdit::singleline(value)
-                .hint_text(hint.visual())
-                .desired_width(desired_width),
-        )
-        .labelled_by(label_response.id);
+    let output = render_localized_text_edit_singleline(ui, value, hint, desired_width);
+    let response = output.response.labelled_by(label_response.id);
     crate::a11y::set_accessible_name(ui.ctx(), response.id, label.logical());
     response
 }
@@ -1131,6 +1429,7 @@ mod tests {
 
     #[test]
     fn test_localized_tab_wraps_arabic_with_fonts_and_disables_ltr_rewrap() {
+        let palette = crate::theme::AppTheme::DarkObsidian.palette();
         let logical_tab = "🛡️ الأمان والخصوصية (2)";
         let tab_text = LocalizedText::shaped(logical_tab);
 
@@ -1166,7 +1465,7 @@ mod tests {
                     .exact_width(sidebar_w)
                     .show(ctx, |ui| {
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                        localized_tab(ui, true, &tab_text);
+                        localized_tab(ui, true, true, &palette, &tab_text);
                     });
             });
 
@@ -1200,6 +1499,411 @@ mod tests {
                 sidebar_w
             );
         }
+    }
+
+    #[test]
+    fn test_localized_tab_full_width_and_leading_pill_ltr_rtl() {
+        use egui::accesskit::Role;
+
+        let palette = crate::theme::AppTheme::DarkObsidian.palette();
+
+        for (rtl, text) in [
+            (false, LocalizedText::plain("Security & Privacy")),
+            (true, LocalizedText::shaped("الأمان والخصوصية")),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut tab_rect = egui::Rect::NOTHING;
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(240.0, 200.0),
+                )),
+                ..Default::default()
+            };
+
+            let out = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = localized_tab(ui, true, rtl, &palette, &text);
+                    tab_rect = resp.rect;
+                });
+            });
+
+            assert!(
+                tab_rect.width() >= 200.0,
+                "Fluent sidebar tab must span full available width, got {}",
+                tab_rect.width()
+            );
+
+            // Locate the 3px vertical accent pill rect painted in palette.active_bg
+            let mut pill_rects = Vec::new();
+            fn collect_rects(
+                shape: &egui::Shape,
+                accent: egui::Color32,
+                out: &mut Vec<egui::Rect>,
+            ) {
+                match shape {
+                    egui::Shape::Rect(rs) if rs.fill == accent => out.push(rs.rect),
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            collect_rects(s, accent, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for clipped in &out.shapes {
+                collect_rects(&clipped.shape, palette.active_bg, &mut pill_rects);
+            }
+            let pill = pill_rects
+                .iter()
+                .find(|r| (r.width() - 3.0).abs() < 0.25)
+                .expect("Active localized_tab must paint a 3px vertical accent pill");
+
+            if rtl {
+                assert!(
+                    pill.center().x > tab_rect.center().x,
+                    "RTL leading pill must be on the right edge"
+                );
+            } else {
+                assert!(
+                    pill.center().x < tab_rect.center().x,
+                    "LTR leading pill must be on the left edge"
+                );
+            }
+
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit update expected");
+            let (_, tab_node) = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Tab)
+                .expect("localized_tab must expose Role::Tab");
+            assert_eq!(tab_node.is_selected(), Some(true));
+            assert_eq!(tab_node.name(), Some(text.logical()));
+            assert!(!contains_presentation_forms(
+                tab_node.name().unwrap_or_default()
+            ));
+        }
+    }
+
+    #[test]
+    fn test_tiered_button_helpers_expose_logical_names() {
+        use egui::accesskit::Role;
+
+        let palette = crate::theme::AppTheme::DarkObsidian.palette();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        let apply_text = LocalizedText::shaped("تطبيق التعديلات");
+        let rollback_text = LocalizedText::shaped("استرجاع الإعدادات");
+        let report_text = LocalizedText::shaped("تقرير HTML");
+
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                localized_primary_button(ui, &apply_text, true, &palette);
+                localized_warning_button(ui, &rollback_text, true, &palette);
+                localized_secondary_button(ui, &report_text, true, &palette);
+            });
+        });
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let btn_names: Vec<&str> = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button)
+            .filter_map(|(_, n)| n.name())
+            .collect();
+
+        for expected in [
+            apply_text.logical(),
+            rollback_text.logical(),
+            report_text.logical(),
+        ] {
+            assert!(
+                btn_names.contains(&expected),
+                "Missing button logical name {:?} in {:?}",
+                expected,
+                btn_names
+            );
+            assert!(!contains_presentation_forms(expected));
+        }
+    }
+
+    #[test]
+    fn test_localized_text_edit_aligns_arabic_and_preserves_logical_accesskit() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        let label = LocalizedText::shaped("البحث:");
+        let hint = LocalizedText::shaped("🔍 ابحث في التعديلات...");
+        let mut query = "وضع الألعاب".to_string();
+        let original = query.clone();
+        let mut edit_rect = egui::Rect::NOTHING;
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(500.0, 200.0),
+            )),
+            ..Default::default()
+        };
+
+        let out = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let resp = localized_labeled_text_edit_singleline(
+                        ui, &mut query, &label, &hint, 240.0,
+                    );
+                    edit_rect = resp.rect;
+                });
+            });
+        });
+
+        // Underlying mutable buffer must remain pure logical Unicode
+        assert_eq!(query, original);
+        assert!(!contains_presentation_forms(&query));
+
+        // Editable text and cursor offsets use the same logical order.
+        let mut text_shapes = Vec::new();
+        fn collect<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::TextShape>) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut text_shapes);
+        }
+
+        let input_shape = text_shapes
+            .iter()
+            .find(|ts| ts.galley.text() == original)
+            .expect("TextEdit must paint the logical value");
+
+        let right_margin = (edit_rect.right() - input_shape.visual_bounding_rect().right()).abs();
+        let left_margin = (input_shape.visual_bounding_rect().left() - edit_rect.left()).abs();
+        assert!(
+            right_margin < left_margin,
+            "Arabic TextEdit content must be right-aligned (right_margin={right_margin}, left_margin={left_margin})"
+        );
+
+        // AccessKit tree (including InlineTextBox) must contain zero Presentation Forms
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update must be emitted");
+        for (_, node) in &update.nodes {
+            if let Some(name) = node.name() {
+                assert!(
+                    !contains_presentation_forms(name),
+                    "AccessKit node name leaked Presentation Forms: {:?}",
+                    name
+                );
+            }
+            if let Some(val) = node.value() {
+                assert!(
+                    !contains_presentation_forms(val),
+                    "AccessKit node value leaked Presentation Forms: {:?}",
+                    val
+                );
+            }
+        }
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == egui::accesskit::Role::InlineTextBox
+                    && n.value() == Some(original.as_str())),
+            "InlineTextBox must expose logical Unicode value"
+        );
+    }
+
+    #[test]
+    fn test_localized_text_edit_caret_backspace_and_copy_paste_for_arabic_english_and_mixed() {
+        for (hint, typed, pasted, expected_after_backspace) in [
+            (
+                LocalizedText::shaped("🔍 ابحث في التعديلات..."),
+                "يسرع",
+                " لا",
+                "يسرع ل",
+            ),
+            (
+                LocalizedText::plain("🔍 Search tweaks..."),
+                "Game",
+                " Mode",
+                "Game Mod",
+            ),
+            (
+                LocalizedText::shaped("🔍 ابحث في التعديلات..."),
+                "وضع Game",
+                " الألعاب",
+                "وضع Game الألعا",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let mut value = String::new();
+            let mut edit_id = egui::Id::NULL;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 200.0));
+
+            // Frame 1: render and focus the TextEdit
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = localized_text_edit_singleline(ui, &mut value, &hint, 240.0);
+                        edit_id = resp.id;
+                        resp.request_focus();
+                    });
+                },
+            );
+
+            // Frame 2: type logical text + paste text
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events: vec![
+                        egui::Event::Text(typed.to_string()),
+                        egui::Event::Paste(pasted.to_string()),
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        localized_text_edit_singleline(ui, &mut value, &hint, 240.0);
+                    });
+                },
+            );
+            let combined = format!("{typed}{pasted}");
+            assert_eq!(value, combined);
+            assert!(!contains_presentation_forms(&value));
+
+            // Frame 3: move caret left then right, then Backspace -> deletes last logical char
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events: vec![
+                        egui::Event::Key {
+                            key: egui::Key::ArrowLeft,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::Key {
+                            key: egui::Key::ArrowRight,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::Key {
+                            key: egui::Key::Backspace,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        localized_text_edit_singleline(ui, &mut value, &hint, 240.0);
+                    });
+                },
+            );
+            assert_eq!(value, expected_after_backspace);
+            assert!(!contains_presentation_forms(&value));
+
+            // Frame 4: Select All (Ctrl+A) + Copy -> must copy logical Unicode
+            let copy_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events: vec![
+                        egui::Event::Key {
+                            key: egui::Key::A,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::COMMAND,
+                        },
+                        egui::Event::Copy,
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = localized_text_edit_singleline(ui, &mut value, &hint, 240.0);
+                        assert_eq!(resp.id, edit_id);
+                    });
+                },
+            );
+            assert_eq!(
+                copy_out.platform_output.copied_text,
+                expected_after_backspace
+            );
+            assert!(!contains_presentation_forms(
+                &copy_out.platform_output.copied_text
+            ));
+        }
+    }
+
+    #[test]
+    fn test_arabic_text_edit_copies_and_cuts_the_selected_logical_range() {
+        let ctx = egui::Context::default();
+        let hint = LocalizedText::shaped("ابحث");
+        let original = "بَتُ ABC ثِ";
+        let mut value = original.to_owned();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 200.0));
+        let raw_input = |events| egui::RawInput {
+            screen_rect: Some(screen),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw_input(vec![]), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut edit = render_localized_text_edit_singleline(ui, &mut value, &hint, 240.0);
+                assert_eq!(edit.galley.text(), original);
+                edit.response.request_focus();
+                edit.state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(2),
+                    )));
+                edit.state.store(ctx, edit.response.id);
+            });
+        });
+
+        for event in [egui::Event::Copy, egui::Event::Cut] {
+            let frame = ctx.run(raw_input(vec![event]), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    localized_text_edit_singleline(ui, &mut value, &hint, 240.0);
+                });
+            });
+            assert_eq!(frame.platform_output.copied_text, "بَ");
+        }
+        assert_eq!(value, "تُ ABC ثِ");
     }
 
     #[test]
