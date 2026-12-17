@@ -3,22 +3,27 @@ use std::process;
 
 /// Decides whether the unified executable should launch the GUI or dispatch to the CLI.
 ///
-/// - Plan previews and help/version flags (`--help`, `-h`, `--version`, `-V`) always route to the CLI,
-///   even if `--gui`/`-g` is also provided.
 /// - Empty arguments (or only `argv[0]`) launch the GUI.
-/// - Explicit `--gui` or `-g` launches the GUI.
-/// - All other arguments route to the CLI.
+/// - Otherwise, the GUI is launched only when every argument after `argv[0]` is one of
+///   `--gui`, `-g`, or `--restore-session`, and at least one `--gui` or `-g` flag is present.
+/// - All other invocations (including `--gui` mixed with any CLI or unknown flag) route to the CLI.
 pub(crate) fn should_launch_gui(args: &[String]) -> bool {
-    let requires_cli = args
-        .iter()
-        .any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V" | "--plan"));
+    if args.len() <= 1 {
+        return true;
+    }
 
-    !requires_cli && (args.len() <= 1 || args.iter().any(|a| a == "--gui" || a == "-g"))
+    let tail = &args[1..];
+    let has_gui_flag = tail.iter().any(|a| matches!(a.as_str(), "--gui" | "-g"));
+    let all_gui_only = tail
+        .iter()
+        .all(|a| matches!(a.as_str(), "--gui" | "-g" | "--restore-session"));
+
+    has_gui_flag && all_gui_only
 }
 
 /// Decides whether the GUI launch should attempt to restore a pre-elevation session.
 pub(crate) fn should_restore_gui_session(args: &[String]) -> bool {
-    should_launch_gui(args) && args.iter().any(|a| a == "--restore-session")
+    should_launch_gui(args) && args.iter().skip(1).any(|a| a == "--restore-session")
 }
 
 fn main() {
@@ -123,5 +128,31 @@ mod tests {
             "--repair",
             "sfc"
         ])));
+    }
+
+    #[test]
+    fn mixed_gui_and_cli_or_unknown_flags_route_to_cli() {
+        for mixed in [
+            &["win-tweak-tool.exe", "--gui", "--safe"][..],
+            &["win-tweak-tool.exe", "-g", "--safe"][..],
+            &["win-tweak-tool.exe", "--gui", "--check"][..],
+            &["win-tweak-tool.exe", "--gui", "--restore-defaults"][..],
+            &["win-tweak-tool.exe", "--gui", "--bogus"][..],
+            &["win-tweak-tool.exe", "--gui", "--restore-session", "--safe"][..],
+            &["win-tweak-tool.exe", "--restore-session"][..],
+            &["win-tweak-tool.exe", "--restore-session", "--safe"][..],
+        ] {
+            let parsed = args(mixed);
+            assert!(
+                !should_launch_gui(&parsed),
+                "mixed or non-GUI invocation {:?} must route to CLI",
+                mixed
+            );
+            assert!(
+                !should_restore_gui_session(&parsed),
+                "mixed or non-GUI invocation {:?} must not restore GUI session",
+                mixed
+            );
+        }
     }
 }

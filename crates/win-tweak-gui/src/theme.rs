@@ -211,8 +211,13 @@ impl ThemePalette {
     }
 
     /// Returns a translucent tint derived from a semantic palette color.
+    ///
+    /// Uses gamma-space premultiplication (`Color32::gamma_multiply`) so tint
+    /// opacity scales perceptually under `egui-wgpu`'s preferred non-sRGB
+    /// (`Rgba8Unorm`/`Bgra8Unorm`) gamma framebuffer blending instead of
+    /// washing out translucent badge and banner backgrounds.
     pub fn tint(color: egui::Color32, alpha: u8) -> egui::Color32 {
-        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+        color.gamma_multiply(f32::from(alpha) / 255.0)
     }
 }
 
@@ -229,22 +234,41 @@ pub fn relative_luminance(color: egui::Color32) -> f64 {
     0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
 }
 
+/// Composites a premultiplied `egui::Color32` foreground over an opaque background
+/// in gamma space, matching `egui-wgpu`'s preferred `Rgba8Unorm`/`Bgra8Unorm`
+/// (`fs_main_gamma_framebuffer`) Porter-Duff `source-over` GPU blending.
+pub fn composite_over(fg: egui::Color32, bg: egui::Color32) -> egui::Color32 {
+    let inv_alpha = 1.0 - f64::from(fg.a()) / 255.0;
+    let r = (f64::from(fg.r()) + f64::from(bg.r()) * inv_alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let g = (f64::from(fg.g()) + f64::from(bg.g()) * inv_alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let b = (f64::from(fg.b()) + f64::from(bg.b()) * inv_alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    egui::Color32::from_rgb(r, g, b)
+}
+
+/// Composites a premultiplied `egui::Color32` foreground over an opaque background
+/// in linear space, matching `egui-wgpu`'s sRGB (`fs_main_linear_framebuffer`) fallback.
+pub fn composite_over_linear(fg: egui::Color32, bg: egui::Color32) -> egui::Color32 {
+    let src = egui::Rgba::from(fg);
+    let dst = egui::Rgba::from(bg);
+    let inv_alpha = 1.0 - src.a();
+    egui::Color32::from(egui::Rgba::from_rgba_premultiplied(
+        (src.r() + dst.r() * inv_alpha).clamp(0.0, 1.0),
+        (src.g() + dst.g() * inv_alpha).clamp(0.0, 1.0),
+        (src.b() + dst.b() * inv_alpha).clamp(0.0, 1.0),
+        1.0,
+    ))
+}
+
 /// Computes the WCAG 2.2 contrast ratio between two sRGB colors in `[1.0, 21.0]`.
 pub fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
     let l1 = relative_luminance(a);
     let l2 = relative_luminance(b);
     let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
     (lighter + 0.05) / (darker + 0.05)
-}
-
-/// Alpha-composites a translucent `fg` color over an opaque `bg` surface
-/// using standard sRGB Porter-Duff source-over blending.
-pub fn composite_over(fg: egui::Color32, bg: egui::Color32) -> egui::Color32 {
-    let [fr, fg_c, fb, fa] = fg.to_srgba_unmultiplied();
-    let alpha = f64::from(fa) / 255.0;
-    let inv = 1.0 - alpha;
-    let r = (f64::from(fr) * alpha + f64::from(bg.r()) * inv).round() as u8;
-    let g = (f64::from(fg_c) * alpha + f64::from(bg.g()) * inv).round() as u8;
-    let b = (f64::from(fb) * alpha + f64::from(bg.b()) * inv).round() as u8;
-    egui::Color32::from_rgb(r, g, b)
 }

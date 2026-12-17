@@ -112,33 +112,34 @@ pub(crate) enum ModalAction {
 }
 
 #[derive(Clone, Copy)]
-struct ModalPalette {
-    backdrop: egui::Color32,
-    header_fill: egui::Color32,
-    border: egui::Color32,
-    accent_primary: egui::Color32,
-    accent_secondary: egui::Color32,
-    muted_text: egui::Color32,
-    warn_text: egui::Color32,
-    warn_fill: egui::Color32,
-    warn_border: egui::Color32,
-    error_text: egui::Color32,
-    error_fill: egui::Color32,
-    error_border: egui::Color32,
-    proposed_fill: egui::Color32,
-    proposed_border: egui::Color32,
-    primary_btn_fill: egui::Color32,
-    primary_btn_text: egui::Color32,
-    warn_btn_fill: egui::Color32,
-    warn_btn_text: egui::Color32,
-    card_fill: egui::Color32,
-    inner_card_fill: egui::Color32,
+pub(crate) struct ModalPalette {
+    pub(crate) backdrop: egui::Color32,
+    pub(crate) header_fill: egui::Color32,
+    pub(crate) border: egui::Color32,
+    pub(crate) accent_primary: egui::Color32,
+    pub(crate) accent_secondary: egui::Color32,
+    pub(crate) muted_text: egui::Color32,
+    pub(crate) warn_text: egui::Color32,
+    pub(crate) warn_fill: egui::Color32,
+    pub(crate) warn_border: egui::Color32,
+    pub(crate) error_text: egui::Color32,
+    pub(crate) error_fill: egui::Color32,
+    pub(crate) error_border: egui::Color32,
+    pub(crate) proposed_fill: egui::Color32,
+    pub(crate) proposed_border: egui::Color32,
+    pub(crate) primary_btn_fill: egui::Color32,
+    pub(crate) primary_btn_text: egui::Color32,
+    pub(crate) warn_btn_fill: egui::Color32,
+    pub(crate) warn_btn_text: egui::Color32,
+    pub(crate) card_fill: egui::Color32,
+    pub(crate) inner_card_fill: egui::Color32,
 }
 
 fn panel_card_frame(ui: &egui::Ui, palette: ModalPalette) -> egui::Frame {
     egui::Frame::group(ui.style())
         .rounding(egui::Rounding::same(8.0))
         .fill(palette.card_fill)
+        .stroke(egui::Stroke::new(1.0, palette.border))
         .inner_margin(egui::Margin::symmetric(12.0, 10.0))
 }
 
@@ -149,7 +150,7 @@ fn sub_card_frame(palette: ModalPalette) -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
 }
 
-fn modal_palette(theme: AppTheme) -> ModalPalette {
+pub(crate) fn modal_palette(theme: AppTheme) -> ModalPalette {
     let p = theme.palette();
     ModalPalette {
         backdrop: p.modal_backdrop,
@@ -162,9 +163,9 @@ fn modal_palette(theme: AppTheme) -> ModalPalette {
         warn_fill: ThemePalette::tint(p.warning_fg, 28),
         warn_border: p.warning_fg,
         error_text: p.danger_fg,
-        error_fill: ThemePalette::tint(p.danger_fg, 32),
+        error_fill: ThemePalette::tint(p.danger_fg, 30),
         error_border: p.danger_fg,
-        proposed_fill: ThemePalette::tint(p.success_fg, 34),
+        proposed_fill: ThemePalette::tint(p.success_fg, 32),
         proposed_border: p.success_fg,
         primary_btn_fill: p.primary_btn_fill,
         primary_btn_text: p.primary_btn_fg,
