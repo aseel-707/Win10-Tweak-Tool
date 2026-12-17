@@ -1295,6 +1295,391 @@ fn test_profile_diff_backdrop_blocks_background_clicks() {
 }
 
 #[test]
+fn test_dpi_matrix_and_compact_sidebar_preserve_landmarks_and_logical_arabic() {
+    use win_tweak_gui::{is_compact_viewport, AppTheme};
+
+    let mut app = TweakToolApp::default();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+
+    let resolutions = [
+        (1024.0_f32, 768.0_f32),
+        (1280.0, 720.0),
+        (1366.0, 768.0),
+        (1920.0, 1080.0),
+        (2560.0, 1440.0),
+    ];
+    let scales = [1.0_f32, 1.25, 1.5, 2.0];
+    let themes = [
+        AppTheme::DarkObsidian,
+        AppTheme::MidnightOled,
+        AppTheme::CyberNeon,
+    ];
+
+    for (phys_w, phys_h) in resolutions {
+        for scale in scales {
+            let logical_size = egui::vec2(phys_w / scale, phys_h / scale);
+            let mut raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical_size)),
+                ..Default::default()
+            };
+            raw_input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(scale);
+
+            for theme in themes {
+                app.set_theme(theme);
+                for lang in [AppLang::English, AppLang::Arabic] {
+                    app.set_lang(lang);
+                    app.set_active_tab(ActiveTab::Gaming);
+
+                    // Warmup frame then assertion frame
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| {
+                        assert!((ctx.pixels_per_point() - scale).abs() < f32::EPSILON);
+                        assert_eq!(ctx.screen_rect().size(), logical_size);
+                        app.render_ui(ctx);
+                    });
+
+                    let expect_compact = is_compact_viewport(logical_size);
+                    if expect_compact {
+                        assert!(
+                            !app.is_sidebar_open(),
+                            "Sidebar should auto-collapse on compact viewport {}x{}@{}% ({:?})",
+                            phys_w,
+                            phys_h,
+                            (scale * 100.0) as u32,
+                            lang
+                        );
+                    }
+
+                    let update = out
+                        .platform_output
+                        .accesskit_update
+                        .as_ref()
+                        .expect("AccessKit TreeUpdate must be generated");
+                    let nodes = node_map(update);
+                    let root_id = update
+                        .tree
+                        .as_ref()
+                        .map(|t| t.root)
+                        .expect("AccessKit update must include tree root");
+                    let mut reachable = HashSet::new();
+                    collect_descendants(root_id, &nodes, &mut reachable);
+
+                    let find_by_role = |role: Role| -> Vec<(NodeId, &Node)> {
+                        update
+                            .nodes
+                            .iter()
+                            .filter(|(_, n)| n.role() == role)
+                            .map(|(id, n)| (*id, n))
+                            .collect()
+                    };
+
+                    let banners = find_by_role(Role::Banner);
+                    let navs = find_by_role(Role::Navigation);
+                    let tablists = find_by_role(Role::TabList);
+                    let mains = find_by_role(Role::Main);
+                    let toolbars = find_by_role(Role::Toolbar);
+
+                    assert_eq!(banners.len(), 1);
+                    assert_eq!(navs.len(), 1);
+                    assert_eq!(tablists.len(), 1);
+                    assert_eq!(mains.len(), 1);
+                    assert_eq!(toolbars.len(), 1);
+                    assert!(reachable.contains(&banners[0].0));
+                    assert!(reachable.contains(&navs[0].0));
+                    assert!(navs[0].1.children().contains(&tablists[0].0));
+                    assert!(reachable.contains(&mains[0].0));
+                    assert!(reachable.contains(&toolbars[0].0));
+
+                    if lang == AppLang::Arabic {
+                        for (id, node) in &update.nodes {
+                            if let Some(name) = node.name() {
+                                assert!(
+                                    !contains_arabic_presentation_forms(name),
+                                    "AccessKit node {:?} leaked presentation forms in name {:?} at {}x{}@{}%",
+                                    id,
+                                    name,
+                                    phys_w,
+                                    phys_h,
+                                    (scale * 100.0) as u32
+                                );
+                            }
+                            if let Some(desc) = node.description() {
+                                assert!(
+                                    !contains_arabic_presentation_forms(desc),
+                                    "AccessKit node {:?} leaked presentation forms in desc {:?} at {}x{}@{}%",
+                                    id,
+                                    desc,
+                                    phys_w,
+                                    phys_h,
+                                    (scale * 100.0) as u32
+                                );
+                            }
+                        }
+                    }
+
+                    // In compact mode, verify toggling sidebar open restores all 12 Role::Tab nodes inside TabList
+                    if expect_compact && theme == AppTheme::DarkObsidian {
+                        app.set_sidebar_open(true);
+                        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                        let open_out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                        let open_update = open_out
+                            .platform_output
+                            .accesskit_update
+                            .as_ref()
+                            .expect("AccessKit update expected when compact sidebar is opened");
+                        let tab_count = open_update
+                            .nodes
+                            .iter()
+                            .filter(|(_, n)| n.role() == Role::Tab)
+                            .count();
+                        assert_eq!(
+                            tab_count, 12,
+                            "Opening compact sidebar must expose all 12 Role::Tab nodes"
+                        );
+                        app.set_sidebar_open(false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_arabic_localization_theme_cpu_banner_diagnostics_anticheat_and_diff_a11y() {
+    use win_tweak_core::anticheat::{AntiCheatCheckItem, AntiCheatComplianceReport};
+    use win_tweak_core::models::{ProfileDiffReport, RegistryDiffItem};
+    use win_tweak_core::network::DnsBenchmarkResult;
+    use win_tweak_core::{
+        ComplianceStatus, CpuArchitectureInfo, CpuVendor, DpcLatencyReport, HardwareProfile,
+        LatencyRating, SystemCapabilities,
+    };
+
+    let mut app = TweakToolApp::default();
+    app.set_theme(win_tweak_gui::AppTheme::DarkObsidian);
+    let ctx = egui::Context::default();
+
+    let hw = HardwareProfile {
+        cpu: CpuArchitectureInfo {
+            vendor: CpuVendor::Intel,
+            brand_name: "Intel Core i9-14900K".to_string(),
+            logical_cores: 32,
+            physical_cores: 24,
+            is_intel_hybrid: true,
+            p_cores: 8,
+            e_cores: 16,
+            is_amd_x3d: false,
+            l3_cache_kb: 36864,
+        },
+        system: SystemCapabilities {
+            total_ram_mb: 32768,
+            total_ram_gb: 32.0,
+            is_laptop: false,
+            is_on_battery: false,
+            windows_build: 22631,
+            is_windows_11: true,
+        },
+    };
+    app.set_cpu_banner_from_profile(&hw);
+    // Install the fixture before the Security tab can start a real audit.
+    app.set_anticheat_report(Some(AntiCheatComplianceReport {
+        is_safe_to_play: true,
+        is_fully_compliant: true,
+        compliance_score: 100,
+        supported_anticheats: vec!["Riot Vanguard".to_string()],
+        checks: vec![
+            AntiCheatCheckItem {
+                id: "secure_boot".to_string(),
+                name: "UEFI SecureBoot".to_string(),
+                status: ComplianceStatus::Compliant,
+                current_value: "Enabled (1)".to_string(),
+                current_value_ar: "مفعّل (1)".to_string(),
+                requirement: "Required on Windows 11".to_string(),
+                requirement_ar: "مطلوب على Windows 11".to_string(),
+                details_ar: "الإقلاع الآمن مفعّل.".to_string(),
+                details_en: "SecureBoot is enabled.".to_string(),
+            },
+            AntiCheatCheckItem {
+                id: "legacy_check".to_string(),
+                name: "Legacy Check".to_string(),
+                status: ComplianceStatus::Warning,
+                current_value: "Fallback Value".to_string(),
+                current_value_ar: String::new(),
+                requirement: "Fallback Requirement".to_string(),
+                requirement_ar: String::new(),
+                details_ar: "تفاصيل الفحص القديم.".to_string(),
+                details_en: "Legacy check details.".to_string(),
+            },
+        ],
+        summary_ar: "النظام متوافق.".to_string(),
+        summary_en: "System compliant.".to_string(),
+        disclaimer_en: String::new(),
+        disclaimer_ar: String::new(),
+    }));
+
+    // 1. Live switching CPU banner + Theme ComboBox value
+    app.set_lang(AppLang::English);
+    app.set_active_tab(ActiveTab::Security);
+    let en_out = render_with_accesskit(&ctx, &mut app);
+    let en_update = en_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(en_update.nodes.iter().any(|(_, n)| n
+        .name()
+        .is_some_and(|s| s.contains("Intel Hybrid (P: 8, E: 16)"))));
+    assert!(en_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.role() == Role::ComboBox && n.value() == Some("Dark Obsidian")));
+
+    app.set_lang(AppLang::Arabic);
+    let ar_out = render_with_accesskit(&ctx, &mut app);
+    let ar_update = ar_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(ar_update.nodes.iter().any(|(_, n)| n
+        .name()
+        .is_some_and(|s| s.contains("معالج Intel هجين (P: 8, E: 16)"))));
+    assert!(ar_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.role() == Role::ComboBox && n.value() == Some("أوبسيديان داكن")));
+
+    // 2. Anti-Cheat card Arabic fields + fallback when legacy *_ar fields are empty
+    let ac_out = render_with_accesskit(&ctx, &mut app);
+    let ac_update = ac_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(ac_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("مفعّل (1)")));
+    assert!(ac_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("مطلوب على Windows 11")));
+    assert!(ac_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("Fallback Value")));
+    assert!(ac_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("Fallback Requirement")));
+
+    // 3. DPC Latency rating, Max Spike, Avg in Gaming tab
+    app.set_active_tab(ActiveTab::Gaming);
+    app.set_dpc_report(Some(DpcLatencyReport {
+        samples_count: 500,
+        elapsed_ms: 500,
+        max_latency_us: 1250.5,
+        avg_latency_us: 320.2,
+        rating: LatencyRating::HighLatency,
+        responsiveness_score: 55,
+        message_ar: "زمن الاستجابة مرتفع.".to_string(),
+        message_en: "Latency is elevated.".to_string(),
+    }));
+    let dpc_out = render_with_accesskit(&ctx, &mut app);
+    let dpc_update = dpc_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(dpc_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("التقييم: 55/100 (تأخير مرتفع)")));
+    assert!(dpc_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("أقصى ارتفاع: 1250.5 µs")));
+    assert!(dpc_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("المتوسط: 320.2 µs")));
+
+    // 4. DNS Benchmark Offline in Network tab
+    app.set_active_tab(ActiveTab::Network);
+    app.set_dns_benchmarks(Some(vec![DnsBenchmarkResult {
+        id: "dns_offline".to_string(),
+        name: "Quad9 (9.9.9.9)".to_string(),
+        primary_ip: "9.9.9.9".to_string(),
+        ping_ms: None,
+        reachable: false,
+        supports_doh: true,
+    }]));
+    let dns_out = render_with_accesskit(&ctx, &mut app);
+    let dns_update = dns_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(dns_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("Quad9 (9.9.9.9): غير متصل")));
+
+    // 5. Profile Diff modal Arabic tokens
+    app.open_profile_diff_report(ProfileDiffReport {
+        profile_path: Some("sample_profile.json".to_string()),
+        total_options: 2,
+        checksum_verified: Some(true),
+        expected_checksum: None,
+        calculated_checksum: None,
+        items: vec![
+            RegistryDiffItem {
+                tweak_key: "disable_telemetry".to_string(),
+                path: "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection".to_string(),
+                name: String::new(),
+                kind: "DWord".to_string(),
+                current_value: None,
+                proposed_value: serde_json::json!(0),
+                will_change: true,
+            },
+            RegistryDiffItem {
+                tweak_key: "game_mode".to_string(),
+                path: "HKCU:\\Software\\Microsoft\\GameBar".to_string(),
+                name: "AllowAutoGameMode".to_string(),
+                kind: "DWord".to_string(),
+                current_value: Some(serde_json::json!(1)),
+                proposed_value: serde_json::json!(1),
+                will_change: false,
+            },
+        ],
+        changes_count: 1,
+        unchanged_count: 1,
+        uncovered_operations: Vec::new(),
+    });
+    let diff_out = render_with_accesskit(&ctx, &mut app);
+    let diff_update = diff_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(diff_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("[تغيير]")));
+    assert!(diff_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("[متطابق]")));
+    assert!(diff_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name().is_some_and(|s| s.contains("<غير محدد>"))));
+    assert!(diff_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("(افتراضي)")));
+
+    for (id, node) in &diff_update.nodes {
+        if let Some(name) = node.name() {
+            assert!(
+                !contains_arabic_presentation_forms(name),
+                "Profile diff AccessKit node {:?} leaked presentation forms in name {:?}",
+                id,
+                name
+            );
+        }
+        if let Some(val) = node.value() {
+            assert!(
+                !contains_arabic_presentation_forms(val),
+                "Profile diff AccessKit node {:?} leaked presentation forms in value {:?}",
+                id,
+                val
+            );
+        }
+    }
+}
+
+#[test]
 fn test_rtl_landmark_mirroring_and_modal_header_direction() {
     let mut app = TweakToolApp::default();
     let ctx = egui::Context::default();
