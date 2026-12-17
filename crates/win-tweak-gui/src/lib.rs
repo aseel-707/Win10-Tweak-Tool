@@ -5963,6 +5963,9 @@ impl TweakToolApp {
                                 .response
                                 .union(live_frame.inner)
                                 .on_hover_ui(|ui| {
+                                    ui.set_max_width(
+                                        ui.available_width().min(ui.spacing().tooltip_width),
+                                    );
                                     let hdr = tr_text_lazy(
                                         lang,
                                         || {
@@ -5985,7 +5988,7 @@ impl TweakToolApp {
                                     localized_strong(ui, &hdr);
                                     if let Some(ref detail) = st.detail {
                                         let d = tr_text(lang, detail, detail);
-                                        localized_label(ui, &d);
+                                        localized_wrapped_label(ui, &d);
                                     }
                                     for entry in &st.entries {
                                         let mark = if entry.matched { "✓" } else { "✗" };
@@ -6023,7 +6026,7 @@ impl TweakToolApp {
                                         } else {
                                             egui::Color32::from_rgb(245, 158, 11)
                                         };
-                                        localized_label_styled(ui, &line, false, |rt| {
+                                        localized_label_styled(ui, &line, true, |rt| {
                                             rt.monospace().small().color(color)
                                         });
                                     }

@@ -665,32 +665,7 @@ fn test_arabic_localization_theme_cpu_banner_diagnostics_anticheat_and_diff_a11y
         },
     };
     app.set_cpu_banner_from_profile(&hw);
-
-    // 1. Live switching CPU banner + Theme ComboBox value
-    app.set_lang(AppLang::English);
-    app.set_active_tab(ActiveTab::Security);
-    let en_out = render_with_accesskit(&ctx, &mut app);
-    let en_update = en_out.platform_output.accesskit_update.as_ref().unwrap();
-    assert!(en_update.nodes.iter().any(|(_, n)| n
-        .name()
-        .is_some_and(|s| s.contains("Intel Hybrid (P: 8, E: 16)"))));
-    assert!(en_update
-        .nodes
-        .iter()
-        .any(|(_, n)| n.role() == Role::ComboBox && n.value() == Some("Dark Obsidian")));
-
-    app.set_lang(AppLang::Arabic);
-    let ar_out = render_with_accesskit(&ctx, &mut app);
-    let ar_update = ar_out.platform_output.accesskit_update.as_ref().unwrap();
-    assert!(ar_update.nodes.iter().any(|(_, n)| n
-        .name()
-        .is_some_and(|s| s.contains("معالج Intel هجين (P: 8, E: 16)"))));
-    assert!(ar_update
-        .nodes
-        .iter()
-        .any(|(_, n)| n.role() == Role::ComboBox && n.value() == Some("داكن أوبسيديان")));
-
-    // 2. Anti-Cheat card Arabic fields + fallback when legacy *_ar fields are empty
+    // Install the fixture before the Security tab can start a real audit.
     app.set_anticheat_report(Some(AntiCheatComplianceReport {
         is_safe_to_play: true,
         is_fully_compliant: true,
@@ -725,6 +700,32 @@ fn test_arabic_localization_theme_cpu_banner_diagnostics_anticheat_and_diff_a11y
         disclaimer_en: String::new(),
         disclaimer_ar: String::new(),
     }));
+
+    // 1. Live switching CPU banner + Theme ComboBox value
+    app.set_lang(AppLang::English);
+    app.set_active_tab(ActiveTab::Security);
+    let en_out = render_with_accesskit(&ctx, &mut app);
+    let en_update = en_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(en_update.nodes.iter().any(|(_, n)| n
+        .name()
+        .is_some_and(|s| s.contains("Intel Hybrid (P: 8, E: 16)"))));
+    assert!(en_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.role() == Role::ComboBox && n.value() == Some("Dark Obsidian")));
+
+    app.set_lang(AppLang::Arabic);
+    let ar_out = render_with_accesskit(&ctx, &mut app);
+    let ar_update = ar_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(ar_update.nodes.iter().any(|(_, n)| n
+        .name()
+        .is_some_and(|s| s.contains("معالج Intel هجين (P: 8, E: 16)"))));
+    assert!(ar_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.role() == Role::ComboBox && n.value() == Some("داكن أوبسيديان")));
+
+    // 2. Anti-Cheat card Arabic fields + fallback when legacy *_ar fields are empty
     let ac_out = render_with_accesskit(&ctx, &mut app);
     let ac_update = ac_out.platform_output.accesskit_update.as_ref().unwrap();
     assert!(ac_update
