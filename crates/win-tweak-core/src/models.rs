@@ -646,6 +646,14 @@ impl Snapshot {
     }
 
     pub fn key_has_captured_entries(&self, key: &str) -> bool {
+        self.key_has_entries(key, true)
+    }
+
+    pub(crate) fn key_has_automatic_rollback_entries(&self, key: &str) -> bool {
+        self.key_has_entries(key, false)
+    }
+
+    fn key_has_entries(&self, key: &str, include_provisioned: bool) -> bool {
         let owns = |owners: &[String]| owners.iter().any(|o| o == key);
         self.registry.values().any(|e| owns(&e.owners))
             || self.services.values().any(|e| owns(&e.owners))
@@ -653,12 +661,15 @@ impl Snapshot {
             || self.doh.values().any(|e| owns(&e.owners))
             || self.bcd.values().any(|e| owns(&e.owners))
             || self.file_moves.values().any(|e| owns(&e.owners))
-            || self.appx.values().any(|e| owns(&e.owners))
-            || self.tcp.as_ref().is_some_and(|e| owns(&e.owners))
             || self
-                .power
-                .as_ref()
-                .is_some_and(|p| owns(&p.owners) || p.settings.values().any(|e| owns(&e.owners)))
+                .appx
+                .values()
+                .any(|e| (include_provisioned || !e.is_provisioned) && owns(&e.owners))
+            || self.tcp.as_ref().is_some_and(|e| owns(&e.owners))
+            || self.power.as_ref().is_some_and(|p| {
+                ((!p.scheme.is_empty() || !p.created_schemes.is_empty()) && owns(&p.owners))
+                    || p.settings.values().any(|e| owns(&e.owners))
+            })
     }
 }
 

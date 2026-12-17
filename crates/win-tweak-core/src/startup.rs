@@ -179,7 +179,7 @@ where
                 guard.disarm();
             }
             Err(e) => {
-                journal.finish_batch_selection(0, &tx_key);
+                journal.finish_batch_selection(0, Some(&tx_key));
                 if journal
                     .complete_snapshot("CompletedWithErrors", &[e.to_string()])
                     .is_ok()
