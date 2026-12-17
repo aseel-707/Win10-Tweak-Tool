@@ -13,11 +13,15 @@ use crate::layout;
 use crate::modal_shell::{
     ModalFocusController, ModalKind, ModalShell, ModalShellConfig, ModalSize,
 };
+use crate::theme::{
+    named_text_style, TEXT_STYLE_CAPTION, TEXT_STYLE_MONO_SMALL, TEXT_STYLE_SUBTITLE,
+    TEXT_STYLE_TITLE,
+};
 use crate::widgets::{
     localized_button, localized_button_styled, localized_button_styled_fill, localized_checkbox,
     localized_checkbox_enabled, localized_colored_label, localized_heading_styled,
-    localized_label_styled, localized_labeled_text_edit_singleline, localized_strong,
-    localized_tab, localized_wrapped_label_styled,
+    localized_inline_tab, localized_label_styled, localized_labeled_text_edit_singleline,
+    localized_strong, localized_wrapped_label_styled,
 };
 use crate::{raw_text, tr_text, tr_text_lazy, AppLang, AppTheme, ThemePalette};
 
@@ -363,7 +367,7 @@ pub(crate) fn render_pending_restart_banner(
                         .collect();
                     let list_str = names.join(" • ");
                     localized_wrapped_label_styled(ui, &list_str, |rt| {
-                        rt.size(12.0).color(palette.muted_text)
+                        rt.small().color(palette.muted_text)
                     });
                 });
         },
@@ -472,7 +476,9 @@ fn render_plan_review_window(
             },
         },
         |ui| {
-            localized_heading_styled(ui, &title, 2, |rt| rt.strong().size(17.0));
+            localized_heading_styled(ui, &title, 2, |rt| {
+                rt.strong().text_style(named_text_style(TEXT_STYLE_TITLE))
+            });
         },
         |ui| {
             // ---- Modal Body ----
@@ -570,8 +576,11 @@ fn render_plan_review_window(
                                         .into_iter()
                                         .enumerate()
                                         {
-                                            let resp =
-                                                localized_tab(ui, state.active_tab == tab, label);
+                                            let resp = localized_inline_tab(
+                                                ui,
+                                                state.active_tab == tab,
+                                                label,
+                                            );
                                             tab_ids[idx] = resp.id;
                                             if resp.has_focus() {
                                                 focused_tab_idx = Some(idx);
@@ -857,8 +866,7 @@ fn render_plan_item_card(ui: &mut egui::Ui, item: &PlanItem, lang: AppLang, pale
             localized_strong(ui, &title);
             ui.label(
                 egui::RichText::new(format!("[{}]", item.key))
-                    .monospace()
-                    .size(11.5)
+                    .text_style(named_text_style(TEXT_STYLE_MONO_SMALL))
                     .color(palette.accent_secondary),
             );
 
@@ -896,11 +904,11 @@ fn render_plan_item_card(ui: &mut egui::Ui, item: &PlanItem, lang: AppLang, pale
 
         for reason in &item.reasons {
             let txt = localize_plan_notice_raw(lang, reason, def);
-            localized_wrapped_label_styled(ui, txt, |rt| rt.size(12.0).color(palette.error_text));
+            localized_wrapped_label_styled(ui, txt, |rt| rt.small().color(palette.error_text));
         }
         for adv in &item.advisories {
             let txt = localize_plan_notice_raw(lang, adv, def);
-            localized_wrapped_label_styled(ui, txt, |rt| rt.size(12.0).color(palette.muted_text));
+            localized_wrapped_label_styled(ui, txt, |rt| rt.small().color(palette.muted_text));
         }
     });
 }
@@ -998,7 +1006,11 @@ fn render_diffs_tab(
                                             h_tweak.logical(),
                                             |ui| {
                                                 localized_label_styled(ui, &h_tweak, false, |rt| {
-                                                    rt.strong().size(11.5).color(palette.muted_text)
+                                                    rt.strong()
+                                                        .text_style(named_text_style(
+                                                            TEXT_STYLE_CAPTION,
+                                                        ))
+                                                        .color(palette.muted_text)
                                                 })
                                             },
                                         );
@@ -1009,7 +1021,11 @@ fn render_diffs_tab(
                                             h_path.logical(),
                                             |ui| {
                                                 localized_label_styled(ui, &h_path, false, |rt| {
-                                                    rt.strong().size(11.5).color(palette.muted_text)
+                                                    rt.strong()
+                                                        .text_style(named_text_style(
+                                                            TEXT_STYLE_CAPTION,
+                                                        ))
+                                                        .color(palette.muted_text)
                                                 })
                                             },
                                         );
@@ -1020,7 +1036,11 @@ fn render_diffs_tab(
                                             h_cur.logical(),
                                             |ui| {
                                                 localized_label_styled(ui, &h_cur, false, |rt| {
-                                                    rt.strong().size(11.5).color(palette.muted_text)
+                                                    rt.strong()
+                                                        .text_style(named_text_style(
+                                                            TEXT_STYLE_CAPTION,
+                                                        ))
+                                                        .color(palette.muted_text)
                                                 })
                                             },
                                         );
@@ -1031,7 +1051,11 @@ fn render_diffs_tab(
                                             h_prop.logical(),
                                             |ui| {
                                                 localized_label_styled(ui, &h_prop, false, |rt| {
-                                                    rt.strong().size(11.5).color(palette.muted_text)
+                                                    rt.strong()
+                                                        .text_style(named_text_style(
+                                                            TEXT_STYLE_CAPTION,
+                                                        ))
+                                                        .color(palette.muted_text)
                                                 })
                                             },
                                         );
@@ -1055,7 +1079,6 @@ fn render_diffs_tab(
                                                         ui.label(
                                                             egui::RichText::new(&item.tweak_key)
                                                                 .monospace()
-                                                                .size(12.0)
                                                                 .color(palette.accent_secondary),
                                                         )
                                                     },
@@ -1078,8 +1101,7 @@ fn render_diffs_tab(
                                                         ui.add(
                                                             egui::Label::new(
                                                                 egui::RichText::new(&full_path)
-                                                                    .monospace()
-                                                                    .size(12.0),
+                                                                    .monospace(),
                                                             )
                                                             .wrap(),
                                                         )
@@ -1099,7 +1121,6 @@ fn render_diffs_tab(
                                                                 ui.label(
                                                                     egui::RichText::new(&cur_str)
                                                                         .monospace()
-                                                                        .size(12.0)
                                                                         .color(palette.muted_text),
                                                                 )
                                                             },
@@ -1123,11 +1144,9 @@ fn render_diffs_tab(
                                                                     &not_set,
                                                                     false,
                                                                     |rt| {
-                                                                        rt.italics()
-                                                                            .size(12.0)
-                                                                            .color(
-                                                                                palette.muted_text,
-                                                                            )
+                                                                        rt.italics().small().color(
+                                                                            palette.muted_text,
+                                                                        )
                                                                     },
                                                                 )
                                                             },
@@ -1163,7 +1182,6 @@ fn render_diffs_tab(
                                                                             &prop_str,
                                                                         )
                                                                         .monospace()
-                                                                        .size(12.0)
                                                                         .color(
                                                                             palette.accent_primary,
                                                                         ),
@@ -1174,7 +1192,6 @@ fn render_diffs_tab(
                                                             ui.label(
                                                                 egui::RichText::new(&prop_str)
                                                                     .monospace()
-                                                                    .size(12.0)
                                                                     .color(palette.muted_text),
                                                             )
                                                         }
@@ -1213,7 +1230,8 @@ fn render_diffs_tab(
                         "PowerShell & Service Tasks",
                     );
                     localized_label_styled(ui, &subtitle, false, |rt| {
-                        rt.size(11.5).color(palette.muted_text)
+                        rt.text_style(named_text_style(TEXT_STYLE_CAPTION))
+                            .color(palette.muted_text)
                     });
                 });
             });
@@ -1232,13 +1250,11 @@ fn render_diffs_tab(
                                         egui::RichText::new(format!("{}:", key.trim()))
                                             .monospace()
                                             .strong()
-                                            .size(12.0)
                                             .color(palette.warn_text),
                                     );
                                     ui.label(
                                         egui::RichText::new(desc.trim())
                                             .monospace()
-                                            .size(12.0)
                                             .color(palette.muted_text),
                                     );
                                 });
@@ -1246,7 +1262,6 @@ fn render_diffs_tab(
                                 ui.label(
                                     egui::RichText::new(op)
                                         .monospace()
-                                        .size(12.0)
                                         .color(palette.muted_text),
                                 );
                             }
@@ -1313,7 +1328,10 @@ fn render_restore_confirm_window(
             },
         },
         |ui| {
-            localized_heading_styled(ui, &title, 2, |rt| rt.strong().size(16.5));
+            localized_heading_styled(ui, &title, 2, |rt| {
+                rt.strong()
+                    .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
+            });
         },
         |ui| {
             // Body
