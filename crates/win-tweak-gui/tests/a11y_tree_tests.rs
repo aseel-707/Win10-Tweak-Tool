@@ -1036,8 +1036,7 @@ fn test_all_four_modals_disable_background_trap_tab_and_restore_focus_on_escape(
 
 #[test]
 fn test_nested_dialogs_handle_escape_one_at_a_time() {
-    let mut app =
-        TweakToolApp::with_journal(std::sync::Arc::new(win_tweak_core::Journal::new_dry_run()));
+    let mut app = TweakToolApp::new_without_background_workers();
     let ctx = egui::Context::default();
     app.set_lang(AppLang::English);
 
@@ -2382,7 +2381,7 @@ fn test_arabic_localization_theme_cpu_banner_diagnostics_anticheat_and_diff_a11y
     assert!(dns_update
         .nodes
         .iter()
-        .any(|(_, n)| n.name() == Some("Quad9 (9.9.9.9): [غير متصل]")));
+        .any(|(_, n)| n.name() == Some("Quad9 (9.9.9.9): غير متصل")));
 
     // 5. Profile Diff modal Arabic tokens
     app.open_profile_diff_report(ProfileDiffReport {

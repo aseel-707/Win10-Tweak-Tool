@@ -34,9 +34,8 @@ pub(crate) fn set_accessible_name(
     id: egui::Id,
     logical_name: impl Into<String>,
 ) {
-    let name = logical_name.into();
     ctx.accesskit_node_builder(id, |builder| {
-        builder.set_name(name);
+        builder.set_name(logical_name.into());
     });
 }
 
@@ -53,17 +52,21 @@ pub(crate) fn landmark_region<R>(
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     let id = ui.make_persistent_id(id_salt);
-    let name = logical_name.into();
-
     let ctx = ui.ctx().clone();
     // Ensure the container node exists before pushing it onto the accessibility parent stack.
-    ctx.accesskit_node_builder(id, |builder| {
-        builder.set_role(role);
-        builder.set_name(name);
-        if role == Role::Dialog {
-            builder.set_modal();
-        }
-    });
+    let a11y_enabled = ctx
+        .accesskit_node_builder(id, |builder| {
+            builder.set_role(role);
+            builder.set_name(logical_name.into());
+            if role == Role::Dialog {
+                builder.set_modal();
+            }
+        })
+        .is_some();
+
+    if !a11y_enabled {
+        return add_contents(ui);
+    }
 
     let before_rect = ui.min_rect();
     let result = ctx.with_accessibility_parent(id, || add_contents(ui));
@@ -105,13 +108,20 @@ pub(crate) fn tweak_card_group<R>(
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
     let id = ui.make_persistent_id(id_salt);
-    let name = group_name.into();
-
     let ctx = ui.ctx().clone();
-    ctx.accesskit_node_builder(id, |builder| {
-        builder.set_role(Role::Group);
-        builder.set_name(name);
-    });
+    let a11y_enabled = ctx
+        .accesskit_node_builder(id, |builder| {
+            builder.set_role(Role::Group);
+            builder.set_name(group_name.into());
+        })
+        .is_some();
+
+    if !a11y_enabled {
+        return egui::Frame::group(ui.style())
+            .rounding(egui::Rounding::same(6.0))
+            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .show(ui, add_contents);
+    }
 
     let frame_resp = ctx.with_accessibility_parent(id, || {
         palette
@@ -199,17 +209,18 @@ pub(crate) fn accessible_status_region(
     } else {
         Live::Polite
     };
-    let name = state.last_message().to_string();
 
     let ctx = ui.ctx().clone();
-    ctx.accesskit_node_builder(id, |builder| {
-        builder.set_role(role);
-        builder.set_live(live);
-        builder.set_live_atomic();
-        builder.set_name(name);
-    });
+    let a11y_enabled = ctx
+        .accesskit_node_builder(id, |builder| {
+            builder.set_role(role);
+            builder.set_live(live);
+            builder.set_live_atomic();
+            builder.set_name(state.last_message().to_owned());
+        })
+        .is_some();
 
-    let resp = ctx.with_accessibility_parent(id, || {
+    let render_status = |ui: &mut egui::Ui| {
         if is_busy {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -223,7 +234,13 @@ pub(crate) fn accessible_status_region(
                 rt.color(color)
             })
         }
-    });
+    };
+
+    if !a11y_enabled {
+        return render_status(ui);
+    }
+
+    let resp = ctx.with_accessibility_parent(id, || render_status(ui));
 
     ctx.accesskit_node_builder(id, |builder| {
         builder.set_bounds(to_accesskit_rect(resp.rect));
@@ -356,7 +373,153 @@ pub(crate) fn table_cell(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    struct TrackedName<'a> {
+        text: &'a str,
+        converted: &'a Cell<usize>,
+    }
+
+    impl From<TrackedName<'_>> for String {
+        fn from(value: TrackedName<'_>) -> Self {
+            value.converted.set(value.converted.get() + 1);
+            value.text.to_owned()
+        }
+    }
+
+    #[test]
+    fn test_a11y_helpers_skip_string_conversion_when_accesskit_disabled() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::AppTheme::DarkObsidian.palette();
+        let conversions = Cell::new(0usize);
+        let mut status_state = StatusLiveState::default();
+        let status_text = "Ready";
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                set_accessible_name(
+                    ctx,
+                    egui::Id::new("tracked_widget"),
+                    TrackedName {
+                        text: "Widget Name",
+                        converted: &conversions,
+                    },
+                );
+                landmark_region(
+                    ui,
+                    "tracked_landmark",
+                    Role::Region,
+                    TrackedName {
+                        text: "Landmark Name",
+                        converted: &conversions,
+                    },
+                    |ui| {
+                        tweak_card_group(
+                            ui,
+                            "tracked_card",
+                            TrackedName {
+                                text: "Card Group",
+                                converted: &conversions,
+                            },
+                            &palette,
+                            crate::theme::CardVisualState::Idle,
+                            |ui| {
+                                ui.label("inside");
+                            },
+                        );
+                    },
+                );
+                accessible_status_region(
+                    ui,
+                    "tracked_status",
+                    &mut status_state,
+                    status_text,
+                    false,
+                    false,
+                    egui::Color32::WHITE,
+                );
+            });
+        });
+
+        assert_eq!(
+            conversions.get(),
+            0,
+            "AccessKit helpers must not convert names into owned Strings when AccessKit is disabled"
+        );
+        assert_eq!(status_state.last_message(), "Ready");
+
+        // Enable AccessKit and confirm conversions happen and nodes are populated
+        ctx.enable_accesskit();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                set_accessible_name(
+                    ctx,
+                    egui::Id::new("tracked_widget"),
+                    TrackedName {
+                        text: "Widget Name",
+                        converted: &conversions,
+                    },
+                );
+                landmark_region(
+                    ui,
+                    "tracked_landmark",
+                    Role::Region,
+                    TrackedName {
+                        text: "Landmark Name",
+                        converted: &conversions,
+                    },
+                    |ui| {
+                        tweak_card_group(
+                            ui,
+                            "tracked_card",
+                            TrackedName {
+                                text: "Card Group",
+                                converted: &conversions,
+                            },
+                            &palette,
+                            crate::theme::CardVisualState::Idle,
+                            |ui| {
+                                ui.label("inside");
+                            },
+                        );
+                    },
+                );
+                accessible_status_region(
+                    ui,
+                    "tracked_status",
+                    &mut status_state,
+                    status_text,
+                    false,
+                    false,
+                    egui::Color32::WHITE,
+                );
+            });
+        });
+
+        assert_eq!(
+            conversions.get(),
+            3,
+            "AccessKit helpers must convert names when AccessKit is enabled"
+        );
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update must be emitted when enabled");
+        assert!(update
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == Role::Region && n.name() == Some("Landmark Name")));
+        assert!(update
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == Role::Group && n.name() == Some("Card Group")));
+        assert!(update
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == Role::Status && n.name() == Some("Ready")));
+    }
 
     #[test]
     fn test_accessible_status_region_wraps_arabic_without_ltr_rewrap_and_keeps_logical_a11y() {
