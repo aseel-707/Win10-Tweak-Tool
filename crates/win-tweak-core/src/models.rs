@@ -299,7 +299,7 @@ pub struct Snapshot {
     pub created_at: String,
     pub status: String,
     pub options: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_registry_map")]
     pub registry: IndexMap<String, RegistrySnapshotEntry>,
     #[serde(default)]
     pub services: IndexMap<String, ServiceSnapshotEntry>,
@@ -423,14 +423,62 @@ pub fn canonical_registry_id(path: &str, name: &str) -> String {
     out
 }
 
-#[inline]
-fn registry_entry_matches(k: &str, v: &RegistrySnapshotEntry, target_id: &str) -> bool {
-    let key_matches = if let Some((p, n)) = k.split_once('|') {
-        canonical_registry_id(p, n) == target_id
+pub(crate) fn merge_registry_baseline(
+    registry: &mut IndexMap<String, RegistrySnapshotEntry>,
+    incoming: RegistrySnapshotEntry,
+) -> Result<(), String> {
+    let id = canonical_registry_id(&incoming.path, &incoming.name);
+    if let Some(existing) = registry.get_mut(&id) {
+        if existing.key_existed != incoming.key_existed
+            || existing.exists != incoming.exists
+            || existing.kind != incoming.kind
+            || existing.value != incoming.value
+        {
+            return Err(format!("Conflicting registry baselines for {id}"));
+        }
+        if existing.owners.is_empty() != incoming.owners.is_empty() {
+            return Err(format!("Conflicting registry rollback scope for {id}"));
+        }
+        for owner in incoming.owners {
+            if !existing.owners.contains(&owner) {
+                existing.owners.push(owner);
+            }
+        }
     } else {
-        k.eq_ignore_ascii_case(target_id)
-    };
-    key_matches || canonical_registry_id(&v.path, &v.name) == target_id
+        registry.insert(id, incoming);
+    }
+    Ok(())
+}
+
+fn deserialize_registry_map<'de, D>(
+    deserializer: D,
+) -> Result<IndexMap<String, RegistrySnapshotEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct RegistryVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for RegistryVisitor {
+        type Value = IndexMap<String, RegistrySnapshotEntry>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of original registry values")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut normalized = IndexMap::new();
+            while let Some((_, entry)) = map.next_entry::<String, RegistrySnapshotEntry>()? {
+                merge_registry_baseline(&mut normalized, entry)
+                    .map_err(serde::de::Error::custom)?;
+            }
+            Ok(normalized)
+        }
+    }
+
+    deserializer.deserialize_map(RegistryVisitor)
 }
 
 impl Snapshot {
@@ -440,30 +488,12 @@ impl Snapshot {
         name: &str,
     ) -> Option<&mut RegistrySnapshotEntry> {
         let target_id = canonical_registry_id(path, name);
-        if self.registry.contains_key(&target_id) {
-            return self.registry.get_mut(&target_id);
-        }
-        self.registry.iter_mut().find_map(|(k, v)| {
-            if registry_entry_matches(k, v, &target_id) {
-                Some(v)
-            } else {
-                None
-            }
-        })
+        self.registry.get_mut(&target_id)
     }
 
     pub fn find_registry_entry(&self, path: &str, name: &str) -> Option<&RegistrySnapshotEntry> {
         let target_id = canonical_registry_id(path, name);
-        if let Some(entry) = self.registry.get(&target_id) {
-            return Some(entry);
-        }
-        self.registry.iter().find_map(|(k, v)| {
-            if registry_entry_matches(k, v, &target_id) {
-                Some(v)
-            } else {
-                None
-            }
-        })
+        self.registry.get(&target_id)
     }
 
     pub fn find_service_entry_mut(&mut self, name: &str) -> Option<&mut ServiceSnapshotEntry> {
@@ -678,6 +708,102 @@ mod tests {
     use super::*;
 
     #[test]
+    fn duplicate_snapshot_registry_aliases_preserve_owners_and_reject_conflicts() {
+        let first = RegistrySnapshotEntry {
+            path: r"HKCU:\Software\Demo".to_string(),
+            name: "Example".to_string(),
+            key_existed: true,
+            exists: true,
+            kind: Some("DWord".to_string()),
+            value: Some(serde_json::json!(1)),
+            owners: vec!["first".to_string()],
+        };
+        let mut second = first.clone();
+        second.path = r"Registry::HKCU:/software/demo".to_string();
+        second.name = "EXAMPLE".to_string();
+        second.owners = vec!["second".to_string()];
+        let fixture = |duplicate: &RegistrySnapshotEntry| {
+            let base = serde_json::to_string(&Snapshot::default()).unwrap();
+            let first = serde_json::to_string(&first).unwrap();
+            let second = serde_json::to_string(duplicate).unwrap();
+            let records = format!(r#""Registry":{{"same":{first},"same":{second}}}"#);
+            assert!(base.contains(r#""Registry":{}"#));
+            serde_json::from_str::<Snapshot>(&base.replacen(r#""Registry":{}"#, &records, 1))
+        };
+
+        let loaded = fixture(&second).unwrap();
+        assert_eq!(loaded.registry.len(), 1);
+        let entry = loaded.registry.values().next().unwrap();
+        assert_eq!(entry.path, first.path);
+        assert_eq!(entry.owners, vec!["first", "second"]);
+
+        let mut ambiguous = second.clone();
+        ambiguous.owners.clear();
+        assert!(fixture(&ambiguous)
+            .unwrap_err()
+            .to_string()
+            .contains("Conflicting registry rollback scope"));
+        second.value = Some(serde_json::json!(2));
+        assert!(fixture(&second)
+            .unwrap_err()
+            .to_string()
+            .contains("Conflicting registry baselines"));
+    }
+
+    use serde_json::json;
+
+    #[test]
+    fn test_deserialize_snapshot_normalizes_legacy_registry_keys() {
+        let raw = json!({
+            "Version": 3,
+            "CreatedAt": "2026-01-01T00:00:00Z",
+            "Status": "Completed",
+            "Options": ["safe"],
+            "Registry": {
+                "HKCU:/Software/WinTweakLegacy/SubKey|LegacyVal": {
+                    "Path": "HKCU:\\Software\\WinTweakLegacy\\SubKey",
+                    "Name": "LegacyVal",
+                    "KeyExisted": true,
+                    "Exists": true,
+                    "Kind": "DWord",
+                    "Value": 1,
+                    "Owners": ["safe"]
+                },
+                "Microsoft.PowerShell.Core\\Registry::HKLM\\SOFTWARE\\Policies\\Test|PrefixedVal": {
+                    "Path": "HKLM:\\SOFTWARE\\Policies\\Test",
+                    "Name": "PrefixedVal",
+                    "KeyExisted": true,
+                    "Exists": false,
+                    "Kind": null,
+                    "Value": null,
+                    "Owners": ["safe"]
+                }
+            }
+        });
+
+        let mut snap: Snapshot = serde_json::from_value(raw).unwrap();
+        assert!(snap
+            .registry
+            .contains_key("hkcu:\\software\\wintweaklegacy\\subkey|legacyval"));
+        assert!(snap
+            .registry
+            .contains_key("hklm:\\software\\policies\\test|prefixedval"));
+
+        assert!(snap
+            .find_registry_entry("HKCU:\\Software\\WinTweakLegacy\\SubKey", "LegacyVal")
+            .is_some());
+        assert!(snap
+            .find_registry_entry_mut("Registry::HKLM/SOFTWARE/Policies/Test", "PREFIXEDVAL")
+            .is_some());
+        assert!(snap
+            .find_registry_entry("HKCU:\\Software\\WinTweakLegacy\\SubKey", "MissingVal")
+            .is_none());
+        assert!(snap
+            .find_registry_entry_mut("HKCU:\\Software\\WinTweakLegacy\\SubKey", "MissingVal")
+            .is_none());
+    }
+
+    #[test]
     fn test_canonical_registry_id_hklm_aliases_and_trailing_slashes() {
         let expected = r"hklm:\path|myvalue";
         for path in [
@@ -752,9 +878,9 @@ mod tests {
 
     #[test]
     fn test_snapshot_find_registry_entry_matches_legacy_keys_and_entry_fields() {
-        let mut snap = Snapshot::default();
+        let mut raw_snap = Snapshot::default();
         // Legacy map key with unnormalized hive alias + trailing backslash
-        snap.registry.insert(
+        raw_snap.registry.insert(
             r"HKEY_LOCAL_MACHINE\Software\Legacy\|ValA".to_string(),
             RegistrySnapshotEntry {
                 path: r"HKEY_LOCAL_MACHINE\Software\Legacy\".to_string(),
@@ -767,7 +893,7 @@ mod tests {
             },
         );
         // Opaque map key whose entry path/name carry the actual target
-        snap.registry.insert(
+        raw_snap.registry.insert(
             "opaque_legacy_key_0".to_string(),
             RegistrySnapshotEntry {
                 path: r"Microsoft.PowerShell.Core\Registry::HKEY_CURRENT_USER\Software\Opaque\"
@@ -780,6 +906,8 @@ mod tests {
                 owners: vec!["opt2".to_string()],
             },
         );
+        let mut snap: Snapshot =
+            serde_json::from_str(&serde_json::to_string(&raw_snap).unwrap()).unwrap();
 
         assert!(snap
             .find_registry_entry(r"HKLM:\Software\Legacy", "vala")

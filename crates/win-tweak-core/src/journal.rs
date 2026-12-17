@@ -1,7 +1,7 @@
 use crate::error::{Result, TweakError};
 use crate::models::{
-    canonical_registry_id, BcdSnapshotEntry, RegistrySnapshotEntry, ServiceSnapshotEntry, Snapshot,
-    SnapshotSummary,
+    canonical_registry_id, merge_registry_baseline, BcdSnapshotEntry, RegistrySnapshotEntry,
+    ServiceSnapshotEntry, Snapshot, SnapshotSummary,
 };
 use crate::registry::{
     reg_get_raw, reg_get_raw_with_key_status, reg_remove_key_if_empty, reg_remove_value,
@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -98,11 +99,19 @@ enum WalRecord {
     },
 }
 
+fn apply_batch_in_order<T>(entries: &[T], mut apply: impl FnMut(&T) -> Result<()>) -> Result<()> {
+    for entry in entries {
+        apply(entry)?;
+    }
+    Ok(())
+}
+
 impl WalRecord {
-    fn apply(&self, snapshot: &mut Snapshot) {
+    fn apply(&self, snapshot: &mut Snapshot) -> Result<()> {
         match self {
-            Self::Registry { id, entry } => {
-                snapshot.registry.insert(id.clone(), entry.clone());
+            Self::Registry { entry, .. } => {
+                merge_registry_baseline(&mut snapshot.registry, entry.clone())
+                    .map_err(TweakError::Journal)?;
             }
             Self::AddRegistryOwner { path, name, owner } => {
                 if let Some(entry) = snapshot.find_registry_entry_mut(path, name) {
@@ -219,6 +228,7 @@ impl WalRecord {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -228,8 +238,10 @@ struct ActiveSnapshot {
     wal_path: PathBuf,
     wal_file: fs::File,
     wal_synced_len: u64,
+    wal_failed: bool,
     provisioned_journal_failed: bool,
     pending_wal_records: Vec<WalRecord>,
+    wal_encode_buf: Vec<u8>,
     base_snapshot_bytes: u64,
 }
 
@@ -250,7 +262,7 @@ struct RestoreSnapshotOutcome {
     errors: Vec<String>,
 }
 
-struct RestoreFlagGuard<'a>(&'a Mutex<bool>);
+struct RestoreFlagGuard<'a>(&'a AtomicBool);
 
 fn add_owner(owners: &mut Vec<String>, current_key: Option<&str>) -> bool {
     let Some(key) = current_key else {
@@ -805,7 +817,7 @@ fn check_newer_snapshot_overlaps(
 
 impl<'a> Drop for RestoreFlagGuard<'a> {
     fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -880,12 +892,13 @@ impl Drop for SnapshotAbortGuard<'_> {
 pub struct Journal {
     snapshot_dir: PathBuf,
     active_snapshot: Mutex<Option<ActiveSnapshot>>,
-    baseline_pending: std::sync::atomic::AtomicBool,
-    snapshot_rewrite_count: std::sync::atomic::AtomicUsize,
+    baseline_pending: AtomicBool,
+    snapshot_rewrite_count: AtomicUsize,
+    wal_flush_count: AtomicUsize,
     active_lock: Mutex<Option<JournalLock>>,
     current_key: Mutex<Option<String>>,
-    is_restoring: Mutex<bool>,
-    dry_run: Mutex<bool>,
+    is_restoring: AtomicBool,
+    dry_run: AtomicBool,
     recorded_diffs: Mutex<IndexMap<String, crate::models::RegistryDiffItem>>,
     applied_tcp_params: Mutex<HashMap<String, String>>,
 }
@@ -921,11 +934,12 @@ impl Journal {
             snapshot_dir: dir,
             active_snapshot: Mutex::new(None),
             active_lock: Mutex::new(None),
-            baseline_pending: std::sync::atomic::AtomicBool::new(false),
-            snapshot_rewrite_count: std::sync::atomic::AtomicUsize::new(0),
+            baseline_pending: AtomicBool::new(false),
+            snapshot_rewrite_count: AtomicUsize::new(0),
+            wal_flush_count: AtomicUsize::new(0),
             current_key: Mutex::new(None),
-            is_restoring: Mutex::new(false),
-            dry_run: Mutex::new(dry_run),
+            is_restoring: AtomicBool::new(false),
+            dry_run: AtomicBool::new(dry_run),
             recorded_diffs: Mutex::new(IndexMap::new()),
             applied_tcp_params: Mutex::new(HashMap::new()),
         }
@@ -933,8 +947,12 @@ impl Journal {
 
     #[doc(hidden)]
     pub fn snapshot_rewrite_count(&self) -> usize {
-        self.snapshot_rewrite_count
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.snapshot_rewrite_count.load(Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn wal_flush_count(&self) -> usize {
+        self.wal_flush_count.load(Ordering::Relaxed)
     }
 
     pub(crate) fn wal_path_for(snapshot_path: &Path) -> PathBuf {
@@ -968,11 +986,11 @@ impl Journal {
     }
 
     pub fn set_dry_run(&self, dry_run: bool) {
-        *self.dry_run.lock().unwrap_or_else(|p| p.into_inner()) = dry_run;
+        self.dry_run.store(dry_run, Ordering::Release);
     }
 
     pub fn is_dry_run(&self) -> bool {
-        *self.dry_run.lock().unwrap_or_else(|p| p.into_inner())
+        self.dry_run.load(Ordering::Acquire)
     }
 
     pub fn clear_recorded_diffs(&self) {
@@ -1125,8 +1143,8 @@ impl Journal {
             ..Default::default()
         };
 
-        // Write initial InProgress snapshot to disk atomically
-        let base_snapshot_bytes = self.write_snapshot_to_disk(&path, &snapshot)?;
+        // Write initial InProgress snapshot to disk atomically while `_dir_guards` pins `snapshot_dir`.
+        let base_snapshot_bytes = self.write_snapshot_to_disk_verified(&path, &snapshot)?;
 
         let wal_file = match crate::snapshot_security::create_protected_wal_file(&wal_path) {
             Ok(file) => file,
@@ -1136,8 +1154,7 @@ impl Journal {
             }
         };
 
-        self.baseline_pending
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.baseline_pending.store(false, Ordering::Relaxed);
         self.applied_tcp_params
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1149,8 +1166,10 @@ impl Journal {
             wal_path,
             wal_file,
             wal_synced_len: 0,
+            wal_failed: false,
             provisioned_journal_failed: false,
             pending_wal_records: Vec::new(),
+            wal_encode_buf: Vec::new(),
             base_snapshot_bytes,
         });
         Ok(path)
@@ -1200,23 +1219,32 @@ impl Journal {
             .active_snapshot
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(state) = active.as_ref() {
+        if let Some(state) = active.as_mut() {
             if state.provisioned_journal_failed {
                 return Err(TweakError::Journal(
                     "Cannot complete a snapshot after provisioned-package journal persistence failed."
                         .to_string(),
                 ));
             }
-            let mut completed = state.snapshot.clone();
-            completed.status = status.to_string();
-            completed.notes.extend_from_slice(notes);
-            self.write_snapshot_to_disk(&state.path, &completed)?;
+            if state.wal_failed {
+                return Err(TweakError::Journal(
+                    "Cannot complete a snapshot after a WAL error; the durable log remains available for recovery."
+                        .to_string(),
+                ));
+            }
+            let prev_status = std::mem::replace(&mut state.snapshot.status, status.to_string());
+            let prev_notes_len = state.snapshot.notes.len();
+            state.snapshot.notes.extend_from_slice(notes);
+            if let Err(e) = self.write_snapshot_to_disk(&state.path, &state.snapshot) {
+                state.snapshot.status = prev_status;
+                state.snapshot.notes.truncate(prev_notes_len);
+                return Err(e);
+            }
 
             let finished = active.take().unwrap();
             let wal_path = finished.wal_path;
             drop(finished.wal_file);
-            self.baseline_pending
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.baseline_pending.store(false, Ordering::Relaxed);
             self.applied_tcp_params
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1257,7 +1285,7 @@ impl Journal {
     }
 
     fn should_skip_capture(&self) -> bool {
-        *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) || self.is_dry_run()
+        self.is_restoring.load(Ordering::Acquire) || self.is_dry_run()
     }
 
     fn with_active_snapshot_mut<T, F>(&self, f: F) -> Result<T>
@@ -1286,6 +1314,50 @@ impl Journal {
         Ok(result)
     }
 
+    fn record_dry_run_set_reg(&self, path: &str, name: &str, value: &Value, kind: &str) {
+        let cur_opt = reg_get_raw(path, name).ok().flatten();
+        let (current_value, will_change) = match cur_opt {
+            Some((cur_kind, cur_val)) => {
+                let equiv = Self::values_equivalent(&cur_kind, kind, &cur_val, value);
+                (Some(cur_val), !equiv)
+            }
+            None => (None, true),
+        };
+
+        let tweak_key = self
+            .current_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_default();
+
+        let diff = crate::models::RegistryDiffItem {
+            tweak_key,
+            path: path.to_string(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            current_value,
+            proposed_value: value.clone(),
+            will_change,
+        };
+
+        let target_id = canonical_registry_id(path, name);
+        let mut diffs = self
+            .recorded_diffs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = diffs.get_mut(&target_id) {
+            existing.path = diff.path;
+            existing.name = diff.name;
+            existing.kind = diff.kind;
+            existing.proposed_value = diff.proposed_value;
+            existing.will_change = diff.will_change;
+            existing.tweak_key = diff.tweak_key;
+        } else {
+            diffs.insert(target_id, diff);
+        }
+    }
+
     pub fn save_registry_original_state(&self, path: &str, name: &str) -> Result<()> {
         self.save_registry_original_state_with(path, name, reg_get_raw_with_key_status)
     }
@@ -1303,28 +1375,61 @@ impl Journal {
             return Ok(());
         }
 
+        let id = canonical_registry_id(path, name);
+
+        {
+            let mut active_lock = self
+                .active_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let active_state = active_lock.as_mut().ok_or_else(|| {
+                TweakError::Journal(
+                    "A saved configuration transaction is required before changing settings."
+                        .to_string(),
+                )
+            })?;
+
+            if let Some(entry) = active_state.snapshot.registry.get_mut(&id) {
+                let current_key_val = self
+                    .current_key
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let record = if add_owner(&mut entry.owners, current_key_val.as_deref()) {
+                    vec![WalRecord::AddRegistryOwner {
+                        path: entry.path.clone(),
+                        name: entry.name.clone(),
+                        owner: current_key_val.unwrap(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                return self.persist_wal_records(active_state, record);
+            }
+        }
+
+        // Probe Windows Registry without holding `active_snapshot`.
+        let (key_existed, raw_opt) = read_baseline(path, name)?;
+        let (exists, kind, value) = match raw_opt {
+            Some((k, v)) => {
+                crate::registry::encode_reg_value(path, name, &v, &k)?;
+                (true, Some(k), Some(v))
+            }
+            None => (false, None, None),
+        };
+
         self.with_active_snapshot_mut(|snapshot, current_key| {
-            let record = if let Some(entry) = snapshot.find_registry_entry_mut(path, name) {
+            let record = if let Some(entry) = snapshot.registry.get_mut(&id) {
                 if add_owner(&mut entry.owners, current_key) {
                     Some(WalRecord::AddRegistryOwner {
-                        path: path.to_string(),
-                        name: name.to_string(),
+                        path: entry.path.clone(),
+                        name: entry.name.clone(),
                         owner: current_key.unwrap().to_string(),
                     })
                 } else {
                     None
                 }
             } else {
-                let (key_existed, raw_opt) = read_baseline(path, name)?;
-
-                let (exists, kind, value) = match raw_opt {
-                    Some((k, v)) => {
-                        crate::registry::encode_reg_value(path, name, &v, &k)?;
-                        (true, Some(k), Some(v))
-                    }
-                    None => (false, None, None),
-                };
-
                 let entry = RegistrySnapshotEntry {
                     path: path.to_string(),
                     name: name.to_string(),
@@ -1334,13 +1439,18 @@ impl Journal {
                     value,
                     owners: initial_owners(current_key),
                 };
-
-                let id = canonical_registry_id(path, name);
                 snapshot.registry.insert(id.clone(), entry.clone());
                 Some(WalRecord::Registry { id, entry })
             };
 
             Ok((record.into_iter().collect(), ()))
+        })
+    }
+
+    /// Applies writes in order, capturing each target immediately before attempting its write.
+    pub fn set_reg_batch(&self, entries: &[(&str, &str, Value, &str)]) -> Result<()> {
+        apply_batch_in_order(entries, |(path, name, value, kind)| {
+            self.set_reg(path, name, value, kind)
         })
     }
 
@@ -1357,47 +1467,7 @@ impl Journal {
 
     pub fn set_reg(&self, path: &str, name: &str, value: &Value, kind: &str) -> Result<()> {
         if self.is_dry_run() {
-            let cur_opt = reg_get_raw(path, name).ok().flatten();
-            let (current_value, will_change) = match cur_opt {
-                Some((cur_kind, cur_val)) => {
-                    let equiv = Self::values_equivalent(&cur_kind, kind, &cur_val, value);
-                    (Some(cur_val), !equiv)
-                }
-                None => (None, true),
-            };
-
-            let tweak_key = self
-                .current_key
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone()
-                .unwrap_or_default();
-
-            let diff = crate::models::RegistryDiffItem {
-                tweak_key,
-                path: path.to_string(),
-                name: name.to_string(),
-                kind: kind.to_string(),
-                current_value,
-                proposed_value: value.clone(),
-                will_change,
-            };
-
-            let target_id = canonical_registry_id(path, name);
-            let mut diffs = self
-                .recorded_diffs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = diffs.get_mut(&target_id) {
-                existing.path = diff.path;
-                existing.name = diff.name;
-                existing.kind = diff.kind;
-                existing.proposed_value = diff.proposed_value;
-                existing.will_change = diff.will_change;
-                existing.tweak_key = diff.tweak_key;
-            } else {
-                diffs.insert(target_id, diff);
-            }
+            self.record_dry_run_set_reg(path, name, value, kind);
             return Ok(());
         }
 
@@ -1453,11 +1523,92 @@ impl Journal {
         crate::registry::reg_values_equivalent(cur_kind, prop_kind, cur, prop)
     }
 
+    fn probe_service_baseline(name: &str) -> Result<ServiceSnapshotEntry> {
+        let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", name);
+        let (exists, start_value) = reg_get_raw_with_key_status(&reg_path, "Start")?;
+        if !exists {
+            return Ok(ServiceSnapshotEntry {
+                name: name.to_string(),
+                start_mode: "Unknown".to_string(),
+                status: "NotFound".to_string(),
+                has_delayed_auto_start: false,
+                delayed_auto_start: 0,
+                owners: Vec::new(),
+            });
+        }
+        let dword = |field: &str, value: Option<(String, Value)>| -> Result<u32> {
+            value
+                .filter(|(kind, _)| kind == "DWord")
+                .and_then(|(_, val)| val.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    TweakError::Service(format!("Missing or invalid {name} {field} baseline"))
+                })
+        };
+        let start_mode = dword("Start", start_value)?.to_string();
+        if Self::parse_allowed_service_startup_mode(&start_mode, "").is_none() {
+            return Err(TweakError::Service(format!(
+                "Unsupported startup mode {start_mode} for {name}"
+            )));
+        }
+        let delayed = reg_get_raw(&reg_path, "DelayedAutoStart")?;
+        let has_delayed = delayed.is_some();
+        let delayed_val = if has_delayed {
+            dword("DelayedAutoStart", delayed)?
+        } else {
+            0
+        };
+        let runtime_status = crate::services::query_service_status(name)?;
+        crate::services::service_was_running(name, &runtime_status)?;
+
+        Ok(ServiceSnapshotEntry {
+            name: name.to_string(),
+            start_mode,
+            status: runtime_status,
+            has_delayed_auto_start: has_delayed,
+            delayed_auto_start: delayed_val,
+            owners: Vec::new(),
+        })
+    }
+
     pub fn save_service_original_state(&self, name: &str) -> Result<()> {
         crate::services::validate_service_write_target(name)?;
         if self.should_skip_capture() {
             return Ok(());
         }
+
+        {
+            let mut active_lock = self
+                .active_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let active_state = active_lock.as_mut().ok_or_else(|| {
+                TweakError::Journal(
+                    "A saved configuration transaction is required before changing settings."
+                        .to_string(),
+                )
+            })?;
+
+            if let Some(entry) = active_state.snapshot.find_service_entry_mut(name) {
+                let current_key_val = self
+                    .current_key
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let record = if add_owner(&mut entry.owners, current_key_val.as_deref()) {
+                    vec![WalRecord::AddServiceOwner {
+                        name: name.to_string(),
+                        owner: current_key_val.unwrap(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                return self.persist_wal_records(active_state, record);
+            }
+        }
+
+        // Probe service registry and SCM outside `active_snapshot`.
+        let mut probed = Self::probe_service_baseline(name)?;
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
             let record = if let Some(entry) = snapshot.find_service_entry_mut(name) {
@@ -1470,57 +1621,10 @@ impl Journal {
                     None
                 }
             } else {
-                let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", name);
-                let (exists, start_value) = reg_get_raw_with_key_status(&reg_path, "Start")?;
-                let entry = if !exists {
-                    ServiceSnapshotEntry {
-                        name: name.to_string(),
-                        start_mode: "Unknown".to_string(),
-                        status: "NotFound".to_string(),
-                        has_delayed_auto_start: false,
-                        delayed_auto_start: 0,
-                        owners: initial_owners(current_key),
-                    }
-                } else {
-                    let dword = |field: &str, value: Option<(String, Value)>| -> Result<u32> {
-                        value
-                            .filter(|(kind, _)| kind == "DWord")
-                            .and_then(|(_, val)| val.as_u64())
-                            .and_then(|v| u32::try_from(v).ok())
-                            .ok_or_else(|| {
-                                TweakError::Service(format!(
-                                    "Missing or invalid {name} {field} baseline"
-                                ))
-                            })
-                    };
-                    let start_mode = dword("Start", start_value)?.to_string();
-                    if Self::parse_allowed_service_startup_mode(&start_mode, "").is_none() {
-                        return Err(TweakError::Service(format!(
-                            "Unsupported startup mode {start_mode} for {name}"
-                        )));
-                    }
-                    let delayed = reg_get_raw(&reg_path, "DelayedAutoStart")?;
-                    let has_delayed = delayed.is_some();
-                    let delayed_val = if has_delayed {
-                        dword("DelayedAutoStart", delayed)?
-                    } else {
-                        0
-                    };
-                    let runtime_status = crate::services::query_service_status(name)?;
-                    crate::services::service_was_running(name, &runtime_status)?;
-
-                    ServiceSnapshotEntry {
-                        name: name.to_string(),
-                        start_mode,
-                        status: runtime_status,
-                        has_delayed_auto_start: has_delayed,
-                        delayed_auto_start: delayed_val,
-                        owners: initial_owners(current_key),
-                    }
-                };
+                probed.owners = initial_owners(current_key);
                 let key = name.to_string();
-                snapshot.services.insert(key.clone(), entry.clone());
-                Some(WalRecord::Service { key, entry })
+                snapshot.services.insert(key.clone(), probed.clone());
+                Some(WalRecord::Service { key, entry: probed })
             };
 
             Ok((record.into_iter().collect(), ()))
@@ -1542,58 +1646,114 @@ impl Journal {
         crate::services::ServiceManager::set_service_startup(name, startup_type)
     }
 
-    fn capture_power_setting(&self, subgroup: &str, setting: &str) -> Result<String> {
-        self.with_active_snapshot_mut(|snapshot, current_key| {
-            let key_id = format!("{}/{}", subgroup, setting).to_ascii_lowercase();
+    fn capture_power_settings_batch(&self, pairs: &[(&str, &str)]) -> Result<String> {
+        let key_ids: Vec<String> = pairs
+            .iter()
+            .map(|(subgroup, setting)| format!("{}/{}", subgroup, setting).to_ascii_lowercase())
+            .collect();
 
-            let existing_setting = snapshot
-                .power
-                .as_ref()
-                .map(|p| p.settings.contains_key(&key_id))
-                .unwrap_or(false);
+        let (existing_scheme, missing): (Option<String>, Vec<(usize, &str, &str)>) = {
+            let mut active_lock = self
+                .active_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let active_state = active_lock.as_mut().ok_or_else(|| {
+                TweakError::Journal(
+                    "A saved configuration transaction is required before changing settings."
+                        .to_string(),
+                )
+            })?;
 
-            let scheme_to_init = if snapshot.power.is_none() {
-                Some(crate::power::get_active_power_scheme()?)
-            } else {
-                None
-            };
-
-            let new_setting_entry = if !existing_setting {
-                let active_scheme = match (&snapshot.power, &scheme_to_init) {
-                    (Some(p), _) if !p.scheme.is_empty() => p.scheme.clone(),
-                    (_, Some(s)) => s.clone(),
-                    _ => crate::power::get_active_power_scheme()?,
-                };
-                let (ac, dc) =
-                    crate::power::get_power_setting_value(&active_scheme, subgroup, setting)?;
-                if ac.is_none() {
-                    return Err(TweakError::Power(format!(
-                        "Cannot change {setting} without its original AC value"
-                    )));
+            let mut missing = Vec::new();
+            let mut seen_missing: HashSet<&str> = HashSet::new();
+            for (idx, (subgroup, setting)) in pairs.iter().enumerate() {
+                let key_id = key_ids[idx].as_str();
+                let present = active_state
+                    .snapshot
+                    .power
+                    .as_ref()
+                    .is_some_and(|p| p.settings.contains_key(key_id));
+                if !present && seen_missing.insert(key_id) {
+                    missing.push((idx, *subgroup, *setting));
                 }
-                Some(crate::models::PowerSettingEntry {
-                    scheme_guid: active_scheme,
+            }
+
+            if let Some(power_snap) = active_state.snapshot.power.as_mut() {
+                if missing.is_empty() {
+                    let current_key_val = self
+                        .current_key
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    let current_key = current_key_val.as_deref();
+                    let mut records = Vec::new();
+                    if add_owner(&mut power_snap.owners, current_key) {
+                        records.push(WalRecord::AddPowerOwner {
+                            owner: current_key.unwrap().to_string(),
+                        });
+                    }
+                    for key_id in &key_ids {
+                        if let Some(entry) = power_snap.settings.get_mut(key_id) {
+                            if add_owner(&mut entry.owners, current_key) {
+                                records.push(WalRecord::AddPowerSettingOwner {
+                                    key: key_id.clone(),
+                                    owner: current_key.unwrap().to_string(),
+                                });
+                            }
+                        }
+                    }
+                    let scheme = power_snap.scheme.clone();
+                    self.persist_wal_records(active_state, records)?;
+                    return Ok(scheme);
+                }
+                let scheme = (!power_snap.scheme.is_empty()).then(|| power_snap.scheme.clone());
+                (scheme, missing)
+            } else {
+                (None, missing)
+            }
+        };
+
+        // Probe active power scheme and missing settings outside `active_snapshot`.
+        let active_scheme = match existing_scheme {
+            Some(s) => s,
+            None => crate::power::get_active_power_scheme()?,
+        };
+
+        let mut probed: HashMap<usize, crate::models::PowerSettingEntry> =
+            HashMap::with_capacity(missing.len());
+        for (idx, subgroup, setting) in missing {
+            let (ac, dc) =
+                crate::power::get_power_setting_value(&active_scheme, subgroup, setting)?;
+            if ac.is_none() {
+                return Err(TweakError::Power(format!(
+                    "Cannot change {setting} without its original AC value"
+                )));
+            }
+            probed.insert(
+                idx,
+                crate::models::PowerSettingEntry {
+                    scheme_guid: active_scheme.clone(),
                     subgroup_guid: subgroup.to_string(),
                     setting_guid: setting.to_string(),
                     ac_value_index: ac,
                     dc_value_index: dc,
                     exists: ac.is_some() || dc.is_some(),
-                    owners: initial_owners(current_key),
-                })
-            } else {
-                None
-            };
+                    owners: Vec::new(),
+                },
+            );
+        }
 
+        // Commit power init, owner updates, and all probed settings in one WAL flush.
+        self.with_active_snapshot_mut(|snapshot, current_key| {
             let mut records = Vec::new();
             let power_snap = match snapshot.power {
                 Some(ref mut power) => power,
                 None => {
-                    let scheme = scheme_to_init.unwrap();
                     records.push(WalRecord::PowerInit {
-                        scheme: scheme.clone(),
+                        scheme: active_scheme.clone(),
                     });
                     snapshot.power.insert(crate::models::PowerSnapshot {
-                        scheme,
+                        scheme: active_scheme.clone(),
                         owners: vec![],
                         created_schemes: vec![],
                         settings: IndexMap::new(),
@@ -1607,14 +1767,20 @@ impl Journal {
                 });
             }
 
-            if let Some(entry) = new_setting_entry {
-                power_snap.settings.insert(key_id.clone(), entry.clone());
-                records.push(WalRecord::PowerSetting { key: key_id, entry });
-            } else if let Some(entry) = power_snap.settings.get_mut(&key_id) {
-                if add_owner(&mut entry.owners, current_key) {
-                    records.push(WalRecord::AddPowerSettingOwner {
-                        key: key_id,
-                        owner: current_key.unwrap().to_string(),
+            for (idx, key_id) in key_ids.iter().enumerate() {
+                if let Some(entry) = power_snap.settings.get_mut(key_id) {
+                    if add_owner(&mut entry.owners, current_key) {
+                        records.push(WalRecord::AddPowerSettingOwner {
+                            key: key_id.clone(),
+                            owner: current_key.unwrap().to_string(),
+                        });
+                    }
+                } else if let Some(mut entry) = probed.remove(&idx) {
+                    entry.owners = initial_owners(current_key);
+                    power_snap.settings.insert(key_id.clone(), entry.clone());
+                    records.push(WalRecord::PowerSetting {
+                        key: key_id.clone(),
+                        entry,
                     });
                 }
             }
@@ -1624,12 +1790,23 @@ impl Journal {
         })
     }
 
+    fn capture_power_setting(&self, subgroup: &str, setting: &str) -> Result<String> {
+        self.capture_power_settings_batch(&[(subgroup, setting)])
+    }
+
     pub fn set_power_setting(&self, subgroup: &str, setting: &str, value: u32) -> Result<()> {
         if self.is_dry_run() {
             return Ok(());
         }
         let scheme = self.capture_power_setting(subgroup, setting)?;
         crate::power::set_scheme_values(&scheme, &[(subgroup, setting, value)])
+    }
+
+    /// Applies power values in order, capturing each target before the corresponding write.
+    pub fn set_power_settings_batch(&self, settings: &[(&str, &str, u32)]) -> Result<()> {
+        apply_batch_in_order(settings, |&(subgroup, setting, value)| {
+            self.set_power_setting(subgroup, setting, value)
+        })
     }
 
     pub fn save_bcd_original_state(&self, name: &str) -> Result<()> {
@@ -1643,6 +1820,54 @@ impl Journal {
             )));
         }
 
+        {
+            let mut active_lock = self
+                .active_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let active_state = active_lock.as_mut().ok_or_else(|| {
+                TweakError::Journal(
+                    "A saved configuration transaction is required before changing settings."
+                        .to_string(),
+                )
+            })?;
+
+            if let Some(entry) = active_state.snapshot.find_bcd_entry_mut(name) {
+                let current_key_val = self
+                    .current_key
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let record = if add_owner(&mut entry.owners, current_key_val.as_deref()) {
+                    vec![WalRecord::AddBcdOwner {
+                        name: name.to_string(),
+                        owner: current_key_val.unwrap(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                return self.persist_wal_records(active_state, record);
+            }
+        }
+
+        // Query BCD state outside `active_snapshot`.
+        let parsed = crate::bcd::query_bcd_value(name)?;
+        let exists = parsed.is_some();
+        let value = match parsed.filter(|v| !v.is_empty()) {
+            None => None,
+            Some(raw) => match crate::bcd::normalize_bcd_boolean(&raw) {
+                Some(canonical) => Some(canonical.to_string()),
+                None => {
+                    // Refuse to record any non-canonical value that could not be passed
+                    // back to `bcdedit /set` on rollback.
+                    return Err(TweakError::Bcd(format!(
+                        "Cannot record the current value of BCD element {name} ('{raw}'); \
+                         refusing to change it because it could not be restored"
+                    )));
+                }
+            },
+        };
+
         self.with_active_snapshot_mut(|snapshot, current_key| {
             let record = if let Some(entry) = snapshot.find_bcd_entry_mut(name) {
                 if add_owner(&mut entry.owners, current_key) {
@@ -1654,23 +1879,6 @@ impl Journal {
                     None
                 }
             } else {
-                let parsed = crate::bcd::query_bcd_value(name)?;
-                let exists = parsed.is_some();
-                let value = match parsed.filter(|v| !v.is_empty()) {
-                    None => None,
-                    Some(raw) => match crate::bcd::normalize_bcd_boolean(&raw) {
-                        Some(canonical) => Some(canonical.to_string()),
-                        None => {
-                            // Refuse to record any non-canonical value that could not be passed
-                            // back to `bcdedit /set` on rollback.
-                            return Err(TweakError::Bcd(format!(
-                                "Cannot record the current value of BCD element {name} ('{raw}'); \
-                                 refusing to change it because it could not be restored"
-                            )));
-                        }
-                    },
-                };
-
                 let entry = BcdSnapshotEntry {
                     name: name.to_string(),
                     exists,
@@ -1712,6 +1920,38 @@ impl Journal {
             return Ok(());
         }
 
+        {
+            let mut active_lock = self
+                .active_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let active_state = active_lock.as_mut().ok_or_else(|| {
+                TweakError::Journal(
+                    "A saved configuration transaction is required before changing settings."
+                        .to_string(),
+                )
+            })?;
+
+            if let Some(entry) = active_state.snapshot.tcp.as_mut() {
+                let current_key_val = self
+                    .current_key
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let record = if add_owner(&mut entry.owners, current_key_val.as_deref()) {
+                    vec![WalRecord::AddTcpOwner {
+                        owner: current_key_val.unwrap(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                return self.persist_wal_records(active_state, record);
+            }
+        }
+
+        // Query TCP global settings (netsh subprocess) outside `active_snapshot`.
+        let settings = crate::network::query_tcp_global_settings();
+
         self.with_active_snapshot_mut(|snapshot, current_key| {
             let record = if let Some(entry) = snapshot.tcp.as_mut() {
                 if add_owner(&mut entry.owners, current_key) {
@@ -1722,8 +1962,6 @@ impl Journal {
                     None
                 }
             } else {
-                let settings = crate::network::query_tcp_global_settings();
-
                 let entry = crate::models::TcpGlobalSnapshotEntry {
                     autotuninglevel: settings.autotuninglevel,
                     ecncapability: settings.ecncapability,
@@ -1778,6 +2016,51 @@ impl Journal {
     }
 
     pub(crate) fn capture_dns_state(&self, interface_alias: &str, guid: uuid::Uuid) -> Result<()> {
+        {
+            let mut active_lock = self
+                .active_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let active_state = active_lock.as_mut().ok_or_else(|| {
+                TweakError::Journal(
+                    "A saved configuration transaction is required before changing settings."
+                        .to_string(),
+                )
+            })?;
+
+            if let Some(entry) = active_state.snapshot.find_dns_entry_mut(interface_alias) {
+                if entry.interface_guid != guid.to_string() {
+                    return Err(TweakError::Network(format!(
+                        "Adapter identity changed for {interface_alias}"
+                    )));
+                }
+                let current_key_val = self
+                    .current_key
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let record = if add_owner(&mut entry.owners, current_key_val.as_deref()) {
+                    vec![WalRecord::AddDnsOwner {
+                        interface_alias: interface_alias.to_string(),
+                        owner: current_key_val.unwrap(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                return self.persist_wal_records(active_state, record);
+            }
+        }
+
+        // Probe DNS registry configuration outside `active_snapshot`.
+        let reg_path = crate::network::ipv4_interface_reg_path(guid);
+        let (exists, configured) = reg_get_raw_with_key_status(&reg_path, "NameServer")?;
+        if !exists {
+            return Err(TweakError::Network(format!(
+                "No IPv4 configuration for adapter {guid}"
+            )));
+        }
+        let server_addresses = crate::network::configured_ipv4_servers(configured)?;
+
         self.with_active_snapshot_mut(|snapshot, current_key| {
             let record = if let Some(entry) = snapshot.find_dns_entry_mut(interface_alias) {
                 if entry.interface_guid != guid.to_string() {
@@ -1794,14 +2077,6 @@ impl Journal {
                     None
                 }
             } else {
-                let reg_path = crate::network::ipv4_interface_reg_path(guid);
-                let (exists, configured) = reg_get_raw_with_key_status(&reg_path, "NameServer")?;
-                if !exists {
-                    return Err(TweakError::Network(format!(
-                        "No IPv4 configuration for adapter {guid}"
-                    )));
-                }
-                let server_addresses = crate::network::configured_ipv4_servers(configured)?;
                 let entry = crate::models::DnsSnapshotEntry {
                     interface_alias: interface_alias.to_string(),
                     interface_guid: guid.to_string(),
@@ -1881,7 +2156,10 @@ impl Journal {
                 "Provisioned package changes require an active recovery journal.".to_string(),
             )
         })?;
-        if state.provisioned_journal_failed || !state.pending_wal_records.is_empty() {
+        if state.wal_failed
+            || state.provisioned_journal_failed
+            || !state.pending_wal_records.is_empty()
+        {
             return Err(TweakError::Journal(
                 "Cannot record a provisioned package while a WAL write is unresolved.".to_string(),
             ));
@@ -1943,7 +2221,7 @@ impl Journal {
             state.provisioned_journal_failed = true;
             return Err(error);
         }
-        record.apply(&mut state.snapshot);
+        record.apply(&mut state.snapshot)?;
         Ok(())
     }
 
@@ -1953,28 +2231,45 @@ impl Journal {
         active: &mut ActiveSnapshot,
         new_records: Vec<WalRecord>,
     ) -> Result<()> {
-        use std::sync::atomic::Ordering::Relaxed;
+        if active.wal_failed {
+            return Err(TweakError::Journal(
+                "The active snapshot WAL previously failed".to_string(),
+            ));
+        }
+        let result = self.persist_wal_records_inner(active, new_records);
+        if result.is_err() {
+            active.wal_failed = true;
+        }
+        result
+    }
+
+    fn persist_wal_records_inner(
+        &self,
+        active: &mut ActiveSnapshot,
+        new_records: Vec<WalRecord>,
+    ) -> Result<()> {
         if !new_records.is_empty() {
             active.pending_wal_records.extend(new_records);
-            self.baseline_pending.store(true, Relaxed);
+            self.baseline_pending.store(true, Ordering::Relaxed);
         }
-        if active.pending_wal_records.is_empty() && !self.baseline_pending.load(Relaxed) {
+        if active.pending_wal_records.is_empty() && !self.baseline_pending.load(Ordering::Relaxed) {
             return Ok(());
         }
-        self.baseline_pending.store(true, Relaxed);
+        self.baseline_pending.store(true, Ordering::Relaxed);
 
         Self::ensure_not_reparse_point(&active.wal_path, "append to")?;
 
-        let mut buf = Vec::new();
+        active.wal_encode_buf.clear();
         for record in &active.pending_wal_records {
-            serde_json::to_writer(&mut buf, record)?;
-            buf.push(b'\n');
+            serde_json::to_writer(&mut active.wal_encode_buf, record)?;
+            active.wal_encode_buf.push(b'\n');
         }
 
+        let buf_len = active.wal_encode_buf.len() as u64;
         let projected_size = active
             .base_snapshot_bytes
             .saturating_add(active.wal_synced_len)
-            .saturating_add(buf.len() as u64);
+            .saturating_add(buf_len);
         if projected_size > MAX_SNAPSHOT_BYTES {
             return Err(TweakError::Journal(format!(
                 "Snapshot and WAL {:?} would exceed maximum allowed size ({} bytes).",
@@ -1986,7 +2281,7 @@ impl Journal {
             active
                 .wal_file
                 .seek(SeekFrom::Start(active.wal_synced_len))?;
-            active.wal_file.write_all(&buf)?;
+            active.wal_file.write_all(&active.wal_encode_buf)?;
             active.wal_file.flush()?;
             active.wal_file.sync_data()?;
             Ok(())
@@ -1998,13 +2293,22 @@ impl Journal {
             return Err(TweakError::Io(e));
         }
 
-        active.wal_synced_len = active.wal_synced_len.saturating_add(buf.len() as u64);
+        active.wal_synced_len = active.wal_synced_len.saturating_add(buf_len);
         active.pending_wal_records.clear();
-        self.baseline_pending.store(false, Relaxed);
+        self.baseline_pending.store(false, Ordering::Relaxed);
+        self.wal_flush_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     fn write_snapshot_to_disk(&self, path: &Path, snapshot: &Snapshot) -> Result<u64> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let _parent_guards = crate::snapshot_security::verify_directory_for_journal(parent)?;
+        self.write_snapshot_to_disk_verified(path, snapshot)
+    }
+
+    /// Writes `snapshot` atomically to `path`. Callers must already hold pinned directory
+    /// security guards from `verify_directory_for_journal` for `path`'s parent directory.
+    fn write_snapshot_to_disk_verified(&self, path: &Path, snapshot: &Snapshot) -> Result<u64> {
         if crate::cleaner::is_reparse_point(path) {
             return Err(TweakError::Safety(format!(
                 "Refusing to overwrite snapshot reparse point: {:?}",
@@ -2013,7 +2317,6 @@ impl Journal {
         }
 
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let _parent_guards = crate::snapshot_security::verify_directory_for_journal(parent)?;
         let temp_name = format!(".snapshot_{}.tmp", Uuid::new_v4().simple());
         let temp_path = parent.join(temp_name);
 
@@ -2039,8 +2342,7 @@ impl Journal {
             }
         };
 
-        self.snapshot_rewrite_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.snapshot_rewrite_count.fetch_add(1, Ordering::Relaxed);
         Ok(written_bytes)
     }
 
@@ -2059,7 +2361,7 @@ impl Journal {
                 continue;
             }
             let record: WalRecord = serde_json::from_slice(trimmed)?;
-            record.apply(snapshot);
+            record.apply(snapshot)?;
         }
         Ok(())
     }
@@ -2660,7 +2962,7 @@ impl Journal {
             });
         }
 
-        *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.is_restoring.store(true, Ordering::Release);
         let _restore_guard = RestoreFlagGuard(&self.is_restoring);
         let mut errors = Vec::new();
         let mut failed_keys: HashSet<String> = HashSet::new();
@@ -2683,11 +2985,7 @@ impl Journal {
         };
 
         // Restore registry entries in reverse order
-        let mut reg_entries: Vec<RegistrySnapshotEntry> =
-            snapshot.registry.values().cloned().collect();
-        reg_entries.reverse();
-
-        for entry in reg_entries {
+        for entry in snapshot.registry.values().rev() {
             if !should_restore(&entry.owners) {
                 continue;
             }
@@ -2727,11 +3025,8 @@ impl Journal {
         }
 
         // Restore service entries
-        let mut svc_entries: Vec<ServiceSnapshotEntry> =
-            snapshot.services.values().cloned().collect();
-        svc_entries.reverse();
         restore_service_entries_with(
-            svc_entries,
+            snapshot.services.values().rev(),
             should_restore,
             ServiceRestoreOps {
                 set_startup: crate::services::ServiceManager::set_service_startup,
@@ -2747,10 +3042,7 @@ impl Journal {
         );
 
         // Restore BCD entries
-        let mut bcd_entries: Vec<BcdSnapshotEntry> = snapshot.bcd.values().cloned().collect();
-        bcd_entries.reverse();
-
-        for entry in bcd_entries {
+        for entry in snapshot.bcd.values().rev() {
             if !should_restore(&entry.owners) {
                 continue;
             }
@@ -2779,11 +3071,8 @@ impl Journal {
         }
 
         // Restore DNS entries in a single batched netsh invocation with per-adapter error isolation
-        let mut dns_entries: Vec<crate::models::DnsSnapshotEntry> =
-            snapshot.dns.values().cloned().collect();
-        dns_entries.reverse();
         restore_dns_entries_with(
-            dns_entries,
+            snapshot.dns.values().rev(),
             should_restore,
             crate::network::resolve_dns_entry_target,
             crate::network::apply_ipv4_dns_batch_results,
@@ -2792,16 +3081,12 @@ impl Journal {
         );
 
         // Restore DoH entries
-        let mut doh_entries: Vec<crate::models::DohSnapshotEntry> =
-            snapshot.doh.values().cloned().collect();
-        doh_entries.reverse();
-
-        for entry in doh_entries {
+        for entry in snapshot.doh.values().rev() {
             if !should_restore(&entry.owners) {
                 continue;
             }
 
-            if let Err(e) = crate::network::restore_doh_server(&entry) {
+            if let Err(e) = crate::network::restore_doh_server(entry) {
                 for o in &entry.owners {
                     failed_keys.insert(o.clone());
                 }
@@ -3356,13 +3641,23 @@ pub struct ServiceRestoreOps<FStartup, FQueryDelayed, FSetDelayed, FStart, FStop
     pub stop_service: FStop,
 }
 
-pub fn restore_service_entries_with<FShould, FStartup, FQueryDelayed, FSetDelayed, FStart, FStop>(
-    svc_entries: Vec<ServiceSnapshotEntry>,
+pub fn restore_service_entries_with<
+    I,
+    FShould,
+    FStartup,
+    FQueryDelayed,
+    FSetDelayed,
+    FStart,
+    FStop,
+>(
+    svc_entries: I,
     should_restore: FShould,
     mut ops: ServiceRestoreOps<FStartup, FQueryDelayed, FSetDelayed, FStart, FStop>,
     failed_keys: &mut std::collections::HashSet<String>,
     errors: &mut Vec<String>,
 ) where
+    I: IntoIterator,
+    I::Item: std::borrow::Borrow<ServiceSnapshotEntry>,
     FShould: Fn(&[String]) -> bool,
     FStartup: FnMut(&str, u32) -> Result<()>,
     FQueryDelayed: FnMut(&str) -> Result<bool>,
@@ -3370,7 +3665,10 @@ pub fn restore_service_entries_with<FShould, FStartup, FQueryDelayed, FSetDelaye
     FStart: FnMut(&str) -> Result<()>,
     FStop: FnMut(&str) -> Result<()>,
 {
+    use std::borrow::Borrow;
+
     for entry in svc_entries {
+        let entry = entry.borrow();
         if !should_restore(&entry.owners) {
             continue;
         }
@@ -3440,20 +3738,21 @@ pub fn restore_service_entries_with<FShould, FStartup, FQueryDelayed, FSetDelaye
     }
 }
 
-fn restore_dns_entries_with<FShould, FResolve, FApply>(
-    dns_entries: Vec<crate::models::DnsSnapshotEntry>,
+fn restore_dns_entries_with<'a, I, FShould, FResolve, FApply>(
+    dns_entries: I,
     should_restore: FShould,
     mut resolve_target: FResolve,
     mut apply_batch: FApply,
     failed_keys: &mut std::collections::HashSet<String>,
     errors: &mut Vec<String>,
 ) where
+    I: IntoIterator<Item = &'a crate::models::DnsSnapshotEntry>,
     FShould: Fn(&[String]) -> bool,
     FResolve: FnMut(&crate::models::DnsSnapshotEntry) -> Result<crate::network::DnsBatchTarget>,
     FApply: FnMut(&[crate::network::DnsBatchTarget]) -> Vec<Result<()>>,
 {
     let mut pending_dns_restore: Vec<(
-        crate::models::DnsSnapshotEntry,
+        &'a crate::models::DnsSnapshotEntry,
         crate::network::DnsBatchTarget,
     )> = Vec::new();
     for entry in dns_entries {
@@ -3461,7 +3760,7 @@ fn restore_dns_entries_with<FShould, FResolve, FApply>(
             continue;
         }
 
-        match resolve_target(&entry) {
+        match resolve_target(entry) {
             Ok(target) => pending_dns_restore.push((entry, target)),
             Err(e) => {
                 for o in &entry.owners {
@@ -4013,7 +4312,7 @@ mod power_rollback_tests {
         let mut errors = Vec::new();
 
         restore_dns_entries_with(
-            entries,
+            &entries,
             |_| true,
             |entry| {
                 let index = match entry.interface_alias.as_str() {
@@ -4159,7 +4458,7 @@ mod power_rollback_tests {
         let mut applied_indices = Vec::new();
 
         restore_dns_entries_with(
-            entries,
+            &entries,
             |_| true,
             |entry| {
                 if entry.interface_alias == "USB-Dock" {
@@ -4426,6 +4725,132 @@ mod power_rollback_tests {
         }
         Journal::validate_snapshot_for_restore(&snap, &["storage_latency".to_string()])
             .expect("Both storage_latency registry entries must pass allowlist validation");
+    }
+
+    #[test]
+    fn test_wal_replay_keeps_shared_baseline_and_rejects_conflicting_alias() {
+        let record = |path: &str, value: u32, owner: &str| WalRecord::Registry {
+            id: path.to_string(),
+            entry: RegistrySnapshotEntry {
+                path: path.to_string(),
+                name: "Example".to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(value)),
+                owners: vec![owner.to_string()],
+            },
+        };
+        let first = record(r"HKCU:\Software\Demo", 1, "first");
+        let second = record(r"Registry::HKCU:/software/demo", 1, "second");
+        let conflicting = record(r"Registry::HKCU:/software/demo", 2, "third");
+        let full_line =
+            |record: WalRecord| format!("{}\n", serde_json::to_string(&record).unwrap());
+        let mut snapshot = Snapshot::default();
+        Journal::replay_wal_bytes(
+            &mut snapshot,
+            format!("{}{}", full_line(first), full_line(second)).as_bytes(),
+        )
+        .unwrap();
+        let before = snapshot.registry.clone();
+        assert_eq!(before.len(), 1);
+        assert_eq!(
+            before.values().next().unwrap().owners,
+            vec!["first", "second"]
+        );
+        assert!(
+            Journal::replay_wal_bytes(&mut snapshot, full_line(conflicting).as_bytes()).is_err()
+        );
+        assert_eq!(snapshot.registry, before);
+    }
+
+    #[test]
+    fn test_mid_batch_error_does_not_capture_the_unattempted_suffix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+        let opt = "batch_fixture".to_string();
+        let path = journal.start_snapshot(std::slice::from_ref(&opt)).unwrap();
+        journal.set_current_key(Some(opt.clone()));
+        let entries = ["one", "two", "three"].map(|n| tmp.path().join(n));
+        let mut attempts = 0;
+        let result = apply_batch_in_order(&entries, |target| {
+            let source = target.to_str().unwrap();
+            let moved = target.with_extension("disabled");
+            journal.record_file_move(source, moved.to_str().unwrap())?;
+            attempts += 1;
+            if attempts == 2 {
+                return Err(TweakError::Journal("fixture write failed".to_string()));
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 2);
+        assert_eq!(journal.wal_flush_count(), 2);
+
+        let replayed = Journal::read_json_snapshot(&path).unwrap();
+        for attempted in &entries[..2] {
+            let baseline = &replayed.file_moves[attempted.to_str().unwrap()];
+            assert_eq!(baseline.owners.as_slice(), std::slice::from_ref(&opt));
+        }
+        assert!(!replayed
+            .file_moves
+            .contains_key(entries[2].to_str().unwrap()));
+    }
+
+    #[test]
+    fn test_wal_capture_error_cannot_promote_undurable_baseline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+        let path = journal.start_snapshot(&["fixture".to_string()]).unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        journal
+            .record_file_move(first.to_str().unwrap(), "first.disabled")
+            .unwrap();
+        {
+            let mut active = journal.active_snapshot.lock().unwrap();
+            active.as_mut().unwrap().wal_synced_len = MAX_SNAPSHOT_BYTES;
+        }
+        assert!(journal
+            .record_file_move(second.to_str().unwrap(), "second.disabled")
+            .is_err());
+        assert!(journal.complete_snapshot("Completed", &[]).is_err());
+        journal.abort_snapshot();
+
+        let recovered = Journal::read_json_snapshot(&path).unwrap();
+        assert!(recovered.file_moves.contains_key(first.to_str().unwrap()));
+        assert!(!recovered.file_moves.contains_key(second.to_str().unwrap()));
+    }
+
+    #[test]
+    fn test_complete_snapshot_restores_status_and_notes_on_write_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snap_dir = tmp.path().join("snapshots");
+        let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+        let opt = "complete_rollback_test".to_string();
+        let _snap_path = journal.start_snapshot(std::slice::from_ref(&opt)).unwrap();
+
+        // Point active path at a non-existent directory so write_snapshot_to_disk fails.
+        {
+            let mut active = journal
+                .active_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let state = active.as_mut().unwrap();
+            state.snapshot.notes.push("existing_note".to_string());
+            state.path = tmp.path().join("missing_dir").join("snapshot.json");
+        }
+
+        let err = journal.complete_snapshot("Completed", &["new_note".to_string()]);
+        assert!(err.is_err());
+
+        let active = journal
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let state = active.as_ref().unwrap();
+        assert_eq!(state.snapshot.status, "InProgress");
+        assert_eq!(state.snapshot.notes, vec!["existing_note".to_string()]);
     }
 
     #[test]
@@ -4942,14 +5367,16 @@ mod power_rollback_tests {
             id: canonical_registry_id(&entry.path, &entry.name),
             entry,
         }
-        .apply(&mut snap);
+        .apply(&mut snap)
+        .unwrap();
 
         WalRecord::AddRegistryOwner {
             path: r"HKEY_CURRENT_USER\Software\WinTweakWalAlias\".to_string(),
             name: "sharedval".to_string(),
             owner: "opt_b".to_string(),
         }
-        .apply(&mut snap);
+        .apply(&mut snap)
+        .unwrap();
 
         assert_eq!(snap.registry.len(), 1);
         let recovered = snap
@@ -5146,7 +5573,7 @@ mod power_rollback_tests {
         // Replaying the WAL records onto a fresh snapshot must produce the exact same state
         let mut replayed = Snapshot::default();
         for rec in &wal_records {
-            rec.apply(&mut replayed);
+            rec.apply(&mut replayed).unwrap();
         }
         assert_eq!(replayed.file_moves, snap.file_moves);
     }
