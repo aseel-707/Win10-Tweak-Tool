@@ -7293,11 +7293,11 @@ fn load_primary_windows_fonts(fonts_dir: &std::path::Path) -> egui::FontDefiniti
                 .entry(egui::FontFamily::Monospace)
                 .or_default()
                 .push(font_name.to_owned());
-            break;
+            return fonts;
         }
     }
 
-    fonts
+    egui::FontDefinitions::default()
 }
 
 /// Loads secondary Windows symbol, emoji, and monospace fonts from `fonts_dir`
@@ -11037,28 +11037,15 @@ mod tests {
     }
 
     #[test]
-    fn font_loading_handles_empty_or_missing_directory_safely() {
+    fn font_loading_uses_bundled_fonts_when_windows_fonts_are_missing() {
         let empty_dir = TempFontsDir::new("empty");
-        let mut fonts = load_primary_windows_fonts(&empty_dir.path);
-        assert!(fonts.font_data.is_empty());
-        assert!(fonts
-            .families
-            .get(&egui::FontFamily::Proportional)
-            .is_none_or(Vec::is_empty));
-        assert!(fonts
-            .families
-            .get(&egui::FontFamily::Monospace)
-            .is_none_or(Vec::is_empty));
-        assert!(!merge_secondary_windows_fonts(&mut fonts, &empty_dir.path));
-        assert!(fonts.font_data.is_empty());
-
-        let missing_dir = empty_dir.path.join("does_not_exist");
-        let mut missing_fonts = load_primary_windows_fonts(&missing_dir);
-        assert!(missing_fonts.font_data.is_empty());
-        assert!(!merge_secondary_windows_fonts(
-            &mut missing_fonts,
-            &missing_dir
-        ));
-        assert!(missing_fonts.font_data.is_empty());
+        let bundled = egui::FontDefinitions::default();
+        assert!(!bundled.font_data.is_empty());
+        for dir in [empty_dir.path.clone(), empty_dir.path.join("does_not_exist")] {
+            let mut fonts = load_primary_windows_fonts(&dir);
+            assert!(!merge_secondary_windows_fonts(&mut fonts, &dir));
+            assert_eq!(fonts.families, bundled.families);
+            assert!(fonts.font_data.keys().eq(bundled.font_data.keys()));
+        }
     }
 }
