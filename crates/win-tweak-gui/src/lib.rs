@@ -6450,7 +6450,32 @@ impl TweakToolApp {
             }
 
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
+            // A nested icon+label is indivisible to horizontal_wrapped. Keep its
+            // preferred width from widening the entire scrolling content column.
+            let compact_metrics = ui.available_width().min(ui.clip_rect().width()) < 640.0;
+            let rtl = self.lang.is_rtl();
+            let render_metric = |ui: &mut egui::Ui, icon, color, text: &LocalizedText| {
+                if compact_metrics {
+                    layout::horizontal_dir(ui, rtl, |ui| {
+                        inline_icon(ui, icon, 12.0, color);
+                        localized_wrapped_label_styled(ui, text.logical(), |rt| {
+                            rt.small().color(color)
+                        });
+                    });
+                } else {
+                    localized_label_with_icon_styled(
+                        ui,
+                        icon,
+                        rtl,
+                        12.0,
+                        color,
+                        text,
+                        false,
+                        |rt| rt.small().color(color),
+                    );
+                }
+            };
+            let render_metrics = |ui: &mut egui::Ui| {
                 let ram_text = self.tr_lazy(
                     || format!("الذاكرة: {:.1} MB WS | {:.1} MB Private", ws_mb, priv_mb),
                     || {
@@ -6460,33 +6485,19 @@ impl TweakToolApp {
                         )
                     },
                 );
-                localized_label_with_icon_styled(
-                    ui,
-                    VectorIcon::Cpu,
-                    self.lang.is_rtl(),
-                    12.0,
-                    palette.text_muted,
-                    &ram_text,
-                    false,
-                    |rt| rt.small(),
-                );
-                ui.label(" | ");
+                render_metric(ui, VectorIcon::Cpu, palette.text_muted, &ram_text);
+                if !compact_metrics {
+                    ui.label(" | ");
+                }
 
                 let games_text = self.tr_lazy(
                     || format!("ألعاب مراقبة: {}", monitored_count),
                     || format!("Monitored: {} titles", monitored_count),
                 );
-                localized_label_with_icon_styled(
-                    ui,
-                    VectorIcon::Gamepad,
-                    self.lang.is_rtl(),
-                    12.0,
-                    palette.text_muted,
-                    &games_text,
-                    false,
-                    |rt| rt.small(),
-                );
-                ui.label(" | ");
+                render_metric(ui, VectorIcon::Gamepad, palette.text_muted, &games_text);
+                if !compact_metrics {
+                    ui.label(" | ");
+                }
 
                 let timer_res_ms = self.daemon.config.timer_resolution_ms;
                 let (timer_text, timer_color) = if snap.timer_locked {
@@ -6503,34 +6514,23 @@ impl TweakToolApp {
                         palette.text_muted,
                     )
                 };
-                localized_label_with_icon_styled(
-                    ui,
-                    VectorIcon::Clock,
-                    self.lang.is_rtl(),
-                    12.0,
-                    timer_color,
-                    &timer_text,
-                    false,
-                    |rt| rt.small().color(timer_color),
-                );
-                ui.label(" | ");
+                render_metric(ui, VectorIcon::Clock, timer_color, &timer_text);
+                if !compact_metrics {
+                    ui.label(" | ");
+                }
 
                 let cycles = snap.cycles_completed;
                 let cycles_text = self.tr_lazy(
                     || format!("الدورات: {}", cycles),
                     || format!("Cycles: {}", cycles),
                 );
-                localized_label_with_icon_styled(
-                    ui,
-                    VectorIcon::Refresh,
-                    self.lang.is_rtl(),
-                    12.0,
-                    palette.text_muted,
-                    &cycles_text,
-                    false,
-                    |rt| rt.small().color(palette.text_muted),
-                );
-            });
+                render_metric(ui, VectorIcon::Refresh, palette.text_muted, &cycles_text);
+            };
+            if compact_metrics {
+                ui.vertical(render_metrics);
+            } else {
+                ui.horizontal_wrapped(render_metrics);
+            }
 
             ui.add_space(4.0);
             ui.add_enabled_ui(!is_running && !is_stopping, |ui| {
