@@ -5177,7 +5177,9 @@ impl TweakToolApp {
                     };
                     let cross_tab_msg = raw_text(self.lang, &cross_tab_ar, &cross_tab_en);
                     ui.add_space(4.0);
-                    localized_wrapped_label_styled(ui, cross_tab_msg, |rt| rt.color(palette.info_fg));
+                    localized_wrapped_label_styled(ui, cross_tab_msg, |rt| {
+                        rt.color(palette.info_fg)
+                    });
                 }
 
                 ui.add_space(8.0);
