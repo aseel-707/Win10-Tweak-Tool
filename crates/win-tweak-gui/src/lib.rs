@@ -633,6 +633,7 @@ enum WorkerMessage {
     ProfileExported(Option<std::result::Result<(std::path::PathBuf, usize), String>>),
     ProfileDiffLoaded(Option<std::result::Result<ProfileDiffPayload, String>>),
     SnapshotsLoaded {
+        generation: u64,
         result: std::result::Result<Vec<SnapshotSummary>, String>,
         announce: bool,
         clears_busy: bool,
@@ -644,6 +645,7 @@ enum WorkerMessage {
         timer: TimerResolutionInfo,
     },
     LiveStateProbed {
+        generation: u64,
         report: LiveStateReport,
         announce: bool,
         clears_busy: bool,
@@ -814,11 +816,15 @@ pub struct TweakToolApp {
     startup_selected_idx: Option<usize>,
     snapshots: Option<Vec<SnapshotSummary>>,
     snapshots_loading: bool,
+    snapshots_generation: u64,
+    pending_snapshots_load: Option<bool>,
     selected_snapshot_path: Option<std::path::PathBuf>,
     snapshot_checked_keys: HashSet<String>,
     apps_selected: HashSet<String>,
     live_states: HashMap<String, TweakLiveState>,
     live_state_probing: bool,
+    live_state_generation: u64,
+    pending_live_state_probe: Option<bool>,
     live_state_filter: LiveStateFilter,
     last_apply_blocks: HashMap<String, (WriteBlockCause, String)>,
     active_modal: Option<ActiveModal>,
@@ -1037,6 +1043,7 @@ impl TweakToolApp {
             })
             .is_ok();
 
+        let live_state_generation = 0u64;
         let live_tx = worker_tx.clone();
         let live_ctx = ctx;
         let live_state_probing = std::thread::Builder::new()
@@ -1044,6 +1051,7 @@ impl TweakToolApp {
             .spawn(move || {
                 let report = probe_all_tweaks();
                 let _ = live_tx.send(WorkerMessage::LiveStateProbed {
+                    generation: live_state_generation,
                     report,
                     announce: false,
                     clears_busy: false,
@@ -1092,11 +1100,15 @@ impl TweakToolApp {
             startup_selected_idx: None,
             snapshots: None,
             snapshots_loading: false,
+            snapshots_generation: 0,
+            pending_snapshots_load: None,
             selected_snapshot_path: None,
             snapshot_checked_keys: HashSet::new(),
             apps_selected: HashSet::new(),
             live_states: HashMap::new(),
             live_state_probing,
+            live_state_generation,
+            pending_live_state_probe: None,
             live_state_filter: LiveStateFilter::All,
             last_apply_blocks: HashMap::new(),
             active_modal: None,
@@ -1269,9 +1281,16 @@ impl TweakToolApp {
     }
 
     fn start_live_state_probe(&mut self, ctx: Option<&egui::Context>, announce: bool) {
-        if self.live_state_probing || (announce && self.is_busy) {
+        if announce && self.is_busy {
             return;
         }
+        self.live_state_generation = self.live_state_generation.wrapping_add(1);
+        if self.live_state_probing {
+            let merged_announce = self.pending_live_state_probe.unwrap_or(false) || announce;
+            self.pending_live_state_probe = Some(merged_announce);
+            return;
+        }
+        let generation = self.live_state_generation;
         self.live_state_probing = true;
         if announce {
             self.is_busy = true;
@@ -1288,6 +1307,7 @@ impl TweakToolApp {
             .spawn(move || {
                 let report = probe_all_tweaks();
                 let _ = tx.send(WorkerMessage::LiveStateProbed {
+                    generation,
                     report,
                     announce,
                     clears_busy: announce,
@@ -1390,11 +1410,7 @@ impl TweakToolApp {
                                 self.last_snapshot = Some(p.display().to_string());
                                 self.selected_snapshot_path = Some(p.clone());
                             }
-                            if let Some(ctx) = ctx {
-                                self.start_snapshots_load(ctx, false);
-                            } else {
-                                self.snapshots = None;
-                            }
+                            self.invalidate_and_refresh_snapshots(ctx);
                             for item in &res.results {
                                 if item.success {
                                     self.last_apply_blocks.remove(&item.key);
@@ -1539,11 +1555,7 @@ impl TweakToolApp {
                     self.daemon_stopping = false;
                     self.timer_info = Some(timer);
                     self.snapshot_checked_keys.clear();
-                    if let Some(ctx) = ctx {
-                        self.start_snapshots_load(ctx, false);
-                    } else {
-                        self.snapshots = None;
-                    }
+                    self.invalidate_and_refresh_snapshots(ctx);
                     match result {
                         Ok(count) => {
                             self.last_apply_blocks.clear();
@@ -1816,6 +1828,7 @@ impl TweakToolApp {
                     }
                 }
                 WorkerMessage::LiveStateProbed {
+                    generation,
                     report,
                     announce,
                     clears_busy,
@@ -1824,21 +1837,27 @@ impl TweakToolApp {
                     if clears_busy {
                         self.is_busy = false;
                     }
-                    self.live_states = report.states.into_iter().collect();
-                    if announce {
-                        let (active, partial, inactive, blocked) =
-                            self.effective_live_state_counts();
-                        self.set_status(
-                            format!(
-                                "تم تحديث حالة النظام: {} نشط، {} جزئي، {} غير نشط، {} محظور.",
-                                active, partial, inactive, blocked
-                            ),
-                            format!(
-                                "System state refreshed: {} active, {} partial, {} inactive, {} blocked.",
-                                active, partial, inactive, blocked
-                            ),
-                            false,
-                        );
+                    if generation >= self.live_state_generation {
+                        self.live_states = report.states.into_iter().collect();
+                        if announce {
+                            let (active, partial, inactive, blocked) =
+                                self.effective_live_state_counts();
+                            self.set_status(
+                                format!(
+                                    "تم تحديث حالة النظام: {} نشط، {} جزئي، {} غير نشط، {} محظور.",
+                                    active, partial, inactive, blocked
+                                ),
+                                format!(
+                                    "System state refreshed: {} active, {} partial, {} inactive, {} blocked.",
+                                    active, partial, inactive, blocked
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    if let Some(pending_announce) = self.pending_live_state_probe.take() {
+                        let announce = pending_announce && !self.is_busy;
+                        self.start_live_state_probe(ctx, announce);
                     }
                 }
                 WorkerMessage::ProfileExported(outcome) => {
@@ -1915,6 +1934,7 @@ impl TweakToolApp {
                     }
                 }
                 WorkerMessage::SnapshotsLoaded {
+                    generation,
                     result,
                     announce,
                     clears_busy,
@@ -1923,45 +1943,56 @@ impl TweakToolApp {
                     if clears_busy {
                         self.is_busy = false;
                     }
-                    match result {
-                        Ok(list) => {
-                            let count = list.len();
-                            let selection_valid = self
-                                .selected_snapshot_path
-                                .as_ref()
-                                .is_some_and(|p| list.iter().any(|s| &s.path == p));
-                            if !selection_valid {
-                                self.selected_snapshot_path = list.first().map(|s| s.path.clone());
-                                self.snapshot_checked_keys.clear();
-                            } else if let Some(sel_path) = self.selected_snapshot_path.as_ref() {
-                                if let Some(sel) = list.iter().find(|s| &s.path == sel_path) {
-                                    if sel.supports_selective_restore() {
-                                        self.snapshot_checked_keys
-                                            .retain(|k| sel.pending_keys.contains(k));
-                                    } else {
-                                        self.snapshot_checked_keys.clear();
+                    if generation >= self.snapshots_generation {
+                        match result {
+                            Ok(list) => {
+                                let count = list.len();
+                                let selection_valid = self
+                                    .selected_snapshot_path
+                                    .as_ref()
+                                    .is_some_and(|p| list.iter().any(|s| &s.path == p));
+                                if !selection_valid {
+                                    self.selected_snapshot_path =
+                                        list.first().map(|s| s.path.clone());
+                                    self.snapshot_checked_keys.clear();
+                                } else if let Some(sel_path) = self.selected_snapshot_path.as_ref()
+                                {
+                                    if let Some(sel) = list.iter().find(|s| &s.path == sel_path) {
+                                        if sel.supports_selective_restore() {
+                                            self.snapshot_checked_keys
+                                                .retain(|k| sel.pending_keys.contains(k));
+                                        } else {
+                                            self.snapshot_checked_keys.clear();
+                                        }
                                     }
                                 }
+                                self.snapshots = Some(list);
+                                if announce {
+                                    self.set_status(
+                                        format!("تم تحديث سجل اللقطات ({} لقطة).", count),
+                                        format!(
+                                            "Snapshot timeline refreshed ({} snapshot(s)).",
+                                            count
+                                        ),
+                                        false,
+                                    );
+                                }
                             }
-                            self.snapshots = Some(list);
-                            if announce {
+                            Err(e) => {
+                                if self.snapshots.is_none() {
+                                    self.snapshots = Some(Vec::new());
+                                }
                                 self.set_status(
-                                    format!("تم تحديث سجل اللقطات ({} لقطة).", count),
-                                    format!("Snapshot timeline refreshed ({} snapshot(s)).", count),
-                                    false,
+                                    format!("فشل قراءة سجل اللقطات: {}", e),
+                                    format!("Failed to load saved snapshots: {}", e),
+                                    true,
                                 );
                             }
                         }
-                        Err(e) => {
-                            if self.snapshots.is_none() {
-                                self.snapshots = Some(Vec::new());
-                            }
-                            self.set_status(
-                                format!("فشل قراءة سجل اللقطات: {}", e),
-                                format!("Failed to load saved snapshots: {}", e),
-                                true,
-                            );
-                        }
+                    }
+                    if let Some(pending_announce) = self.pending_snapshots_load.take() {
+                        let announce = pending_announce && !self.is_busy;
+                        self.start_snapshots_load_opt(ctx, announce);
                     }
                 }
                 WorkerMessage::SnapshotRestoreComplete {
@@ -2006,11 +2037,7 @@ impl TweakToolApp {
                                     false,
                                 );
                             }
-                            if let Some(ctx) = ctx {
-                                self.start_snapshots_load(ctx, false);
-                            } else {
-                                self.snapshots = None;
-                            }
+                            self.invalidate_and_refresh_snapshots(ctx);
                             self.start_live_state_probe(ctx, false);
                         }
                         Err(e) => {
@@ -3020,10 +3047,42 @@ impl TweakToolApp {
         )));
     }
 
+    fn invalidate_and_refresh_snapshots(&mut self, ctx: Option<&egui::Context>) {
+        if let Some(ctx) = ctx {
+            self.start_snapshots_load(ctx, false);
+        } else {
+            self.snapshots = None;
+            self.snapshots_generation = self.snapshots_generation.wrapping_add(1);
+            if self.snapshots_loading {
+                let merged_announce = self.pending_snapshots_load.unwrap_or(false);
+                self.pending_snapshots_load = Some(merged_announce);
+            }
+        }
+    }
+
+    fn refresh_snapshots_on_restore_entry(&mut self, ctx: &egui::Context) {
+        // An in-flight refresh already covers this tab. Do not invalidate its
+        // generation or suppress the completion notice for a manual refresh.
+        if !self.snapshots_loading {
+            self.start_snapshots_load(ctx, false);
+        }
+    }
+
     fn start_snapshots_load(&mut self, ctx: &egui::Context, announce: bool) {
-        if self.snapshots_loading || (announce && self.is_busy) {
+        self.start_snapshots_load_opt(Some(ctx), announce);
+    }
+
+    fn start_snapshots_load_opt(&mut self, ctx: Option<&egui::Context>, announce: bool) {
+        if announce && self.is_busy {
             return;
         }
+        self.snapshots_generation = self.snapshots_generation.wrapping_add(1);
+        if self.snapshots_loading {
+            let merged_announce = self.pending_snapshots_load.unwrap_or(false) || announce;
+            self.pending_snapshots_load = Some(merged_announce);
+            return;
+        }
+        let generation = self.snapshots_generation;
         self.snapshots_loading = true;
         if announce {
             self.is_busy = true;
@@ -3035,17 +3094,20 @@ impl TweakToolApp {
         }
         let journal = Arc::clone(&self.journal);
         let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
+        let ctx_clone = ctx.cloned();
         if std::thread::Builder::new()
             .name("win-tweak-snapshots-load".to_string())
             .spawn(move || {
                 let result = journal.list_snapshots().map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::SnapshotsLoaded {
+                    generation,
                     result,
                     announce,
                     clears_busy: announce,
                 });
-                ctx_clone.request_repaint();
+                if let Some(c) = ctx_clone {
+                    c.request_repaint();
+                }
             })
             .is_err()
         {
@@ -3183,9 +3245,11 @@ impl TweakToolApp {
         if self.is_busy
             || self.anticheat_probing
             || self.live_state_probing
+            || self.pending_live_state_probe.is_some()
             || self.winget_probing
             || self.startup_loading
             || self.snapshots_loading
+            || self.pending_snapshots_load.is_some()
             || self.daemon_stopping
             || self.is_plan_review_loading()
         {
@@ -3760,7 +3824,7 @@ impl TweakToolApp {
                                                 self.active_tab = tab;
                                                 self.search_query.clear();
                                                 if entering_restore {
-                                                    self.start_snapshots_load(ctx, false);
+                                                    self.refresh_snapshots_on_restore_entry(ctx);
                                                 }
                                             }
                                             ui.add_space(2.0);
@@ -3790,7 +3854,7 @@ impl TweakToolApp {
                                                 self.active_tab = next_tab;
                                                 self.search_query.clear();
                                                 if entering_restore {
-                                                    self.start_snapshots_load(ctx, false);
+                                                    self.refresh_snapshots_on_restore_entry(ctx);
                                                 }
                                                 ui.memory_mut(|mem| {
                                                     mem.request_focus(tab_ids[next_idx]);
@@ -7542,8 +7606,10 @@ mod tests {
         while (app.is_busy
             || app.anticheat_probing
             || app.live_state_probing
+            || app.pending_live_state_probe.is_some()
             || app.startup_loading
             || app.snapshots_loading
+            || app.pending_snapshots_load.is_some()
             || app.daemon_stopping)
             && start.elapsed() < timeout
         {
@@ -10045,6 +10111,7 @@ mod tests {
         app.snapshots_loading = true;
         app.is_busy = true;
         let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            generation: app.snapshots_generation,
             result: Ok(vec![snap_new.clone(), snap_corrupt]),
             announce: true,
             clears_busy: true,
@@ -10064,6 +10131,7 @@ mod tests {
         app.snapshot_checked_keys.insert("gamemode".to_string());
         app.snapshots_loading = true;
         let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            generation: app.snapshots_generation,
             result: Ok(vec![snap_new]),
             announce: false,
             clears_busy: false,
@@ -10154,6 +10222,37 @@ mod tests {
         // 4. Arabic mode renders without panicking
         app.set_lang(AppLang::Arabic);
         let _ = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+    }
+
+    #[test]
+    fn reentering_restore_keeps_manual_refresh_completion() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.snapshots_loading = true;
+        app.is_busy = true;
+        app.set_status_raw("Refreshing saved snapshots...", false);
+        let generation = app.snapshots_generation;
+        let ctx = egui::Context::default();
+
+        app.refresh_snapshots_on_restore_entry(&ctx);
+        assert_eq!(app.snapshots_generation, generation);
+        assert!(app.pending_snapshots_load.is_none());
+
+        app.worker_tx
+            .send(WorkerMessage::SnapshotsLoaded {
+                generation,
+                result: Ok(Vec::new()),
+                announce: true,
+                clears_busy: true,
+            })
+            .unwrap();
+        app.poll_worker_results(Some(&ctx));
+
+        assert!(!app.snapshots_loading);
+        assert!(!app.is_busy);
+        assert!(app.snapshots.as_ref().is_some_and(Vec::is_empty));
+        assert!(app.status_message.contains("Snapshot timeline refreshed"));
     }
 
     #[test]
@@ -10918,6 +11017,296 @@ mod tests {
         app.daemon.stop();
     }
 
+    #[test]
+    fn test_stale_live_state_probed_after_apply_complete_is_ignored_and_reruns() {
+        use win_tweak_core::models::TweakScope;
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        // Simulate an in-flight pre-apply live-state probe (e.g. startup probe)
+        app.live_state_probing = true;
+        app.is_busy = true;
+        let stale_gen = app.live_state_generation;
+
+        let batch = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 1,
+            blocked_count: 0,
+            success: true,
+            results: vec![BatchResultItem {
+                key: "telemetry".to_string(),
+                status: BatchItemStatus::Applied,
+                success: true,
+                message: "Applied".to_string(),
+                reversible: true,
+                verified: true,
+                block_cause: None,
+            }],
+            snapshot_path: None,
+            message: "Applied".to_string(),
+            title: "Done".to_string(),
+            icon: "Information".to_string(),
+        };
+
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Ok(batch),
+            error_ar: None,
+            enable_auto_booster: false,
+            enable_auto_ram: false,
+            restore_point_notice: None,
+            restore_daemon_on_failure: None,
+        });
+        app.poll_worker_results(None);
+
+        // ApplyComplete must advance generation and queue a silent follow-up probe without spawning a duplicate
+        let queued_gen = app.live_state_generation;
+        assert!(queued_gen > stale_gen);
+        assert!(app.live_state_probing);
+        assert_eq!(app.pending_live_state_probe, Some(false));
+        let post_apply_status = app.status_message.clone();
+
+        // Now deliver the stale in-flight LiveStateProbed with the pre-apply generation
+        let mut stale_report = LiveStateReport {
+            inactive_count: 1,
+            ..Default::default()
+        };
+        stale_report.states.insert(
+            "__stale_pre_apply_tweak__".to_string(),
+            TweakLiveState {
+                key: "__stale_pre_apply_tweak__".to_string(),
+                status: TweakLiveStatus::Inactive,
+                scope: TweakScope::System,
+                total_checks: 1,
+                matched_checks: 0,
+                mismatched_checks: 1,
+                block_cause: None,
+                detail: None,
+                entries: Vec::new(),
+            },
+        );
+        let _ = app.worker_tx.send(WorkerMessage::LiveStateProbed {
+            generation: stale_gen,
+            report: stale_report,
+            announce: true,
+            clears_busy: false,
+        });
+        app.poll_worker_results(None);
+
+        // Stale payload must be ignored, status preserved, and exactly one follow-up probe launched
+        assert!(!app.live_states.contains_key("__stale_pre_apply_tweak__"));
+        assert_eq!(app.status_message, post_apply_status);
+        assert!(app.pending_live_state_probe.is_none());
+        assert_eq!(app.live_state_generation, queued_gen.wrapping_add(1));
+
+        // Wait for the follow-up probe to finish and verify fresh state without stale data
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        assert!(!app.live_state_probing);
+        assert!(app.pending_live_state_probe.is_none());
+        assert!(!app.live_states.contains_key("__stale_pre_apply_tweak__"));
+        assert!(!app.live_states.is_empty());
+    }
+
+    #[test]
+    fn test_stale_snapshots_loaded_after_restore_and_snapshot_restore_is_ignored_and_reruns() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        let ctx = egui::Context::default();
+
+        let stale_snap = SnapshotSummary {
+            filename: "__stale_snapshot_should_be_ignored__.json".to_string(),
+            path: std::path::PathBuf::from("C:\\Backup\\__stale_snapshot_should_be_ignored__.json"),
+            created_at: Some("2026-12-01T00:00:00Z".to_string()),
+            version: Some(3),
+            status: "Applied".to_string(),
+            options: vec!["telemetry".to_string()],
+            restored_keys: Vec::new(),
+            pending_keys: vec!["telemetry".to_string()],
+            error: None,
+        };
+
+        // 1. RestoreComplete while a snapshot load is already in flight
+        app.snapshots = None;
+        app.snapshots_loading = true;
+        app.is_busy = true;
+        let stale_gen = app.snapshots_generation;
+
+        let _ = app.worker_tx.send(WorkerMessage::RestoreComplete {
+            result: Ok(2),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(Some(&ctx));
+
+        let queued_gen = app.snapshots_generation;
+        assert!(queued_gen > stale_gen);
+        assert!(app.snapshots_loading);
+        assert_eq!(app.pending_snapshots_load, Some(false));
+        let restore_status = app.status_message.clone();
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            generation: stale_gen,
+            result: Ok(vec![stale_snap.clone()]),
+            announce: true,
+            clears_busy: false,
+        });
+        app.poll_worker_results(Some(&ctx));
+
+        assert!(app.pending_snapshots_load.is_none());
+        assert_eq!(app.snapshots_generation, queued_gen.wrapping_add(1));
+        assert_eq!(app.status_message, restore_status);
+        assert!(app
+            .snapshots
+            .as_ref()
+            .is_none_or(|list| !list.iter().any(|s| s.filename == stale_snap.filename)));
+
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        assert!(!app.snapshots_loading);
+        assert!(app.snapshots.is_some());
+        assert!(!app
+            .snapshots
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|s| s.filename == stale_snap.filename));
+
+        // 2. SnapshotRestoreComplete while a snapshot load is already in flight
+        app.snapshots_loading = true;
+        app.is_busy = true;
+        let stale_gen_2 = app.snapshots_generation;
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
+            snapshot_filename: "snapshot_20261210_184210.json".to_string(),
+            requested_keys: vec!["timerres".to_string()],
+            result: Ok(()),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(Some(&ctx));
+
+        let queued_gen_2 = app.snapshots_generation;
+        assert!(queued_gen_2 > stale_gen_2);
+        assert!(app.snapshots_loading);
+        assert_eq!(app.pending_snapshots_load, Some(false));
+        let snap_restore_status = app.status_message.clone();
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            generation: stale_gen_2,
+            result: Ok(vec![stale_snap.clone()]),
+            announce: true,
+            clears_busy: false,
+        });
+        app.poll_worker_results(Some(&ctx));
+
+        assert!(app.pending_snapshots_load.is_none());
+        assert_eq!(app.snapshots_generation, queued_gen_2.wrapping_add(1));
+        assert_eq!(app.status_message, snap_restore_status);
+
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        assert!(!app.snapshots_loading);
+        assert!(app.snapshots.is_some());
+        assert!(!app
+            .snapshots
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|s| s.filename == stale_snap.filename));
+    }
+
+    #[test]
+    fn test_overlapping_refreshes_coalesce_and_preserve_busy_guard() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        let ctx = egui::Context::default();
+
+        // 1. Multiple overlapping live-state probe requests coalesce into one follow-up with OR-merged announce
+        app.live_state_probing = true;
+        let live_gen_0 = app.live_state_generation;
+        app.start_live_state_probe(None, false);
+        assert_eq!(app.pending_live_state_probe, Some(false));
+        app.start_live_state_probe(None, true);
+        assert_eq!(app.pending_live_state_probe, Some(true));
+        app.start_live_state_probe(None, false);
+        assert_eq!(app.pending_live_state_probe, Some(true));
+        assert!(!app.is_busy);
+        let live_gen_after_queues = app.live_state_generation;
+        assert_eq!(live_gen_after_queues, live_gen_0.wrapping_add(3));
+
+        let _ = app.worker_tx.send(WorkerMessage::LiveStateProbed {
+            generation: live_gen_0,
+            report: LiveStateReport::default(),
+            announce: false,
+            clears_busy: false,
+        });
+        app.poll_worker_results(None);
+        assert!(app.pending_live_state_probe.is_none());
+        assert_eq!(
+            app.live_state_generation,
+            live_gen_after_queues.wrapping_add(1)
+        );
+
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        assert!(!app.live_state_probing);
+        assert!(!app.is_busy);
+        assert!(app.status_message.contains("System state refreshed:"));
+
+        // 2. Multiple overlapping snapshot load requests coalesce into one follow-up with OR-merged announce
+        app.snapshots_loading = true;
+        let snap_gen_0 = app.snapshots_generation;
+        app.start_snapshots_load(&ctx, false);
+        assert_eq!(app.pending_snapshots_load, Some(false));
+        app.start_snapshots_load(&ctx, true);
+        assert_eq!(app.pending_snapshots_load, Some(true));
+        app.start_snapshots_load(&ctx, false);
+        assert_eq!(app.pending_snapshots_load, Some(true));
+        assert!(!app.is_busy);
+        let snap_gen_after_queues = app.snapshots_generation;
+        assert_eq!(snap_gen_after_queues, snap_gen_0.wrapping_add(3));
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            generation: snap_gen_0,
+            result: Ok(Vec::new()),
+            announce: false,
+            clears_busy: false,
+        });
+        app.poll_worker_results(Some(&ctx));
+        assert!(app.pending_snapshots_load.is_none());
+        assert_eq!(
+            app.snapshots_generation,
+            snap_gen_after_queues.wrapping_add(1)
+        );
+
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        assert!(!app.snapshots_loading);
+        assert!(!app.is_busy);
+        assert!(app.status_message.contains("Snapshot timeline refreshed"));
+
+        // 3. Preserve announce && is_busy guard for manual clicks while allowing silent invalidations
+        app.is_busy = true;
+        app.live_state_probing = true;
+        app.snapshots_loading = true;
+        app.pending_live_state_probe = None;
+        app.pending_snapshots_load = None;
+        let busy_live_gen = app.live_state_generation;
+        let busy_snap_gen = app.snapshots_generation;
+
+        app.start_live_state_probe(Some(&ctx), true);
+        app.start_snapshots_load(&ctx, true);
+        assert_eq!(app.live_state_generation, busy_live_gen);
+        assert_eq!(app.snapshots_generation, busy_snap_gen);
+        assert!(app.pending_live_state_probe.is_none());
+        assert!(app.pending_snapshots_load.is_none());
+
+        app.start_live_state_probe(Some(&ctx), false);
+        app.start_snapshots_load(&ctx, false);
+        assert_eq!(app.live_state_generation, busy_live_gen.wrapping_add(1));
+        assert_eq!(app.snapshots_generation, busy_snap_gen.wrapping_add(1));
+        assert_eq!(app.pending_live_state_probe, Some(false));
+        assert_eq!(app.pending_snapshots_load, Some(false));
+    }
+
     fn make_live_state(key: &str, status: TweakLiveStatus) -> TweakLiveState {
         TweakLiveState {
             key: key.to_string(),
@@ -11004,6 +11393,7 @@ mod tests {
         app.live_state_probing = true;
         app.is_busy = true;
         let _ = app.worker_tx.send(WorkerMessage::LiveStateProbed {
+            generation: app.live_state_generation,
             report,
             announce: true,
             clears_busy: true,
@@ -11079,6 +11469,7 @@ mod tests {
         }
 
         let _ = app.worker_tx.send(WorkerMessage::LiveStateProbed {
+            generation: app.live_state_generation,
             report,
             announce: true,
             clears_busy: false,
