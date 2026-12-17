@@ -346,18 +346,9 @@ fn has_only_irreversible_provisioned_pending(snapshot: &Snapshot) -> bool {
             .services
             .values()
             .any(|e| reversible_pending(&e.owners))
-        || snapshot
-            .dns
-            .values()
-            .any(|e| reversible_pending(&e.owners))
-        || snapshot
-            .doh
-            .values()
-            .any(|e| reversible_pending(&e.owners))
-        || snapshot
-            .bcd
-            .values()
-            .any(|e| reversible_pending(&e.owners))
+        || snapshot.dns.values().any(|e| reversible_pending(&e.owners))
+        || snapshot.doh.values().any(|e| reversible_pending(&e.owners))
+        || snapshot.bcd.values().any(|e| reversible_pending(&e.owners))
         || snapshot
             .file_moves
             .values()
@@ -369,9 +360,7 @@ fn has_only_irreversible_provisioned_pending(snapshot: &Snapshot) -> bool {
         || snapshot.power.as_ref().is_some_and(|p| {
             ((!p.scheme.is_empty() || !p.created_schemes.is_empty())
                 && reversible_pending(&p.owners))
-                || p.settings
-                    .values()
-                    .any(|s| reversible_pending(&s.owners))
+                || p.settings.values().any(|s| reversible_pending(&s.owners))
         });
 
     if has_pending_reversible {
@@ -2622,14 +2611,10 @@ impl Journal {
         let mut skipped_provisioned_keys: HashSet<String> = HashSet::new();
         let mut skipped_provisioned_notes: Vec<String> = Vec::new();
         let mut appx_entries: Vec<crate::models::AppxSnapshotEntry> = Vec::new();
-        for entry in snapshot
-            .appx
-            .values()
-            .filter(|entry| {
-                should_restore(&entry.owners)
-                    || (keys.is_empty() && entry.is_provisioned && entry.owners.is_empty())
-            })
-        {
+        for entry in snapshot.appx.values().filter(|entry| {
+            should_restore(&entry.owners)
+                || (keys.is_empty() && entry.is_provisioned && entry.owners.is_empty())
+        }) {
             if keys.is_empty() && entry.is_provisioned {
                 for o in &entry.owners {
                     skipped_provisioned_keys.insert(o.clone());
