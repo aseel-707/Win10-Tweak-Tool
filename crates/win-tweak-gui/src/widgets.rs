@@ -276,49 +276,6 @@ pub fn localized_labeled_combo_box<R>(
     .inner
 }
 
-fn sanitize_text_edit_accesskit_row(
-    ctx: &egui::Context,
-    output: &egui::text_edit::TextEditOutput,
-    logical: &str,
-    is_rtl: bool,
-) {
-    let needs_value_override = output.galley.text() != logical;
-    if !needs_value_override && !is_rtl {
-        return;
-    }
-
-    let row_id = output.response.id.with(0usize);
-    let logical_chars: Vec<char> = logical.chars().collect();
-    let mut character_lengths = Vec::<u8>::with_capacity(logical_chars.len());
-    let mut word_lengths = Vec::<u8>::new();
-    let mut was_at_word_end = false;
-    let mut last_word_start = 0usize;
-
-    for &ch in &logical_chars {
-        let is_word_char = ch.is_alphanumeric() || ch == '_';
-        if is_word_char && was_at_word_end {
-            word_lengths.push((character_lengths.len() - last_word_start) as u8);
-            last_word_start = character_lengths.len();
-        }
-        was_at_word_end = !is_word_char;
-        character_lengths.push(ch.len_utf8() as u8);
-    }
-    word_lengths.push((character_lengths.len() - last_word_start) as u8);
-
-    ctx.accesskit_node_builder(row_id, |builder| {
-        builder.set_text_direction(if is_rtl {
-            egui::accesskit::TextDirection::RightToLeft
-        } else {
-            egui::accesskit::TextDirection::LeftToRight
-        });
-        if needs_value_override {
-            builder.set_value(logical.to_owned());
-            builder.set_character_lengths(character_lengths);
-            builder.set_word_lengths(word_lengths);
-        }
-    });
-}
-
 fn render_localized_text_edit_singleline(
     ui: &mut egui::Ui,
     value: &mut String,
@@ -333,32 +290,18 @@ fn render_localized_text_edit_singleline(
         egui::Align::Min
     };
 
-    let mut layouter = |ui: &egui::Ui, string: &str, _wrap_width: f32| {
-        let visual = crate::bidi::shape_arabic_for_text_edit(string);
-        let font_id = egui::TextStyle::Body.resolve(ui.style());
-        let text_color = ui
-            .visuals()
-            .override_text_color
-            .unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
-        let layout_job = egui::text::LayoutJob::simple_singleline(visual, font_id, text_color);
-        ui.fonts(|f| f.layout_job(layout_job))
-    };
-
-    let output = egui::TextEdit::singleline(value)
+    // Keep the native galley in logical order: TextEdit applies its cursor
+    // offsets directly to the underlying buffer.
+    egui::TextEdit::singleline(value)
         .hint_text(hint.visual())
         .desired_width(desired_width)
         .horizontal_align(align)
-        .layouter(&mut layouter)
-        .show(ui);
-
-    sanitize_text_edit_accesskit_row(ui.ctx(), &output, value.as_str(), is_rtl);
-    output
+        .show(ui)
 }
 
-/// Renders a single-line text input whose visual hint uses `hint.visual`, whose
-/// typed Arabic glyphs are shaped and BiDi-reordered via a custom layouter while
-/// preserving logical Unicode in `value`, and whose AccessKit accessible name uses
-/// `hint.logical`.
+/// Renders a single-line text input with a localized hint and accessible name.
+/// The editable value stays in logical Unicode order so selection and editing
+/// address the same text as the native layout.
 pub fn localized_text_edit_singleline(
     ui: &mut egui::Ui,
     value: &mut String,
@@ -371,8 +314,8 @@ pub fn localized_text_edit_singleline(
 }
 
 /// Renders a single-line text input paired with a persistent visible bilingual label
-/// linked via `labelled_by`, keeping `hint` as supplemental guidance and shaping typed
-/// Arabic glyphs via a custom layouter without mutating the logical Unicode buffer.
+/// linked via `labelled_by`, keeping `hint` as supplemental guidance and the
+/// editable value in logical Unicode order.
 pub fn localized_labeled_text_edit_singleline(
     ui: &mut egui::Ui,
     value: &mut String,
@@ -691,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn test_localized_text_edit_shapes_arabic_visually_and_preserves_logical_accesskit() {
+    fn test_localized_text_edit_aligns_arabic_and_preserves_logical_accesskit() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
 
@@ -724,10 +667,7 @@ mod tests {
         assert_eq!(query, original);
         assert!(!contains_presentation_forms(&query));
 
-        // Painted galley must contain shaped Arabic Presentation Forms and be right-aligned
-        let expected_visual = crate::bidi::shape_arabic_for_text_edit(&original);
-        assert!(contains_presentation_forms(&expected_visual));
-
+        // Editable text and cursor offsets use the same logical order.
         let mut text_shapes = Vec::new();
         fn collect<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::TextShape>) {
             match shape {
@@ -746,8 +686,8 @@ mod tests {
 
         let input_shape = text_shapes
             .iter()
-            .find(|ts| ts.galley.text() == expected_visual)
-            .expect("TextEdit must paint shaped Arabic glyphs via custom layouter");
+            .find(|ts| ts.galley.text() == original)
+            .expect("TextEdit must paint the logical value");
 
         let right_margin = (edit_rect.right() - input_shape.visual_bounding_rect().right()).abs();
         let left_margin = (input_shape.visual_bounding_rect().left() - edit_rect.left()).abs();
@@ -922,6 +862,45 @@ mod tests {
                 &copy_out.platform_output.copied_text
             ));
         }
+    }
+
+    #[test]
+    fn test_arabic_text_edit_copies_and_cuts_the_selected_logical_range() {
+        let ctx = egui::Context::default();
+        let hint = LocalizedText::shaped("ابحث");
+        let original = "بَتُ ABC ثِ";
+        let mut value = original.to_owned();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 200.0));
+        let raw_input = |events| egui::RawInput {
+            screen_rect: Some(screen),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw_input(vec![]), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut edit =
+                    render_localized_text_edit_singleline(ui, &mut value, &hint, 240.0);
+                assert_eq!(edit.galley.text(), original);
+                edit.response.request_focus();
+                edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(2),
+                )));
+                edit.state.store(ctx, edit.response.id);
+            });
+        });
+
+        for event in [egui::Event::Copy, egui::Event::Cut] {
+            let frame = ctx.run(raw_input(vec![event]), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    localized_text_edit_singleline(ui, &mut value, &hint, 240.0);
+                });
+            });
+            assert_eq!(frame.platform_output.copied_text, "بَ");
+        }
+        assert_eq!(value, "تُ ABC ثِ");
     }
 
     #[test]
