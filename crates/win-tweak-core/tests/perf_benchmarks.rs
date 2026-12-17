@@ -2,20 +2,26 @@ use serde_json::json;
 use std::fs;
 use std::time::Instant;
 use tempfile::tempdir;
+use win_tweak_core::anticheat::audit_anticheat_compliance;
+use win_tweak_core::bench_baseline::{
+    current_process_memory_reading, record_metrics, BenchmarkMetric,
+};
 use win_tweak_core::catalog::{catalog_slice, find_tweak, get_catalog};
 use win_tweak_core::cleaner::clear_safe_directory_with_stats;
 use win_tweak_core::crypto::compute_sha256;
 use win_tweak_core::daemon::{run_daemon_single_cycle, DaemonConfig, DaemonState};
-use win_tweak_core::hardware::get_hardware_profile;
+use win_tweak_core::hardware::{detect_hardware_profile, get_hardware_profile};
 use win_tweak_core::journal::Journal;
 use win_tweak_core::models::{canonical_registry_id, RegistrySnapshotEntry, Snapshot};
 use win_tweak_core::plan::get_tweak_plan;
 use win_tweak_core::presets::{
     diff_keys, export_profile, get_presets, import_profile_with_info, presets_map,
 };
+use win_tweak_core::probe::probe_all_tweaks;
 use win_tweak_core::registry::{
     parse_registry_path, reg_get_raw, reg_remove_key_if_empty, reg_remove_value, reg_set_raw,
 };
+use win_tweak_core::startup::get_startup_programs;
 
 #[repr(C)]
 #[allow(non_snake_case)]
@@ -233,6 +239,53 @@ fn test_performance_and_latency_benchmarks() {
 
     // Clean up empty test registry subkey left by benchmark
     let _ = reg_remove_key_if_empty(test_key);
+
+    let to_us = |d: &std::time::Duration| d.as_secs_f64() * 1_000_000.0;
+    let to_ms = |d: &std::time::Duration| d.as_secs_f64() * 1_000.0;
+    record_metrics(&[
+        BenchmarkMetric::from_samples(
+            "catalog_retrieval",
+            "core",
+            "us",
+            &catalog_durations.iter().map(to_us).collect::<Vec<_>>(),
+        ),
+        BenchmarkMetric::from_samples(
+            "plan_generation_full",
+            "core",
+            "us",
+            &plan_durations.iter().map(to_us).collect::<Vec<_>>(),
+        ),
+        BenchmarkMetric::from_samples(
+            "plan_generation_gaming",
+            "core",
+            "us",
+            &gaming_plan_durations.iter().map(to_us).collect::<Vec<_>>(),
+        ),
+        BenchmarkMetric::from_samples(
+            "registry_set_dword",
+            "core",
+            "us",
+            &reg_write_durations.iter().map(to_us).collect::<Vec<_>>(),
+        ),
+        BenchmarkMetric::from_samples(
+            "registry_get_dword",
+            "core",
+            "us",
+            &reg_read_durations.iter().map(to_us).collect::<Vec<_>>(),
+        ),
+        BenchmarkMetric::from_samples(
+            "journal_snapshot_create",
+            "core",
+            "ms",
+            &snap_durations.iter().map(to_ms).collect::<Vec<_>>(),
+        ),
+        BenchmarkMetric::from_samples(
+            "journal_revert",
+            "core",
+            "ms",
+            &revert_durations.iter().map(to_ms).collect::<Vec<_>>(),
+        ),
+    ]);
 }
 
 #[test]
@@ -293,6 +346,10 @@ fn test_benchmark_multi_entry_journal_transaction_and_revert() {
         "[PERF] Multi-entry Journal ({} entries + 10 rewrites): tx={:.2} ms, revert={:.2} ms",
         ENTRY_COUNT, tx_ms, revert_ms
     );
+    record_metrics(&[
+        BenchmarkMetric::from_samples("journal_multi_entry_tx", "core", "ms", &[tx_ms]),
+        BenchmarkMetric::from_samples("journal_multi_entry_revert", "core", "ms", &[revert_ms]),
+    ]);
 }
 
 #[test]
@@ -337,6 +394,12 @@ fn test_benchmark_multi_snapshot_history_revert_scaling() {
         revert_ms,
         revert_ms / SNAPSHOT_COUNT as f64
     );
+    record_metrics(&[BenchmarkMetric::from_samples(
+        "journal_multi_snapshot_revert",
+        "core",
+        "ms",
+        &[revert_ms],
+    )]);
 }
 
 #[test]
@@ -366,6 +429,10 @@ fn test_benchmark_diff_keys_gaming_and_max_presets() {
         max_ms,
         max_report.items.len()
     );
+    record_metrics(&[
+        BenchmarkMetric::from_samples("diff_keys_gaming", "core", "ms", &[gaming_ms]),
+        BenchmarkMetric::from_samples("diff_keys_max", "core", "ms", &[max_ms]),
+    ]);
 }
 
 #[test]
@@ -407,6 +474,12 @@ fn test_benchmark_cleaner_500_file_nested_tree() {
         files_per_sec,
         stats.dirs_removed
     );
+    record_metrics(&[BenchmarkMetric::from_samples(
+        "cleaner_500_file_tree",
+        "core",
+        "ms",
+        &[elapsed_s * 1000.0],
+    )]);
 }
 
 #[test]
@@ -454,6 +527,12 @@ fn test_benchmark_snapshot_lookup_250_entries() {
         "Snapshot::find_registry_entry regressed to O(N^2): took {} µs",
         elapsed_us
     );
+    record_metrics(&[BenchmarkMetric::from_samples(
+        "snapshot_lookup_5000",
+        "core",
+        "us",
+        &[elapsed_us as f64],
+    )]);
 }
 
 #[test]
@@ -492,6 +571,15 @@ fn test_benchmark_registry_path_parsing_and_canonical_id() {
         canon_us,
         canon_us as f64 / total
     );
+    record_metrics(&[
+        BenchmarkMetric::from_samples("registry_path_parse_10k", "core", "us", &[parse_us as f64]),
+        BenchmarkMetric::from_samples(
+            "canonical_registry_id_10k",
+            "core",
+            "us",
+            &[canon_us as f64],
+        ),
+    ]);
 }
 
 #[test]
@@ -526,42 +614,254 @@ fn test_benchmark_crypto_sha256_and_profile_roundtrip() {
         rt_ms,
         rt_ms / ROUNDTRIPS as f64
     );
+    record_metrics(&[
+        BenchmarkMetric::from_samples("crypto_sha256_50x64kb", "core", "ms", &[hash_ms]),
+        BenchmarkMetric::from_samples(
+            "profile_export_import_rt",
+            "core",
+            "ms",
+            &[rt_ms / ROUNDTRIPS as f64],
+        ),
+    ]);
 }
 
 #[test]
 fn test_benchmark_cached_hardware_profile_catalog_and_daemon_cycle() {
-    // Warm up OnceLock caches
+    // 1. Cold (uncached) hardware detection via detect_hardware_profile()
+    const COLD_HW_ITERS: usize = 5;
+    let mut cold_hw_ms = Vec::with_capacity(COLD_HW_ITERS);
+    for _ in 0..COLD_HW_ITERS {
+        let start = Instant::now();
+        let profile = detect_hardware_profile();
+        cold_hw_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert!(profile.cpu.logical_cores >= 1);
+        assert!(profile.system.total_ram_mb > 0);
+    }
+    let cold_hw_metric =
+        BenchmarkMetric::from_samples("hardware_detect_cold", "core", "ms", &cold_hw_ms);
+    assert!(
+        cold_hw_metric.max < 5_000.0,
+        "Cold detect_hardware_profile() exceeded 5s sanity ceiling: {:.2} ms",
+        cold_hw_metric.max
+    );
+
+    // 2. Cached hardware profile via get_hardware_profile()
     let _ = get_hardware_profile();
     assert_eq!(catalog_slice().len(), 71);
     assert!(find_tweak("gaming_nic").is_some());
 
     const HW_ITERS: usize = 1000;
+    let mut cached_hw_us = Vec::with_capacity(HW_ITERS);
     let start_hw = Instant::now();
     for _ in 0..HW_ITERS {
+        let iter_start = Instant::now();
         let profile = get_hardware_profile();
+        cached_hw_us.push(iter_start.elapsed().as_secs_f64() * 1_000_000.0);
         assert!(profile.cpu.logical_cores >= 1);
     }
     let hw_us = start_hw.elapsed().as_micros();
+    let cached_hw_metric =
+        BenchmarkMetric::from_samples("hardware_get_cached", "core", "us", &cached_hw_us);
+    assert!(
+        cached_hw_metric.p95 < 1_000.0,
+        "Cached get_hardware_profile() p95 exceeded 1ms sanity ceiling: {:.2} us",
+        cached_hw_metric.p95
+    );
 
+    // 3. Active multi-cycle daemon benchmark with trim_working_sets enabled
     let mut state = DaemonState::default();
     let config = DaemonConfig {
         poll_interval_ms: 5000,
         known_games: vec!["nonexistent_bench_game_xyz_999.exe".to_string()],
         boost_priority: false,
-        trim_working_sets: false,
+        trim_working_sets: true,
         lock_timer_resolution: false,
         timer_resolution_ms: 0.5,
     };
 
-    let start_daemon = Instant::now();
-    let events = run_daemon_single_cycle(&mut state, &config);
-    let daemon_ms = start_daemon.elapsed().as_secs_f64() * 1000.0;
-    assert!(!events.is_empty());
+    const DAEMON_CYCLES: usize = 5;
+    let mut daemon_cycle_ms = Vec::with_capacity(DAEMON_CYCLES);
+    let mut peak_daemon_ws_mb = 0.0f64;
+    for _ in 0..DAEMON_CYCLES {
+        let start_daemon = Instant::now();
+        let events = run_daemon_single_cycle(&mut state, &config);
+        let elapsed_ms = start_daemon.elapsed().as_secs_f64() * 1000.0;
+        assert!(!events.is_empty());
+        daemon_cycle_ms.push(elapsed_ms);
+
+        let mem = current_process_memory_reading();
+        peak_daemon_ws_mb = peak_daemon_ws_mb.max(mem.working_set_mb);
+    }
+    let daemon_mem = current_process_memory_reading();
+    let daemon_metric = BenchmarkMetric::from_samples_with_memory(
+        "daemon_active_cycle",
+        "core",
+        "ms",
+        &daemon_cycle_ms,
+        daemon_mem.clone(),
+    );
+    assert!(
+        daemon_metric.max < 5_000.0,
+        "Active daemon cycle exceeded 5s sanity ceiling: {:.2} ms",
+        daemon_metric.max
+    );
+    assert!(
+        peak_daemon_ws_mb < 100.0,
+        "Daemon benchmark process working set exceeded 100 MB sanity ceiling: {:.2} MB",
+        peak_daemon_ws_mb
+    );
 
     println!(
-        "[PERF] get_hardware_profile cached (1000x): {} µs ({:.3} µs/call) | daemon single cycle: {:.2} ms",
+        "[PERF] detect_hardware_profile cold ({}x): p50={:.2} ms, p95={:.2} ms, max={:.2} ms | \
+         get_hardware_profile cached ({}x): {} µs ({:.3} µs/call) | \
+         daemon active cycle (trim_working_sets=true, {}x): p50={:.2} ms, p95={:.2} ms, max={:.2} ms, ws={:.2} MB",
+        COLD_HW_ITERS,
+        cold_hw_metric.p50,
+        cold_hw_metric.p95,
+        cold_hw_metric.max,
+        HW_ITERS,
         hw_us,
         hw_us as f64 / HW_ITERS as f64,
-        daemon_ms
+        DAEMON_CYCLES,
+        daemon_metric.p50,
+        daemon_metric.p95,
+        daemon_metric.max,
+        daemon_mem.working_set_mb
     );
+
+    record_metrics(&[cold_hw_metric, cached_hw_metric, daemon_metric]);
+}
+
+#[test]
+fn test_benchmark_core_startup_and_snapshot_listing() {
+    // 1. probe_all_tweaks()
+    const PROBE_ITERS: usize = 3;
+    let mut probe_ms = Vec::with_capacity(PROBE_ITERS);
+    for _ in 0..PROBE_ITERS {
+        let start = Instant::now();
+        let report = probe_all_tweaks();
+        probe_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(report.states.len(), 71);
+    }
+    let probe_metric = BenchmarkMetric::from_samples("probe_all_tweaks", "core", "ms", &probe_ms);
+    assert!(
+        probe_metric.max < 15_000.0,
+        "probe_all_tweaks() exceeded 15s sanity ceiling: {:.2} ms",
+        probe_metric.max
+    );
+
+    // 2. audit_anticheat_compliance()
+    const ANTICHEAT_ITERS: usize = 5;
+    let mut anticheat_ms = Vec::with_capacity(ANTICHEAT_ITERS);
+    for _ in 0..ANTICHEAT_ITERS {
+        let start = Instant::now();
+        let report = audit_anticheat_compliance();
+        anticheat_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert!(!report.checks.is_empty());
+    }
+    let anticheat_metric =
+        BenchmarkMetric::from_samples("audit_anticheat_compliance", "core", "ms", &anticheat_ms);
+    assert!(
+        anticheat_metric.max < 5_000.0,
+        "audit_anticheat_compliance() exceeded 5s sanity ceiling: {:.2} ms",
+        anticheat_metric.max
+    );
+
+    // 3. get_startup_programs()
+    const STARTUP_ITERS: usize = 5;
+    let mut startup_ms = Vec::with_capacity(STARTUP_ITERS);
+    let mut last_program_count = 0usize;
+    for _ in 0..STARTUP_ITERS {
+        let start = Instant::now();
+        let programs = get_startup_programs().expect("get_startup_programs must succeed");
+        startup_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        last_program_count = programs.len();
+    }
+    let startup_metric =
+        BenchmarkMetric::from_samples("get_startup_programs", "core", "ms", &startup_ms);
+    assert!(
+        startup_metric.max < 5_000.0,
+        "get_startup_programs() exceeded 5s sanity ceiling: {:.2} ms",
+        startup_metric.max
+    );
+
+    // 4. list_snapshots_in_dir() over a populated temporary snapshot directory
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    fs::create_dir_all(&snap_dir).unwrap();
+
+    const SNAPSHOT_COUNT: usize = 25;
+    const ENTRIES_PER_SNAPSHOT: usize = 10;
+    for s in 0..SNAPSHOT_COUNT {
+        let mut snap = Snapshot {
+            status: "Completed".to_string(),
+            options: vec![format!("bench_opt_{s:02}"), "gamemode".to_string()],
+            ..Snapshot::default()
+        };
+        for e in 0..ENTRIES_PER_SNAPSHOT {
+            let path = format!("HKCU:\\Software\\WinTweakBench\\Snap_{s:02}");
+            let name = format!("Val_{e:02}");
+            let id = canonical_registry_id(&path, &name);
+            snap.registry.insert(
+                id,
+                RegistrySnapshotEntry {
+                    path,
+                    name,
+                    key_existed: true,
+                    exists: true,
+                    kind: Some("DWord".to_string()),
+                    value: Some(json!((s * 100 + e) as u32)),
+                    owners: vec![format!("bench_opt_{s:02}")],
+                },
+            );
+        }
+        let filename = format!("snapshot_20260101_0000{:02}_{s:03}.json", s % 60);
+        let content = serde_json::to_string_pretty(&snap).unwrap();
+        fs::write(snap_dir.join(filename), content).unwrap();
+    }
+
+    const LIST_ITERS: usize = 10;
+    let mut list_ms = Vec::with_capacity(LIST_ITERS);
+    for _ in 0..LIST_ITERS {
+        let start = Instant::now();
+        let summaries =
+            Journal::list_snapshots_in_dir(&snap_dir).expect("list_snapshots_in_dir must succeed");
+        list_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(summaries.len(), SNAPSHOT_COUNT);
+        assert!(
+            summaries.iter().all(|s| s.error.is_none()),
+            "All synthetic benchmark snapshots must parse cleanly"
+        );
+    }
+    let list_metric =
+        BenchmarkMetric::from_samples("list_snapshots_in_dir", "core", "ms", &list_ms);
+    assert!(
+        list_metric.max < 5_000.0,
+        "list_snapshots_in_dir() exceeded 5s sanity ceiling: {:.2} ms",
+        list_metric.max
+    );
+
+    println!(
+        "[PERF] probe_all_tweaks ({}x): p50={:.2} ms, p95={:.2} ms, max={:.2} ms | \
+         audit_anticheat_compliance ({}x): p50={:.2} ms, p95={:.2} ms | \
+         get_startup_programs ({}x, {} items): p50={:.2} ms, p95={:.2} ms | \
+         list_snapshots_in_dir ({}x, {} files): p50={:.2} ms, p95={:.2} ms",
+        PROBE_ITERS,
+        probe_metric.p50,
+        probe_metric.p95,
+        probe_metric.max,
+        ANTICHEAT_ITERS,
+        anticheat_metric.p50,
+        anticheat_metric.p95,
+        STARTUP_ITERS,
+        last_program_count,
+        startup_metric.p50,
+        startup_metric.p95,
+        LIST_ITERS,
+        SNAPSHOT_COUNT,
+        list_metric.p50,
+        list_metric.p95
+    );
+
+    record_metrics(&[probe_metric, anticheat_metric, startup_metric, list_metric]);
 }
