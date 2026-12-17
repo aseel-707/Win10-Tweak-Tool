@@ -47,23 +47,94 @@ pub const fn blend_srgb(base: egui::Color32, accent: egui::Color32, alpha: u8) -
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum AppTheme {
+    System,
+    FluentLight,
     DarkObsidian,
     MidnightOled,
     CyberNeon,
 }
 
 impl AppTheme {
-    /// All supported GUI themes for exhaustive testing and iteration.
-    pub const ALL: [AppTheme; 3] = [
+    /// All concrete GUI themes for exhaustive WCAG contrast and visuals testing.
+    pub const ALL: [AppTheme; 4] = [
+        AppTheme::FluentLight,
         AppTheme::DarkObsidian,
         AppTheme::MidnightOled,
         AppTheme::CyberNeon,
     ];
 
-    /// Returns the verified WCAG 2.2 AA semantic token palette for this theme.
-    pub const fn palette(&self) -> ThemePalette {
+    /// All user-selectable theme options, including OS-following `System`.
+    pub const ALL_OPTIONS: [AppTheme; 5] = [
+        AppTheme::System,
+        AppTheme::FluentLight,
+        AppTheme::DarkObsidian,
+        AppTheme::MidnightOled,
+        AppTheme::CyberNeon,
+    ];
+
+    /// Resolves `AppTheme::System` to a concrete theme using the OS theme preference.
+    /// Falls back to `AppTheme::DarkObsidian` when `system_theme` is `None`.
+    pub const fn resolve(self, system_theme: Option<egui::Theme>) -> AppTheme {
         match self {
+            AppTheme::System => match system_theme {
+                Some(egui::Theme::Light) => AppTheme::FluentLight,
+                Some(egui::Theme::Dark) | None => AppTheme::DarkObsidian,
+            },
+            concrete => concrete,
+        }
+    }
+
+    /// Returns the resolved WCAG 2.2 AA semantic token palette for the given OS theme.
+    pub fn palette_for(&self, system_theme: Option<egui::Theme>) -> ThemePalette {
+        self.resolve(system_theme).palette()
+    }
+
+    /// Returns the verified WCAG 2.2 AA semantic token palette for this theme.
+    ///
+    /// For `AppTheme::System`, this falls back to `AppTheme::DarkObsidian`.
+    pub fn palette(&self) -> ThemePalette {
+        match self {
+            AppTheme::System => AppTheme::DarkObsidian.palette(),
+            AppTheme::FluentLight => ThemePalette {
+                is_light: true,
+                panel_fill: egui::Color32::from_rgb(243, 243, 243),
+                window_fill: egui::Color32::from_rgb(249, 249, 249),
+                card_fill: egui::Color32::from_rgb(255, 255, 255),
+                inner_card_fill: egui::Color32::from_rgb(245, 247, 250),
+                text_primary: egui::Color32::from_rgb(24, 27, 32),
+                text_muted: egui::Color32::from_rgb(78, 88, 102),
+                active_bg: egui::Color32::from_rgb(0, 95, 184),
+                active_fg: egui::Color32::from_rgb(255, 255, 255),
+                hovered_bg: egui::Color32::from_rgb(234, 238, 243),
+                inactive_bg: egui::Color32::from_rgb(252, 252, 252),
+                inactive_border: egui::Color32::from_rgb(112, 122, 136),
+                hovered_border: egui::Color32::from_rgb(78, 88, 102),
+                focus_stroke: egui::Color32::from_rgb(0, 95, 184),
+                active_stroke: egui::Color32::WHITE,
+                selection_fill: egui::Color32::from_rgb(105, 144, 199),
+                modal_backdrop: ThemePalette::tint(egui::Color32::from_rgb(15, 23, 42), 115),
+                modal_surface: egui::Color32::from_rgb(249, 249, 249),
+                modal_header_fill: egui::Color32::from_rgb(243, 245, 248),
+                modal_border: egui::Color32::from_rgb(112, 122, 136),
+                primary_btn_fill: egui::Color32::from_rgb(0, 95, 184),
+                primary_btn_fg: egui::Color32::WHITE,
+                warn_btn_fill: egui::Color32::from_rgb(138, 75, 0),
+                warn_btn_fg: egui::Color32::WHITE,
+                danger_fg: egui::Color32::from_rgb(170, 25, 25),
+                danger_fill: ThemePalette::tint(egui::Color32::from_rgb(170, 25, 25), 24),
+                danger_border: egui::Color32::from_rgb(170, 25, 25),
+                success_fg: egui::Color32::from_rgb(11, 106, 62),
+                success_fill: ThemePalette::tint(egui::Color32::from_rgb(11, 106, 62), 24),
+                success_border: egui::Color32::from_rgb(11, 106, 62),
+                warning_fg: egui::Color32::from_rgb(138, 75, 0),
+                warning_fill: ThemePalette::tint(egui::Color32::from_rgb(180, 100, 0), 26),
+                warning_border: egui::Color32::from_rgb(138, 75, 0),
+                info_fg: egui::Color32::from_rgb(0, 95, 184),
+                info_fill: ThemePalette::tint(egui::Color32::from_rgb(0, 95, 184), 24),
+                info_border: egui::Color32::from_rgb(0, 95, 184),
+            },
             AppTheme::DarkObsidian => ThemePalette {
+                is_light: false,
                 panel_fill: egui::Color32::from_rgb(13, 17, 23),
                 window_fill: egui::Color32::from_rgb(22, 27, 34),
                 card_fill: egui::Color32::from_rgb(18, 24, 38),
@@ -88,11 +159,20 @@ impl AppTheme {
                 warn_btn_fill: egui::Color32::from_rgb(245, 158, 11),
                 warn_btn_fg: egui::Color32::from_rgb(9, 13, 18),
                 danger_fg: egui::Color32::from_rgb(248, 113, 113),
+                danger_fill: ThemePalette::tint(egui::Color32::from_rgb(248, 113, 113), 30),
+                danger_border: egui::Color32::from_rgb(220, 38, 38),
                 success_fg: egui::Color32::from_rgb(52, 211, 153),
+                success_fill: ThemePalette::tint(egui::Color32::from_rgb(52, 211, 153), 32),
+                success_border: egui::Color32::from_rgb(16, 185, 129),
                 warning_fg: egui::Color32::from_rgb(251, 191, 36),
+                warning_fill: ThemePalette::tint(egui::Color32::from_rgb(251, 191, 36), 28),
+                warning_border: egui::Color32::from_rgb(217, 119, 6),
                 info_fg: egui::Color32::from_rgb(56, 189, 248),
+                info_fill: ThemePalette::tint(egui::Color32::from_rgb(56, 189, 248), 28),
+                info_border: egui::Color32::from_rgb(56, 189, 248),
             },
             AppTheme::MidnightOled => ThemePalette {
+                is_light: false,
                 panel_fill: egui::Color32::from_rgb(0, 0, 0),
                 window_fill: egui::Color32::from_rgb(8, 8, 8),
                 card_fill: egui::Color32::from_rgb(10, 10, 10),
@@ -117,11 +197,20 @@ impl AppTheme {
                 warn_btn_fill: egui::Color32::from_rgb(245, 158, 11),
                 warn_btn_fg: egui::Color32::from_rgb(0, 0, 0),
                 danger_fg: egui::Color32::from_rgb(248, 113, 113),
+                danger_fill: ThemePalette::tint(egui::Color32::from_rgb(248, 113, 113), 30),
+                danger_border: egui::Color32::from_rgb(239, 68, 68),
                 success_fg: egui::Color32::from_rgb(52, 211, 153),
+                success_fill: ThemePalette::tint(egui::Color32::from_rgb(52, 211, 153), 32),
+                success_border: egui::Color32::from_rgb(0, 255, 136),
                 warning_fg: egui::Color32::from_rgb(251, 191, 36),
+                warning_fill: ThemePalette::tint(egui::Color32::from_rgb(251, 191, 36), 28),
+                warning_border: egui::Color32::from_rgb(245, 158, 11),
                 info_fg: egui::Color32::from_rgb(56, 189, 248),
+                info_fill: ThemePalette::tint(egui::Color32::from_rgb(56, 189, 248), 30),
+                info_border: egui::Color32::from_rgb(56, 189, 248),
             },
             AppTheme::CyberNeon => ThemePalette {
+                is_light: false,
                 panel_fill: egui::Color32::from_rgb(10, 14, 23),
                 window_fill: egui::Color32::from_rgb(18, 24, 38),
                 card_fill: egui::Color32::from_rgb(15, 23, 42),
@@ -146,9 +235,17 @@ impl AppTheme {
                 warn_btn_fill: egui::Color32::from_rgb(245, 158, 11),
                 warn_btn_fg: egui::Color32::from_rgb(10, 14, 23),
                 danger_fg: egui::Color32::from_rgb(252, 129, 129),
+                danger_fill: ThemePalette::tint(egui::Color32::from_rgb(252, 129, 129), 30),
+                danger_border: egui::Color32::from_rgb(244, 63, 94),
                 success_fg: egui::Color32::from_rgb(52, 211, 153),
+                success_fill: ThemePalette::tint(egui::Color32::from_rgb(52, 211, 153), 32),
+                success_border: egui::Color32::from_rgb(52, 211, 153),
                 warning_fg: egui::Color32::from_rgb(251, 191, 36),
+                warning_fill: ThemePalette::tint(egui::Color32::from_rgb(251, 191, 36), 28),
+                warning_border: egui::Color32::from_rgb(245, 158, 11),
                 info_fg: egui::Color32::from_rgb(56, 189, 248),
+                info_fill: ThemePalette::tint(egui::Color32::from_rgb(56, 189, 248), 30),
+                info_border: egui::Color32::from_rgb(56, 189, 248),
             },
         }
     }
@@ -157,6 +254,7 @@ impl AppTheme {
 /// Semantic color tokens for a GUI theme.
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub struct ThemePalette {
+    pub is_light: bool,
     pub panel_fill: egui::Color32,
     pub window_fill: egui::Color32,
     pub card_fill: egui::Color32,
@@ -183,19 +281,32 @@ pub struct ThemePalette {
     pub warn_btn_fill: egui::Color32,
     pub warn_btn_fg: egui::Color32,
     pub danger_fg: egui::Color32,
+    pub danger_fill: egui::Color32,
+    pub danger_border: egui::Color32,
     pub success_fg: egui::Color32,
+    pub success_fill: egui::Color32,
+    pub success_border: egui::Color32,
     pub warning_fg: egui::Color32,
+    pub warning_fill: egui::Color32,
+    pub warning_border: egui::Color32,
     pub info_fg: egui::Color32,
+    pub info_fill: egui::Color32,
+    pub info_border: egui::Color32,
 }
 
 impl ThemePalette {
     /// Builds `egui::Visuals` from this semantic palette.
     ///
-    /// Explicitly clears `override_text_color` so per-state `fg_stroke` colors
-    /// (including dark `active_fg` on bright `active_bg`) are honored by `egui`,
-    /// and applies 2.0px high-contrast focus strokes for WCAG 2.2 SC 2.4.11 / 2.4.13.
+    /// Selects `egui::Visuals::light()` for light palettes and `egui::Visuals::dark()`
+    /// for dark palettes, clears `override_text_color` so per-state `fg_stroke` colors
+    /// (including `active_fg` on `active_bg`) are honored by `egui`, and applies 2.0px
+    /// high-contrast focus strokes for WCAG 2.2 SC 2.4.11 / 2.4.13.
     pub fn to_visuals(&self) -> egui::Visuals {
-        let mut visuals = egui::Visuals::dark();
+        let mut visuals = if self.is_light {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        };
         let active_stroke = egui::Stroke::new(2.0_f32, self.active_stroke);
 
         visuals.panel_fill = self.panel_fill;

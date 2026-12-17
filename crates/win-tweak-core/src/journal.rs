@@ -449,33 +449,28 @@ fn has_only_irreversible_provisioned_pending(snapshot: &Snapshot) -> bool {
         })
 }
 
-fn check_collection_overlaps<'a, 'b, T, I, FOwners, FFind, FLabel>(
+fn check_collection_overlaps<'a, T, I, FOwners, FMatch, FLabel>(
     entries: I,
     selected_keys: &HashSet<&str>,
-    newer_restored_keys: &HashSet<&str>,
     newer_filename: &str,
     owners: FOwners,
-    find_newer: FFind,
+    pending_match: FMatch,
     label: FLabel,
 ) -> Result<()>
 where
-    T: 'a + 'b,
+    T: 'a,
     I: IntoIterator<Item = &'a T>,
     FOwners: Fn(&T) -> &[String],
-    FFind: Fn(&T) -> Option<&'b T>,
+    FMatch: Fn(&T) -> bool,
     FLabel: Fn(&T) -> String,
 {
     for entry in entries {
-        if has_selected_owner(owners(entry), selected_keys) {
-            if let Some(newer_entry) = find_newer(entry) {
-                if has_unrestored_owner(owners(newer_entry), newer_restored_keys) {
-                    return Err(TweakError::Journal(format!(
-                        "Restore newer dependent options first: {} ({}).",
-                        newer_filename,
-                        label(entry)
-                    )));
-                }
-            }
+        if has_selected_owner(owners(entry), selected_keys) && pending_match(entry) {
+            return Err(TweakError::Journal(format!(
+                "Restore newer dependent options first: {} ({}).",
+                newer_filename,
+                label(entry)
+            )));
         }
     }
     Ok(())
@@ -488,6 +483,16 @@ fn check_newer_snapshot_overlaps(
     newer_restored_keys: &HashSet<&str>,
     newer_filename: &str,
 ) -> Result<()> {
+    // An ownerless baseline is pending until its full restore is durably
+    // recorded, even when the snapshot still has other unfinished work.
+    let pending = |owners: &[String]| {
+        if owners.is_empty() {
+            !newer_snap.ownerless_reversible_restored
+        } else {
+            has_unrestored_owner(owners, newer_restored_keys)
+        }
+    };
+
     // A legacy snapshot can contain multiple stored aliases for one target.
     // Index all pending records instead of letting one restored alias hide another.
     let registry_identity = |entry: &RegistrySnapshotEntry| {
@@ -499,7 +504,7 @@ fn check_newer_snapshot_overlaps(
     let pending_registry: HashSet<_> = newer_snap
         .registry
         .values()
-        .filter(|entry| has_unrestored_owner(&entry.owners, newer_restored_keys))
+        .filter(|entry| pending(&entry.owners))
         .map(registry_identity)
         .collect();
     if snapshot
@@ -518,10 +523,15 @@ fn check_newer_snapshot_overlaps(
     check_collection_overlaps(
         snapshot.services.values(),
         selected_keys,
-        newer_restored_keys,
         newer_filename,
         |entry| &entry.owners,
-        |entry| newer_snap.find_service_entry(&entry.name),
+        |entry| {
+            newer_snap.services.iter().any(|(key, newer)| {
+                pending(&newer.owners)
+                    && (key.eq_ignore_ascii_case(&entry.name)
+                        || newer.name.eq_ignore_ascii_case(&entry.name))
+            })
+        },
         |entry| format!("Service {}", entry.name),
     )?;
 
@@ -529,10 +539,15 @@ fn check_newer_snapshot_overlaps(
     check_collection_overlaps(
         snapshot.bcd.values(),
         selected_keys,
-        newer_restored_keys,
         newer_filename,
         |entry| &entry.owners,
-        |entry| newer_snap.find_bcd_entry(&entry.name),
+        |entry| {
+            newer_snap.bcd.iter().any(|(key, newer)| {
+                pending(&newer.owners)
+                    && (key.eq_ignore_ascii_case(&entry.name)
+                        || newer.name.eq_ignore_ascii_case(&entry.name))
+            })
+        },
         |entry| format!("BCD {}", entry.name),
     )?;
 
@@ -540,18 +555,20 @@ fn check_newer_snapshot_overlaps(
     check_collection_overlaps(
         snapshot.dns.values(),
         selected_keys,
-        newer_restored_keys,
         newer_filename,
         |entry| &entry.owners,
         |entry| {
-            newer_snap.dns.values().find(|newer| {
-                newer
-                    .interface_alias
-                    .eq_ignore_ascii_case(&entry.interface_alias)
-                    || (!entry.interface_guid.is_empty()
-                        && newer
+            newer_snap.dns.values().any(|newer| {
+                pending(&newer.owners)
+                    && if !entry.interface_guid.is_empty() && !newer.interface_guid.is_empty() {
+                        newer
                             .interface_guid
-                            .eq_ignore_ascii_case(&entry.interface_guid))
+                            .eq_ignore_ascii_case(&entry.interface_guid)
+                    } else {
+                        newer
+                            .interface_alias
+                            .eq_ignore_ascii_case(&entry.interface_alias)
+                    }
             })
         },
         |entry| format!("DNS {}", entry.interface_alias),
@@ -561,18 +578,26 @@ fn check_newer_snapshot_overlaps(
     check_collection_overlaps(
         snapshot.appx.values(),
         selected_keys,
-        newer_restored_keys,
         newer_filename,
         |entry| &entry.owners,
-        |entry| newer_snap.find_appx_entry(&entry.package_name),
+        |entry| {
+            !entry.is_provisioned
+                && newer_snap.appx.iter().any(|(key, newer)| {
+                    !newer.is_provisioned
+                        && pending(&newer.owners)
+                        && (key.eq_ignore_ascii_case(&entry.package_name)
+                            || newer.package_name.eq_ignore_ascii_case(&entry.package_name)
+                            || newer
+                                .package_family_name
+                                .eq_ignore_ascii_case(&entry.package_name))
+                })
+        },
         |entry| format!("AppX {}", entry.package_name),
     )?;
 
     // 6. Check TCP global settings overlaps
     if let (Some(tcp_entry), Some(newer_tcp)) = (&snapshot.tcp, &newer_snap.tcp) {
-        if has_selected_owner(&tcp_entry.owners, selected_keys)
-            && has_unrestored_owner(&newer_tcp.owners, newer_restored_keys)
-        {
+        if has_selected_owner(&tcp_entry.owners, selected_keys) && pending(&newer_tcp.owners) {
             return Err(TweakError::Journal(format!(
                 "Restore newer dependent options first: {} (TCP Global Settings).",
                 newer_filename
@@ -582,17 +607,18 @@ fn check_newer_snapshot_overlaps(
 
     // 7. Check Power overlaps
     if let (Some(power_snap), Some(newer_power)) = (&snapshot.power, &newer_snap.power) {
-        let has_selected = has_selected_owner(&power_snap.owners, selected_keys)
+        let has_selected = ((!power_snap.scheme.is_empty()
+            || !power_snap.created_schemes.is_empty())
+            && has_selected_owner(&power_snap.owners, selected_keys))
             || power_snap
                 .settings
                 .values()
                 .any(|s| has_selected_owner(&s.owners, selected_keys));
         if has_selected {
-            let has_unrestored = has_unrestored_owner(&newer_power.owners, newer_restored_keys)
-                || newer_power
-                    .settings
-                    .values()
-                    .any(|s| has_unrestored_owner(&s.owners, newer_restored_keys));
+            let has_unrestored = ((!newer_power.scheme.is_empty()
+                || !newer_power.created_schemes.is_empty())
+                && pending(&newer_power.owners))
+                || newer_power.settings.values().any(|s| pending(&s.owners));
             if has_unrestored {
                 return Err(TweakError::Journal(format!(
                     "Restore newer dependent options first: {} (Power policy changes).",
@@ -606,10 +632,17 @@ fn check_newer_snapshot_overlaps(
     check_collection_overlaps(
         snapshot.doh.values(),
         selected_keys,
-        newer_restored_keys,
         newer_filename,
         |entry| &entry.owners,
-        |entry| newer_snap.find_doh_entry(&entry.server_address),
+        |entry| {
+            newer_snap.doh.iter().any(|(key, newer)| {
+                pending(&newer.owners)
+                    && (key.eq_ignore_ascii_case(&entry.server_address)
+                        || newer
+                            .server_address
+                            .eq_ignore_ascii_case(&entry.server_address))
+            })
+        },
         |entry| format!("DoH {}", entry.server_address),
     )?;
 
@@ -617,14 +650,13 @@ fn check_newer_snapshot_overlaps(
     check_collection_overlaps(
         snapshot.file_moves.values(),
         selected_keys,
-        newer_restored_keys,
         newer_filename,
         |entry| &entry.owners,
         |entry| {
             let entry_src = normalize_windows_path(&entry.source);
             let entry_dst = normalize_windows_path(&entry.destination);
-            newer_snap.file_moves.values().find(|newer| {
-                has_unrestored_owner(&newer.owners, newer_restored_keys)
+            newer_snap.file_moves.values().any(|newer| {
+                pending(&newer.owners)
                     && file_move_paths_overlap(
                         &entry_src,
                         &entry_dst,
@@ -3807,6 +3839,51 @@ mod power_rollback_tests {
         );
 
         // Once the newer snapshot is marked Restored, its unowned entries must not block.
+        let mut completed_ownerless = newer.clone();
+        completed_ownerless.status = "PartiallyRestored".to_string();
+        completed_ownerless.ownerless_reversible_restored = true;
+        completed_ownerless.appx.insert(
+            "fixture".to_string(),
+            crate::models::AppxSnapshotEntry {
+                package_name: "fixture".to_string(),
+                package_family_name: "fixture".to_string(),
+                is_provisioned: true,
+                manifest_path: None,
+                owners: Vec::new(),
+            },
+        );
+        let mut completed_ownerless: Snapshot =
+            serde_json::from_slice(&serde_json::to_vec(&completed_ownerless).unwrap()).unwrap();
+        Journal::check_newer_snapshot_overlap(
+            &older,
+            &completed_ownerless,
+            "snapshot_newer.json",
+            &keys,
+            &selected_keys,
+        )
+        .unwrap();
+
+        // A completed alias must not conceal a second still-pending owner.
+        let mut pending_alias = completed_ownerless
+            .registry
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        pending_alias.path = pending_alias.path.to_ascii_lowercase();
+        pending_alias.owners = vec!["newer_pending".to_string()];
+        completed_ownerless
+            .registry
+            .insert("pending_alias".to_string(), pending_alias);
+        assert!(Journal::check_newer_snapshot_overlap(
+            &older,
+            &completed_ownerless,
+            "snapshot_newer.json",
+            &keys,
+            &selected_keys,
+        )
+        .is_err());
+
         let mut newer_restored = newer.clone();
         newer_restored.status = "Restored".to_string();
         Journal::check_newer_snapshot_overlap(
@@ -3902,6 +3979,27 @@ mod power_rollback_tests {
                 .contains("Restore newer dependent options first: snapshot_newer_power.json (Power policy changes)"),
             "Unexpected Power error: {power_err}"
         );
+        let mut empty_power = newer_power.clone();
+        empty_power.power.as_mut().unwrap().scheme.clear();
+        Journal::check_newer_snapshot_overlap(
+            &older_power,
+            &empty_power,
+            "snapshot_newer_power.json",
+            &power_keys,
+            &power_selected,
+        )
+        .unwrap();
+
+        let mut completed_power = newer_power;
+        completed_power.ownerless_reversible_restored = true;
+        Journal::check_newer_snapshot_overlap(
+            &older_power,
+            &completed_power,
+            "snapshot_newer_power.json",
+            &power_keys,
+            &power_selected,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -3937,6 +4035,44 @@ mod power_rollback_tests {
             serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
         assert!(!reloaded.has_pending_ownerless_reversible());
         assert!(has_only_irreversible_provisioned_pending(&reloaded));
+        let mut older = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["older_package".to_string()],
+            ..Default::default()
+        };
+        let mut registration = reloaded.appx["package"].clone();
+        registration.is_provisioned = false;
+        registration.owners = vec!["older_package".to_string()];
+        older
+            .appx
+            .insert("fixture".to_string(), registration.clone());
+        let keys = vec!["older_package".to_string()];
+        let selected = HashSet::from(["older_package"]);
+        Journal::check_newer_snapshot_overlap(
+            &older,
+            &reloaded,
+            "snapshot_newer.json",
+            &keys,
+            &selected,
+        )
+        .unwrap();
+
+        // A genuinely pending user registration still blocks, even though
+        // the preceding provisioned record names the same package.
+        let mut newer_with_registration = reloaded;
+        registration.owners = vec!["newer_package".to_string()];
+        newer_with_registration
+            .appx
+            .insert("different_storage_key".to_string(), registration);
+        assert!(Journal::check_newer_snapshot_overlap(
+            &older,
+            &newer_with_registration,
+            "snapshot_newer.json",
+            &keys,
+            &selected,
+        )
+        .is_err());
     }
 
     #[test]

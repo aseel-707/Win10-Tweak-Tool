@@ -27,10 +27,11 @@ use theme::{named_text_style, TEXT_STYLE_SECTION, TEXT_STYLE_SUBTITLE};
 use widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_checkbox_with_description, localized_colored_label, localized_heading,
-    localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box,
-    localized_labeled_text_edit_singleline, localized_primary_button, localized_secondary_button,
-    localized_selectable_label, localized_strong, localized_tab, localized_warning_button,
-    localized_wrapped_label_styled, set_root_language,
+    localized_icon_button, localized_label, localized_label_styled,
+    localized_labeled_combo_box_text, localized_labeled_text_edit_singleline,
+    localized_primary_button, localized_secondary_button, localized_selectable_label,
+    localized_selectable_value, localized_strong, localized_tab, localized_warning_button,
+    localized_wrapped_label, localized_wrapped_label_styled, set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier, TweakDefinition};
 use win_tweak_core::get_hardware_profile;
@@ -56,10 +57,10 @@ use win_tweak_core::{
     audit_anticheat_compliance, get_current_process_memory_mb, get_startup_programs,
     probe_all_tweaks, query_timer_resolution, restore_daemon_boosted_processes,
     run_daemon_single_cycle, set_startup_program_state, trim_all_background_working_sets,
-    AntiCheatComplianceReport, ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState,
-    DaemonStopSignal, DpcLatencyReport, HardwareProfile, LiveStateReport, PresetRecommendation,
-    SnapshotSummary, StartupProgram, SystemTelemetrySampler, TimerResolutionInfo, TweakLiveState,
-    TweakLiveStatus, WriteBlockCause,
+    AntiCheatComplianceReport, ComplianceStatus, CpuVendor, DaemonConfig, DaemonEvent, DaemonState,
+    DaemonStopSignal, DpcLatencyReport, HardwareProfile, LatencyRating, LiveStateReport,
+    PresetRecommendation, SnapshotSummary, StartupProgram, SystemTelemetrySampler,
+    TimerResolutionInfo, TweakLiveState, TweakLiveStatus, WriteBlockCause,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
@@ -735,6 +736,7 @@ pub fn run_worker_panic_smoke() {
 enum WorkerMessage {
     WingetProbed(bool),
     AntiCheatAudit {
+        generation: u64,
         report: AntiCheatComplianceReport,
         timer: TimerResolutionInfo,
         announce: bool,
@@ -855,9 +857,37 @@ fn raw_text<'a>(lang: AppLang, ar: &'a str, en: &'a str) -> &'a str {
     }
 }
 
-fn inline_requirement_note(ui: &mut egui::Ui, palette: &ThemePalette, text: &str) {
-    let note = LocalizedText::plain(text);
-    localized_label_styled(ui, &note, true, |rt| rt.small().color(palette.text_muted));
+pub fn latency_rating_text(lang: AppLang, rating: &LatencyRating) -> &'static str {
+    match rating {
+        LatencyRating::Optimal => raw_text(lang, "ممتاز", "Optimal"),
+        LatencyRating::Good => raw_text(lang, "جيد", "Good"),
+        LatencyRating::Acceptable => raw_text(lang, "مقبول", "Acceptable"),
+        LatencyRating::HighLatency => raw_text(lang, "تأخير مرتفع", "High Latency"),
+        LatencyRating::SevereStutter => raw_text(lang, "تقطيع شديد", "Severe Stutter"),
+    }
+}
+
+pub fn latency_rating_label(lang: AppLang, rating: &LatencyRating) -> LocalizedText {
+    tr_text(
+        lang,
+        latency_rating_text(AppLang::Arabic, rating),
+        latency_rating_text(AppLang::English, rating),
+    )
+}
+
+fn inline_requirement_note(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    lang: AppLang,
+    ar: &str,
+    en: &str,
+) {
+    let text = if lang == AppLang::Arabic && !ar.is_empty() {
+        ar
+    } else {
+        en
+    };
+    localized_wrapped_label_styled(ui, text, |rt| rt.small().color(palette.text_muted));
 }
 
 fn disabled_reason_caption(
@@ -979,12 +1009,14 @@ pub struct TweakToolApp {
     last_telemetry_refresh: std::time::Instant,
     was_minimized: bool,
     was_unfocused: bool,
-    cpu_banner: String,
+    cpu_banner_ar: String,
+    cpu_banner_en: String,
     recommendation: PresetRecommendation,
     dpc_report: Option<DpcLatencyReport>,
     dns_benchmarks: Option<Vec<DnsBenchmarkResult>>,
     anticheat_report: Option<AntiCheatComplianceReport>,
     anticheat_probing: bool,
+    anticheat_generation: u64,
     timer_info: Option<TimerResolutionInfo>,
     daemon: DaemonController,
     daemon_stopping: bool,
@@ -1129,6 +1161,73 @@ impl Drop for LangPrefWriter {
     }
 }
 
+fn theme_pref_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|d| {
+        std::path::PathBuf::from(d)
+            .join("WindowsTweakTool")
+            .join("theme.txt")
+    })
+}
+
+fn parse_theme_pref(s: &str) -> Option<AppTheme> {
+    match s.trim() {
+        "system" => Some(AppTheme::System),
+        "fluent_light" => Some(AppTheme::FluentLight),
+        "dark_obsidian" => Some(AppTheme::DarkObsidian),
+        "midnight_oled" => Some(AppTheme::MidnightOled),
+        "cyber_neon" => Some(AppTheme::CyberNeon),
+        _ => None,
+    }
+}
+
+fn theme_pref_code(theme: AppTheme) -> &'static str {
+    match theme {
+        AppTheme::System => "system",
+        AppTheme::FluentLight => "fluent_light",
+        AppTheme::DarkObsidian => "dark_obsidian",
+        AppTheme::MidnightOled => "midnight_oled",
+        AppTheme::CyberNeon => "cyber_neon",
+    }
+}
+
+fn load_theme_pref_from(path: &std::path::Path) -> AppTheme {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| parse_theme_pref(&s))
+        .unwrap_or(AppTheme::System)
+}
+
+/// Saved choice first; otherwise follow the Windows system light/dark theme.
+fn load_theme_pref() -> AppTheme {
+    theme_pref_path()
+        .map(|p| load_theme_pref_from(&p))
+        .unwrap_or(AppTheme::System)
+}
+
+fn save_theme_pref_to(path: &std::path::Path, theme: AppTheme) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, theme_pref_code(theme));
+}
+
+fn save_theme_pref(theme: AppTheme) {
+    // Best-effort: a failed write only means the default System theme is used next launch.
+    if let Some(path) = theme_pref_path() {
+        save_theme_pref_to(&path, theme);
+    }
+}
+
+fn theme_display_label(lang: AppLang, theme: AppTheme) -> LocalizedText {
+    match theme {
+        AppTheme::System => tr_text(lang, "النظام", "System"),
+        AppTheme::FluentLight => tr_text(lang, "فاتح فلوينت", "Fluent Light"),
+        AppTheme::DarkObsidian => tr_text(lang, "أوبسيديان داكن", "Dark Obsidian"),
+        AppTheme::MidnightOled => tr_text(lang, "داكن منتصف الليل", "Midnight OLED"),
+        AppTheme::CyberNeon => tr_text(lang, "سايبر نيون", "Cyber Neon"),
+    }
+}
+
 const RELAUNCH_SESSION_MAX_AGE_SECS: u64 = 120;
 const RELAUNCH_ADMIN_ARGS: &str = "--gui --restore-session";
 
@@ -1224,18 +1323,39 @@ fn dirs_or_desktop() -> std::path::PathBuf {
     std::env::temp_dir()
 }
 
-fn format_cpu_banner(hw: &HardwareProfile) -> String {
+pub fn format_cpu_banner(hw: &HardwareProfile, lang: AppLang) -> String {
     if hw.cpu.is_intel_hybrid {
-        format!(
-            "Intel Hybrid (P: {}, E: {})",
-            hw.cpu.p_cores, hw.cpu.e_cores
-        )
+        match lang {
+            AppLang::Arabic => format!(
+                "معالج Intel هجين (P: {}, E: {})",
+                hw.cpu.p_cores, hw.cpu.e_cores
+            ),
+            AppLang::English => format!(
+                "Intel Hybrid (P: {}, E: {})",
+                hw.cpu.p_cores, hw.cpu.e_cores
+            ),
+        }
     } else if hw.cpu.is_amd_x3d {
-        "AMD 3D V-Cache (Gaming)".to_string()
+        match lang {
+            AppLang::Arabic => "معالج AMD 3D V-Cache (للألعاب)".to_string(),
+            AppLang::English => "AMD 3D V-Cache (Gaming)".to_string(),
+        }
     } else if !hw.cpu.brand_name.is_empty() {
         hw.cpu.brand_name.clone()
     } else {
-        format!("{:?} ({} Cores)", hw.cpu.vendor, hw.cpu.logical_cores)
+        let vendor_name = match &hw.cpu.vendor {
+            CpuVendor::Intel => "Intel",
+            CpuVendor::Amd => "AMD",
+            CpuVendor::Other(name) if !name.is_empty() => name.as_str(),
+            CpuVendor::Other(_) => match lang {
+                AppLang::Arabic => "معالج",
+                AppLang::English => "CPU",
+            },
+        };
+        match lang {
+            AppLang::Arabic => format!("{} ({} نواة)", vendor_name, hw.cpu.logical_cores),
+            AppLang::English => format!("{} ({} Cores)", vendor_name, hw.cpu.logical_cores),
+        }
     }
 }
 
@@ -1256,7 +1376,8 @@ impl TweakToolApp {
         telemetry.refresh();
 
         let hardware_profile = get_hardware_profile();
-        let cpu_banner = format_cpu_banner(&hardware_profile);
+        let cpu_banner_ar = format_cpu_banner(&hardware_profile, AppLang::Arabic);
+        let cpu_banner_en = format_cpu_banner(&hardware_profile, AppLang::English);
         let recommendation = recommend_preset(&hardware_profile);
         let timer_info = Some(query_timer_resolution());
         let process_memory_mb = get_current_process_memory_mb();
@@ -1269,6 +1390,7 @@ impl TweakToolApp {
         let default_en = "Ready to apply or rollback tweaks safely.".to_string();
 
         let (worker_tx, worker_rx) = mpsc::channel();
+        let anticheat_generation = 0u64;
         let anticheat_probing = spawn_worker(
             &worker_tx,
             ctx.as_ref(),
@@ -1277,6 +1399,7 @@ impl TweakToolApp {
                 let report = audit_anticheat_compliance();
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::AntiCheatAudit {
+                    generation: anticheat_generation,
                     report,
                     timer,
                     announce: false,
@@ -1323,12 +1446,14 @@ impl TweakToolApp {
             last_telemetry_refresh: std::time::Instant::now(),
             was_minimized: false,
             was_unfocused: false,
-            cpu_banner,
+            cpu_banner_ar,
+            cpu_banner_en,
             recommendation,
             dpc_report: None,
             dns_benchmarks: None,
             anticheat_report: None,
             anticheat_probing,
+            anticheat_generation,
             timer_info,
             daemon: DaemonController::default(),
             daemon_stopping: false,
@@ -1575,6 +1700,42 @@ impl TweakToolApp {
         self.live_state_filter = filter;
     }
 
+    /// Updates cached Arabic and English CPU banner strings from a hardware profile.
+    pub fn set_cpu_banner_from_profile(&mut self, hw: &HardwareProfile) {
+        self.cpu_banner_ar = format_cpu_banner(hw, AppLang::Arabic);
+        self.cpu_banner_en = format_cpu_banner(hw, AppLang::English);
+    }
+
+    /// Sets the DPC latency report displayed in the Gaming tab.
+    pub fn set_dpc_report(&mut self, report: Option<DpcLatencyReport>) {
+        self.dpc_report = report;
+    }
+
+    /// Sets the DNS benchmark results displayed in the Network tab.
+    pub fn set_dns_benchmarks(&mut self, benchmarks: Option<Vec<DnsBenchmarkResult>>) {
+        self.dns_benchmarks = benchmarks;
+    }
+
+    /// Sets the Anti-Cheat compliance report displayed in the Security tab.
+    pub fn set_anticheat_report(&mut self, report: Option<AntiCheatComplianceReport>) {
+        self.anticheat_generation = self.anticheat_generation.wrapping_add(1);
+        self.anticheat_report = report;
+        self.anticheat_probing = false;
+    }
+
+    /// Opens the Profile Diff modal for a given report.
+    pub fn open_profile_diff_report(&mut self, report: ProfileDiffReport) {
+        self.profile_diff_modal = Some(ProfileDiffModalState {
+            payload: ProfileDiffPayload {
+                report,
+                validated_keys: Vec::new(),
+                profile_version: 2,
+            },
+            changes_only: false,
+            filter_query: String::new(),
+        });
+    }
+
     /// Returns the effective live status for a tweak key, factoring in any recent
     /// post-write read-back block recorded on apply.
     fn effective_live_status(&self, key: &str) -> Option<TweakLiveStatus> {
@@ -1658,6 +1819,7 @@ impl TweakToolApp {
     }
 
     pub fn refresh_anticheat_audit(&mut self) {
+        self.anticheat_generation = self.anticheat_generation.wrapping_add(1);
         self.anticheat_report = Some(audit_anticheat_compliance());
         self.timer_info = Some(query_timer_resolution());
         self.anticheat_probing = false;
@@ -1671,11 +1833,15 @@ impl TweakToolApp {
                     self.winget_probing = false;
                 }
                 WorkerMessage::AntiCheatAudit {
+                    generation,
                     report,
                     timer,
                     announce,
                     clears_busy,
                 } => {
+                    if generation != self.anticheat_generation {
+                        continue;
+                    }
                     let score = report.compliance_score;
                     let safe = report.is_safe_to_play;
                     self.anticheat_report = Some(report);
@@ -2502,6 +2668,8 @@ impl TweakToolApp {
             return;
         }
         self.anticheat_probing = true;
+        self.anticheat_generation = self.anticheat_generation.wrapping_add(1);
+        let generation = self.anticheat_generation;
         if announce {
             self.is_busy = true;
             self.set_status(
@@ -2517,6 +2685,7 @@ impl TweakToolApp {
                 let report = audit_anticheat_compliance();
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::AntiCheatAudit {
+                    generation,
                     report,
                     timer,
                     announce,
@@ -2866,8 +3035,15 @@ impl TweakToolApp {
         }
     }
 
+    fn resolved_theme(&self) -> AppTheme {
+        match self.theme {
+            AppTheme::System => self.applied_theme.unwrap_or(AppTheme::DarkObsidian),
+            concrete => concrete,
+        }
+    }
+
     fn palette(&self) -> ThemePalette {
-        self.theme.palette()
+        self.resolved_theme().palette()
     }
 
     fn current_scan_timestamp() -> String {
@@ -2911,18 +3087,25 @@ impl TweakToolApp {
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
+        let resolved = self.theme.resolve(ctx.system_theme());
         let has_fluent_styles = ctx
             .style()
             .text_styles
             .contains_key(&named_text_style(theme::TEXT_STYLE_TITLE));
-        if self.applied_theme == Some(self.theme) && has_fluent_styles {
+        if self.applied_theme == Some(resolved) && has_fluent_styles {
             return;
         }
-        let palette = self.palette();
-        ctx.style_mut(|style| {
+        // egui picks a style slot as OS appearance changes. Populate both so
+        // a concrete app theme cannot briefly pick up egui's default colors
+        // or miss the centralized Fluent type ramp.
+        let palette = resolved.palette();
+        ctx.style_mut_of(egui::Theme::Light, |style| {
             palette.apply_to_style(style);
         });
-        self.applied_theme = Some(self.theme);
+        ctx.style_mut_of(egui::Theme::Dark, |style| {
+            palette.apply_to_style(style);
+        });
+        self.applied_theme = Some(resolved);
     }
 
     fn capture_relaunch_session(&self, saved_at_unix_secs: u64) -> RelaunchSession {
@@ -3916,34 +4099,29 @@ impl TweakToolApp {
 
                         // Theme selector
                         let theme_label = this.tr_fmt("المظهر:", "Theme:");
-                        let selected_theme_text = match this.theme {
-                            AppTheme::DarkObsidian => "Dark Obsidian",
-                            AppTheme::MidnightOled => "Midnight OLED",
-                            AppTheme::CyberNeon => "Cyber Neon",
-                        };
-                        localized_labeled_combo_box(
+                        let selected_theme_label = theme_display_label(this.lang, this.theme);
+                        let prev_theme = this.theme;
+                        localized_labeled_combo_box_text(
                             ui,
                             "theme_selector",
                             &theme_label,
-                            selected_theme_text,
+                            &selected_theme_label,
                             |ui| {
-                                ui.selectable_value(
-                                    &mut this.theme,
-                                    AppTheme::DarkObsidian,
-                                    "Dark Obsidian",
-                                );
-                                ui.selectable_value(
-                                    &mut this.theme,
-                                    AppTheme::MidnightOled,
-                                    "Midnight OLED",
-                                );
-                                ui.selectable_value(
-                                    &mut this.theme,
-                                    AppTheme::CyberNeon,
-                                    "Cyber Neon",
-                                );
+                                for option in AppTheme::ALL_OPTIONS {
+                                    let option_label = theme_display_label(this.lang, option);
+                                    localized_selectable_value(
+                                        ui,
+                                        &mut this.theme,
+                                        option,
+                                        &option_label,
+                                    );
+                                }
                             },
                         );
+                        if this.theme != prev_theme {
+                            save_theme_pref(this.theme);
+                            this.apply_theme(ui.ctx());
+                        }
 
                         // Admin / Privilege Indicator (always visible without hover)
                         let palette = this.palette();
@@ -4171,8 +4349,8 @@ impl TweakToolApp {
                         let palette = self.palette();
                         layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
                             let hw_label = self.tr_lazy(
-                                || format!("🖥️ العتاد: {}", self.cpu_banner),
-                                || format!("🖥️ CPU: {}", self.cpu_banner),
+                                || format!("🖥️ العتاد: {}", self.cpu_banner_ar),
+                                || format!("🖥️ CPU: {}", self.cpu_banner_en),
                             );
                             localized_colored_label(ui, palette.info_fg, &hw_label);
 
@@ -4430,7 +4608,7 @@ impl TweakToolApp {
                             self.tr_fmt("📋 عرض نتائج الدفعة", "📋 View Batch Results");
                         layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
                             if localized_button_styled(ui, &view_btn_label, true, |rt| {
-                                rt.color(egui::Color32::from_rgb(255, 179, 173))
+                                rt.color(palette.danger_fg)
                             })
                             .clicked()
                             {
@@ -4619,7 +4797,7 @@ impl TweakToolApp {
                     render_pending_restart_banner(
                         ui,
                         this.lang,
-                        this.theme,
+                        this.palette(),
                         &mut this.pending_restart_keys,
                     );
                     // Top Toolbar: Search Bar + Select All / Deselect All
@@ -4749,6 +4927,7 @@ impl TweakToolApp {
         });
 
         // ---------------- MODAL OVERLAYS: Plan Review, Rollback Confirm & Profile Diff ----------------
+        let modal_palette = self.palette();
         // Render the top dialog once. If it closes, the dialog underneath
         // receives input starting on the next frame.
         match self.active_modal_kind() {
@@ -4761,7 +4940,7 @@ impl TweakToolApp {
                         modal,
                         &mut self.modal_focus,
                         self.lang,
-                        self.theme,
+                        modal_palette,
                         self.is_admin,
                         self.is_busy || self.daemon_stopping,
                     )
@@ -5605,64 +5784,65 @@ impl TweakToolApp {
                         let render_rows = |ui: &mut egui::Ui| {
                             let shown_rows = filtered_items.len();
                             for item in &filtered_items {
-                                let cur_str = match &item.current_value {
-                                    Some(v) => v.to_string(),
-                                    None => "<Not Set>".to_string(),
-                                };
-                                let val_name = if item.name.is_empty() {
-                                    "(Default)"
+                                let diff_value_text = tr_text_lazy(
+                                    lang,
+                                    || {
+                                        let cur = match &item.current_value {
+                                            Some(v) => v.to_string(),
+                                            None => "<غير محدد>".to_string(),
+                                        };
+                                        format!("{} -> {}", cur, item.proposed_value)
+                                    },
+                                    || {
+                                        let cur = match &item.current_value {
+                                            Some(v) => v.to_string(),
+                                            None => "<Not Set>".to_string(),
+                                        };
+                                        format!("{} -> {}", cur, item.proposed_value)
+                                    },
+                                );
+                                let val_name_text = if item.name.is_empty() {
+                                    tr_text(lang, "(افتراضي)", "(Default)")
                                 } else {
-                                    item.name.as_str()
+                                    LocalizedText::plain(item.name.as_str())
                                 };
-                                let (tag, accent) = if item.will_change {
-                                    ("[CHANGE]", palette.warning_fg)
+                                let (tag_text, accent) = if item.will_change {
+                                    (tr_text(lang, "[تغيير]", "[CHANGE]"), palette.warning_fg)
                                 } else {
-                                    ("[OK]", palette.success_fg)
+                                    (tr_text(lang, "[متطابق]", "[OK]"), palette.success_fg)
                                 };
 
                                 sub_card_frame(&palette).show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(tag)
-                                                    .monospace()
-                                                    .strong()
-                                                    .color(accent),
-                                            )
-                                            .extend(),
-                                        );
+                                    layout::horizontal_wrapped_dir(ui, lang.is_rtl(), |ui| {
+                                        localized_label_styled(ui, &tag_text, true, |rt| {
+                                            rt.monospace().strong().color(accent)
+                                        });
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(&item.tweak_key)
                                                     .monospace()
                                                     .strong(),
                                             )
-                                            .extend(),
+                                            .wrap(),
                                         );
+                                        localized_label_styled(ui, &diff_value_text, true, |rt| {
+                                            rt.monospace().color(accent)
+                                        });
+                                    });
+                                    layout::horizontal_wrapped_dir(ui, lang.is_rtl(), |ui| {
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(format!(
-                                                    "{} -> {}",
-                                                    cur_str, item.proposed_value
-                                                ))
-                                                .monospace()
-                                                .color(accent),
+                                                egui::RichText::new(&item.path)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.text_muted),
                                             )
-                                            .extend(),
+                                            .wrap(),
                                         );
+                                        localized_label_styled(ui, &val_name_text, true, |rt| {
+                                            rt.monospace().small().color(palette.info_fg)
+                                        });
                                     });
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(format!(
-                                                "{}  ·  {}",
-                                                item.path, val_name
-                                            ))
-                                            .monospace()
-                                            .small()
-                                            .color(palette.text_muted),
-                                        )
-                                        .wrap(),
-                                    );
                                 });
                                 ui.add_space(4.0);
                             }
@@ -6074,7 +6254,6 @@ impl TweakToolApp {
             .count();
         let mut skip_active_clicked = false;
         let palette = self.palette();
-
         let toolbar_name = raw_text(
             self.lang,
             "شريط حالة النظام والفلترة",
@@ -6500,6 +6679,13 @@ impl TweakToolApp {
                         _ => LocalizedText::shaped(&item.name),
                     };
 
+                    let current_value_text =
+                        if lang == AppLang::Arabic && !item.current_value_ar.is_empty() {
+                            LocalizedText::shaped(&item.current_value_ar)
+                        } else {
+                            LocalizedText::plain(&item.current_value)
+                        };
+
                     if ui.available_width() < 620.0 {
                         ui.horizontal_wrapped(|ui| {
                             ui.add(
@@ -6513,10 +6699,9 @@ impl TweakToolApp {
                             );
                             localized_strong(ui, &check_title);
                         });
-                        ui.colored_label(
-                            badge_color,
-                            egui::RichText::new(&item.current_value).small().monospace(),
-                        );
+                        localized_label_styled(ui, &current_value_text, false, |rt| {
+                            rt.small().monospace().color(badge_color)
+                        });
                     } else {
                         let rtl = lang.is_rtl();
                         layout::horizontal_dir(ui, rtl, |ui| {
@@ -6527,15 +6712,20 @@ impl TweakToolApp {
                             localized_strong(ui, &check_title);
 
                             layout::trailing_controls_row(ui, rtl, |ui| {
-                                ui.colored_label(
-                                    badge_color,
-                                    egui::RichText::new(&item.current_value).small().monospace(),
-                                );
+                                localized_label_styled(ui, &current_value_text, false, |rt| {
+                                    rt.small().monospace().color(badge_color)
+                                });
                             });
                         });
                     }
 
-                    inline_requirement_note(ui, &palette, &item.requirement);
+                    inline_requirement_note(
+                        ui,
+                        &palette,
+                        lang,
+                        &item.requirement_ar,
+                        &item.requirement,
+                    );
 
                     localized_wrapped_label_styled(
                         ui,
@@ -6829,14 +7019,16 @@ impl TweakToolApp {
                         lang,
                         || {
                             format!(
-                                "التقييم: {}/100 ({:?})",
-                                report.responsiveness_score, report.rating
+                                "التقييم: {}/100 ({})",
+                                report.responsiveness_score,
+                                latency_rating_text(AppLang::Arabic, &report.rating)
                             )
                         },
                         || {
                             format!(
-                                "Score: {}/100 ({:?})",
-                                report.responsiveness_score, report.rating
+                                "Score: {}/100 ({})",
+                                report.responsiveness_score,
+                                latency_rating_text(AppLang::English, &report.rating)
                             )
                         },
                     );
@@ -6844,13 +7036,21 @@ impl TweakToolApp {
 
                     ui.add(egui::Label::new(" | ").extend());
 
-                    let max_text = format!("Max Spike: {:.1} µs", report.max_latency_us);
-                    ui.add(egui::Label::new(max_text).extend());
+                    let max_text = tr_text_lazy(
+                        lang,
+                        || format!("أقصى ارتفاع: {:.1} µs", report.max_latency_us),
+                        || format!("Max Spike: {:.1} µs", report.max_latency_us),
+                    );
+                    localized_label(ui, &max_text);
 
                     ui.add(egui::Label::new(" | ").extend());
 
-                    let avg_text = format!("Avg: {:.1} µs", report.avg_latency_us);
-                    ui.add(egui::Label::new(avg_text).extend());
+                    let avg_text = tr_text_lazy(
+                        lang,
+                        || format!("المتوسط: {:.1} µs", report.avg_latency_us),
+                        || format!("Avg: {:.1} µs", report.avg_latency_us),
+                    );
+                    localized_label(ui, &avg_text);
                 });
 
                 localized_wrapped_label_styled(
@@ -6916,10 +7116,6 @@ impl TweakToolApp {
                 ui.horizontal_wrapped(|ui| {
                     for (i, r) in bench.iter().enumerate() {
                         let is_fastest = i == 0 && r.reachable;
-                        let ping_str = match r.ping_ms {
-                            Some(ms) => format!("{:.1} ms", ms),
-                            None => "Offline".to_string(),
-                        };
                         let badge_color = if is_fastest {
                             palette.success_fg
                         } else if r.reachable {
@@ -6928,11 +7124,15 @@ impl TweakToolApp {
                             palette.danger_fg
                         };
 
-                        let label = format!("{}: {}", r.name, ping_str);
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(label).color(badge_color))
-                                .extend(),
-                        );
+                        let label = match r.ping_ms {
+                            Some(ms) => LocalizedText::plain(format!("{}: {:.1} ms", r.name, ms)),
+                            None => tr_text_lazy(
+                                lang,
+                                || format!("{}: غير متصل", r.name),
+                                || format!("{}: Offline", r.name),
+                            ),
+                        };
+                        localized_colored_label(ui, badge_color, &label);
                         ui.add_space(6.0);
                     }
                 });
@@ -7218,6 +7418,9 @@ impl TweakToolApp {
                                 .response
                                 .union(live_frame.inner)
                                 .on_hover_ui(|ui| {
+                                    ui.set_max_width(
+                                        ui.available_width().min(ui.spacing().tooltip_width),
+                                    );
                                     let hdr = tr_text_lazy(
                                         lang,
                                         || {
@@ -7240,24 +7443,47 @@ impl TweakToolApp {
                                     localized_strong(ui, &hdr);
                                     if let Some(ref detail) = st.detail {
                                         let d = tr_text(lang, detail, detail);
-                                        localized_label(ui, &d);
+                                        localized_wrapped_label(ui, &d);
                                     }
                                     for entry in &st.entries {
                                         let mark = if entry.matched { "✓" } else { "✗" };
-                                        let cur = entry.current.as_deref().unwrap_or("<missing>");
-                                        let line = format!(
-                                            "{} [{}] {} = {} (target: {})",
-                                            mark, entry.scope, entry.target, cur, entry.expected
+                                        let line = tr_text_lazy(
+                                            lang,
+                                            || {
+                                                let cur = entry
+                                                    .current
+                                                    .as_deref()
+                                                    .unwrap_or("<غير موجود>");
+                                                format!(
+                                                    "{} [{}] {} = {} (المستهدف: {})",
+                                                    mark,
+                                                    entry.scope,
+                                                    entry.target,
+                                                    cur,
+                                                    entry.expected
+                                                )
+                                            },
+                                            || {
+                                                let cur =
+                                                    entry.current.as_deref().unwrap_or("<missing>");
+                                                format!(
+                                                    "{} [{}] {} = {} (target: {})",
+                                                    mark,
+                                                    entry.scope,
+                                                    entry.target,
+                                                    cur,
+                                                    entry.expected
+                                                )
+                                            },
                                         );
                                         let color = if entry.matched {
-                                            egui::Color32::from_rgb(16, 185, 129)
+                                            palette.success_fg
                                         } else {
-                                            egui::Color32::from_rgb(245, 158, 11)
+                                            palette.warning_fg
                                         };
-                                        ui.colored_label(
-                                            color,
-                                            egui::RichText::new(line).monospace().small(),
-                                        );
+                                        localized_label_styled(ui, &line, true, |rt| {
+                                            rt.monospace().small().color(color)
+                                        });
                                     }
                                 });
                         }
@@ -7356,19 +7582,17 @@ impl TweakToolApp {
                     if let Some(detail) = blocked_banner_detail {
                         ui.add_space(5.0);
                         egui::Frame::none()
-                            .fill(egui::Color32::from_rgba_unmultiplied(147, 0, 10, 64))
+                            .fill(palette.danger_fill)
                             .stroke(egui::Stroke::new(
                                 1.0,
-                                egui::Color32::from_rgba_unmultiplied(239, 68, 68, 110),
+                                ThemePalette::tint(palette.danger_border, 120),
                             ))
                             .rounding(egui::Rounding::same(4.0))
                             .inner_margin(egui::Margin::symmetric(8.0, 4.0))
                             .show(ui, |ui| {
                                 let alert_text = format!("⚠ {}", detail);
                                 localized_wrapped_label_styled(ui, &alert_text, |rt| {
-                                    rt.small()
-                                        .monospace()
-                                        .color(egui::Color32::from_rgb(255, 180, 171))
+                                    rt.small().monospace().color(palette.danger_fg)
                                 });
                             });
                     }
@@ -8735,6 +8959,7 @@ pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
 
             let mut app = TweakToolApp::new(Some(cc.egui_ctx.clone()));
             app.set_lang(load_lang_pref());
+            app.theme = load_theme_pref();
             if restore_session {
                 app.restore_relaunch_session();
             }
@@ -11084,11 +11309,7 @@ mod tests {
             ..Default::default()
         };
 
-        let themes = [
-            AppTheme::DarkObsidian,
-            AppTheme::MidnightOled,
-            AppTheme::CyberNeon,
-        ];
+        let themes = AppTheme::ALL;
         let langs = [AppLang::Arabic, AppLang::English];
 
         for theme in themes {
@@ -11599,10 +11820,9 @@ mod tests {
     fn test_modal_palette_meets_wcag_aa_contrast() {
         for theme in AppTheme::ALL {
             let p = theme.palette();
-            let mp = review_modal::modal_palette(theme);
 
             // Primary action button ("Confirm & Apply") >= 4.5:1
-            let apply_ratio = theme::contrast_ratio(mp.primary_btn_text, mp.primary_btn_fill);
+            let apply_ratio = theme::contrast_ratio(p.primary_btn_fg, p.primary_btn_fill);
             assert!(
                 apply_ratio >= 4.5,
                 "{:?}: Confirm & Apply button contrast {:.2} < 4.5",
@@ -11611,7 +11831,7 @@ mod tests {
             );
 
             // Warning confirmation button ("Confirm & Restore") >= 4.5:1
-            let restore_ratio = theme::contrast_ratio(mp.warn_btn_text, mp.warn_btn_fill);
+            let restore_ratio = theme::contrast_ratio(p.warn_btn_fg, p.warn_btn_fill);
             assert!(
                 restore_ratio >= 4.5,
                 "{:?}: Confirm & Restore button contrast {:.2} < 4.5",
@@ -11621,23 +11841,24 @@ mod tests {
 
             let modal_surfaces = [
                 ("window_fill", p.window_fill),
-                ("header_fill", mp.header_fill),
-                ("card_fill", mp.card_fill),
-                ("inner_card_fill", mp.inner_card_fill),
+                ("modal_header_fill", p.modal_header_fill),
+                ("card_fill", p.card_fill),
+                ("inner_card_fill", p.inner_card_fill),
             ];
 
             // WCAG 2.2 AA 1.4.11: Modal & callout borders >= 3.0:1 across modal surfaces
             for (surface_name, bg) in modal_surfaces {
                 for (border_name, border) in [
-                    ("border", mp.border),
-                    ("warn_border", mp.warn_border),
-                    ("error_border", mp.error_border),
-                    ("proposed_border", mp.proposed_border),
+                    ("modal_border", p.modal_border),
+                    ("warning_border", p.warning_border),
+                    ("danger_border", p.danger_border),
+                    ("success_border", p.success_border),
+                    ("info_border", p.info_border),
                 ] {
                     let ratio = theme::contrast_ratio(border, bg);
                     assert!(
                         ratio >= 3.0,
-                        "{:?}: ModalPalette.{} on {} contrast {:.2} < 3.0",
+                        "{:?}: ThemePalette.{} on {} contrast {:.2} < 3.0",
                         theme,
                         border_name,
                         surface_name,
@@ -11647,16 +11868,16 @@ mod tests {
 
                 // Modal text tokens on modal surfaces >= 4.5:1
                 for (fg_name, fg) in [
-                    ("accent_primary", mp.accent_primary),
-                    ("accent_secondary", mp.accent_secondary),
-                    ("muted_text", mp.muted_text),
-                    ("warn_text", mp.warn_text),
-                    ("error_text", mp.error_text),
+                    ("success_fg", p.success_fg),
+                    ("info_fg", p.info_fg),
+                    ("text_muted", p.text_muted),
+                    ("warning_fg", p.warning_fg),
+                    ("danger_fg", p.danger_fg),
                 ] {
                     let ratio = theme::contrast_ratio(fg, bg);
                     assert!(
                         ratio >= 4.5,
-                        "{:?}: ModalPalette.{} on {} contrast {:.2} < 4.5",
+                        "{:?}: ThemePalette.{} on {} contrast {:.2} < 4.5",
                         theme,
                         fg_name,
                         surface_name,
@@ -11668,34 +11889,34 @@ mod tests {
             // Text rendered over translucent banner/pill fills composited onto modal surfaces
             for (label, fg, fill, base) in [
                 (
-                    "warn_text on warn_fill/window_fill",
-                    mp.warn_text,
-                    mp.warn_fill,
+                    "warning_fg on warning_fill/window_fill",
+                    p.warning_fg,
+                    p.warning_fill,
                     p.window_fill,
                 ),
                 (
-                    "warn_text on warn_fill/panel_fill",
-                    mp.warn_text,
-                    mp.warn_fill,
+                    "warning_fg on warning_fill/panel_fill",
+                    p.warning_fg,
+                    p.warning_fill,
                     p.panel_fill,
                 ),
                 (
-                    "muted_text on warn_fill/panel_fill",
-                    mp.muted_text,
-                    mp.warn_fill,
+                    "text_muted on warning_fill/panel_fill",
+                    p.text_muted,
+                    p.warning_fill,
                     p.panel_fill,
                 ),
                 (
-                    "error_text on error_fill/window_fill",
-                    mp.error_text,
-                    mp.error_fill,
+                    "danger_fg on danger_fill/window_fill",
+                    p.danger_fg,
+                    p.danger_fill,
                     p.window_fill,
                 ),
                 (
-                    "accent_primary on proposed_fill/inner_card_fill",
-                    mp.accent_primary,
-                    mp.proposed_fill,
-                    mp.inner_card_fill,
+                    "success_fg on success_fill/inner_card_fill",
+                    p.success_fg,
+                    p.success_fill,
+                    p.inner_card_fill,
                 ),
             ] {
                 for (pipeline, blended_bg) in [
@@ -11884,6 +12105,7 @@ mod tests {
             let style = ctx.style();
             let visuals = style.visuals.clone();
 
+            assert_eq!(visuals.dark_mode, !p.is_light);
             assert_eq!(visuals.panel_fill, p.panel_fill);
             assert_eq!(visuals.window_fill, p.window_fill);
             assert_eq!(visuals.extreme_bg_color, p.inner_card_fill);
@@ -11921,6 +12143,128 @@ mod tests {
                     expected_style
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_system_theme_resolution_and_runtime_switching() {
+        assert_eq!(
+            AppTheme::System.resolve(Some(egui::Theme::Light)),
+            AppTheme::FluentLight
+        );
+        assert_eq!(
+            AppTheme::System.resolve(Some(egui::Theme::Dark)),
+            AppTheme::DarkObsidian
+        );
+        assert_eq!(AppTheme::System.resolve(None), AppTheme::DarkObsidian);
+
+        for concrete in AppTheme::ALL {
+            assert_eq!(concrete.resolve(Some(egui::Theme::Light)), concrete);
+            assert_eq!(concrete.resolve(Some(egui::Theme::Dark)), concrete);
+            assert_eq!(concrete.resolve(None), concrete);
+        }
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.theme = AppTheme::System;
+        let ctx = egui::Context::default();
+
+        // Headless default (None) resolves to DarkObsidian
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.apply_theme(ctx));
+        assert_eq!(app.applied_theme, Some(AppTheme::DarkObsidian));
+        assert!(ctx.style().visuals.dark_mode);
+
+        // Switching OS theme to Light updates visuals to FluentLight
+        let light_input = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        let _ = ctx.run(light_input, |ctx| app.apply_theme(ctx));
+        assert_eq!(app.applied_theme, Some(AppTheme::FluentLight));
+        assert!(!ctx.style().visuals.dark_mode);
+        assert_eq!(
+            ctx.style().visuals.panel_fill,
+            AppTheme::FluentLight.palette().panel_fill
+        );
+
+        // Switching OS theme back to Dark updates visuals to DarkObsidian
+        let dark_input = egui::RawInput {
+            system_theme: Some(egui::Theme::Dark),
+            ..Default::default()
+        };
+        let _ = ctx.run(dark_input, |ctx| app.apply_theme(ctx));
+        assert_eq!(app.applied_theme, Some(AppTheme::DarkObsidian));
+        assert!(ctx.style().visuals.dark_mode);
+        assert_eq!(
+            ctx.style().visuals.panel_fill,
+            AppTheme::DarkObsidian.palette().panel_fill
+        );
+    }
+
+    #[test]
+    fn test_system_and_explicit_theme_keep_distinct_accessible_input_roles() {
+        let mut app = TweakToolApp::default();
+        let ctx = egui::Context::default();
+
+        for option in AppTheme::ALL_OPTIONS {
+            app.theme = option;
+            for os in [egui::Theme::Light, egui::Theme::Dark, egui::Theme::Light] {
+                let input = egui::RawInput {
+                    system_theme: Some(os),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    app.apply_theme(ctx);
+                    let expected = option.palette_for(Some(os));
+                    let style = ctx.style();
+                    let visuals = &style.visuals;
+                    let selection = visuals.selection.bg_fill;
+                    let input_bg = visuals.extreme_bg_color;
+                    let input_text = visuals.widgets.inactive.fg_stroke.color;
+                    assert_eq!(selection, expected.selection_fill);
+                    assert_eq!(visuals.selection.stroke.color, expected.text_primary);
+                    assert_eq!(visuals.widgets.active.bg_fill, expected.active_bg);
+                    assert_eq!(
+                        visuals.widgets.active.bg_stroke.color,
+                        expected.active_stroke
+                    );
+                    assert_ne!(selection, expected.active_bg);
+                    assert!(theme::contrast_ratio(input_text, selection) >= 4.5);
+                    assert!(theme::contrast_ratio(selection, input_bg) >= 3.0);
+                    assert!(theme::contrast_ratio(expected.text_primary, input_bg) >= 3.0);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn test_theme_pref_save_load_and_relaunch_session_round_trip_all_variants() {
+        let pref_path = unique_test_session_path("theme_pref").with_file_name("theme.txt");
+        assert_eq!(load_theme_pref_from(&pref_path), AppTheme::System);
+
+        for theme in AppTheme::ALL_OPTIONS {
+            save_theme_pref_to(&pref_path, theme);
+            assert_eq!(load_theme_pref_from(&pref_path), theme);
+            assert_eq!(parse_theme_pref(theme_pref_code(theme)), Some(theme));
+        }
+
+        std::fs::write(&pref_path, "invalid_theme").unwrap();
+        assert_eq!(load_theme_pref_from(&pref_path), AppTheme::System);
+        let _ = std::fs::remove_dir_all(pref_path.parent().unwrap());
+
+        for theme in AppTheme::ALL_OPTIONS {
+            let session = RelaunchSession {
+                selected_keys: vec!["telemetry".to_string()],
+                active_tab: ActiveTab::Gaming,
+                theme,
+                search_query: String::new(),
+                apps_selected: Vec::new(),
+                saved_at_unix_secs: 1_700_000_000,
+            };
+            let json = serde_json::to_string(&session).expect("serialize RelaunchSession");
+            let parsed: RelaunchSession =
+                serde_json::from_str(&json).expect("deserialize RelaunchSession");
+            assert_eq!(parsed.theme, theme);
         }
     }
 
@@ -12096,7 +12440,9 @@ mod tests {
                 name: "Secure Boot".to_string(),
                 status: ComplianceStatus::Compliant,
                 current_value: "Enabled".to_string(),
+                current_value_ar: "مفعّل".to_string(),
                 requirement: "Required by Riot Vanguard and FACEIT Anti-Cheat".to_string(),
+                requirement_ar: "مطلوب من Riot Vanguard و FACEIT Anti-Cheat".to_string(),
                 details_ar: "الإقلاع الآمن مفعّل".to_string(),
                 details_en: "Secure Boot is enabled.".to_string(),
             }],
@@ -13952,11 +14298,7 @@ mod tests {
             (1280.0_f32, 720.0_f32, 2.0_f32),
             (1366.0_f32, 768.0_f32, 2.0_f32),
         ];
-        let themes = [
-            AppTheme::DarkObsidian,
-            AppTheme::MidnightOled,
-            AppTheme::CyberNeon,
-        ];
+        let themes = AppTheme::ALL;
 
         let mut issues = Vec::new();
         for (phys_w, phys_h, scale) in dpi_cases {
