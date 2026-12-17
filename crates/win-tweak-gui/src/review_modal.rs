@@ -709,9 +709,17 @@ fn render_plan_warning_banner(
     }
 
     let (fill, border, text_color) = if has_errors {
-        (palette.danger_fill, palette.danger_border, palette.danger_fg)
+        (
+            palette.danger_fill,
+            palette.danger_border,
+            palette.danger_fg,
+        )
     } else {
-        (palette.warning_fill, palette.warning_border, palette.warning_fg)
+        (
+            palette.warning_fill,
+            palette.warning_border,
+            palette.warning_fg,
+        )
     };
 
     let banner_msg = if has_errors {

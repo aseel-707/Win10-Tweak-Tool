@@ -14,9 +14,7 @@ pub use theme::{AppTheme, ThemePalette};
 use bidi::{shape_arabic, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
-use modal_shell::{
-    ModalFocusController, ModalKind, ModalShell, ModalShellConfig, ModalSize,
-};
+use modal_shell::{ModalFocusController, ModalKind, ModalShell, ModalShellConfig, ModalSize};
 use review_modal::{
     render_active_modal, render_pending_restart_banner, ActiveModal, ModalAction,
     PlanReviewModalState, RestoreConfirmModalState,
@@ -28,9 +26,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_checkbox_with_description, localized_colored_label, localized_heading,
-    localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box_text,
-    localized_labeled_text_edit_singleline, localized_selectable_label, localized_selectable_value,
-    localized_strong, localized_tab, localized_wrapped_label_styled, set_root_language,
+    localized_icon_button, localized_label, localized_label_styled,
+    localized_labeled_combo_box_text, localized_labeled_text_edit_singleline,
+    localized_selectable_label, localized_selectable_value, localized_strong, localized_tab,
+    localized_wrapped_label_styled, set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
 use win_tweak_core::get_hardware_profile;
