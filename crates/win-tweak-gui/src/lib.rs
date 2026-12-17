@@ -10667,29 +10667,85 @@ mod tests {
         assert!(app.status_is_error);
         assert!(app.status_message.contains("daemon stop boom"));
 
-        // Verify render_ui returns to its 3-second idle repaint cadence after recovery
+        // Verify render_ui settles to its ~3-second idle repaint cadence after recovery,
+        // including when a panicking worker wakes the UI via `Some(&ctx)`.
         let ctx = egui::Context::default();
         load_windows_fonts(&ctx);
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1280.0, 800.0),
-            )),
-            ..Default::default()
+        let run_frame = |app: &mut TweakToolApp, frame_idx: usize| -> std::time::Duration {
+            let input = egui::RawInput {
+                time: Some(frame_idx as f64 * 0.25),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.render_ui(ctx));
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .expect("root viewport output expected")
+                .repaint_delay
         };
-        // Warmup frames so initial theme application and layout measurement settle.
-        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
-        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
-        let out = ctx.run(input, |ctx| app.render_ui(ctx));
-        let root_repaint = out
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .expect("root viewport output expected")
-            .repaint_delay;
+
+        // Run warmup frames so initial theme, split_header_row, ScrollArea layout, and
+        // egui's 2-frame `outstanding` repaint settling complete. Note that egui subtracts
+        // `predicted_dt` (~16.7ms at 60Hz) from `request_repaint_after(3s)`, yielding ~2.983s.
+        let mut frame_idx = 1usize;
+        let mut root_repaint = std::time::Duration::ZERO;
+        for _ in 0..8 {
+            root_repaint = run_frame(&mut app, frame_idx);
+            frame_idx += 1;
+            if root_repaint >= std::time::Duration::from_millis(2900) {
+                break;
+            }
+        }
         assert!(
-            root_repaint >= std::time::Duration::from_secs(3),
-            "Expected 3s idle repaint cadence after panic recovery, got {:?}",
-            root_repaint
+            root_repaint >= std::time::Duration::from_millis(2900)
+                && root_repaint <= std::time::Duration::from_secs(3),
+            "Expected ~3s idle repaint cadence after tab panic recovery, got {:?} (causes: {:?})",
+            root_repaint,
+            ctx.repaint_causes()
+        );
+
+        // Also verify end-to-end recovery when a worker spawned with `Some(&ctx)` panics:
+        // while active, render_ui uses the 50ms busy cadence; after panic recovery settles,
+        // render_ui returns to the ~3s idle cadence instead of staying stuck at 50ms or 0ns.
+        let (tx_gate, rx_gate) = mpsc::channel::<()>();
+        app.is_busy = true;
+        assert!(
+            app.spawn_worker(Some(&ctx), WorkerSpec::busy("test-ctx-panic"), move |_tx| {
+                let _ = rx_gate.recv();
+                panic!("ctx worker boom");
+            },)
+        );
+        let busy_repaint = run_frame(&mut app, frame_idx);
+        frame_idx += 1;
+        assert!(
+            busy_repaint <= std::time::Duration::from_millis(50),
+            "Expected <=50ms busy repaint cadence while worker is running, got {:?}",
+            busy_repaint
+        );
+
+        let _ = tx_gate.send(());
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("ctx worker boom"));
+
+        let mut recovered_repaint = std::time::Duration::ZERO;
+        for _ in 0..8 {
+            recovered_repaint = run_frame(&mut app, frame_idx);
+            frame_idx += 1;
+            if recovered_repaint >= std::time::Duration::from_millis(2900) {
+                break;
+            }
+        }
+        assert!(
+            recovered_repaint >= std::time::Duration::from_millis(2900)
+                && recovered_repaint <= std::time::Duration::from_secs(3),
+            "Expected ~3s idle repaint cadence after ctx-linked worker panic recovery, got {:?} (causes: {:?})",
+            recovered_repaint,
+            ctx.repaint_causes()
         );
     }
 
