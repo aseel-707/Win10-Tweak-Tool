@@ -598,6 +598,7 @@ enum WorkerMessage {
         enable_auto_booster: bool,
         enable_auto_ram: bool,
         restore_point_notice: Option<(String, String)>,
+        restore_daemon_on_failure: Option<DaemonConfig>,
     },
     RestoreComplete {
         result: std::result::Result<usize, String>,
@@ -1343,6 +1344,7 @@ impl TweakToolApp {
                     enable_auto_booster,
                     enable_auto_ram,
                     restore_point_notice,
+                    restore_daemon_on_failure,
                 } => {
                     self.is_busy = false;
                     self.daemon_stopping = false;
@@ -1431,17 +1433,21 @@ impl TweakToolApp {
                                 let verified = res.verified_count;
                                 let total = res.results.len();
                                 let blocked = res.blocked_count;
-                                self.set_status(
-                                    format!(
-                                        "تم التحقق من {} من {} تعديلات. تم حظر {} بواسطة سياسة النظام:\n{}",
-                                        verified, total, blocked, res.message
-                                    ),
-                                    format!(
-                                        "Verified {} of {} writes. {} blocked:\n{}",
-                                        verified, total, blocked, res.message
-                                    ),
-                                    true,
+                                let mut ar_msg = format!(
+                                    "تم التحقق من {} من {} تعديلات. تم حظر {} بواسطة سياسة النظام:\n{}",
+                                    verified, total, blocked, res.message
                                 );
+                                let mut en_msg = format!(
+                                    "Verified {} of {} writes. {} blocked:\n{}",
+                                    verified, total, blocked, res.message
+                                );
+                                self.restore_daemon_after_apply_failure(
+                                    ctx,
+                                    restore_daemon_on_failure,
+                                    &mut ar_msg,
+                                    &mut en_msg,
+                                );
+                                self.set_status(ar_msg, en_msg, true);
                             } else {
                                 self.show_batch_results_modal = true;
                                 let applied = res.applied_count();
@@ -1460,24 +1466,35 @@ impl TweakToolApp {
                                             .unwrap_or_else(|| (item.key.clone(), item.key.clone()))
                                     })
                                     .unwrap_or_else(|| ("تعديل".to_string(), "tweak".to_string()));
-                                self.set_status(
-                                    format!(
-                                        "توقف تطبيق الدفعة: تم تطبيق {}، فشل {} ({})، تم تخطي {}. راجع نافذة النتائج للتفاصيل.",
-                                        applied, failed, failed_ar, skipped
-                                    ),
-                                    format!(
-                                        "Batch execution halted: {} applied, {} failed ({}), {} skipped. See results modal for details.",
-                                        applied, failed, failed_en, skipped
-                                    ),
-                                    true,
+                                let mut ar_msg = format!(
+                                    "توقف تطبيق الدفعة: تم تطبيق {}، فشل {} ({})، تم تخطي {}. راجع نافذة النتائج للتفاصيل.",
+                                    applied, failed, failed_ar, skipped
                                 );
+                                let mut en_msg = format!(
+                                    "Batch execution halted: {} applied, {} failed ({}), {} skipped. See results modal for details.",
+                                    applied, failed, failed_en, skipped
+                                );
+                                self.restore_daemon_after_apply_failure(
+                                    ctx,
+                                    restore_daemon_on_failure,
+                                    &mut ar_msg,
+                                    &mut en_msg,
+                                );
+                                self.set_status(ar_msg, en_msg, true);
                             }
                             self.start_live_state_probe(ctx, false);
                         }
                         Err(e) => {
-                            let ar_msg =
+                            let mut ar_msg =
                                 error_ar.unwrap_or_else(|| format!("خطأ أثناء التطبيق:\n{}", e));
-                            self.set_status(ar_msg, format!("Error while applying:\n{}", e), true);
+                            let mut en_msg = format!("Error while applying:\n{}", e);
+                            self.restore_daemon_after_apply_failure(
+                                ctx,
+                                restore_daemon_on_failure,
+                                &mut ar_msg,
+                                &mut en_msg,
+                            );
+                            self.set_status(ar_msg, en_msg, true);
                         }
                     }
                 }
@@ -1643,12 +1660,14 @@ impl TweakToolApp {
                 }
                 WorkerMessage::DaemonStopped { timer } => {
                     self.daemon_stopping = false;
-                    self.timer_info = Some(timer);
-                    self.set_status(
-                        "تم إيقاف المحسّن التلقائي واستعادة أولوية العمليات والمؤقت.",
-                        "Auto-Boost daemon stopped and process/timer state restored.",
-                        false,
-                    );
+                    if !self.is_busy && !self.status_is_error {
+                        self.timer_info = Some(timer);
+                        self.set_status(
+                            "تم إيقاف المحسّن التلقائي واستعادة أولوية العمليات والمؤقت.",
+                            "Auto-Boost daemon stopped and process/timer state restored.",
+                            false,
+                        );
+                    }
                 }
                 WorkerMessage::StartupProgramsLoaded {
                     result,
@@ -2136,8 +2155,30 @@ impl TweakToolApp {
         }
     }
 
+    fn restore_daemon_after_apply_failure(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        prior_config: Option<DaemonConfig>,
+        ar_msg: &mut String,
+        en_msg: &mut String,
+    ) {
+        if let Some(config) = prior_config {
+            self.daemon.config = config;
+            if let Err(daemon_err) = self.daemon.start(ctx.cloned()) {
+                ar_msg.push_str(&format!(
+                    "\nتحذير: تعذّر إعادة تشغيل المحسّن التلقائي: {}",
+                    daemon_err
+                ));
+                en_msg.push_str(&format!(
+                    "\nWarning: failed to restart Auto-Boost daemon: {}",
+                    daemon_err
+                ));
+            }
+        }
+    }
+
     fn stop_daemon_async(&mut self, ctx: &egui::Context) {
-        if self.daemon_stopping {
+        if self.daemon_stopping || self.is_busy {
             return;
         }
         self.daemon_stopping = true;
@@ -2713,7 +2754,7 @@ impl TweakToolApp {
         ordered_keys: Vec<String>,
         create_restore_point: bool,
     ) {
-        if self.is_busy {
+        if self.is_busy || self.daemon_stopping {
             return;
         }
 
@@ -2729,11 +2770,12 @@ impl TweakToolApp {
             && self.daemon.is_running()
             && ((enable_auto_booster && !self.daemon.config.boost_priority)
                 || (enable_auto_ram && !self.daemon.config.trim_working_sets));
-        let old_daemon_handle = if needs_restart {
+        let (old_daemon_handle, restore_daemon_on_failure) = if needs_restart {
+            let prior_config = self.daemon.config.clone();
             self.daemon_stopping = true;
-            self.daemon.begin_stop()
+            (self.daemon.begin_stop(), Some(prior_config))
         } else {
-            None
+            (None, None)
         };
         let daemon_snap = Arc::clone(&self.daemon.snapshot);
 
@@ -2786,6 +2828,7 @@ impl TweakToolApp {
                                 enable_auto_booster,
                                 enable_auto_ram,
                                 restore_point_notice: None,
+                                restore_daemon_on_failure,
                             });
                             ctx_clone.request_repaint();
                             return;
@@ -2804,6 +2847,7 @@ impl TweakToolApp {
                                 enable_auto_booster,
                                 enable_auto_ram,
                                 restore_point_notice: None,
+                                restore_daemon_on_failure,
                             });
                             ctx_clone.request_repaint();
                             return;
@@ -2819,6 +2863,7 @@ impl TweakToolApp {
                     enable_auto_booster,
                     enable_auto_ram,
                     restore_point_notice,
+                    restore_daemon_on_failure,
                 });
                 ctx_clone.request_repaint();
             })
@@ -2836,7 +2881,7 @@ impl TweakToolApp {
     }
 
     fn retry_remaining_batch(&mut self, ctx: &egui::Context) {
-        if self.is_busy || !self.is_admin {
+        if self.is_busy || self.daemon_stopping || !self.is_admin {
             return;
         }
         let Some(remaining) = self
@@ -2853,7 +2898,7 @@ impl TweakToolApp {
     }
 
     fn rollback_applied_batch(&mut self, ctx: &egui::Context) {
-        if self.is_busy || !self.is_admin {
+        if self.is_busy || self.daemon_stopping || !self.is_admin {
             return;
         }
         let Some(batch) = self.last_batch_result.as_ref() else {
@@ -2984,7 +3029,7 @@ impl TweakToolApp {
         snapshot_filename: String,
         keys: Vec<String>,
     ) {
-        if !self.is_admin || self.is_busy {
+        if !self.is_admin || self.is_busy || self.daemon_stopping {
             return;
         }
         self.is_busy = true;
@@ -3046,7 +3091,7 @@ impl TweakToolApp {
     }
 
     fn restore_defaults(&mut self, ctx: &egui::Context) {
-        if self.is_busy {
+        if self.is_busy || self.daemon_stopping {
             return;
         }
         self.is_busy = true;
@@ -3427,8 +3472,10 @@ impl TweakToolApp {
                             || format!("🚀 تطبيق التعديلات المختارة ({})", sel_len),
                             || format!("🚀 Apply Selected ({})", sel_len),
                         );
-                        let can_apply =
-                            self.is_admin && !self.selected_keys.is_empty() && !self.is_busy;
+                        let can_apply = self.is_admin
+                            && !self.selected_keys.is_empty()
+                            && !self.is_busy
+                            && !self.daemon_stopping;
                         let apply_btn =
                             localized_button_styled(ui, &apply_label, can_apply, |rt| rt);
                         if apply_btn.clicked() {
@@ -3465,7 +3512,7 @@ impl TweakToolApp {
                         let restore_btn = localized_button_styled(
                             ui,
                             &rollback_label,
-                            self.is_admin && !self.is_busy,
+                            self.is_admin && !self.is_busy && !self.daemon_stopping,
                             |rt| rt,
                         );
                         if restore_btn.clicked() {
@@ -3834,7 +3881,7 @@ impl TweakToolApp {
                 self.lang,
                 self.theme,
                 self.is_admin,
-                self.is_busy,
+                self.is_busy || self.daemon_stopping,
             )
         } else {
             ModalAction::None
@@ -3950,8 +3997,10 @@ impl TweakToolApp {
         let can_rollback = res.snapshot_path.is_some()
             && !rollback_keys.is_empty()
             && !self.is_busy
+            && !self.daemon_stopping
             && self.is_admin;
-        let can_retry = !remaining_keys.is_empty() && !self.is_busy && self.is_admin;
+        let can_retry =
+            !remaining_keys.is_empty() && !self.is_busy && !self.daemon_stopping && self.is_admin;
 
         let modal_width = (screen_rect.width() - 32.0).clamp(480.0, 760.0);
         let modal_frame = egui::Frame::window(&ctx.style())
@@ -5262,6 +5311,8 @@ impl TweakToolApp {
                 )
             };
 
+            let can_toggle_daemon = !is_stopping && !self.is_busy;
+
             if ui.available_width() < 640.0 {
                 localized_strong(ui, &title);
                 ui.add_space(4.0);
@@ -5269,7 +5320,7 @@ impl TweakToolApp {
                     localized_label_styled(ui, &state_badge, false, |rt| {
                         rt.color(state_color).monospace().strong()
                     });
-                    if localized_button_styled(ui, &btn_label, !is_stopping, |rt| {
+                    if localized_button_styled(ui, &btn_label, can_toggle_daemon, |rt| {
                         rt.color(btn_color).strong()
                     })
                     .clicked()
@@ -5289,7 +5340,7 @@ impl TweakToolApp {
                         localized_label_styled(ui, &state_badge, false, |rt| {
                             rt.color(state_color).monospace().strong()
                         });
-                        if localized_button_styled(ui, &btn_label, !is_stopping, |rt| {
+                        if localized_button_styled(ui, &btn_label, can_toggle_daemon, |rt| {
                             rt.color(btn_color).strong()
                         })
                         .clicked()
@@ -6011,7 +6062,7 @@ impl TweakToolApp {
 
         let lang = self.lang;
         let palette = self.palette();
-        let can_mutate = self.is_admin && !self.is_busy;
+        let can_mutate = self.is_admin && !self.is_busy && !self.daemon_stopping;
         let can_refresh = !self.is_busy && !self.snapshots_loading;
         let snapshots_loading = self.snapshots_loading;
         let is_loaded = self.snapshots.is_some();
@@ -9271,6 +9322,7 @@ mod tests {
             enable_auto_booster: false,
             enable_auto_ram: false,
             restore_point_notice: None,
+            restore_daemon_on_failure: None,
         });
         app.poll_worker_results(None);
         assert_eq!(app.pending_restart_keys, vec!["fast_startup".to_string()]);
@@ -10114,6 +10166,7 @@ mod tests {
             enable_auto_booster: false,
             enable_auto_ram: false,
             restore_point_notice: None,
+            restore_daemon_on_failure: None,
         });
         app.poll_worker_results(None);
 
@@ -10486,5 +10539,291 @@ mod tests {
         assert!(!app.is_busy);
         assert!(!app.status_is_error);
         assert!(app.status_message.contains("cancelled"));
+    }
+
+    #[test]
+    fn test_mutations_blocked_while_daemon_stopping_and_stop_blocked_while_busy() {
+        use std::path::PathBuf;
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_admin = true;
+        app.is_busy = false;
+        app.daemon_stopping = true;
+        app.set_status("إيقاف", "Stopping daemon...", false);
+
+        app.last_batch_result = Some(BatchResult {
+            partial_rollback_key: None,
+            verified_count: 1,
+            blocked_count: 0,
+            success: false,
+            results: vec![
+                BatchResultItem {
+                    key: "gamemode".to_string(),
+                    status: BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                    verified: true,
+                    block_cause: None,
+                },
+                BatchResultItem {
+                    key: "telemetry".to_string(),
+                    status: BatchItemStatus::Failed,
+                    success: false,
+                    message: "Denied".to_string(),
+                    reversible: true,
+                    verified: false,
+                    block_cause: None,
+                },
+            ],
+            snapshot_path: Some(PathBuf::from("C:\\Snapshots\\snapshot_guard_test.json")),
+            message: "Partial failure".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        });
+
+        let ctx = egui::Context::default();
+
+        app.apply_selected_keys(&ctx, vec!["gamemode".to_string()], false);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        app.rollback_applied_batch(&ctx);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        app.retry_remaining_batch(&ctx);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        app.start_snapshot_restore(
+            &ctx,
+            PathBuf::from("C:\\Snapshots\\snapshot_guard_test.json"),
+            "snapshot_guard_test.json".to_string(),
+            vec!["gamemode".to_string()],
+        );
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        app.restore_defaults(&ctx);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        // Verify stop_daemon_async does not start while a mutation worker is busy
+        app.daemon_stopping = false;
+        app.is_busy = true;
+        app.set_status("مشغول", "Mutation in progress...", false);
+        app.stop_daemon_async(&ctx);
+        assert!(!app.daemon_stopping);
+        assert_eq!(app.status_message, "Mutation in progress...");
+    }
+
+    #[test]
+    fn test_daemon_stopped_preserves_busy_and_error_status() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        let initial_timer = TimerResolutionInfo {
+            min_resolution_ms: 0.5,
+            max_resolution_ms: 15.625,
+            current_resolution_ms: 1.0,
+            is_high_resolution: true,
+        };
+        let stopped_timer = TimerResolutionInfo {
+            min_resolution_ms: 0.5,
+            max_resolution_ms: 15.625,
+            current_resolution_ms: 15.625,
+            is_high_resolution: false,
+        };
+
+        // Case 1: Active busy status must not be overwritten
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        app.timer_info = Some(initial_timer.clone());
+        app.set_status("جارٍ التطبيق", "Applying tweaks...", false);
+        let _ = app.worker_tx.send(WorkerMessage::DaemonStopped {
+            timer: stopped_timer.clone(),
+        });
+        app.poll_worker_results(None);
+        assert!(!app.daemon_stopping);
+        assert_eq!(app.status_message, "Applying tweaks...");
+        assert_eq!(app.timer_info.as_ref().unwrap().current_resolution_ms, 1.0);
+
+        // Case 2: Active error status must not be overwritten
+        app.is_busy = false;
+        app.daemon_stopping = true;
+        app.timer_info = Some(initial_timer.clone());
+        app.set_status("خطأ", "Apply failed with error", true);
+        let _ = app.worker_tx.send(WorkerMessage::DaemonStopped {
+            timer: stopped_timer.clone(),
+        });
+        app.poll_worker_results(None);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert_eq!(app.status_message, "Apply failed with error");
+        assert_eq!(app.timer_info.as_ref().unwrap().current_resolution_ms, 1.0);
+
+        // Case 3: Idle non-error state updates timer_info and status_message
+        app.is_busy = false;
+        app.daemon_stopping = true;
+        app.timer_info = Some(initial_timer);
+        app.set_status("جارٍ الإيقاف", "Stopping...", false);
+        let _ = app.worker_tx.send(WorkerMessage::DaemonStopped {
+            timer: stopped_timer,
+        });
+        app.poll_worker_results(None);
+        assert!(!app.daemon_stopping);
+        assert!(!app.status_is_error);
+        assert!(app.status_message.contains("Auto-Boost daemon stopped"));
+        assert_eq!(
+            app.timer_info.as_ref().unwrap().current_resolution_ms,
+            15.625
+        );
+    }
+
+    #[test]
+    fn test_apply_complete_restores_daemon_on_failed_batch_and_error() {
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        let prior_config = DaemonConfig {
+            poll_interval_ms: 500,
+            known_games: vec!["example_game.exe".to_string()],
+            boost_priority: true,
+            trim_working_sets: false,
+            lock_timer_resolution: false,
+            timer_resolution_ms: 0.5,
+        };
+
+        // Mutate current config to verify restore overwrites it with prior_config
+        app.daemon.config.boost_priority = false;
+        app.daemon.config.trim_working_sets = true;
+        assert!(!app.daemon.is_running());
+
+        // Case 1: Ok(failed_batch) restores prior_config and restarts daemon
+        let failed_batch = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 0,
+            blocked_count: 0,
+            success: false,
+            results: vec![BatchResultItem {
+                key: "telemetry".to_string(),
+                status: BatchItemStatus::Failed,
+                success: false,
+                message: "Access denied".to_string(),
+                reversible: true,
+                verified: false,
+                block_cause: None,
+            }],
+            snapshot_path: None,
+            message: "Failed".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        };
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Ok(failed_batch),
+            error_ar: None,
+            enable_auto_booster: false,
+            enable_auto_ram: true,
+            restore_point_notice: None,
+            restore_daemon_on_failure: Some(prior_config.clone()),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("Batch execution halted"));
+        assert!(app.daemon.is_running());
+        assert!(app.daemon.config.boost_priority);
+        assert!(!app.daemon.config.trim_working_sets);
+        assert_eq!(app.daemon.config.known_games, prior_config.known_games);
+
+        // Stop daemon cleanly before Case 2
+        app.daemon.stop();
+        assert!(!app.daemon.is_running());
+
+        // Case 2: Ok(blocked_batch) restores prior_config and restarts daemon
+        app.daemon.config.boost_priority = false;
+        app.daemon.config.trim_working_sets = true;
+        let blocked_batch = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 0,
+            blocked_count: 1,
+            success: false,
+            results: vec![BatchResultItem {
+                key: "telemetry".to_string(),
+                status: BatchItemStatus::Failed,
+                success: false,
+                message: "Blocked by policy".to_string(),
+                reversible: true,
+                verified: false,
+                block_cause: None,
+            }],
+            snapshot_path: None,
+            message: "Blocked by policy".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        };
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Ok(blocked_batch),
+            error_ar: None,
+            enable_auto_booster: false,
+            enable_auto_ram: true,
+            restore_point_notice: None,
+            restore_daemon_on_failure: Some(prior_config.clone()),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("1 blocked"));
+        assert!(app.daemon.is_running());
+        assert!(app.daemon.config.boost_priority);
+        assert!(!app.daemon.config.trim_working_sets);
+        assert_eq!(app.daemon.config.known_games, prior_config.known_games);
+
+        // Stop daemon cleanly before Case 3
+        app.daemon.stop();
+        assert!(!app.daemon.is_running());
+
+        // Case 3: Err(...) restores prior_config and restarts daemon
+        app.daemon.config.boost_priority = false;
+        app.daemon.config.trim_working_sets = true;
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Err("Restore point creation failed".to_string()),
+            error_ar: Some("فشل إنشاء نقطة الاستعادة".to_string()),
+            enable_auto_booster: false,
+            enable_auto_ram: true,
+            restore_point_notice: None,
+            restore_daemon_on_failure: Some(prior_config.clone()),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("Restore point creation failed"));
+        assert!(app.daemon.is_running());
+        assert!(app.daemon.config.boost_priority);
+        assert!(!app.daemon.config.trim_working_sets);
+        assert_eq!(app.daemon.config.known_games, prior_config.known_games);
+
+        // Clean shutdown of daemon thread
+        app.daemon.stop();
     }
 }
