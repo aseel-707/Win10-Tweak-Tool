@@ -4,8 +4,8 @@ use crate::models::{
     ServiceSnapshotEntry, Snapshot, SnapshotSummary,
 };
 use crate::registry::{
-    reg_get_raw, reg_get_raw_with_key_status, reg_remove_key_if_empty, reg_remove_value,
-    reg_set_raw,
+    reg_get_raw_with_key_status, reg_remove_key_if_empty, reg_remove_value, reg_set_raw,
+    OwnedRegKey, RegistryReadCache,
 };
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use std::fs;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
@@ -860,6 +860,11 @@ impl JournalLock {
     }
 }
 
+pub(crate) struct ServiceRegistryBaseline {
+    pub(crate) start: Option<(String, Value)>,
+    pub(crate) delayed_auto_start: Option<(String, Value)>,
+}
+
 /// Drop guard that aborts an active journal snapshot transaction unless
 /// disarmed after `Journal::complete_snapshot` succeeds.
 #[must_use]
@@ -899,7 +904,8 @@ pub struct Journal {
     current_key: Mutex<Option<String>>,
     is_restoring: AtomicBool,
     dry_run: AtomicBool,
-    recorded_diffs: Mutex<IndexMap<String, crate::models::RegistryDiffItem>>,
+    dry_run_read_cache: Mutex<Option<Arc<Mutex<RegistryReadCache>>>>,
+    recorded_diffs: Mutex<IndexMap<(String, String), crate::models::RegistryDiffItem>>,
     applied_tcp_params: Mutex<HashMap<String, String>>,
 }
 
@@ -930,6 +936,11 @@ impl Journal {
     }
 
     fn at_directory(dir: PathBuf, dry_run: bool) -> Self {
+        let dry_run_read_cache = if dry_run {
+            Some(Arc::new(Mutex::new(RegistryReadCache::new())))
+        } else {
+            None
+        };
         Self {
             snapshot_dir: dir,
             active_snapshot: Mutex::new(None),
@@ -940,6 +951,7 @@ impl Journal {
             current_key: Mutex::new(None),
             is_restoring: AtomicBool::new(false),
             dry_run: AtomicBool::new(dry_run),
+            dry_run_read_cache: Mutex::new(dry_run_read_cache),
             recorded_diffs: Mutex::new(IndexMap::new()),
             applied_tcp_params: Mutex::new(HashMap::new()),
         }
@@ -985,8 +997,45 @@ impl Journal {
         Self::at_directory(std::env::temp_dir().join("WindowsTweakTool_DryRun"), true)
     }
 
+    /// Creates a dry-run journal sharing an existing scan-scoped `RegistryReadCache`
+    /// without invoking `std::env::temp_dir()`.
+    pub(crate) fn new_dry_run_with_cache(cache: Arc<Mutex<RegistryReadCache>>) -> Self {
+        Self {
+            snapshot_dir: PathBuf::new(),
+            active_snapshot: Mutex::new(None),
+            active_lock: Mutex::new(None),
+            baseline_pending: AtomicBool::new(false),
+            snapshot_rewrite_count: AtomicUsize::new(0),
+            wal_flush_count: AtomicUsize::new(0),
+            current_key: Mutex::new(None),
+            is_restoring: AtomicBool::new(false),
+            dry_run: AtomicBool::new(true),
+            dry_run_read_cache: Mutex::new(Some(cache)),
+            recorded_diffs: Mutex::new(IndexMap::new()),
+            applied_tcp_params: Mutex::new(HashMap::new()),
+        }
+    }
+
     pub fn set_dry_run(&self, dry_run: bool) {
         self.dry_run.store(dry_run, Ordering::Release);
+        if !dry_run {
+            *self
+                .dry_run_read_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    fn dry_run_get_raw(&self, path: &str, name: &str) -> Result<Option<(String, Value)>> {
+        let cache = {
+            let mut slot = self
+                .dry_run_read_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            Arc::clone(slot.get_or_insert_with(|| Arc::new(Mutex::new(RegistryReadCache::new()))))
+        };
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard.get_raw(path, name)
     }
 
     pub fn is_dry_run(&self) -> bool {
@@ -1314,8 +1363,14 @@ impl Journal {
         Ok(result)
     }
 
-    fn record_dry_run_set_reg(&self, path: &str, name: &str, value: &Value, kind: &str) {
-        let cur_opt = reg_get_raw(path, name).ok().flatten();
+    fn record_dry_run_set_reg(
+        &self,
+        path: &str,
+        name: &str,
+        value: &Value,
+        kind: &str,
+    ) -> Result<()> {
+        let cur_opt = self.dry_run_get_raw(path, name)?;
         let (current_value, will_change) = match cur_opt {
             Some((cur_kind, cur_val)) => {
                 let equiv = Self::values_equivalent(&cur_kind, kind, &cur_val, value);
@@ -1341,7 +1396,7 @@ impl Journal {
             will_change,
         };
 
-        let target_id = canonical_registry_id(path, name);
+        let target_id = crate::models::registry_value_identity(path, name);
         let mut diffs = self
             .recorded_diffs
             .lock()
@@ -1356,6 +1411,7 @@ impl Journal {
         } else {
             diffs.insert(target_id, diff);
         }
+        Ok(())
     }
 
     pub fn save_registry_original_state(&self, path: &str, name: &str) -> Result<()> {
@@ -1467,7 +1523,7 @@ impl Journal {
 
     pub fn set_reg(&self, path: &str, name: &str, value: &Value, kind: &str) -> Result<()> {
         if self.is_dry_run() {
-            self.record_dry_run_set_reg(path, name, value, kind);
+            self.record_dry_run_set_reg(path, name, value, kind)?;
             return Ok(());
         }
 
@@ -1477,9 +1533,18 @@ impl Journal {
 
     pub fn remove_reg_value(&self, path: &str, name: &str) -> Result<()> {
         if self.is_dry_run() {
-            let cur_opt = reg_get_raw(path, name).ok().flatten();
-            let will_change = cur_opt.is_some();
-            let current_value = cur_opt.map(|(_, v)| v);
+            let target_id = crate::models::registry_value_identity(path, name);
+            let existing_current = self
+                .recorded_diffs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&target_id)
+                .map(|existing| existing.current_value.clone());
+            let current_value = match existing_current {
+                Some(cached_val) => cached_val,
+                None => self.dry_run_get_raw(path, name)?.map(|(_, v)| v),
+            };
+            let will_change = current_value.is_some();
             let tweak_key = self
                 .current_key
                 .lock()
@@ -1497,7 +1562,6 @@ impl Journal {
                 will_change,
             };
 
-            let target_id = canonical_registry_id(path, name);
             let mut diffs = self
                 .recorded_diffs
                 .lock()
@@ -1523,9 +1587,24 @@ impl Journal {
         crate::registry::reg_values_equivalent(cur_kind, prop_kind, cur, prop)
     }
 
-    fn probe_service_baseline(name: &str) -> Result<ServiceSnapshotEntry> {
+    fn probe_service_baseline(
+        name: &str,
+        baseline: Option<ServiceRegistryBaseline>,
+        scm: Option<&crate::services::ServiceManager>,
+        svc_handle: Option<&crate::services::ScHandle>,
+    ) -> Result<ServiceSnapshotEntry> {
         let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", name);
-        let (exists, start_value) = reg_get_raw_with_key_status(&reg_path, "Start")?;
+        let (exists, start_value, delayed) = match baseline {
+            Some(b) => (true, b.start, b.delayed_auto_start),
+            None => match OwnedRegKey::open_read(&reg_path)? {
+                None => (false, None, None),
+                Some(reg_key) => (
+                    true,
+                    reg_key.query_value(&reg_path, "Start")?,
+                    reg_key.query_value(&reg_path, "DelayedAutoStart")?,
+                ),
+            },
+        };
         if !exists {
             return Ok(ServiceSnapshotEntry {
                 name: name.to_string(),
@@ -1551,14 +1630,19 @@ impl Journal {
                 "Unsupported startup mode {start_mode} for {name}"
             )));
         }
-        let delayed = reg_get_raw(&reg_path, "DelayedAutoStart")?;
         let has_delayed = delayed.is_some();
         let delayed_val = if has_delayed {
             dword("DelayedAutoStart", delayed)?
         } else {
             0
         };
-        let runtime_status = crate::services::query_service_status(name)?;
+        let runtime_status = if let Some(handle) = svc_handle {
+            crate::services::query_service_status_handle(handle.raw(), name)?
+        } else if let Some(mgr) = scm {
+            mgr.query_status(name)?
+        } else {
+            crate::services::query_service_status(name)?
+        };
         crate::services::service_was_running(name, &runtime_status)?;
 
         Ok(ServiceSnapshotEntry {
@@ -1571,7 +1655,13 @@ impl Journal {
         })
     }
 
-    pub fn save_service_original_state(&self, name: &str) -> Result<()> {
+    pub(crate) fn save_service_original_state_with_context(
+        &self,
+        name: &str,
+        baseline: Option<ServiceRegistryBaseline>,
+        scm: Option<&crate::services::ServiceManager>,
+        svc_handle: Option<&crate::services::ScHandle>,
+    ) -> Result<()> {
         crate::services::validate_service_write_target(name)?;
         if self.should_skip_capture() {
             return Ok(());
@@ -1608,7 +1698,7 @@ impl Journal {
         }
 
         // Probe service registry and SCM outside `active_snapshot`.
-        let mut probed = Self::probe_service_baseline(name)?;
+        let mut probed = Self::probe_service_baseline(name, baseline, scm, svc_handle)?;
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
             let record = if let Some(entry) = snapshot.find_service_entry_mut(name) {
@@ -1631,6 +1721,31 @@ impl Journal {
         })
     }
 
+    pub fn save_service_original_state(&self, name: &str) -> Result<()> {
+        self.save_service_original_state_with_context(name, None, None, None)
+    }
+
+    pub(crate) fn set_service_startup_with_scm(
+        &self,
+        name: &str,
+        startup_type: u32,
+        scm: &crate::services::ServiceManager,
+        baseline: Option<ServiceRegistryBaseline>,
+    ) -> Result<()> {
+        crate::services::validate_service_write_target(name)?;
+        if !matches!(startup_type, 2..=4) {
+            return Err(TweakError::Safety(format!(
+                "Invalid service startup type {} for '{}' (expected 2=Auto, 3=Manual, or 4=Disabled)",
+                startup_type, name
+            )));
+        }
+        if self.is_dry_run() {
+            return Ok(());
+        }
+        self.save_service_original_state_with_context(name, baseline, Some(scm), None)?;
+        scm.set_startup(name, startup_type)
+    }
+
     pub fn set_service_startup(&self, name: &str, startup_type: u32) -> Result<()> {
         crate::services::validate_service_write_target(name)?;
         if !matches!(startup_type, 2..=4) {
@@ -1642,8 +1757,9 @@ impl Journal {
         if self.is_dry_run() {
             return Ok(());
         }
-        self.save_service_original_state(name)?;
-        crate::services::ServiceManager::set_service_startup(name, startup_type)
+        let scm = crate::services::ServiceManager::open_connect()
+            .map_err(|error| crate::services::classify_service_open_error(name, error))?;
+        self.set_service_startup_with_scm(name, startup_type, &scm, None)
     }
 
     fn capture_power_settings_batch(&self, pairs: &[(&str, &str)]) -> Result<String> {
@@ -4851,6 +4967,52 @@ mod power_rollback_tests {
         let state = active.as_ref().unwrap();
         assert_eq!(state.snapshot.status, "InProgress");
         assert_eq!(state.snapshot.notes, vec!["existing_note".to_string()]);
+    }
+
+    #[test]
+    fn test_dry_run_journal_reuses_read_cache_across_overlapping_tweaks() {
+        let cache = Arc::new(Mutex::new(RegistryReadCache::new()));
+        let path_a = "HKCU:\\Software\\Win10TweakTool_DryRunCacheTest";
+        let path_b = "HKEY_CURRENT_USER/software/win10tweaktool_dryruncachetest";
+        cache.lock().unwrap().insert_test_value(
+            path_a,
+            "SampleVal",
+            (true, Some(("DWord".to_string(), serde_json::json!(1)))),
+        );
+
+        let journal = Journal::new_dry_run_with_cache(Arc::clone(&cache));
+        journal.set_current_key(Some("tweak_one".to_string()));
+        journal
+            .set_reg(path_a, "SampleVal", &serde_json::json!(1), "DWord")
+            .unwrap();
+
+        let diffs = journal.get_recorded_diffs();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].current_value, Some(serde_json::json!(1)));
+        assert!(!diffs[0].will_change);
+
+        // Second tweak writing a different value via a different path spelling reuses cached baseline
+        journal.set_current_key(Some("tweak_two".to_string()));
+        journal
+            .set_reg(path_b, "sampleval", &serde_json::json!(0), "DWord")
+            .unwrap();
+        let diffs = journal.get_recorded_diffs();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].tweak_key, "tweak_two");
+        assert_eq!(diffs[0].current_value, Some(serde_json::json!(1)));
+        assert_eq!(diffs[0].proposed_value, serde_json::json!(0));
+        assert!(diffs[0].will_change);
+
+        // Delete on the same canonical target reuses the recorded baseline without new registry reads
+        journal.set_current_key(Some("tweak_three".to_string()));
+        journal.remove_reg_value(path_b, "SampleVal").unwrap();
+        let diffs = journal.get_recorded_diffs();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].kind, "DeleteValue");
+        assert_eq!(diffs[0].current_value, Some(serde_json::json!(1)));
+        assert!(diffs[0].will_change);
+        assert_eq!(cache.lock().unwrap().cached_key_count(), 0);
+        assert_eq!(cache.lock().unwrap().cached_value_count(), 1);
     }
 
     #[test]
