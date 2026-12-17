@@ -56,8 +56,7 @@ use win_tweak_core::{
     AntiCheatComplianceReport, ComplianceStatus, CpuVendor, DaemonConfig, DaemonEvent, DaemonState,
     DaemonStopSignal, DpcLatencyReport, HardwareProfile, LatencyRating, LiveStateReport,
     PresetRecommendation, SnapshotSummary, StartupProgram, SystemTelemetrySampler,
-    TimerResolutionInfo, TweakLiveState,
-    TweakLiveStatus, WriteBlockCause,
+    TimerResolutionInfo, TweakLiveState, TweakLiveStatus, WriteBlockCause,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
