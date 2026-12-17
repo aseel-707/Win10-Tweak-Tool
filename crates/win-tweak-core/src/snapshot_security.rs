@@ -15,6 +15,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{addr_of_mut, copy_nonoverlapping};
+use std::sync::OnceLock;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Wdk::Storage::FileSystem::{FileRenameInformation, NtSetInformationFile};
 use windows::Win32::Foundation::{
@@ -88,6 +89,18 @@ impl Drop for LocalFreeSdGuard {
     }
 }
 
+/// Process-lifetime cached self-relative security descriptor parsed from a static SDDL string.
+struct CachedSecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+// SAFETY: Self-relative security descriptors returned by
+// `ConvertStringSecurityDescriptorToSecurityDescriptorW` are immutable after creation
+// and are only read by Win32 `CreateFileW` / `CreateDirectoryW` via `SECURITY_ATTRIBUTES`.
+unsafe impl Send for CachedSecurityDescriptor {}
+unsafe impl Sync for CachedSecurityDescriptor {}
+
+static CACHED_DIR_SD: OnceLock<CachedSecurityDescriptor> = OnceLock::new();
+static CACHED_FILE_SD: OnceLock<CachedSecurityDescriptor> = OnceLock::new();
+
 fn path_to_wide_checked(path: &Path) -> Result<Vec<u16>> {
     let raw = path.as_os_str();
     if raw.is_empty() {
@@ -145,6 +158,31 @@ fn parse_sddl(sddl: PCWSTR) -> Result<LocalFreeSdGuard> {
         ));
     }
     Ok(LocalFreeSdGuard(sd))
+}
+
+fn cached_sddl(
+    slot: &'static OnceLock<CachedSecurityDescriptor>,
+    sddl: PCWSTR,
+) -> Result<PSECURITY_DESCRIPTOR> {
+    if let Some(cached) = slot.get() {
+        return Ok(cached.0);
+    }
+    let parsed = parse_sddl(sddl)?;
+    let raw = parsed.0;
+    if slot.set(CachedSecurityDescriptor(raw)).is_ok() {
+        std::mem::forget(parsed);
+        Ok(raw)
+    } else {
+        Ok(slot.get().unwrap().0)
+    }
+}
+
+fn cached_dir_security_descriptor() -> Result<PSECURITY_DESCRIPTOR> {
+    cached_sddl(&CACHED_DIR_SD, SDDL_ADMIN_ONLY_DIR)
+}
+
+fn cached_file_security_descriptor() -> Result<PSECURITY_DESCRIPTOR> {
+    cached_sddl(&CACHED_FILE_SD, SDDL_ADMIN_ONLY_FILE)
 }
 
 /// Resolves `%ProgramData%` via `SHGetKnownFolderPath(&FOLDERID_ProgramData, ...)`.
@@ -386,11 +424,12 @@ pub(crate) fn create_protected_dir_all(dir: &Path) -> Result<()> {
     validate_path_syntax(dir)?;
 
     let mut current = PathBuf::new();
-    let mut sd_guard: Option<LocalFreeSdGuard> = None;
     let elevated = crate::is_elevated();
-    if elevated {
-        sd_guard = Some(parse_sddl(SDDL_ADMIN_ONLY_DIR)?);
-    }
+    let sd_ptr = if elevated {
+        cached_dir_security_descriptor()?.0
+    } else {
+        std::ptr::null_mut()
+    };
 
     for comp in dir.components() {
         current.push(comp.as_os_str());
@@ -406,10 +445,6 @@ pub(crate) fn create_protected_dir_all(dir: &Path) -> Result<()> {
 
         if elevated {
             let wide = path_to_wide_checked(&current)?;
-            let sd_ptr = sd_guard
-                .as_ref()
-                .map(|g| g.0 .0)
-                .unwrap_or(std::ptr::null_mut());
             let sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: sd_ptr,
@@ -588,16 +623,16 @@ pub(crate) fn create_protected_wal_file(path: &Path) -> Result<fs::File> {
     validate_path_syntax(path)?;
     let wide = path_to_wide_checked(path)?;
 
-    let sd_guard = if crate::is_elevated() {
-        Some(parse_sddl(SDDL_ADMIN_ONLY_FILE)?)
+    let sa = if crate::is_elevated() {
+        let sd = cached_file_security_descriptor()?;
+        Some(SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        })
     } else {
         None
     };
-    let sa = sd_guard.as_ref().map(|sd| SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.0 .0,
-        bInheritHandle: false.into(),
-    });
 
     let handle_raw = unsafe {
         CreateFileW(
@@ -637,16 +672,16 @@ pub(crate) fn create_protected_snapshot_temp_file(path: &Path) -> Result<fs::Fil
     validate_path_syntax(path)?;
     let wide = path_to_wide_checked(path)?;
 
-    let sd_guard = if crate::is_elevated() {
-        Some(parse_sddl(SDDL_ADMIN_ONLY_FILE)?)
+    let sa = if crate::is_elevated() {
+        let sd = cached_file_security_descriptor()?;
+        Some(SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        })
     } else {
         None
     };
-    let sa = sd_guard.as_ref().map(|sd| SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.0 .0,
-        bInheritHandle: false.into(),
-    });
 
     let handle_raw = unsafe {
         CreateFileW(

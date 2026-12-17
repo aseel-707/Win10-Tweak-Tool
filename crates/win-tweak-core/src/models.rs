@@ -293,7 +293,7 @@ pub struct Snapshot {
     pub created_at: String,
     pub status: String,
     pub options: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_registry_map")]
     pub registry: IndexMap<String, RegistrySnapshotEntry>,
     #[serde(default)]
     pub services: IndexMap<String, ServiceSnapshotEntry>,
@@ -401,43 +401,79 @@ pub fn canonical_registry_id(path: &str, name: &str) -> String {
     out
 }
 
+pub(crate) fn canonicalize_registry_map_key(key: &str) -> String {
+    if let Some((p, n)) = key.split_once('|') {
+        canonical_registry_id(p, n)
+    } else {
+        key.to_ascii_lowercase()
+    }
+}
+
+fn is_canonical_registry_map_key(key: &str) -> bool {
+    if key.bytes().any(|b| b.is_ascii_uppercase() || b == b'/') {
+        return false;
+    }
+    !key.starts_with("microsoft.powershell.core\\registry::") && !key.starts_with("registry::")
+}
+
+fn deserialize_registry_map<'de, D>(
+    deserializer: D,
+) -> Result<IndexMap<String, RegistrySnapshotEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = IndexMap::<String, RegistrySnapshotEntry>::deserialize(deserializer)?;
+    if raw.keys().all(|k| is_canonical_registry_map_key(k)) {
+        return Ok(raw);
+    }
+    let mut normalized = IndexMap::with_capacity(raw.len());
+    for (k, v) in raw {
+        let canon = if is_canonical_registry_map_key(&k) {
+            k
+        } else {
+            canonicalize_registry_map_key(&k)
+        };
+        normalized.insert(canon, v);
+    }
+    Ok(normalized)
+}
+
 impl Snapshot {
+    /// Normalizes any legacy non-canonical registry map keys in place so subsequent
+    /// lookups via `find_registry_entry` / `find_registry_entry_mut` resolve in O(1).
+    pub fn normalize_registry_keys(&mut self) {
+        if self
+            .registry
+            .keys()
+            .all(|k| is_canonical_registry_map_key(k))
+        {
+            return;
+        }
+        let old = std::mem::take(&mut self.registry);
+        let mut normalized = IndexMap::with_capacity(old.len());
+        for (k, v) in old {
+            let canon = if is_canonical_registry_map_key(&k) {
+                k
+            } else {
+                canonicalize_registry_map_key(&k)
+            };
+            normalized.insert(canon, v);
+        }
+        self.registry = normalized;
+    }
+
     pub fn find_registry_entry_mut(
         &mut self,
         path: &str,
         name: &str,
     ) -> Option<&mut RegistrySnapshotEntry> {
         let target_id = canonical_registry_id(path, name);
-        if self.registry.contains_key(&target_id) {
-            return self.registry.get_mut(&target_id);
-        }
-        self.registry.iter_mut().find_map(|(k, v)| {
-            if let Some((p, n)) = k.split_once('|') {
-                if canonical_registry_id(p, n) == target_id {
-                    return Some(v);
-                }
-            } else if k.eq_ignore_ascii_case(&target_id) {
-                return Some(v);
-            }
-            None
-        })
+        self.registry.get_mut(&target_id)
     }
 
     pub fn find_registry_entry(&self, path: &str, name: &str) -> Option<&RegistrySnapshotEntry> {
         let target_id = canonical_registry_id(path, name);
-        if let Some(entry) = self.registry.get(&target_id) {
-            return Some(entry);
-        }
-        self.registry.iter().find_map(|(k, v)| {
-            if let Some((p, n)) = k.split_once('|') {
-                if canonical_registry_id(p, n) == target_id {
-                    return Some(v);
-                }
-            } else if k.eq_ignore_ascii_case(&target_id) {
-                return Some(v);
-            }
-            None
-        })
+        self.registry.get(&target_id)
     }
 
     pub fn find_service_entry_mut(&mut self, name: &str) -> Option<&mut ServiceSnapshotEntry> {
@@ -581,5 +617,62 @@ impl Snapshot {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_deserialize_snapshot_normalizes_legacy_registry_keys() {
+        let raw = json!({
+            "Version": 3,
+            "CreatedAt": "2026-01-01T00:00:00Z",
+            "Status": "Completed",
+            "Options": ["safe"],
+            "Registry": {
+                "HKCU:/Software/WinTweakLegacy/SubKey|LegacyVal": {
+                    "Path": "HKCU:\\Software\\WinTweakLegacy\\SubKey",
+                    "Name": "LegacyVal",
+                    "KeyExisted": true,
+                    "Exists": true,
+                    "Kind": "DWord",
+                    "Value": 1,
+                    "Owners": ["safe"]
+                },
+                "Microsoft.PowerShell.Core\\Registry::HKLM\\SOFTWARE\\Policies\\Test|PrefixedVal": {
+                    "Path": "HKLM:\\SOFTWARE\\Policies\\Test",
+                    "Name": "PrefixedVal",
+                    "KeyExisted": true,
+                    "Exists": false,
+                    "Kind": null,
+                    "Value": null,
+                    "Owners": ["safe"]
+                }
+            }
+        });
+
+        let mut snap: Snapshot = serde_json::from_value(raw).unwrap();
+        assert!(snap
+            .registry
+            .contains_key("hkcu:\\software\\wintweaklegacy\\subkey|legacyval"));
+        assert!(snap
+            .registry
+            .contains_key("hklm\\software\\policies\\test|prefixedval"));
+
+        assert!(snap
+            .find_registry_entry("HKCU:\\Software\\WinTweakLegacy\\SubKey", "LegacyVal")
+            .is_some());
+        assert!(snap
+            .find_registry_entry_mut("Registry::HKLM/SOFTWARE/Policies/Test", "PREFIXEDVAL")
+            .is_some());
+        assert!(snap
+            .find_registry_entry("HKCU:\\Software\\WinTweakLegacy\\SubKey", "MissingVal")
+            .is_none());
+        assert!(snap
+            .find_registry_entry_mut("HKCU:\\Software\\WinTweakLegacy\\SubKey", "MissingVal")
+            .is_none());
     }
 }
