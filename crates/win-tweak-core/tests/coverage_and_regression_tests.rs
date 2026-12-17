@@ -27,9 +27,7 @@ use win_tweak_core::operations::{
 };
 use win_tweak_core::plan::{get_catalog_readiness, get_tweak_plan};
 use win_tweak_core::power::restore_power_setting;
-use win_tweak_core::registry::{
-    reg_get_raw, reg_remove_key_if_empty, reg_remove_value, reg_set_raw,
-};
+use win_tweak_core::registry::{reg_remove_key_if_empty, reg_remove_value, reg_set_raw};
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -243,27 +241,41 @@ fn test_invoke_tweak_batch_empty_unknown_unsupported_and_dry_run() {
 }
 
 #[test]
-fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback() {
-    struct RegValueGuard {
-        path: &'static str,
-        name: String,
-    }
-
-    impl Drop for RegValueGuard {
-        fn drop(&mut self) {
-            let _ = reg_remove_value(self.path, &self.name);
-        }
-    }
-
+fn test_rollback_omits_an_applied_option_without_a_baseline() {
     let tmp = tempdir().unwrap();
     let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
-    let test_reg_path = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
-    let test_reg_val = format!("WinTweakTest_Cov_MidBatch_{}", std::process::id());
-    let _reg_guard = RegValueGuard {
-        path: test_reg_path,
-        name: test_reg_val.clone(),
-    };
-    reg_set_raw(test_reg_path, &test_reg_val, &json!("original"), "String").unwrap();
+    let saved = tmp.path().join("fixture.lnk");
+    let moved = tmp.path().join("fixture.lnk.disabled");
+    let batch = invoke_tweak_batch_with_applier(
+        &["gamemode".to_string(), "telemetry".to_string()],
+        true,
+        &journal,
+        |def, journal| {
+            assert!(def.reversible);
+            if def.key == "gamemode" {
+                journal.record_file_move(saved.to_str().unwrap(), moved.to_str().unwrap())?;
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(batch.applied_count(), 2);
+    assert_eq!(batch.rollback_applied_keys(), vec!["gamemode".to_string()]);
+    let snapshot = Journal::read_json_snapshot(batch.snapshot_path.as_ref().unwrap()).unwrap();
+    assert_eq!(snapshot.options, vec!["gamemode".to_string()]);
+}
+
+#[test]
+fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback() {
+    let tmp = tempdir().unwrap();
+    let startup_dir = tmp.path().join("startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+    let src = startup_dir.join("safe_demo.lnk");
+    let dst = startup_dir.join("safe_demo.lnk.disabled");
+    fs::write(&src, b"demo").unwrap();
+
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
 
     let keys = vec![
         "safe".to_string(),
@@ -272,13 +284,19 @@ fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback
         "copilot".to_string(),
     ];
 
-    let batch = invoke_tweak_batch_with_applier(&keys, true, &journal, |def, j| match def.key {
-        "safe" => j.set_reg(test_reg_path, &test_reg_val, &json!("modified"), "String"),
-        "telemetry" => Err(TweakError::Registry(
-            "Access denied writing HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection"
-                .to_string(),
-        )),
-        _ => Ok(()),
+    let batch = invoke_tweak_batch_with_applier(&keys, true, &journal, |def, j| {
+        if def.key == "safe" {
+            j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
+            fs::rename(&src, &dst).unwrap();
+            Ok(())
+        } else if def.key == "telemetry" {
+            Err(TweakError::Registry(
+                "Access denied writing HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection"
+                    .to_string(),
+            ))
+        } else {
+            Ok(())
+        }
     })
     .expect("Mid-batch failure should return BatchResult instead of Err");
 
@@ -335,7 +353,7 @@ fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback
     let rollback_keys = batch.rollback_applied_keys();
     assert_eq!(rollback_keys, vec!["safe".to_string()]);
 
-    // Snapshot file exists with CompletedWithErrors status
+    // Snapshot file exists with CompletedWithErrors status and filtered Options
     let snap_path = batch
         .snapshot_path
         .as_ref()
@@ -344,21 +362,24 @@ fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback
     let snap_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(snap_path).unwrap()).unwrap();
     assert_eq!(snap_json["Status"], "CompletedWithErrors");
+    assert_eq!(snap_json["Options"], json!(["safe"]));
+    assert!(snap_json["Notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n.as_str().is_some_and(|s| s.contains("cleanup"))));
 
     // Scoped Journal::revert(&rollback_keys) restores the 1 applied reversible key ("safe")
     let reverted = journal
-        .revert(&rollback_keys)
+        .revert_with_startup_dir(&rollback_keys, &startup_dir)
         .expect("Scoped rollback of applied reversible keys must succeed");
     assert_eq!(reverted, 1);
-    assert_eq!(
-        reg_get_raw(test_reg_path, &test_reg_val).unwrap(),
-        Some(("String".to_string(), json!("original")))
-    );
+    assert!(src.exists());
 
     let snap_after: win_tweak_core::models::Snapshot =
         serde_json::from_str(&fs::read_to_string(snap_path).unwrap()).unwrap();
     assert_eq!(snap_after.restored_keys, vec!["safe".to_string()]);
-    assert_eq!(snap_after.status, "PartiallyRestored");
+    assert_eq!(snap_after.status, "Restored");
 }
 
 // =========================================================================

@@ -7244,8 +7244,8 @@ impl TweakToolApp {
             );
             let btn_text = tr_text(lang, "فحص التوافق الآن", "Run Audit");
 
-            let header_wrap_threshold = if lang.is_rtl() { 760.0 } else { 640.0 };
-            if ui.available_width() < header_wrap_threshold {
+            let header_wrap_threshold = if lang.is_rtl() { 760.0 } else { 720.0 };
+            if ui.available_width().min(ui.clip_rect().width()) < header_wrap_threshold {
                 localized_label_with_icon_styled(
                     ui,
                     VectorIcon::Shield,
@@ -7464,7 +7464,7 @@ impl TweakToolApp {
                             LocalizedText::plain(&item.current_value)
                         };
 
-                    if ui.available_width() < 620.0 {
+                    if ui.available_width().min(ui.clip_rect().width()) < 720.0 {
                         ui.horizontal_wrapped(|ui| {
                             ui.add(
                                 egui::Label::new(
@@ -7650,7 +7650,7 @@ impl TweakToolApp {
             ui.add_space(6.0);
             // A nested icon+label is indivisible to horizontal_wrapped. Keep its
             // preferred width from widening the entire scrolling content column.
-            let compact_metrics = ui.available_width().min(ui.clip_rect().width()) < 640.0;
+            let compact_metrics = ui.available_width().min(ui.clip_rect().width()) < 720.0;
             let rtl = self.lang.is_rtl();
             let render_metric = |ui: &mut egui::Ui, icon, color, text: &LocalizedText| {
                 if compact_metrics {
