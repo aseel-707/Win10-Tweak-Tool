@@ -14,43 +14,107 @@ use std::sync::OnceLock;
 /// doubled, so folder names cannot inject commands.
 const OPEN_PS_ADMIN_COMMAND: &str = r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$c = 'Set-Location -LiteralPath ''' + ((Get-Location).ProviderPath -replace '''', '''''') + ''''; Start-Process -FilePath \"$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe\" -Verb RunAs -ArgumentList '-NoExit', '-EncodedCommand', ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)))""#;
 
+fn is_missing_service_error(err: &crate::error::TweakError) -> bool {
+    let msg = err.to_string();
+    msg.contains("1060") || msg.contains("0x80070424") || msg.contains("does not exist")
+}
+
+fn is_ignorable_stop_error(err: &crate::error::TweakError) -> bool {
+    let msg = err.to_string();
+    msg.contains("1060")
+        || msg.contains("0x80070424")
+        || msg.contains("1062")
+        || msg.contains("0x80070426")
+        || msg.contains("does not exist")
+        || msg.contains("not active")
+        || msg.contains("not been started")
+}
+
 fn apply_service_startup_batch(j: &Journal, services: &[&str], startup_type: u32) -> Result<()> {
+    if j.is_dry_run() || services.is_empty() {
+        return Ok(());
+    }
+
+    use windows::Win32::System::Services::{
+        SERVICE_CHANGE_CONFIG, SERVICE_QUERY_STATUS, SERVICE_STOP,
+    };
+
+    let mut targets = Vec::with_capacity(services.len());
     for &s in services {
         let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", s);
-        if !j.is_dry_run() {
-            let (exists, current) =
-                crate::registry::reg_get_raw_with_key_status(&reg_path, "Start")?;
-            if !exists {
-                continue;
-            }
-            // Never loosen a service: a service that is already more restricted than the
-            // target (e.g. RemoteRegistry/RemoteAccess are Disabled (4) by default) must not
-            // be switched to Manual (3), which would allow it to be started again.
-            let current_start = current.and_then(|(_, v)| v.as_u64());
-            if current_start.is_some_and(|c| (u64::from(startup_type) + 1..=4).contains(&c)) {
-                continue;
-            }
+        let Some(reg_key) = crate::registry::OwnedRegKey::open_read(&reg_path)? else {
+            continue;
+        };
+        let current_start_val = reg_key.query_value(&reg_path, "Start")?;
+        // Never loosen a service: a service that is already more restricted than the
+        // target (e.g. RemoteRegistry/RemoteAccess are Disabled (4) by default) must not
+        // be switched to Manual (3), which would allow it to be started again.
+        let current_start = current_start_val.as_ref().and_then(|(_, v)| v.as_u64());
+        if current_start.is_some_and(|c| (u64::from(startup_type) + 1..=4).contains(&c)) {
+            continue;
         }
-        if let Err(e) = j.set_service_startup(s, startup_type) {
-            let msg = e.to_string();
-            if msg.contains("1060") || msg.contains("0x80070424") || msg.contains("does not exist")
-            {
-                continue;
-            }
-            return Err(e);
-        }
-        if !j.is_dry_run() {
-            if let Err(e) = ServiceManager::stop_service(s) {
-                let msg = e.to_string();
-                if !msg.contains("1060")
-                    && !msg.contains("0x80070424")
-                    && !msg.contains("1062")
-                    && !msg.contains("0x80070426")
-                    && !msg.contains("does not exist")
-                    && !msg.contains("not active")
-                    && !msg.contains("not been started")
-                {
+        let delayed_val = reg_key.query_value(&reg_path, "DelayedAutoStart")?;
+        drop(reg_key);
+
+        let baseline = Some(crate::journal::ServiceRegistryBaseline {
+            start: current_start_val,
+            delayed_auto_start: delayed_val,
+        });
+        targets.push((s, baseline));
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let scm = ServiceManager::open_connect()
+        .map_err(|error| crate::services::classify_service_open_error(targets[0].0, error))?;
+    for (s, baseline) in targets {
+        match scm.open_service(
+            s,
+            SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | SERVICE_STOP,
+        ) {
+            Ok(svc_handle) => {
+                if let Err(e) = j.save_service_original_state_with_context(
+                    s,
+                    baseline,
+                    Some(&scm),
+                    Some(&svc_handle),
+                ) {
+                    if is_missing_service_error(&e) {
+                        continue;
+                    }
                     return Err(e);
+                }
+                if let Err(e) =
+                    crate::services::set_service_startup_handle(svc_handle.raw(), s, startup_type)
+                {
+                    if is_missing_service_error(&e) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                if let Err(e) = crate::services::stop_service_handle(svc_handle.raw(), s) {
+                    if !is_ignorable_stop_error(&e) {
+                        return Err(e);
+                    }
+                }
+            }
+            Err(open_err) => {
+                if is_missing_service_error(&open_err) {
+                    continue;
+                }
+                // Combined access was denied or rejected; fall back to separate operations
+                // on the same SCM handle so WriteBlocked classification and partial-permission
+                // behavior remain identical to before.
+                if let Err(e) = j.set_service_startup_with_scm(s, startup_type, &scm, baseline) {
+                    if is_missing_service_error(&e) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                if let Err(e) = scm.stop(s) {
+                    if !is_ignorable_stop_error(&e) {
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -121,49 +185,45 @@ static CATALOG: &[TweakDefinition] = &[
             // overwrite each other, leaving `safe` permanently Partial (and re-raising
             // telemetry to 1 when `safe` ran after `telemetry`). On Home/Pro editions
             // AllowTelemetry=0 is enforced as 1 (Required) anyway.
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection",
-                "AllowTelemetry",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\System",
-                "EnableActivityFeed",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo",
-                "Enabled",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager",
-                "SilentInstalledAppsEnabled",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager",
-                "SystemPaneSuggestionsEnabled",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\Control Panel\\Desktop",
-                "MenuShowDelay",
-                &json!("0"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize",
-                "StartupDelayInMSec",
-                &json!(0),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection",
+                    "AllowTelemetry",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\System",
+                    "EnableActivityFeed",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo",
+                    "Enabled",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager",
+                    "SilentInstalledAppsEnabled",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager",
+                    "SystemPaneSuggestionsEnabled",
+                    json!(0),
+                    "DWord",
+                ),
+                ("HKCU:\\Control Panel\\Desktop", "MenuShowDelay", json!("0"), "String"),
+                (
+                    "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize",
+                    "StartupDelayInMSec",
+                    json!(0),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -179,31 +239,32 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection",
-                "AllowTelemetry",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo",
-                "Enabled",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\System",
-                "EnableActivityFeed",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Search",
-                "AllowCortana",
-                &json!(0),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection",
+                    "AllowTelemetry",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo",
+                    "Enabled",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\System",
+                    "EnableActivityFeed",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Search",
+                    "AllowCortana",
+                    json!(0),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -219,25 +280,26 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\LocationAndSensors",
-                "DisableLocation",
-                &json!(1),
-                "DWord",
-            )?;
-            j.set_reg(
+            j.set_reg_batch(&[
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\LocationAndSensors",
+                    "DisableLocation",
+                    json!(1),
+                    "DWord",
+                ),
+                (
                     "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location",
                     "Value",
-                    &json!("Deny"),
+                    json!("Deny"),
                     "String",
-                )?;
-            j.set_reg(
+                ),
+                (
                     "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam",
                     "Value",
-                    &json!("Deny"),
+                    json!("Deny"),
                     "String",
-                )?;
-            Ok(())
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -275,25 +337,26 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKCU:\\Software\\Policies\\Microsoft\\Windows\\WindowsCopilot",
-                "TurnOffWindowsCopilot",
-                &json!(1),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsCopilot",
-                "TurnOffWindowsCopilot",
-                &json!(1),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
-                "ShowCopilotButton",
-                &json!(0),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKCU:\\Software\\Policies\\Microsoft\\Windows\\WindowsCopilot",
+                    "TurnOffWindowsCopilot",
+                    json!(1),
+                    "DWord",
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsCopilot",
+                    "TurnOffWindowsCopilot",
+                    json!(1),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                    "ShowCopilotButton",
+                    json!(0),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -309,29 +372,25 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKCU:\\Control Panel\\Desktop",
-                "MenuShowDelay",
-                &json!("0"),
-                "String",
-            )?;
             // NOTE: AutoEndTasks / WaitToKillAppTimeout / HungAppTimeout / WaitToKillServiceTimeout
             // were removed on purpose. A 1s HungAppTimeout makes Windows flag any app that is busy
             // for a second (Steam, game launchers, installers) as "Not Responding", and the short
             // kill timeouts force-close apps and services before they can save state.
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
-                "SystemResponsiveness",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
-                "NetworkThrottlingIndex",
-                &json!(-1),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                ("HKCU:\\Control Panel\\Desktop", "MenuShowDelay", json!("0"), "String"),
+                (
+                    "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
+                    "SystemResponsiveness",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
+                    "NetworkThrottlingIndex",
+                    json!(-1),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -347,19 +406,20 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKCU:\\Software\\Microsoft\\GameBar",
-                "AutoGameModeEnabled",
-                &json!(1),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Microsoft\\GameBar",
-                "AllowAutoGameMode",
-                &json!(1),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKCU:\\Software\\Microsoft\\GameBar",
+                    "AutoGameModeEnabled",
+                    json!(1),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\Software\\Microsoft\\GameBar",
+                    "AllowAutoGameMode",
+                    json!(1),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -375,19 +435,20 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
+            j.set_reg_batch(&[
+                (
                     "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\cs2.exe\\PerfOptions",
                     "CpuPriorityClass",
-                    &json!(3),
+                    json!(3),
                     "DWord",
-                )?;
-            j.set_reg(
+                ),
+                (
                     "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\cs2.exe\\PerfOptions",
                     "IoPriority",
-                    &json!(3),
+                    json!(3),
                     "DWord",
-                )?;
-            Ok(())
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -478,25 +539,26 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKCU:\\Control Panel\\Accessibility\\StickyKeys",
-                "Flags",
-                &json!("506"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKCU:\\Control Panel\\Accessibility\\Keyboard Response",
-                "Flags",
-                &json!("122"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKCU:\\Control Panel\\Accessibility\\ToggleKeys",
-                "Flags",
-                &json!("58"),
-                "String",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKCU:\\Control Panel\\Accessibility\\StickyKeys",
+                    "Flags",
+                    json!("506"),
+                    "String",
+                ),
+                (
+                    "HKCU:\\Control Panel\\Accessibility\\Keyboard Response",
+                    "Flags",
+                    json!("122"),
+                    "String",
+                ),
+                (
+                    "HKCU:\\Control Panel\\Accessibility\\ToggleKeys",
+                    "Flags",
+                    json!("58"),
+                    "String",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -512,22 +574,13 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKCU:\\Control Panel\\Keyboard",
-                "KeyboardDelay",
-                &json!("0"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKCU:\\Control Panel\\Keyboard",
-                "KeyboardSpeed",
-                &json!("31"),
-                "String",
-            )?;
             // NOTE: KeyboardDataQueueSize / MouseDataQueueSize are intentionally left at the
             // Windows default (100). Shrinking them to 32 does not lower latency and can drop
             // input events under load (fast typing, high-polling-rate mice).
-            Ok(())
+            j.set_reg_batch(&[
+                ("HKCU:\\Control Panel\\Keyboard", "KeyboardDelay", json!("0"), "String"),
+                ("HKCU:\\Control Panel\\Keyboard", "KeyboardSpeed", json!("31"), "String"),
+            ])
         },
     },
     TweakDefinition {
@@ -543,19 +596,20 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKCU:\\System\\GameConfigStore",
-                "GameDVR_Enabled",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
-                "AppCaptureEnabled",
-                &json!(0),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKCU:\\System\\GameConfigStore",
+                    "GameDVR_Enabled",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
+                    "AppCaptureEnabled",
+                    json!(0),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -619,19 +673,20 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications",
-                "GlobalUserDisabled",
-                &json!(1),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Search",
-                "BackgroundAppGlobalToggle",
-                &json!(0),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications",
+                    "GlobalUserDisabled",
+                    json!(1),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Search",
+                    "BackgroundAppGlobalToggle",
+                    json!(0),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -647,25 +702,16 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm",
-                "OverlayTestMode",
-                &json!(5),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Microsoft\\Windows\\DWM",
-                "Composition",
-                &json!(1),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Microsoft\\Windows\\DWM",
-                "ColorizationOpaqueBlend",
-                &json!(0),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                ("HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm", "OverlayTestMode", json!(5), "DWord"),
+                ("HKCU:\\Software\\Microsoft\\Windows\\DWM", "Composition", json!(1), "DWord"),
+                (
+                    "HKCU:\\Software\\Microsoft\\Windows\\DWM",
+                    "ColorizationOpaqueBlend",
+                    json!(0),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -684,9 +730,10 @@ static CATALOG: &[TweakDefinition] = &[
             if j.is_dry_run() {
                 return Ok(());
             }
-            j.set_power_setting(SUB_PROCESSOR, CPMINCORES, 100)?;
-            j.set_power_setting(SUB_PROCESSOR, CPMAXCORES, 100)?;
-            Ok(())
+            j.set_power_settings_batch(&[
+                (SUB_PROCESSOR, CPMINCORES, 100),
+                (SUB_PROCESSOR, CPMAXCORES, 100),
+            ])
         },
     },
     TweakDefinition {
@@ -705,9 +752,10 @@ static CATALOG: &[TweakDefinition] = &[
             if j.is_dry_run() {
                 return Ok(());
             }
-            j.set_power_setting(SUB_PROCESSOR, SCHEDPOLICY, 2)?;
-            j.set_power_setting(SUB_PROCESSOR, HETEROPOLICY, 0)?;
-            Ok(())
+            j.set_power_settings_batch(&[
+                (SUB_PROCESSOR, SCHEDPOLICY, 2),
+                (SUB_PROCESSOR, HETEROPOLICY, 0),
+            ])
         },
     },
     TweakDefinition {
@@ -767,19 +815,20 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
-                "NtfsDisableLastAccessUpdate",
-                &json!(1),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
-                "NtfsDisable8dot3NameCreation",
-                &json!(1),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+                    "NtfsDisableLastAccessUpdate",
+                    json!(1),
+                    "DWord",
+                ),
+                (
+                    "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+                    "NtfsDisable8dot3NameCreation",
+                    json!(1),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -828,8 +877,7 @@ static CATALOG: &[TweakDefinition] = &[
                     "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
                     "DisableDeleteNotification",
                 )?;
-                let fsutil = crate::get_system32_exe("fsutil.exe")?;
-                let status = std::process::Command::new(fsutil)
+                let status = crate::system32_command("fsutil.exe")?
                     .args(["behavior", "set", "DisableDeleteNotify", "0"])
                     .status()
                     .map_err(|e| {
@@ -857,19 +905,20 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge",
-                "StartupBoostEnabled",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge",
-                "BackgroundModeEnabled",
-                &json!(0),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge",
+                    "StartupBoostEnabled",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge",
+                    "BackgroundModeEnabled",
+                    json!(0),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -885,19 +934,20 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI",
-                "DisableAIDataAnalysis",
-                &json!(1),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Policies\\Microsoft\\Windows\\WindowsAI",
-                "DisableAIDataAnalysis",
-                &json!(1),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI",
+                    "DisableAIDataAnalysis",
+                    json!(1),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\Software\\Policies\\Microsoft\\Windows\\WindowsAI",
+                    "DisableAIDataAnalysis",
+                    json!(1),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -1058,8 +1108,7 @@ static CATALOG: &[TweakDefinition] = &[
             if j.is_dry_run() {
                 return Ok(());
             }
-            let dism = crate::get_system32_exe("dism.exe")?;
-            let status = std::process::Command::new(dism)
+            let status = crate::system32_command("dism.exe")?
                 .args(["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
                 .status()
                 .map_err(|e| {
@@ -1254,19 +1303,20 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
-                "TaskbarAl",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
+            j.set_reg_batch(&[
+                (
+                    "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                    "TaskbarAl",
+                    json!(0),
+                    "DWord",
+                ),
+                (
                     "HKCU:\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\InprocServer32",
                     "",
-                    &json!(""),
+                    json!(""),
                     "String",
-                )?;
-            Ok(())
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -1282,61 +1332,62 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKCU:\\Software\\Classes\\Directory\\shell\\OpenPSAdmin",
-                "",
-                &json!("فتح PowerShell كمسؤول"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Classes\\Directory\\shell\\OpenPSAdmin",
-                "Icon",
-                &json!("%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
-                "ExpandString",
-            )?;
-            j.set_reg(
+            j.set_reg_batch(&[
+                (
+                    "HKCU:\\Software\\Classes\\Directory\\shell\\OpenPSAdmin",
+                    "",
+                    json!("فتح PowerShell كمسؤول"),
+                    "String",
+                ),
+                (
+                    "HKCU:\\Software\\Classes\\Directory\\shell\\OpenPSAdmin",
+                    "Icon",
+                    json!("%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+                    "ExpandString",
+                ),
+                (
                     "HKCU:\\Software\\Classes\\Directory\\shell\\OpenPSAdmin\\command",
                     "",
-                    &json!(OPEN_PS_ADMIN_COMMAND),
+                    json!(OPEN_PS_ADMIN_COMMAND),
                     "ExpandString",
-                )?;
-            j.set_reg(
-                "HKCU:\\Software\\Classes\\Directory\\Background\\shell\\OpenPSAdmin",
-                "",
-                &json!("فتح PowerShell كمسؤول"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Classes\\Directory\\Background\\shell\\OpenPSAdmin",
-                "Icon",
-                &json!("%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
-                "ExpandString",
-            )?;
-            j.set_reg(
+                ),
+                (
+                    "HKCU:\\Software\\Classes\\Directory\\Background\\shell\\OpenPSAdmin",
+                    "",
+                    json!("فتح PowerShell كمسؤول"),
+                    "String",
+                ),
+                (
+                    "HKCU:\\Software\\Classes\\Directory\\Background\\shell\\OpenPSAdmin",
+                    "Icon",
+                    json!("%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+                    "ExpandString",
+                ),
+                (
                     "HKCU:\\Software\\Classes\\Directory\\Background\\shell\\OpenPSAdmin\\command",
                     "",
-                    &json!(OPEN_PS_ADMIN_COMMAND),
+                    json!(OPEN_PS_ADMIN_COMMAND),
                     "ExpandString",
-                )?;
-            j.set_reg(
-                "HKCU:\\Software\\Classes\\*\\shell\\TakeOwnership",
-                "",
-                &json!("أخذ الملكية (Take Ownership)"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Classes\\*\\shell\\TakeOwnership",
-                "Icon",
-                &json!("%SystemRoot%\\System32\\imageres.dll,-78"),
-                "ExpandString",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Classes\\*\\shell\\TakeOwnership\\command",
-                "",
-                &json!("\"%SystemRoot%\\System32\\icacls.exe\" \"%1\" /grant *S-1-5-32-544:F"),
-                "ExpandString",
-            )?;
-            Ok(())
+                ),
+                (
+                    "HKCU:\\Software\\Classes\\*\\shell\\TakeOwnership",
+                    "",
+                    json!("أخذ الملكية (Take Ownership)"),
+                    "String",
+                ),
+                (
+                    "HKCU:\\Software\\Classes\\*\\shell\\TakeOwnership",
+                    "Icon",
+                    json!("%SystemRoot%\\System32\\imageres.dll,-78"),
+                    "ExpandString",
+                ),
+                (
+                    "HKCU:\\Software\\Classes\\*\\shell\\TakeOwnership\\command",
+                    "",
+                    json!("\"%SystemRoot%\\System32\\icacls.exe\" \"%1\" /grant *S-1-5-32-544:F"),
+                    "ExpandString",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -1369,19 +1420,20 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive",
-                "DisableFileSyncNGSC",
-                &json!(1),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                "OneDrive",
-                &json!(""),
-                "String",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive",
+                    "DisableFileSyncNGSC",
+                    json!(1),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                    "OneDrive",
+                    json!(""),
+                    "String",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -1441,19 +1493,20 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Microsoft\\Windows Script Host\\Settings",
-                "Enabled",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\SOFTWARE\\Microsoft\\Windows Script Host\\Settings",
-                "Enabled",
-                &json!(0),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKLM:\\SOFTWARE\\Microsoft\\Windows Script Host\\Settings",
+                    "Enabled",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\SOFTWARE\\Microsoft\\Windows Script Host\\Settings",
+                    "Enabled",
+                    json!(0),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -1469,19 +1522,20 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
-                "NoDriveTypeAutoRun",
-                &json!(255),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
-                "NoAutorun",
-                &json!(1),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+                    "NoDriveTypeAutoRun",
+                    json!(255),
+                    "DWord",
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+                    "NoAutorun",
+                    json!(1),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -1610,27 +1664,38 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
+            j.set_reg_batch(&[
+                (
                     "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\ASR",
                     "ExploitGuard_ASR_Rules",
-                    &json!(1),
+                    json!(1),
                     "DWord",
-                )?;
-            let asr_guids = [
-                "D4F940AB-401B-4EFC-AADC-AD5F3C50688A",
-                "3B576C26-A4EC-4529-8536-B80A7769E899",
-                "75668C1F-73B5-4CF0-BB93-3ECF5CB7CC84",
-                "92E97FA1-2EDF-4476-BDD6-9DD0B4DDDC7B",
-            ];
-            for guid in asr_guids {
-                j.set_reg(
-                        "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\ASR\\Rules",
-                        guid,
-                        &json!("1"),
-                        "String",
-                    )?;
-            }
-            Ok(())
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\ASR\\Rules",
+                    "D4F940AB-401B-4EFC-AADC-AD5F3C50688A",
+                    json!("1"),
+                    "String",
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\ASR\\Rules",
+                    "3B576C26-A4EC-4529-8536-B80A7769E899",
+                    json!("1"),
+                    "String",
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\ASR\\Rules",
+                    "75668C1F-73B5-4CF0-BB93-3ECF5CB7CC84",
+                    json!("1"),
+                    "String",
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\ASR\\Rules",
+                    "92E97FA1-2EDF-4476-BDD6-9DD0B4DDDC7B",
+                    json!("1"),
+                    "String",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -1646,25 +1711,26 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Policy Manager",
-                "AllowCloudProtection",
-                &json!(1),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection",
-                "DisableRealtimeMonitoring",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender",
-                "PUAProtection",
-                &json!(1),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Policy Manager",
+                    "AllowCloudProtection",
+                    json!(1),
+                    "DWord",
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection",
+                    "DisableRealtimeMonitoring",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+                    "PUAProtection",
+                    json!(1),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -1702,25 +1768,26 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKCU:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer",
-                "DisableSearchBoxSuggestions",
-                &json!(1),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Search",
-                "BingSearchEnabled",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Search",
-                "CortanaConsent",
-                &json!(0),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKCU:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer",
+                    "DisableSearchBoxSuggestions",
+                    json!(1),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Search",
+                    "BingSearchEnabled",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Search",
+                    "CortanaConsent",
+                    json!(0),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -1783,19 +1850,20 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
-                "NtfsDisable8dot3NameCreation",
-                &json!(1),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
-                "NtfsDisableLastAccessUpdate",
-                &json!(1),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+                    "NtfsDisable8dot3NameCreation",
+                    json!(1),
+                    "DWord",
+                ),
+                (
+                    "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+                    "NtfsDisableLastAccessUpdate",
+                    json!(1),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -1833,49 +1901,35 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKCU:\\Control Panel\\Desktop\\WindowMetrics",
-                "MinAnimate",
-                &json!("0"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
-                "TaskbarAnimations",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects",
-                "VisualFXSetting",
-                &json!(3),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\Control Panel\\Desktop",
-                "MenuShowDelay",
-                &json!("0"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKCU:\\Control Panel\\Desktop",
-                "FontSmoothing",
-                &json!("2"),
-                "String",
-            )?;
-            j.set_reg(
-                "HKCU:\\Control Panel\\Desktop",
-                "FontSmoothingType",
-                &json!(2),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\Control Panel\\Desktop",
-                "UserPreferencesMask",
-                &json!([144, 18, 3, 128, 16, 0, 0, 0]),
-                "Binary",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKCU:\\Control Panel\\Desktop\\WindowMetrics",
+                    "MinAnimate",
+                    json!("0"),
+                    "String",
+                ),
+                (
+                    "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                    "TaskbarAnimations",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects",
+                    "VisualFXSetting",
+                    json!(3),
+                    "DWord",
+                ),
+                ("HKCU:\\Control Panel\\Desktop", "MenuShowDelay", json!("0"), "String"),
+                ("HKCU:\\Control Panel\\Desktop", "FontSmoothing", json!("2"), "String"),
+                ("HKCU:\\Control Panel\\Desktop", "FontSmoothingType", json!(2), "DWord"),
+                (
+                    "HKCU:\\Control Panel\\Desktop",
+                    "UserPreferencesMask",
+                    json!([144, 18, 3, 128, 16, 0, 0, 0]),
+                    "Binary",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -1891,37 +1945,38 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
-                "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR",
-                "AllowGameDVR",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\System\\GameConfigStore",
-                "GameDVR_Enabled",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\System\\GameConfigStore",
-                "GameDVR_FSEBehaviorMode",
-                &json!(2),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
-                "AppCaptureEnabled",
-                &json!(0),
-                "DWord",
-            )?;
-            j.set_reg(
-                "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
-                "HistoricalCaptureEnabled",
-                &json!(0),
-                "DWord",
-            )?;
-            Ok(())
+            j.set_reg_batch(&[
+                (
+                    "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR",
+                    "AllowGameDVR",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\System\\GameConfigStore",
+                    "GameDVR_Enabled",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\System\\GameConfigStore",
+                    "GameDVR_FSEBehaviorMode",
+                    json!(2),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
+                    "AppCaptureEnabled",
+                    json!(0),
+                    "DWord",
+                ),
+                (
+                    "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
+                    "HistoricalCaptureEnabled",
+                    json!(0),
+                    "DWord",
+                ),
+            ])
         },
     },
     TweakDefinition {
@@ -1937,31 +1992,32 @@ static CATALOG: &[TweakDefinition] = &[
         advisory_en: None,
         advisory_ar: None,
         apply: |j| {
-            j.set_reg(
+            j.set_reg_batch(&[
+                (
                     "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games",
                     "GPU Priority",
-                    &json!(8),
+                    json!(8),
                     "DWord",
-                )?;
-            j.set_reg(
+                ),
+                (
                     "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games",
                     "Priority",
-                    &json!(6),
+                    json!(6),
                     "DWord",
-                )?;
-            j.set_reg(
+                ),
+                (
                     "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games",
                     "Scheduling Category",
-                    &json!("High"),
+                    json!("High"),
                     "String",
-                )?;
-            j.set_reg(
+                ),
+                (
                     "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games",
                     "SFIO Priority",
-                    &json!("High"),
+                    json!("High"),
                     "String",
-                )?;
-            Ok(())
+                ),
+            ])
         },
     },
     TweakDefinition {

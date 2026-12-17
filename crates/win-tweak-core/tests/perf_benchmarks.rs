@@ -507,31 +507,79 @@ fn test_benchmark_snapshot_lookup_250_entries() {
         pairs.push((path, name));
     }
 
-    let start = Instant::now();
+    let start_hits = Instant::now();
     for _ in 0..20 {
         for (path, name) in &pairs {
             assert!(snap.find_registry_entry(path, name).is_some());
         }
     }
-    let elapsed_us = start.elapsed().as_micros();
+    let hit_elapsed_us = start_hits.elapsed().as_micros();
     let total_lookups = (N * 20) as f64;
     println!(
-        "[PERF] Snapshot::find_registry_entry (250 entries, {} lookups): {} µs ({:.2} µs/lookup)",
+        "[PERF] Snapshot::find_registry_entry hits (250 entries, {} lookups): {} µs ({:.2} µs/lookup)",
         total_lookups as usize,
-        elapsed_us,
-        elapsed_us as f64 / total_lookups
+        hit_elapsed_us,
+        hit_elapsed_us as f64 / total_lookups
     );
-    // O(1) lookup must complete 5,000 lookups well under 250 ms even in debug builds
+    // O(1) lookup hits must complete 5,000 lookups well under 250 ms even in debug builds
     assert!(
-        elapsed_us < 250_000,
-        "Snapshot::find_registry_entry regressed to O(N^2): took {} µs",
-        elapsed_us
+        hit_elapsed_us < 250_000,
+        "Snapshot::find_registry_entry hit path regressed to O(N^2): took {} µs",
+        hit_elapsed_us
+    );
+
+    let miss_pairs: Vec<(String, String)> = (0..N)
+        .map(|i| {
+            (
+                format!("HKCU:\\Software\\WinTweakBench\\MissingKey_{}", i / 10),
+                format!("MissingValue_{:03}", i),
+            )
+        })
+        .collect();
+
+    let start_misses = Instant::now();
+    for _ in 0..20 {
+        for (path, name) in &miss_pairs {
+            assert!(snap.find_registry_entry(path, name).is_none());
+        }
+    }
+    let miss_elapsed_us = start_misses.elapsed().as_micros();
+    println!(
+        "[PERF] Snapshot::find_registry_entry misses (250 entries, {} lookups): {} µs ({:.2} µs/lookup)",
+        total_lookups as usize,
+        miss_elapsed_us,
+        miss_elapsed_us as f64 / total_lookups
+    );
+    // O(1) lookup misses must also complete 5,000 lookups well under 250 ms even in debug builds
+    assert!(
+        miss_elapsed_us < 250_000,
+        "Snapshot::find_registry_entry miss path regressed to O(N^2): took {} µs",
+        miss_elapsed_us
+    );
+
+    let start_mut_misses = Instant::now();
+    for _ in 0..20 {
+        for (path, name) in &miss_pairs {
+            assert!(snap.find_registry_entry_mut(path, name).is_none());
+        }
+    }
+    let mut_miss_elapsed_us = start_mut_misses.elapsed().as_micros();
+    println!(
+        "[PERF] Snapshot::find_registry_entry_mut misses (250 entries, {} lookups): {} µs ({:.2} µs/lookup)",
+        total_lookups as usize,
+        mut_miss_elapsed_us,
+        mut_miss_elapsed_us as f64 / total_lookups
+    );
+    assert!(
+        mut_miss_elapsed_us < 250_000,
+        "Snapshot::find_registry_entry_mut miss path regressed to O(N^2): took {} µs",
+        mut_miss_elapsed_us
     );
     record_metrics(&[BenchmarkMetric::from_samples(
         "snapshot_lookup_5000",
         "core",
         "us",
-        &[elapsed_us as f64],
+        &[hit_elapsed_us as f64],
     )]);
 }
 
