@@ -14,7 +14,6 @@ use eframe::egui;
 use crate::a11y;
 use crate::bidi::LocalizedText;
 use crate::layout;
-use crate::theme::AppTheme;
 use crate::widgets::localized_icon_button;
 use crate::{raw_text, AppLang};
 
@@ -25,11 +24,6 @@ pub(crate) enum ModalKind {
     ActionConfirm,
     BatchResults,
     ProfileDiff,
-}
-
-/// Returns the themed semi-transparent backdrop scrim color for modal overlays.
-pub(crate) fn modal_backdrop_color(theme: AppTheme) -> egui::Color32 {
-    theme.palette().modal_backdrop
 }
 
 /// Tracks modal open/close transitions to capture background focus, move initial focus
@@ -119,17 +113,6 @@ impl ModalFocusController {
     }
 }
 
-/// Sizing mode for a modal `egui::Window`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ModalSize {
-    Fixed(egui::Vec2),
-    Constrained {
-        min_width: f32,
-        max_width: f32,
-        max_height: Option<f32>,
-    },
-}
-
 /// Configuration for rendering a modal dialog through [`ModalShell::show`].
 pub(crate) struct ModalShellConfig {
     pub kind: ModalKind,
@@ -143,7 +126,7 @@ pub(crate) struct ModalShellConfig {
     pub backdrop_color: egui::Color32,
     pub window_frame: Option<egui::Frame>,
     pub header_frame: Option<egui::Frame>,
-    pub size: ModalSize,
+    pub viewport_bounds: egui::Vec2,
 }
 
 impl ModalShellConfig {
@@ -194,29 +177,25 @@ impl ModalShell {
         let tab_pressed = ctx.input(|i| i.key_pressed(egui::Key::Tab) && !i.modifiers.shift);
         let shift_tab_pressed = ctx.input(|i| i.key_pressed(egui::Key::Tab) && i.modifiers.shift);
 
+        // Anchor the current viewport budget instead of egui's previous
+        // measured window size, which can lag after DPI/layout changes.
+        let size = config.viewport_bounds;
         let mut window = egui::Window::new(config.window_name)
             .id(config.window_id)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
-
-        window = match config.size {
-            ModalSize::Fixed(size) => window.fixed_size(size),
-            ModalSize::Constrained {
-                min_width,
-                max_width,
-                max_height,
-            } => {
-                let w = window.min_width(min_width).max_width(max_width);
-                if let Some(mh) = max_height {
-                    w.max_height(mh)
-                } else {
-                    w
-                }
-            }
-        };
+            .anchor(
+                egui::Align2::LEFT_TOP,
+                egui::vec2(
+                    (screen_rect.width() - size.x).max(0.0) * 0.5,
+                    (screen_rect.height() - size.y).max(0.0) * 0.5,
+                ),
+            )
+            .min_width(size.x)
+            .max_width(size.x)
+            .max_height(size.y);
 
         if let Some(frame) = config.window_frame {
             window = window.frame(frame);

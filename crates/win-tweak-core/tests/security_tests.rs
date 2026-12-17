@@ -537,6 +537,143 @@ fn test_journal_case_insensitive_and_slash_deduplication() {
 }
 
 #[test]
+fn test_journal_hive_alias_shared_baseline_and_dry_run_deduplication() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let key_ps = r"HKCU:\Software\WinTweakTest_HiveAliasBaseline";
+    let key_full = r"HKEY_CURRENT_USER\Software\WinTweakTest_HiveAliasBaseline\";
+    let key_short = r"HKCU\Software\WinTweakTest_HiveAliasBaseline/";
+
+    // Initialize baseline value
+    reg_set_raw(key_ps, "SharedVal", &json!(11), "DWord").unwrap();
+
+    let snap_path = journal
+        .start_snapshot(&[
+            "opt_ps".to_string(),
+            "opt_full".to_string(),
+            "opt_short".to_string(),
+        ])
+        .unwrap();
+
+    journal.set_current_key(Some("opt_ps".to_string()));
+    journal
+        .set_reg(key_ps, "SharedVal", &json!(22), "DWord")
+        .unwrap();
+
+    journal.set_current_key(Some("opt_full".to_string()));
+    journal
+        .save_registry_original_state(key_full, "SharedVal")
+        .unwrap();
+    reg_set_raw(key_full, "SharedVal", &json!(33), "DWord").unwrap();
+
+    journal.set_current_key(Some("opt_short".to_string()));
+    journal
+        .set_reg(key_short, "SharedVal", &json!(44), "DWord")
+        .unwrap();
+
+    journal.complete_snapshot("Completed", &[]).unwrap();
+
+    let snap = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(
+        snap.registry.len(),
+        1,
+        "Equivalent hive aliases in one transaction must share one baseline entry"
+    );
+    let entry = snap
+        .find_registry_entry(key_full, "SharedVal")
+        .expect("Shared baseline entry must be found via any hive alias");
+    assert_eq!(entry.value, Some(json!(11)));
+    assert_eq!(entry.owners, vec!["opt_ps", "opt_full", "opt_short"]);
+
+    // Verify dry-run diff deduplication across hive aliases
+    let dry = Journal::new_dry_run();
+    dry.set_current_key(Some("opt_ps".to_string()));
+    dry.set_reg(key_ps, "SharedVal", &json!(100), "DWord")
+        .unwrap();
+    dry.set_current_key(Some("opt_full".to_string()));
+    dry.set_reg(key_full, "SharedVal", &json!(200), "DWord")
+        .unwrap();
+    let diffs = dry.get_recorded_diffs();
+    assert_eq!(
+        diffs.len(),
+        1,
+        "Dry-run diffs must deduplicate equivalent hive aliases into one item"
+    );
+    assert_eq!(diffs[0].proposed_value, json!(200));
+
+    let _ = reg_remove_value(key_ps, "SharedVal");
+    let _ = win_tweak_core::registry::reg_remove_key_if_empty(key_ps);
+}
+
+#[test]
+fn test_restore_blocks_older_snapshot_when_newer_uses_different_hive_alias() {
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+
+    let older_path = snap_dir.join("snapshot_20260101_000001.json");
+    let newer_path = snap_dir.join("snapshot_20260102_000001.json");
+
+    let mut older = win_tweak_core::models::Snapshot {
+        version: 3,
+        status: "Completed".to_string(),
+        options: vec!["telemetry".to_string()],
+        ..Default::default()
+    };
+    older.registry.insert(
+        win_tweak_core::models::canonical_registry_id(
+            r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+            "AllowTelemetry",
+        ),
+        win_tweak_core::models::RegistrySnapshotEntry {
+            path: r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection".to_string(),
+            name: "AllowTelemetry".to_string(),
+            key_existed: true,
+            exists: true,
+            kind: Some("DWord".to_string()),
+            value: Some(json!(1)),
+            owners: vec!["telemetry".to_string()],
+        },
+    );
+
+    let mut newer = win_tweak_core::models::Snapshot {
+        version: 3,
+        status: "Completed".to_string(),
+        options: vec!["telemetry_strict".to_string()],
+        ..Default::default()
+    };
+    // Simulate a legacy or differently-formatted newer snapshot using HKEY_LOCAL_MACHINE\ + trailing backslash
+    newer.registry.insert(
+        r"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection\|AllowTelemetry"
+            .to_string(),
+        win_tweak_core::models::RegistrySnapshotEntry {
+            path: r"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection\"
+                .to_string(),
+            name: "AllowTelemetry".to_string(),
+            key_existed: true,
+            exists: true,
+            kind: Some("DWord".to_string()),
+            value: Some(json!(0)),
+            owners: vec!["telemetry_strict".to_string()],
+        },
+    );
+
+    fs::write(&older_path, serde_json::to_string_pretty(&older).unwrap()).unwrap();
+    fs::write(&newer_path, serde_json::to_string_pretty(&newer).unwrap()).unwrap();
+
+    let err = journal
+        .restore_snapshot(&older_path, &["telemetry".to_string()])
+        .expect_err(
+            "Restoring older snapshot must be blocked by newer snapshot with different hive alias",
+        );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Restore newer dependent options first"),
+        "Expected dependency overlap error, got: {msg}"
+    );
+}
+
+#[test]
 fn test_registry_boolean_coercion() {
     let base_key = "HKCU:\\Software\\WinTweakTest_BoolCoercion";
 
