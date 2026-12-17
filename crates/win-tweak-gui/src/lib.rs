@@ -860,8 +860,13 @@ fn save_lang_pref_to(path: &std::path::Path, lang: AppLang) {
     let _ = std::fs::write(path, code);
 }
 
+enum LangPrefCommand {
+    Save(AppLang),
+    Flush(mpsc::Sender<()>),
+}
+
 struct LangPrefWriter {
-    tx: Option<mpsc::Sender<AppLang>>,
+    tx: Option<mpsc::Sender<LangPrefCommand>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -870,15 +875,28 @@ impl LangPrefWriter {
     where
         F: FnMut(AppLang) + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel::<AppLang>();
+        let (tx, rx) = mpsc::channel::<LangPrefCommand>();
         let handle = std::thread::Builder::new()
             .name("win-tweak-lang-pref".to_string())
             .spawn(move || {
-                while let Ok(mut latest) = rx.recv() {
-                    while let Ok(newer) = rx.try_recv() {
-                        latest = newer;
+                while let Ok(first) = rx.recv() {
+                    let mut latest = None;
+                    let mut command = Some(first);
+                    while let Some(item) = command {
+                        match item {
+                            LangPrefCommand::Save(lang) => latest = Some(lang),
+                            LangPrefCommand::Flush(done) => {
+                                if let Some(lang) = latest.take() {
+                                    write_fn(lang);
+                                }
+                                let _ = done.send(());
+                            }
+                        }
+                        command = rx.try_recv().ok();
                     }
-                    write_fn(latest);
+                    if let Some(lang) = latest {
+                        write_fn(lang);
+                    }
                 }
             })
             .ok()?;
@@ -893,7 +911,9 @@ impl LangPrefWriter {
     }
 
     fn send(&self, lang: AppLang) -> bool {
-        self.tx.as_ref().is_some_and(|tx| tx.send(lang).is_ok())
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(LangPrefCommand::Save(lang)).is_ok())
     }
 }
 
@@ -2535,9 +2555,19 @@ impl TweakToolApp {
         let session = self.capture_relaunch_session(unix_timestamp_now());
         let tx = self.worker_tx.clone();
         let ctx_clone = ctx.cloned();
+        let lang_pref_tx = self
+            .lang_pref_writer
+            .as_ref()
+            .and_then(|writer| writer.tx.clone());
         if std::thread::Builder::new()
             .name("win-tweak-admin-relaunch".to_string())
             .spawn(move || {
+                if let Some(tx) = lang_pref_tx {
+                    let (done_tx, done_rx) = mpsc::channel();
+                    if tx.send(LangPrefCommand::Flush(done_tx)).is_ok() {
+                        let _ = done_rx.recv();
+                    }
+                }
                 let saved = session_path
                     .as_deref()
                     .map(|path| save_relaunch_session_to(path, &session))
@@ -3274,7 +3304,11 @@ impl TweakToolApp {
                                 "Switch to Arabic (العربية)",
                             )
                         };
-                        if localized_button(ui, &lang_btn_label).clicked() {
+                        if ui
+                            .add_enabled_ui(!this.is_busy, |ui| localized_button(ui, &lang_btn_label))
+                            .inner
+                            .clicked()
+                        {
                             let next = match this.lang {
                                 AppLang::Arabic => AppLang::English,
                                 AppLang::English => AppLang::Arabic,
@@ -9146,6 +9180,32 @@ mod tests {
     }
 
     #[test]
+    fn test_admin_relaunch_waits_for_pending_language_preference() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let writer_observed = observed.clone();
+        let writer = LangPrefWriter::spawn_with(move |lang| {
+            *writer_observed.lock().unwrap() = Some(lang);
+        })
+        .expect("LangPrefWriter should spawn");
+        assert!(writer.send(AppLang::Arabic));
+        app.lang_pref_writer = Some(writer);
+        let (seen_tx, seen_rx) = mpsc::channel();
+
+        app.start_relaunch_as_admin_with(None, None, move |_| {
+            let _ = seen_tx.send(*observed.lock().unwrap());
+            false
+        });
+
+        assert_eq!(
+            seen_rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(Some(AppLang::Arabic))
+        );
+        assert!(app.lang_pref_writer.is_some());
+    }
+
+    #[test]
     fn test_lang_pref_writer_persists_latest_click_in_order() {
         let path = unique_test_session_path("lang_pref_order")
             .parent()
@@ -9184,6 +9244,8 @@ mod tests {
                 }
             })
             .expect("LangPrefWriter should spawn");
+            // Drop the sender before the writer joins if an assertion fails.
+            let release_first_tx = release_first_tx;
 
             assert!(writer.send(AppLang::English));
             first_started_rx
