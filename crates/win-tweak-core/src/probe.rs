@@ -213,13 +213,13 @@ impl ProbeCache {
     }
 
     fn from_prewarmed(
-        tcp: TcpGlobalSettings,
+        tcp: Option<TcpGlobalSettings>,
         power_scheme: std::result::Result<String, String>,
         adapter_dns: std::result::Result<AdapterDnsList, String>,
         bcd_dynamic_tick: std::result::Result<Option<String>, TweakError>,
     ) -> Self {
         Self {
-            tcp: Some(tcp),
+            tcp,
             power_scheme: Some(power_scheme),
             adapter_dns: Some(adapter_dns),
             bcd_dynamic_tick: Some(bcd_dynamic_tick),
@@ -747,12 +747,9 @@ pub fn probe_all_tweaks_with_bcd(bcd_snapshot: &crate::bcd::SharedBcdSnapshot) -
             }
         }
 
-        let tcp = tcp_handle.join().unwrap_or_else(|_| TcpGlobalSettings {
-            autotuninglevel: "normal".to_string(),
-            ecncapability: "disabled".to_string(),
-            rss: "enabled".to_string(),
-            congestionprovider: "cubic".to_string(),
-        });
+        // A failed prewarm leaves the slot empty, so the first reader can
+        // retry instead of treating invented settings as observed values.
+        let tcp = tcp_handle.join().ok();
         let power_scheme = power_handle
             .join()
             .unwrap_or_else(|_| Err("Active power scheme probe worker panicked".to_string()));
@@ -1069,15 +1066,27 @@ mod tests {
     }
 
     #[test]
+    fn test_missing_tcp_prewarm_does_not_insert_default_settings() {
+        let cache = ProbeCache::from_prewarmed(
+            None,
+            Ok("active scheme".to_string()),
+            Ok(Vec::new()),
+            Ok(None),
+        );
+        assert!(cache.tcp.is_none());
+        assert!(cache.power_scheme.is_some());
+    }
+
+    #[test]
     fn test_probe_cache_targeted_invalidation_preserves_unrelated_slots() {
         let make_prewarmed = || {
             ProbeCache::from_prewarmed(
-                TcpGlobalSettings {
+                Some(TcpGlobalSettings {
                     autotuninglevel: "normal".to_string(),
                     ecncapability: "disabled".to_string(),
                     rss: "enabled".to_string(),
                     congestionprovider: "cubic".to_string(),
-                },
+                }),
                 Ok("381b4222-f694-41f0-9685-ff5bb260df2e".to_string()),
                 Ok(vec![("Ethernet".to_string(), vec!["1.1.1.1".to_string()])]),
                 Ok(Some("Yes".to_string())),
