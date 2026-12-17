@@ -1035,6 +1035,53 @@ fn test_all_four_modals_disable_background_trap_tab_and_restore_focus_on_escape(
 }
 
 #[test]
+fn test_nested_dialogs_handle_escape_one_at_a_time() {
+    let mut app = TweakToolApp::with_journal(std::sync::Arc::new(
+        win_tweak_core::Journal::new_dry_run(),
+    ));
+    let ctx = egui::Context::default();
+    app.set_lang(AppLang::English);
+
+    let _ = render_with_accesskit(&ctx, &mut app);
+    let trigger: egui::Id = ctx
+        .data(|d| d.get_temp(egui::Id::new(("sidebar_tab_id", 0usize))))
+        .expect("expected sidebar trigger");
+    ctx.memory_mut(|m| m.request_focus(trigger));
+    let _ = render_with_accesskit(&ctx, &mut app);
+
+    app.open_restore_confirm_modal();
+    let _ = render_with_accesskit(&ctx, &mut app);
+    app.open_profile_diff_modal(sample_profile_diff_report(), vec!["gamemode".to_string()], 2);
+
+    let assert_top_dialog = |frame: egui::FullOutput, expected: &str| {
+        let update = frame
+            .platform_output
+            .accesskit_update
+            .expect("expected accessibility update");
+        let dialogs: Vec<_> = update
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Dialog)
+            .collect();
+        assert_eq!(dialogs.len(), 1);
+        assert_eq!(dialogs[0].1.name(), Some(expected));
+    };
+    assert_top_dialog(render_with_accesskit(&ctx, &mut app), "Profile Diff Preview");
+
+    let _ = render_with_key(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(app.has_active_modal());
+    assert_top_dialog(
+        render_with_accesskit(&ctx, &mut app),
+        "Confirm Restore Defaults Dialog",
+    );
+
+    let _ = render_with_key(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!app.has_active_modal());
+    let _ = render_with_accesskit(&ctx, &mut app);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(trigger));
+}
+
+#[test]
 fn test_plan_review_tablist_arrow_home_end_and_modal_labeled_filters() {
     let mut app = TweakToolApp::default();
     let ctx = egui::Context::default();

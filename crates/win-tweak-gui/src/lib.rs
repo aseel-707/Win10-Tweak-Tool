@@ -4049,42 +4049,46 @@ impl TweakToolApp {
         });
 
         // ---------------- MODAL OVERLAYS: Plan Review, Rollback Confirm & Profile Diff ----------------
-        let modal_action = if let Some(ref mut modal) = self.active_modal {
-            render_active_modal(
-                ctx,
-                modal,
-                &mut self.modal_focus,
-                self.lang,
-                self.theme,
-                self.is_admin,
-                self.is_busy || self.daemon_stopping,
-            )
-        } else {
-            ModalAction::None
-        };
+        // Render the top dialog once. If it closes, the dialog underneath
+        // receives input starting on the next frame.
+        match self.active_modal_kind() {
+            Some(ModalKind::ProfileDiff) => self.render_profile_diff_modal(ctx),
+            Some(ModalKind::BatchResults) => self.render_batch_results_modal(ctx),
+            Some(ModalKind::PlanReview | ModalKind::RestoreConfirm) => {
+                let modal_action = if let Some(ref mut modal) = self.active_modal {
+                    render_active_modal(
+                        ctx,
+                        modal,
+                        &mut self.modal_focus,
+                        self.lang,
+                        self.theme,
+                        self.is_admin,
+                        self.is_busy || self.daemon_stopping,
+                    )
+                } else {
+                    ModalAction::None
+                };
 
-        match modal_action {
-            ModalAction::None => {}
-            ModalAction::Close => {
-                self.active_modal = None;
+                match modal_action {
+                    ModalAction::None => {}
+                    ModalAction::Close => {
+                        self.active_modal = None;
+                    }
+                    ModalAction::ConfirmApply {
+                        keys,
+                        create_restore_point,
+                    } => {
+                        self.active_modal = None;
+                        self.apply_selected_keys(ctx, keys, create_restore_point);
+                    }
+                    ModalAction::ConfirmRestore => {
+                        self.active_modal = None;
+                        self.restore_defaults(ctx);
+                    }
+                }
             }
-            ModalAction::ConfirmApply {
-                keys,
-                create_restore_point,
-            } => {
-                self.active_modal = None;
-                self.apply_selected_keys(ctx, keys, create_restore_point);
-            }
-            ModalAction::ConfirmRestore => {
-                self.active_modal = None;
-                self.restore_defaults(ctx);
-            }
+            None => {}
         }
-        // Floating Batch Execution Results Modal
-        self.render_batch_results_modal(ctx);
-
-        // Floating Profile Diff Preview Modal
-        self.render_profile_diff_modal(ctx);
 
         self.modal_focus
             .sync_after_frame(ctx, self.active_modal_kind());
