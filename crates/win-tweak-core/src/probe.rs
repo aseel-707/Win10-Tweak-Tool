@@ -172,7 +172,7 @@ fn build_state_from_entries(
 type AdapterDnsList = Vec<(String, Vec<String>)>;
 
 struct ProbeCache {
-    tcp: Option<TcpGlobalSettings>,
+    tcp: Option<std::result::Result<TcpGlobalSettings, String>>,
     power_scheme: Option<std::result::Result<String, String>>,
     adapter_dns: Option<std::result::Result<AdapterDnsList, String>>,
     bcd_dynamic_tick: Option<std::result::Result<Option<String>, TweakError>>,
@@ -188,8 +188,11 @@ impl ProbeCache {
         }
     }
 
-    fn tcp(&mut self) -> &TcpGlobalSettings {
-        self.tcp.get_or_insert_with(query_tcp_global_settings)
+    fn tcp(&mut self) -> std::result::Result<&TcpGlobalSettings, &str> {
+        self.tcp
+            .get_or_insert_with(|| query_tcp_global_settings().map_err(|e| e.to_string()))
+            .as_ref()
+            .map_err(String::as_str)
     }
 
     fn power_scheme(&mut self) -> std::result::Result<&str, &str> {
@@ -554,7 +557,22 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
                     };
                 }
             };
-            let tcp = cache.tcp().clone();
+            let tcp = match cache.tcp() {
+                Ok(tcp) => tcp.clone(),
+                Err(err) => {
+                    return TweakLiveState {
+                        key: def.key.to_string(),
+                        status: TweakLiveStatus::Error,
+                        scope: TweakScope::System,
+                        total_checks: entries.len(),
+                        matched_checks: entries.iter().filter(|e| e.matched).count(),
+                        mismatched_checks: entries.iter().filter(|e| !e.matched).count(),
+                        block_cause: None,
+                        detail: Some(err.to_string()),
+                        entries,
+                    };
+                }
+            };
             if def.key == "network" || def.key == "tcp_latency" {
                 entries.push(TweakProbeEntry {
                     scope: "TCP".to_string(),
