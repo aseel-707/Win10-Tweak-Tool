@@ -962,14 +962,9 @@ impl Journal {
     }
 
     pub fn save_service_original_state(&self, name: &str) -> Result<()> {
+        crate::services::validate_service_write_target(name)?;
         if self.should_skip_capture() {
             return Ok(());
-        }
-        if !crate::is_valid_service_name(name) {
-            return Err(TweakError::Safety(format!(
-                "Invalid Windows service name: {:?}",
-                name
-            )));
         }
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
@@ -1041,6 +1036,13 @@ impl Journal {
     }
 
     pub fn set_service_startup(&self, name: &str, startup_type: u32) -> Result<()> {
+        crate::services::validate_service_write_target(name)?;
+        if !matches!(startup_type, 2..=4) {
+            return Err(TweakError::Safety(format!(
+                "Invalid service startup type {} for '{}' (expected 2=Auto, 3=Manual, or 4=Disabled)",
+                startup_type, name
+            )));
+        }
         if self.is_dry_run() {
             return Ok(());
         }
@@ -1881,6 +1883,12 @@ impl Journal {
             .map(|_| ())
     }
 
+    fn is_empty_failed_v3_snapshot(snapshot: &Snapshot) -> bool {
+        snapshot.version == 3
+            && snapshot.status == "CompletedWithErrors"
+            && !snapshot.has_captured_entries()
+    }
+
     fn check_newer_snapshot_overlap(
         snapshot: &Snapshot,
         newer_snap: &Snapshot,
@@ -1888,14 +1896,13 @@ impl Journal {
         keys: &[String],
         selected_keys: &HashSet<&str>,
     ) -> Result<()> {
-        // An empty failed or interrupted batch has no baseline to undo. It must
-        // not block a full restore of the preceding transaction.
+        // An empty failed or interrupted v3 snapshot has no baseline to undo. It must not
+        // block a restore of a preceding transaction, even if older versions left keys in options.
         if newer_snap.status == "Restored"
+            || Self::is_empty_failed_v3_snapshot(newer_snap)
             || (newer_snap.version == 3
-                && !newer_snap.has_captured_entries()
-                && (newer_snap.status == "InProgress"
-                    || (newer_snap.status == "CompletedWithErrors"
-                        && newer_snap.options.is_empty())))
+                && newer_snap.status == "InProgress"
+                && !newer_snap.has_captured_entries())
         {
             return Ok(());
         }
@@ -2536,6 +2543,9 @@ impl Journal {
                         snapshot: Box::new(snap),
                     });
                 }
+                continue;
+            }
+            if Self::is_empty_failed_v3_snapshot(&snap) {
                 continue;
             }
             let is_v3_in_progress = snap.version == 3 && snap.status == "InProgress";
