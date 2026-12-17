@@ -757,4 +757,124 @@ mod tests {
             .find_registry_entry_mut("HKCU:\\Software\\WinTweakLegacy\\SubKey", "MissingVal")
             .is_none());
     }
+
+    #[test]
+    fn test_canonical_registry_id_hklm_aliases_and_trailing_slashes() {
+        let expected = r"hklm:\path|myvalue";
+        for path in [
+            r"HKLM:\Path",
+            r"HKLM\Path",
+            r"HKEY_LOCAL_MACHINE\Path",
+            r"HKLM:/Path/",
+            r"Registry::HKEY_LOCAL_MACHINE\Path\",
+            r"Microsoft.PowerShell.Core\Registry::HKEY_LOCAL_MACHINE\Path",
+            r"microsoft.powershell.core/registry::hklm:/path///",
+        ] {
+            assert_eq!(
+                canonical_registry_id(path, "MyValue"),
+                expected,
+                "Failed to canonicalize HKLM alias: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_canonical_registry_id_hkcu_aliases_and_trailing_slashes() {
+        let expected = r"hkcu:\software\test|val";
+        for path in [
+            r"HKCU:\Software\Test",
+            r"HKCU\Software\Test",
+            r"HKEY_CURRENT_USER\Software\Test",
+            r"HKCU:/Software/Test/",
+            r"Registry::HKEY_CURRENT_USER\Software\Test\",
+            r"Microsoft.PowerShell.Core\Registry::HKEY_CURRENT_USER\Software\Test",
+        ] {
+            assert_eq!(
+                canonical_registry_id(path, "VAL"),
+                expected,
+                "Failed to canonicalize HKCU alias: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_canonical_registry_id_bare_roots_and_unrecognized_hive_fallback() {
+        for root in [
+            "HKCU",
+            "HKCU:",
+            r"HKCU:\",
+            r"HKCU\",
+            "HKEY_CURRENT_USER",
+            r"HKEY_CURRENT_USER\",
+        ] {
+            assert_eq!(canonical_registry_id(root, "Val"), r"hkcu:\|val");
+        }
+        for root in [
+            "HKLM",
+            "HKLM:",
+            r"HKLM:\",
+            r"HKLM\",
+            "HKEY_LOCAL_MACHINE",
+            r"HKEY_LOCAL_MACHINE\",
+        ] {
+            assert_eq!(canonical_registry_id(root, "Val"), r"hklm:\|val");
+        }
+
+        // Unrecognized hives must remain infallible and normalized
+        assert_eq!(
+            canonical_registry_id(r"HKCR:\.exe", "Bad"),
+            r"hkcr:\.exe|bad"
+        );
+        assert_eq!(
+            canonical_registry_id(r"Registry::HKCR/.exe/", "Bad"),
+            r"hkcr\.exe|bad"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_find_registry_entry_matches_legacy_keys_and_entry_fields() {
+        let mut raw_snap = Snapshot::default();
+        // Legacy map key with unnormalized hive alias + trailing backslash
+        raw_snap.registry.insert(
+            r"HKEY_LOCAL_MACHINE\Software\Legacy\|ValA".to_string(),
+            RegistrySnapshotEntry {
+                path: r"HKEY_LOCAL_MACHINE\Software\Legacy\".to_string(),
+                name: "ValA".to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(1)),
+                owners: vec!["opt1".to_string()],
+            },
+        );
+        // Opaque map key whose entry path/name carry the actual target
+        raw_snap.registry.insert(
+            "opaque_legacy_key_0".to_string(),
+            RegistrySnapshotEntry {
+                path: r"Microsoft.PowerShell.Core\Registry::HKEY_CURRENT_USER\Software\Opaque\"
+                    .to_string(),
+                name: "ValB".to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(2)),
+                owners: vec!["opt2".to_string()],
+            },
+        );
+        let mut snap: Snapshot =
+            serde_json::from_str(&serde_json::to_string(&raw_snap).unwrap()).unwrap();
+
+        assert!(snap
+            .find_registry_entry(r"HKLM:\Software\Legacy", "vala")
+            .is_some());
+        assert!(snap
+            .find_registry_entry_mut(r"HKLM\Software\Legacy\", "ValA")
+            .is_some());
+        assert!(snap
+            .find_registry_entry(r"HKCU:\Software\Opaque", "valb")
+            .is_some());
+        assert!(snap
+            .find_registry_entry_mut(r"HKCU:/Software/Opaque/", "ValB")
+            .is_some());
+    }
 }
