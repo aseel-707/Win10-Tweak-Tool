@@ -1703,7 +1703,8 @@ impl Journal {
         let file = verified_dir.open_verified_snapshot_file(path)?;
         let bytes = Self::read_bounded_snapshot_bytes(file, path)?;
         let header: SnapshotHeader = serde_json::from_slice(Self::strip_utf8_bom(&bytes))?;
-        if let Some(wal_bytes) = Self::read_optional_wal_bytes_in_dir(verified_dir, path, bytes.len())?
+        if let Some(wal_bytes) =
+            Self::read_optional_wal_bytes_in_dir(verified_dir, path, bytes.len())?
         {
             let mut snapshot: Snapshot = serde_json::from_slice(Self::strip_utf8_bom(&bytes))?;
             Self::replay_wal_bytes(&mut snapshot, &wal_bytes)?;
@@ -1725,7 +1726,8 @@ impl Journal {
         let file = verified_dir.open_verified_snapshot_file(path)?;
         let bytes = Self::read_bounded_snapshot_bytes(file, path)?;
         let mut snapshot: Snapshot = serde_json::from_slice(Self::strip_utf8_bom(&bytes))?;
-        if let Some(wal_bytes) = Self::read_optional_wal_bytes_in_dir(verified_dir, path, bytes.len())?
+        if let Some(wal_bytes) =
+            Self::read_optional_wal_bytes_in_dir(verified_dir, path, bytes.len())?
         {
             Self::replay_wal_bytes(&mut snapshot, &wal_bytes)?;
         }
