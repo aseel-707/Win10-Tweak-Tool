@@ -4702,11 +4702,8 @@ impl TweakToolApp {
             .collapsible(false)
             .resizable(false)
             .anchor(
-                egui::Align2::LEFT_CENTER,
-                egui::vec2(
-                    review_modal::modal_horizontal_center_offset(screen_rect.width(), modal_width),
-                    0.0,
-                ),
+                egui::Align2::LEFT_TOP,
+                review_modal::modal_anchor_offset(screen_rect.size(), modal_bounds),
             )
             .min_width(modal_width)
             .max_width(modal_width)
@@ -5205,11 +5202,8 @@ impl TweakToolApp {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(
-                    egui::Align2::LEFT_CENTER,
-                    egui::vec2(
-                        review_modal::modal_horizontal_center_offset(screen.width(), modal_w),
-                        0.0,
-                    ),
+                    egui::Align2::LEFT_TOP,
+                    review_modal::modal_anchor_offset(screen.size(), modal_bounds),
                 )
                 .min_width(modal_w)
                 .max_width(modal_w)

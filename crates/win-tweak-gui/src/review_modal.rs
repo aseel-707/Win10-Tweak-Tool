@@ -273,12 +273,10 @@ pub(crate) fn viewport_modal_bounds(
     egui::vec2(avail_w.min(max_size.x), avail_h.min(max_size.y))
 }
 
-/// Computes a non-negative horizontal offset for `Align2::LEFT_CENTER` modal anchoring
-/// from the current frame's known `modal_width`, preventing `egui::Window`'s
-/// `CENTER_CENTER` anchor from lagging behind a wider previous frame and placing the
-/// modal's left edge at a negative X coordinate after a viewport or DPI shrink.
-pub(crate) fn modal_horizontal_center_offset(screen_width: f32, modal_width: f32) -> f32 {
-    ((screen_width - modal_width) * 0.5).max(0.0)
+/// Positions the dialog from its current viewport bounds, not an egui area
+/// size retained from a previous viewport, DPI scale, or content layout.
+pub(crate) fn modal_anchor_offset(screen_size: egui::Vec2, modal_bounds: egui::Vec2) -> egui::Vec2 {
+    ((screen_size - modal_bounds) * 0.5).max(egui::Vec2::ZERO)
 }
 
 pub(crate) fn render_pending_restart_banner(
@@ -451,11 +449,8 @@ fn render_plan_review_window(
         .resizable(false)
         .order(egui::Order::Foreground)
         .anchor(
-            egui::Align2::LEFT_CENTER,
-            egui::vec2(
-                modal_horizontal_center_offset(screen_size.x, modal_width),
-                0.0,
-            ),
+            egui::Align2::LEFT_TOP,
+            modal_anchor_offset(screen_size, modal_bounds),
         )
         .min_width(modal_width)
         .max_width(modal_width)
@@ -1369,11 +1364,8 @@ fn render_restore_confirm_window(
         .resizable(false)
         .order(egui::Order::Foreground)
         .anchor(
-            egui::Align2::LEFT_CENTER,
-            egui::vec2(
-                modal_horizontal_center_offset(screen_size.x, modal_width),
-                0.0,
-            ),
+            egui::Align2::LEFT_TOP,
+            modal_anchor_offset(screen_size, modal_bounds),
         )
         .min_width(modal_width)
         .max_width(modal_width)
