@@ -1634,18 +1634,17 @@ mod dns_baseline_tests {
             },
         ];
 
-        // Happy path: all adapters succeed in a single batched invocation
-        let mut happy_calls = 0usize;
+        // Happy path: all adapters succeed via one grouped invocation per adapter
+        let mut happy_call_lens: Vec<usize> = Vec::new();
         let happy_results = apply_ipv4_dns_batch_results_with(&targets, |lines| {
-            happy_calls += 1;
-            assert_eq!(lines.len(), 4);
+            happy_call_lens.push(lines.len());
             Ok(())
         });
-        assert_eq!(happy_calls, 1);
+        assert_eq!(happy_call_lens, vec![2, 1, 1]);
         assert_eq!(happy_results.len(), 3);
         assert!(happy_results.iter().all(Result::is_ok));
 
-        // Partial failure: adapter 19 fails in batch -> fallback isolates only adapter 19 as Err
+        // Partial failure: adapter 19 fails -> isolates only adapter 19 as Err without replaying others
         let mut partial_calls: Vec<Vec<String>> = Vec::new();
         let partial_results = apply_ipv4_dns_batch_results_with(&targets, |lines| {
             partial_calls.push(lines.to_vec());
@@ -1655,7 +1654,7 @@ mod dns_baseline_tests {
                 Ok(())
             }
         });
-        assert_eq!(partial_calls.len(), 4); // 1 batch + 3 isolated retries
+        assert_eq!(partial_calls.len(), 3); // 1 per-adapter invocation, no redundant replay
         assert!(partial_results[0].is_ok());
         assert!(partial_results[1].is_err());
         assert!(partial_results[1]
