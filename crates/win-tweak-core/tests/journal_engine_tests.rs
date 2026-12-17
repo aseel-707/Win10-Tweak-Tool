@@ -867,3 +867,115 @@ fn test_revert_blocked_by_corrupt_newer_snapshot() {
         "Expected corrupt newer snapshot error on selective revert, got: {selective_err}"
     );
 }
+
+#[test]
+fn test_revert_skips_historical_empty_error_v3_snapshot_with_lingering_key() {
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let val_name = "WinTweakTest_HistoricalEmptyErr";
+    let opt_key = "startup_item:WinTweakTest_HistoricalEmptyErr";
+
+    reg_set_raw(test_key, val_name, &json!("original.exe"), "String").unwrap();
+
+    let created_older = journal.start_snapshot(&[opt_key.to_string()]).unwrap();
+    journal.set_current_key(Some(opt_key.to_string()));
+    journal
+        .set_reg(test_key, val_name, &json!("modified.exe"), "String")
+        .unwrap();
+    journal.complete_snapshot("Completed", &[]).unwrap();
+
+    let older_path = snap_dir.join("snapshot_20260101_000001.json");
+    std::fs::rename(created_older, &older_path).unwrap();
+
+    // Historical v3 CompletedWithErrors snapshot with zero baselines but lingering option key
+    let newer_empty_err_path = snap_dir.join("snapshot_20260102_000001.json");
+    let newer_empty_err = win_tweak_core::models::Snapshot {
+        version: 3,
+        status: "CompletedWithErrors".to_string(),
+        options: vec![opt_key.to_string()],
+        notes: vec!["Failed before capturing baseline".to_string()],
+        ..win_tweak_core::models::Snapshot::default()
+    };
+    std::fs::write(
+        &newer_empty_err_path,
+        serde_json::to_string_pretty(&newer_empty_err).unwrap(),
+    )
+    .unwrap();
+
+    let restored = journal.revert(&[opt_key.to_string()]).unwrap();
+    assert_eq!(restored, 1);
+
+    let (_, val_after) = reg_get_raw(test_key, val_name).unwrap().unwrap();
+    assert_eq!(val_after, json!("original.exe"));
+
+    // Once the older snapshot is restored, the empty failed snapshot must not be counted as restorable.
+    let second_revert = journal
+        .revert(&[opt_key.to_string()])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        second_revert.contains("No unrestored journal found"),
+        "Expected empty failed snapshot to be ignored, got: {second_revert}"
+    );
+
+    let _ = reg_remove_value(test_key, val_name);
+}
+
+#[test]
+fn test_non_exempt_snapshots_still_block_older_full_restore() {
+    for (label, newer) in [
+        (
+            "v2 CompletedWithErrors",
+            win_tweak_core::models::Snapshot {
+                version: 2,
+                status: "CompletedWithErrors".to_string(),
+                options: vec!["startup_item:Demo".to_string()],
+                ..win_tweak_core::models::Snapshot::default()
+            },
+        ),
+        (
+            "v3 InProgress",
+            win_tweak_core::models::Snapshot {
+                version: 3,
+                status: "InProgress".to_string(),
+                options: vec!["startup_item:Demo".to_string()],
+                ..win_tweak_core::models::Snapshot::default()
+            },
+        ),
+        (
+            "v3 Completed",
+            win_tweak_core::models::Snapshot {
+                version: 3,
+                status: "Completed".to_string(),
+                options: vec!["startup_item:Demo".to_string()],
+                ..win_tweak_core::models::Snapshot::default()
+            },
+        ),
+    ] {
+        let tmp = tempdir().unwrap();
+        let snap_dir = tmp.path().join("snapshots");
+        let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+        let older_path = snap_dir.join("snapshot_20260101_000001.json");
+        let newer_path = snap_dir.join("snapshot_20260102_000001.json");
+
+        let older = win_tweak_core::models::Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["older_opt".to_string()],
+            ..win_tweak_core::models::Snapshot::default()
+        };
+        std::fs::write(&older_path, serde_json::to_string_pretty(&older).unwrap()).unwrap();
+        std::fs::write(&newer_path, serde_json::to_string_pretty(&newer).unwrap()).unwrap();
+
+        let err = journal
+            .restore_snapshot(&older_path, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Restore newer snapshot first"),
+            "Expected {label} snapshot to block older full restore, got: {err}"
+        );
+    }
+}
