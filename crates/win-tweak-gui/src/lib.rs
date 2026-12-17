@@ -3417,7 +3417,9 @@ impl TweakToolApp {
                             )
                         };
                         if ui
-                            .add_enabled_ui(!this.is_busy, |ui| localized_button(ui, &lang_btn_label))
+                            .add_enabled_ui(!this.is_busy, |ui| {
+                                localized_button(ui, &lang_btn_label)
+                            })
                             .inner
                             .clicked()
                         {
