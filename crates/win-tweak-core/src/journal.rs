@@ -725,18 +725,10 @@ impl Journal {
 
         let verified_dir = crate::snapshot_security::VerifiedJournalDir::open(dir)?;
 
-        let mut files = Vec::new();
-        for item in fs::read_dir(dir)?.flatten() {
-            let p = item.path();
-            let name = p
-                .file_name()
-                .and_then(|f| f.to_str())
-                .unwrap_or_default()
-                .to_string();
-            if name.starts_with("snapshot_") && name.ends_with(".json") {
-                files.push((name, p));
-            }
-        }
+        let mut files =
+            Self::collect_rollback_snapshot_paths(fs::read_dir(dir)?.map(|entry| {
+                entry.map(|item| item.path())
+            }))?;
 
         files.sort_by(|a, b| b.0.cmp(&a.0)); // Descending order (newest first)
 
@@ -1695,28 +1687,25 @@ impl Journal {
     fn read_json_snapshot_in_dir(
         verified_dir: &crate::snapshot_security::VerifiedJournalDir,
         path: &Path,
-        maybe_has_wal: bool,
     ) -> Result<Snapshot> {
         let file = verified_dir.open_verified_snapshot_file(path)?;
         let bytes = Self::read_bounded_snapshot_bytes(file, path)?;
         let mut snapshot: Snapshot = serde_json::from_slice(Self::strip_utf8_bom(&bytes))?;
 
-        if maybe_has_wal {
-            let wal_path = Self::wal_path_for(path);
-            if let Some(wal_file) = verified_dir.open_verified_optional_wal_file(&wal_path)? {
-                let remaining_budget = MAX_SNAPSHOT_BYTES.saturating_sub(bytes.len() as u64);
-                let mut wal_bytes = Vec::new();
-                wal_file
-                    .take(remaining_budget + 1)
-                    .read_to_end(&mut wal_bytes)?;
-                if wal_bytes.len() as u64 > remaining_budget {
-                    return Err(TweakError::Journal(format!(
-                        "Combined snapshot and WAL {:?} exceeds maximum allowed size ({} bytes).",
-                        wal_path, MAX_SNAPSHOT_BYTES
-                    )));
-                }
-                Self::replay_wal_bytes(&mut snapshot, &wal_bytes)?;
+        let wal_path = Self::wal_path_for(path);
+        if let Some(wal_file) = verified_dir.open_verified_optional_wal_file(&wal_path)? {
+            let remaining_budget = MAX_SNAPSHOT_BYTES.saturating_sub(bytes.len() as u64);
+            let mut wal_bytes = Vec::new();
+            wal_file
+                .take(remaining_budget + 1)
+                .read_to_end(&mut wal_bytes)?;
+            if wal_bytes.len() as u64 > remaining_budget {
+                return Err(TweakError::Journal(format!(
+                    "Combined snapshot and WAL {:?} exceeds maximum allowed size ({} bytes).",
+                    wal_path, MAX_SNAPSHOT_BYTES
+                )));
             }
+            Self::replay_wal_bytes(&mut snapshot, &wal_bytes)?;
         }
 
         Ok(snapshot)
@@ -1724,7 +1713,7 @@ impl Journal {
 
     pub fn read_json_snapshot(path: &Path) -> Result<Snapshot> {
         let verified_dir = crate::snapshot_security::VerifiedJournalDir::open_parent_of(path)?;
-        Self::read_json_snapshot_in_dir(&verified_dir, path, true)
+        Self::read_json_snapshot_in_dir(&verified_dir, path)
     }
 
     fn parse_allowed_service_startup_mode(start_mode: &str, status: &str) -> Option<Option<u32>> {
@@ -2143,7 +2132,7 @@ impl Journal {
             Some(s) => s,
             None => match verified_dir {
                 Some(vd) if vd.contains_direct_child(snapshot_path) => {
-                    Self::read_json_snapshot_in_dir(vd, snapshot_path, true)?
+                    Self::read_json_snapshot_in_dir(vd, snapshot_path)?
                 }
                 _ => Self::read_json_snapshot(snapshot_path)?,
             },
@@ -2191,33 +2180,17 @@ impl Journal {
                 }
             }
         } else {
-            let mut newer_files = Vec::new();
-            let mut wal_names: HashSet<String> = HashSet::new();
-            for item in fs::read_dir(&self.snapshot_dir)? {
-                let file_p = item?.path();
-                let f_name = file_p
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let f_name_lower = f_name.to_ascii_lowercase();
-                if f_name.starts_with("snapshot_")
-                    && f_name.ends_with(".json")
-                    && f_name.as_str() > filename
-                {
-                    newer_files.push((f_name, file_p));
-                } else if f_name_lower.starts_with("snapshot_")
-                    && f_name_lower.ends_with(".json.wal")
-                {
-                    wal_names.insert(f_name_lower);
-                }
-            }
+            let newer_files = Self::collect_rollback_snapshot_paths(
+                fs::read_dir(&self.snapshot_dir)?.map(|entry| entry.map(|item| item.path())),
+            )?;
 
             for (f_name, file_p) in newer_files {
-                let has_wal = wal_names.contains(&format!("{}.wal", f_name.to_ascii_lowercase()));
+                if f_name.as_str() <= filename {
+                    continue;
+                }
                 let read_res = match verified_dir {
                     Some(vd) if vd.contains_direct_child(&file_p) => {
-                        Self::read_json_snapshot_in_dir(vd, &file_p, has_wal)
+                        Self::read_json_snapshot_in_dir(vd, &file_p)
                     }
                     _ => Self::read_json_snapshot(&file_p),
                 };
@@ -2640,6 +2613,20 @@ impl Journal {
             })
     }
 
+    fn collect_rollback_snapshot_paths(
+        entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+    ) -> std::io::Result<Vec<(String, PathBuf)>> {
+        let mut files = Vec::new();
+        for entry in entries {
+            let path = entry?;
+            let name = path.file_name().and_then(|f| f.to_str()).unwrap_or_default();
+            if name.starts_with("snapshot_") && name.ends_with(".json") {
+                files.push((name.to_owned(), path));
+            }
+        }
+        Ok(files)
+    }
+
     fn revert_inner(&self, keys: &[String], startup_dir_override: Option<&Path>) -> Result<usize> {
         let verified_dir = if !self.is_dry_run() {
             Some(crate::snapshot_security::VerifiedJournalDir::open(
@@ -2657,33 +2644,18 @@ impl Journal {
         let mut remaining = keys.to_vec();
         let mut restored_count = 0;
 
-        let mut files = Vec::new();
-        let mut wal_names: HashSet<String> = HashSet::new();
-        if let Ok(entries) = fs::read_dir(&self.snapshot_dir) {
-            for item in entries.flatten() {
-                let p = item.path();
-                let name = p
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let name_lower = name.to_ascii_lowercase();
-                if name.starts_with("snapshot_") && name.ends_with(".json") {
-                    files.push((name, p));
-                } else if name_lower.starts_with("snapshot_") && name_lower.ends_with(".json.wal") {
-                    wal_names.insert(name_lower);
-                }
-            }
-        }
+        let mut files = Self::collect_rollback_snapshot_paths(
+            fs::read_dir(&self.snapshot_dir)?.map(|entry| entry.map(|item| item.path())),
+        )?;
 
         files.sort_by(|a, b| b.0.cmp(&a.0)); // Descending order
 
         let mut newer_snapshots: Vec<TrackedNewerSnapshot> = Vec::new();
 
         for (name, path) in files {
-            let has_wal = wal_names.contains(&format!("{}.wal", name.to_ascii_lowercase()));
+
             let read_res = match verified_dir.as_ref() {
-                Some(vd) => Self::read_json_snapshot_in_dir(vd, &path, has_wal),
+                Some(vd) => Self::read_json_snapshot_in_dir(vd, &path),
                 None => Self::read_json_snapshot(&path),
             };
             let snap = match read_res {
@@ -3038,6 +3010,22 @@ mod power_rollback_tests {
     use super::*;
     use crate::models::{PowerSettingEntry, PowerSnapshot};
     use std::collections::HashSet;
+
+    #[test]
+    fn rollback_path_discovery_rejects_partial_enumeration() {
+        let paths = [
+            Ok(PathBuf::from("snapshot_20260101.json")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated enumeration failure",
+            )),
+        ];
+        let result = Journal::collect_rollback_snapshot_paths(paths);
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
 
     const SCHEME_A: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
     const SCHEME_B: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
