@@ -194,12 +194,8 @@ pub(crate) fn set_service_startup_handle(
     ) {
         StartReadback::Verified => Ok(()),
         StartReadback::Mismatch(actual) => {
-            let cause = crate::registry::classify_write_block(
-                &reg_path,
-                None,
-                true,
-                crate::is_elevated(),
-            );
+            let cause =
+                crate::registry::classify_write_block(&reg_path, None, true, crate::is_elevated());
             Err(TweakError::WriteBlocked {
                 cause,
                 target: format!("Service\\{name}\\Start"),

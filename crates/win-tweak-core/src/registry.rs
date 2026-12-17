@@ -389,16 +389,17 @@ pub fn reg_get_raw_with_key_status(
         }
     };
 
-    let (kind_str, json_val) = reg_value_to_kind_and_value(vtype, bytes.as_slice()).map_err(|err| {
-        let detail = match err {
-            TweakError::Registry(msg) => msg,
-            other => other.to_string(),
-        };
-        TweakError::Registry(format!(
-            "Failed to decode registry value {}\\{}: {}",
-            path, name, detail
-        ))
-    })?;
+    let (kind_str, json_val) =
+        reg_value_to_kind_and_value(vtype, bytes.as_slice()).map_err(|err| {
+            let detail = match err {
+                TweakError::Registry(msg) => msg,
+                other => other.to_string(),
+            };
+            TweakError::Registry(format!(
+                "Failed to decode registry value {}\\{}: {}",
+                path, name, detail
+            ))
+        })?;
     Ok((true, Some((kind_str, json_val))))
 }
 
@@ -897,22 +898,23 @@ pub fn reg_set_raw(path: &str, name: &str, value: &Value, kind: &str) -> Result<
     // Defender Tamper Protection, or Windows OS policies.
     match query_raw_value(key.raw(), name) {
         Ok((read_vtype, read_bytes)) => {
-            let (read_kind, read_val) = match reg_value_to_kind_and_value(read_vtype, read_bytes.as_slice()) {
-                Ok(decoded) => decoded,
-                Err(decode_err) => {
-                    let cause = classify_write_block(path, None, true, crate::is_elevated());
-                    return Err(TweakError::WriteBlocked {
-                        cause,
-                        target,
-                        detail: format!(
-                            "{} could not be decoded after write ({}): {}",
-                            name,
-                            cause.description_en(),
-                            decode_err
-                        ),
-                    });
-                }
-            };
+            let (read_kind, read_val) =
+                match reg_value_to_kind_and_value(read_vtype, read_bytes.as_slice()) {
+                    Ok(decoded) => decoded,
+                    Err(decode_err) => {
+                        let cause = classify_write_block(path, None, true, crate::is_elevated());
+                        return Err(TweakError::WriteBlocked {
+                            cause,
+                            target,
+                            detail: format!(
+                                "{} could not be decoded after write ({}): {}",
+                                name,
+                                cause.description_en(),
+                                decode_err
+                            ),
+                        });
+                    }
+                };
             if !reg_values_equivalent(&read_kind, kind, &read_val, value) {
                 let cause = classify_write_block(path, None, true, crate::is_elevated());
                 return Err(TweakError::WriteBlocked {
