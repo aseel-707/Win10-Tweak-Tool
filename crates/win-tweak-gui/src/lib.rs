@@ -10948,7 +10948,10 @@ mod tests {
                     assert_eq!(selection, expected.selection_fill);
                     assert_eq!(visuals.selection.stroke.color, expected.text_primary);
                     assert_eq!(visuals.widgets.active.bg_fill, expected.active_bg);
-                    assert_eq!(visuals.widgets.active.bg_stroke.color, expected.active_stroke);
+                    assert_eq!(
+                        visuals.widgets.active.bg_stroke.color,
+                        expected.active_stroke
+                    );
                     assert_ne!(selection, expected.active_bg);
                     assert!(theme::contrast_ratio(input_text, selection) >= 4.5);
                     assert!(theme::contrast_ratio(selection, input_bg) >= 3.0);
