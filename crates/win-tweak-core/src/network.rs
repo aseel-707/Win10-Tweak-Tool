@@ -356,6 +356,14 @@ pub struct TcpGlobalSettings {
     pub congestionprovider: String,
 }
 
+#[derive(Default)]
+pub(crate) struct TcpGlobalFields {
+    pub(crate) autotuninglevel: Option<String>,
+    pub(crate) ecncapability: Option<String>,
+    pub(crate) rss: Option<String>,
+    pub(crate) congestionprovider: Option<String>,
+}
+
 fn is_valid_autotuning_token(v: &str) -> bool {
     matches!(
         v,
@@ -531,12 +539,12 @@ fn parse_ps_cim_tcp_json(
     }
 }
 
-fn query_tcp_global_settings_with<FG, FS, FP>(
+fn query_tcp_global_fields_with<FG, FS, FP>(
     is_english_ui: bool,
     run_netsh_global: FG,
     run_netsh_supplemental: FS,
     run_ps_cim: FP,
-) -> TcpGlobalSettings
+) -> TcpGlobalFields
 where
     FG: FnOnce() -> Option<String> + Send,
     FS: FnOnce() -> Option<String> + Send,
@@ -582,22 +590,88 @@ where
         }
     }
 
-    TcpGlobalSettings {
-        autotuninglevel: autotuninglevel.unwrap_or_else(|| "normal".to_string()),
-        ecncapability: ecncapability.unwrap_or_else(|| "disabled".to_string()),
-        rss: rss.unwrap_or_else(|| "enabled".to_string()),
-        congestionprovider: congestionprovider.unwrap_or_else(|| "cubic".to_string()),
+    TcpGlobalFields {
+        autotuninglevel,
+        ecncapability,
+        rss,
+        congestionprovider,
     }
 }
 
+impl TcpGlobalFields {
+    fn into_verified_baseline(self) -> Result<TcpGlobalSettings> {
+        match (
+            self.autotuninglevel,
+            self.ecncapability,
+            self.rss,
+            self.congestionprovider,
+        ) {
+            (Some(autotuninglevel), Some(ecncapability), Some(rss), Some(congestionprovider)) => {
+                Ok(TcpGlobalSettings {
+                    autotuninglevel,
+                    ecncapability,
+                    rss,
+                    congestionprovider,
+                })
+            }
+            (at, ecn, r, cp) => {
+                let mut missing = Vec::with_capacity(4);
+                if at.is_none() {
+                    missing.push("autotuninglevel");
+                }
+                if ecn.is_none() {
+                    missing.push("ecncapability");
+                }
+                if r.is_none() {
+                    missing.push("rss");
+                }
+                if cp.is_none() {
+                    missing.push("congestionprovider");
+                }
+                Err(TweakError::Network(format!(
+                    "Failed to query verified Windows TCP global settings baseline (missing or unparseable fields: {})",
+                    missing.join(", ")
+                )))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn query_tcp_global_settings_with<FG, FS, FP>(
+    is_english_ui: bool,
+    run_netsh_global: FG,
+    run_netsh_supplemental: FS,
+    run_ps_cim: FP,
+) -> Result<TcpGlobalSettings>
+where
+    FG: FnOnce() -> Option<String> + Send,
+    FS: FnOnce() -> Option<String> + Send,
+    FP: FnOnce() -> Option<Vec<u8>>,
+{
+    query_tcp_global_fields_with(
+        is_english_ui,
+        run_netsh_global,
+        run_netsh_supplemental,
+        run_ps_cim,
+    )
+    .into_verified_baseline()
+}
+
 /// Queries live Windows TCP global and supplemental congestion settings via parallel netsh on English UIs,
-/// or directly via PowerShell CIM on non-English OS UIs
-pub fn query_tcp_global_settings() -> TcpGlobalSettings {
+/// or directly via PowerShell CIM on non-English OS UIs. Returns an error if any required field
+/// cannot be queried or parsed rather than substituting guessed defaults.
+pub fn query_tcp_global_settings() -> Result<TcpGlobalSettings> {
+    query_tcp_global_fields().into_verified_baseline()
+}
+
+/// Collects only observed fields for read-only per-tweak verification.
+pub(crate) fn query_tcp_global_fields() -> TcpGlobalFields {
     let netsh_path = crate::get_system32_exe("netsh.exe").ok();
     let netsh_global = netsh_path.clone();
     let netsh_supp = netsh_path;
 
-    query_tcp_global_settings_with(
+    query_tcp_global_fields_with(
         is_english_ui_language(),
         move || {
             let netsh = netsh_global?;
@@ -788,6 +862,20 @@ where
     )))
 }
 
+fn apply_tcp_global_with_baseline<FQ, FN>(
+    journal: &Journal,
+    params: &[(&str, &str)],
+    query_tcp: FQ,
+    run_netsh: FN,
+) -> Result<bool>
+where
+    FQ: FnOnce() -> Result<TcpGlobalSettings>,
+    FN: FnMut(&[&str]) -> Result<()>,
+{
+    journal.save_tcp_global_original_state_with(query_tcp)?;
+    apply_tcp_global_params_with(journal, params, run_netsh)
+}
+
 /// Enables global Receive-Side Scaling (RSS) using checked `netsh` execution,
 /// consistent with `apply_tcp_latency_engine` and `restore_tcp_global_settings`.
 pub fn enable_rss_checked() -> Result<()> {
@@ -820,15 +908,13 @@ pub fn apply_network_latency_tuning(journal: &Journal) -> Result<()> {
         return Ok(());
     }
 
-    // Save current netsh TCP state for atomic rollback
-    journal.save_tcp_global_original_state()?;
-
-    // Netsh global TCP settings coalesced into a single invocation. ECN is deliberately NOT
-    // forced on: many home routers and ISP middleboxes mishandle ECN-marked packets,
-    // causing stalled or dropped connections.
-    apply_tcp_global_params_with(
+    // Save current netsh TCP state for atomic rollback, then apply global TCP settings in a
+    // single coalesced invocation. ECN is deliberately NOT forced on: many home routers and ISP
+    // middleboxes mishandle ECN-marked packets, causing stalled or dropped connections.
+    apply_tcp_global_with_baseline(
         journal,
         &[("autotuninglevel", "normal"), ("rss", "enabled")],
+        query_tcp_global_settings,
         run_netsh_checked,
     )?;
 
@@ -864,12 +950,11 @@ pub fn apply_tcp_latency_engine(journal: &Journal) -> Result<()> {
         return Ok(());
     }
 
-    journal.save_tcp_global_original_state()?;
-
     // ECN intentionally not forced (see apply_network_latency_tuning).
-    apply_tcp_global_params_with(
+    apply_tcp_global_with_baseline(
         journal,
         &[("autotuninglevel", "normal"), ("rss", "enabled")],
+        query_tcp_global_settings,
         run_netsh_checked,
     )?;
 
@@ -899,10 +984,14 @@ pub fn apply_gaming_nic_tuning(journal: &Journal) -> Result<()> {
         return Ok(());
     }
 
-    journal.save_tcp_global_original_state()?;
-
-    // Enable Receive Side Scaling (RSS) via checked, transaction-deduplicated netsh execution
-    apply_tcp_global_params_with(journal, &[("rss", "enabled")], run_netsh_checked)?;
+    // Save current netsh TCP state for atomic rollback, then enable Receive Side Scaling (RSS)
+    // via checked, transaction-deduplicated netsh execution.
+    apply_tcp_global_with_baseline(
+        journal,
+        &[("rss", "enabled")],
+        query_tcp_global_settings,
+        run_netsh_checked,
+    )?;
 
     Ok(())
 }
@@ -1457,6 +1546,18 @@ mod dns_baseline_tests {
     }
 
     #[test]
+    fn test_partial_tcp_observation_is_not_a_rollback_baseline() {
+        let fields = query_tcp_global_fields_with(
+            false,
+            || None,
+            || None,
+            || Some(br#"{"Rss":"Enabled"}"#.to_vec()),
+        );
+        assert_eq!(fields.rss.as_deref(), Some("enabled"));
+        assert!(fields.into_verified_baseline().is_err());
+    }
+
+    #[test]
     fn query_tcp_global_settings_parallel_english_and_direct_cim_non_english() {
         assert!(is_english_ui_language_id(0x0409)); // en-US
         assert!(is_english_ui_language_id(0x0809)); // en-GB
@@ -1485,7 +1586,8 @@ mod dns_baseline_tests {
                 ps_calls.fetch_add(1, Ordering::SeqCst);
                 None
             },
-        );
+        )
+        .unwrap();
         assert_eq!(netsh_calls.load(Ordering::SeqCst), 2);
         assert_eq!(ps_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -1518,7 +1620,8 @@ mod dns_baseline_tests {
                         .to_vec(),
                 )
             },
-        );
+        )
+        .unwrap();
         assert_eq!(netsh_calls.load(Ordering::SeqCst), 0);
         assert_eq!(ps_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -1529,6 +1632,127 @@ mod dns_baseline_tests {
                 rss: "disabled".into(),
                 congestionprovider: "ctcp".into(),
             }
+        );
+    }
+
+    #[test]
+    fn query_tcp_global_settings_rejects_query_failure_empty_and_partial_output() {
+        // 1. Both netsh and PowerShell CIM fail (None)
+        let err = query_tcp_global_settings_with(true, || None, || None, || None).unwrap_err();
+        assert!(matches!(err, TweakError::Network(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("autotuninglevel"), "unexpected error: {msg}");
+        assert!(msg.contains("ecncapability"), "unexpected error: {msg}");
+        assert!(msg.contains("rss"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("congestionprovider"),
+            "unexpected error: {msg}"
+        );
+
+        // 2. Empty / unparseable output from both netsh and PowerShell CIM
+        let err = query_tcp_global_settings_with(
+            true,
+            || Some(String::new()),
+            || Some("   \r\n".to_string()),
+            || Some(b"".to_vec()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, TweakError::Network(_)));
+
+        // 3. Partial netsh output with missing congestionprovider and empty/invalid CIM fallback
+        let err = query_tcp_global_settings_with(
+            true,
+            || {
+                Some(
+                    "Receive-Side Scaling State          : disabled\r\n\
+                     Receive Window Auto-Tuning Level    : restricted\r\n\
+                     ECN Capability                      : enabled\r\n"
+                        .to_string(),
+                )
+            },
+            || Some("Congestion Control Provider         : unknown_algo\r\n".to_string()),
+            || Some(br#"{"AutoTuning":"Normal","Congestion":""}"#.to_vec()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, TweakError::Network(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("congestionprovider"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            !msg.contains("autotuninglevel"),
+            "parsed field should not be reported missing: {msg}"
+        );
+
+        // 4. Partial PowerShell CIM output on non-English UI (missing RSS)
+        let err = query_tcp_global_settings_with(
+            false,
+            || None,
+            || None,
+            || Some(br#"{"AutoTuning":"Normal","Ecn":"Disabled","Congestion":"cubic"}"#.to_vec()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, TweakError::Network(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("rss"), "unexpected error: {msg}");
+        assert!(!msg.contains("autotuninglevel"), "unexpected error: {msg}");
+
+        // 5. Partial netsh complemented by valid PowerShell CIM fallback succeeds without guessing
+        let merged = query_tcp_global_settings_with(
+            true,
+            || Some("Receive-Side Scaling State : disabled\r\n".to_string()),
+            || None,
+            || {
+                Some(
+                    br#"{"AutoTuning":"HighlyRestricted","Ecn":"Enabled","Rss":"Enabled","Congestion":"ctcp"}"#
+                        .to_vec(),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            TcpGlobalSettings {
+                autotuninglevel: "highlyrestricted".into(),
+                ecncapability: "enabled".into(),
+                rss: "disabled".into(),
+                congestionprovider: "ctcp".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn apply_tcp_global_blocks_mutation_and_persists_nothing_when_baseline_capture_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+        let snap_path = journal.start_snapshot(&["network".to_string()]).unwrap();
+        journal.set_current_key(Some("network".to_string()));
+
+        let mut netsh_mutations = 0usize;
+        let err = apply_tcp_global_with_baseline(
+            &journal,
+            &[("autotuninglevel", "normal"), ("rss", "enabled")],
+            || query_tcp_global_settings_with(true, || None, || None, || None),
+            |_| {
+                netsh_mutations += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, TweakError::Network(_)));
+        assert_eq!(
+            netsh_mutations, 0,
+            "TCP mutation must not run when baseline capture fails"
+        );
+
+        journal.complete_snapshot("Failed", &[]).unwrap();
+        let snap_json = std::fs::read_to_string(&snap_path).unwrap();
+        let snap: crate::models::Snapshot = serde_json::from_str(&snap_json).unwrap();
+        assert!(
+            snap.tcp.is_none(),
+            "Snapshot must not persist guessed TCP defaults on baseline capture failure"
         );
     }
 

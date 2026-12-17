@@ -2068,6 +2068,13 @@ impl Journal {
     }
 
     pub fn save_tcp_global_original_state(&self) -> Result<()> {
+        self.save_tcp_global_original_state_with(crate::network::query_tcp_global_settings)
+    }
+
+    pub(crate) fn save_tcp_global_original_state_with<F>(&self, query_tcp: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<crate::network::TcpGlobalSettings>,
+    {
         if self.should_skip_capture() {
             return Ok(());
         }
@@ -2102,7 +2109,7 @@ impl Journal {
         }
 
         // Query TCP global settings (netsh subprocess) outside `active_snapshot`.
-        let settings = crate::network::query_tcp_global_settings();
+        let settings = query_tcp()?;
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
             let record = if let Some(entry) = snapshot.tcp.as_mut() {
@@ -4539,6 +4546,80 @@ mod power_rollback_tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("DNS restore error for Wi-Fi"));
         assert!(errors[0].contains("Wi-Fi adapter disconnected"));
+    }
+
+    #[test]
+    fn test_save_tcp_global_original_state_aborts_without_persisting_on_query_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::new(Some(dir.path().join("snapshots"))).unwrap();
+        let snap_path = journal
+            .start_snapshot(&["tcp_latency".to_string()])
+            .unwrap();
+        journal.set_current_key(Some("tcp_latency".to_string()));
+
+        let err = journal
+            .save_tcp_global_original_state_with(|| {
+                Err(TweakError::Network(
+                    "Failed to query verified Windows TCP global settings baseline".to_string(),
+                ))
+            })
+            .unwrap_err();
+        assert!(matches!(err, TweakError::Network(_)));
+
+        // WAL must remain empty (no Tcp record written)
+        let wal_path = Journal::wal_path_for(&snap_path);
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+
+        journal.complete_snapshot("Failed", &[]).unwrap();
+        let snap: Snapshot =
+            serde_json::from_str(&fs::read_to_string(&snap_path).unwrap()).unwrap();
+        assert!(snap.tcp.is_none());
+    }
+
+    #[test]
+    fn test_save_tcp_global_original_state_persists_verified_baseline_and_reuses_within_tx() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::new(Some(dir.path().join("snapshots"))).unwrap();
+        let snap_path = journal
+            .start_snapshot(&["tcp_latency".to_string(), "network".to_string()])
+            .unwrap();
+
+        let mut query_count = 0usize;
+        journal.set_current_key(Some("tcp_latency".to_string()));
+        journal
+            .save_tcp_global_original_state_with(|| {
+                query_count += 1;
+                Ok(crate::network::TcpGlobalSettings {
+                    autotuninglevel: "restricted".to_string(),
+                    ecncapability: "enabled".to_string(),
+                    rss: "disabled".to_string(),
+                    congestionprovider: "ctcp".to_string(),
+                })
+            })
+            .unwrap();
+
+        // Second capture in the same transaction adds owner without re-querying
+        journal.set_current_key(Some("network".to_string()));
+        journal
+            .save_tcp_global_original_state_with(|| {
+                query_count += 1;
+                Err(TweakError::Network(
+                    "should not be called again".to_string(),
+                ))
+            })
+            .unwrap();
+
+        assert_eq!(query_count, 1);
+
+        journal.complete_snapshot("Completed", &[]).unwrap();
+        let snap: Snapshot =
+            serde_json::from_str(&fs::read_to_string(&snap_path).unwrap()).unwrap();
+        let tcp = snap.tcp.expect("verified TCP baseline must be persisted");
+        assert_eq!(tcp.autotuninglevel, "restricted");
+        assert_eq!(tcp.ecncapability, "enabled");
+        assert_eq!(tcp.rss, "disabled");
+        assert_eq!(tcp.congestionprovider, "ctcp");
+        assert_eq!(tcp.owners, vec!["tcp_latency", "network"]);
     }
 
     #[test]
