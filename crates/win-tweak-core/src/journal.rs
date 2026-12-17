@@ -4458,7 +4458,7 @@ mod power_rollback_tests {
         let mut applied_indices = Vec::new();
 
         restore_dns_entries_with(
-            entries,
+            &entries,
             |_| true,
             |entry| {
                 if entry.interface_alias == "USB-Dock" {
