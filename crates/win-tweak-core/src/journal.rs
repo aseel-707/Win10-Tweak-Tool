@@ -3390,7 +3390,12 @@ mod power_rollback_tests {
         let normalized_plain = normalize_windows_path(plain);
         let normalized_nbsp = normalize_windows_path(with_nbsp);
         assert_ne!(normalized_plain, normalized_nbsp);
-        assert!(!file_move_paths_overlap(&normalized_plain, "", &normalized_nbsp, ""));
+        assert!(!file_move_paths_overlap(
+            &normalized_plain,
+            "",
+            &normalized_nbsp,
+            ""
+        ));
     }
 
     #[test]
