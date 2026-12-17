@@ -942,6 +942,23 @@ fn test_revert_skips_historical_empty_error_v3_snapshot_with_lingering_key() {
 
 #[test]
 fn test_non_exempt_snapshots_still_block_older_full_restore() {
+    let with_unrestored_baseline = |mut snap: win_tweak_core::models::Snapshot| {
+        snap.registry.insert(
+            r"hkcu:\software\microsoft\windows\currentversion\run_disabled|wintweaktest_nonexempt"
+                .to_string(),
+            win_tweak_core::models::RegistrySnapshotEntry {
+                path: r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled".to_string(),
+                name: "WinTweakTest_NonExempt".to_string(),
+                key_existed: true,
+                exists: false,
+                kind: None,
+                value: None,
+                owners: vec!["startup_item:Demo".to_string()],
+            },
+        );
+        snap
+    };
+
     for (label, newer) in [
         (
             "v2 CompletedWithErrors",
@@ -954,21 +971,21 @@ fn test_non_exempt_snapshots_still_block_older_full_restore() {
         ),
         (
             "v3 InProgress",
-            win_tweak_core::models::Snapshot {
+            with_unrestored_baseline(win_tweak_core::models::Snapshot {
                 version: 3,
                 status: "InProgress".to_string(),
                 options: vec!["startup_item:Demo".to_string()],
                 ..win_tweak_core::models::Snapshot::default()
-            },
+            }),
         ),
         (
             "v3 Completed",
-            win_tweak_core::models::Snapshot {
+            with_unrestored_baseline(win_tweak_core::models::Snapshot {
                 version: 3,
                 status: "Completed".to_string(),
                 options: vec!["startup_item:Demo".to_string()],
                 ..win_tweak_core::models::Snapshot::default()
-            },
+            }),
         ),
     ] {
         let tmp = tempdir().unwrap();
