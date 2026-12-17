@@ -1036,9 +1036,8 @@ fn test_all_four_modals_disable_background_trap_tab_and_restore_focus_on_escape(
 
 #[test]
 fn test_nested_dialogs_handle_escape_one_at_a_time() {
-    let mut app = TweakToolApp::with_journal(std::sync::Arc::new(
-        win_tweak_core::Journal::new_dry_run(),
-    ));
+    let mut app =
+        TweakToolApp::with_journal(std::sync::Arc::new(win_tweak_core::Journal::new_dry_run()));
     let ctx = egui::Context::default();
     app.set_lang(AppLang::English);
 
@@ -1051,7 +1050,11 @@ fn test_nested_dialogs_handle_escape_one_at_a_time() {
 
     app.open_restore_confirm_modal();
     let _ = render_with_accesskit(&ctx, &mut app);
-    app.open_profile_diff_modal(sample_profile_diff_report(), vec!["gamemode".to_string()], 2);
+    app.open_profile_diff_modal(
+        sample_profile_diff_report(),
+        vec!["gamemode".to_string()],
+        2,
+    );
 
     let assert_top_dialog = |frame: egui::FullOutput, expected: &str| {
         let update = frame
@@ -1066,7 +1069,10 @@ fn test_nested_dialogs_handle_escape_one_at_a_time() {
         assert_eq!(dialogs.len(), 1);
         assert_eq!(dialogs[0].1.name(), Some(expected));
     };
-    assert_top_dialog(render_with_accesskit(&ctx, &mut app), "Profile Diff Preview");
+    assert_top_dialog(
+        render_with_accesskit(&ctx, &mut app),
+        "Profile Diff Preview",
+    );
 
     let _ = render_with_key(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
     assert!(app.has_active_modal());

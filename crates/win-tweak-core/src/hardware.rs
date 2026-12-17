@@ -366,20 +366,20 @@ pub fn detect_system_capabilities() -> SystemCapabilities {
 
 static HARDWARE_PROFILE_CACHE: std::sync::OnceLock<HardwareProfile> = std::sync::OnceLock::new();
 
-/// Detects and caches the complete hardware profile via `OnceLock`.
-/// Subsequent calls are instantaneous with zero syscall overhead.
+/// Detects the complete hardware profile directly without consulting the process cache.
 pub fn detect_hardware_profile() -> HardwareProfile {
-    HARDWARE_PROFILE_CACHE
-        .get_or_init(|| HardwareProfile {
-            cpu: detect_cpu_architecture(),
-            system: detect_system_capabilities(),
-        })
-        .clone()
+    HardwareProfile {
+        cpu: detect_cpu_architecture(),
+        system: detect_system_capabilities(),
+    }
 }
 
-/// Retrieves the complete hardware profile (cached via `detect_hardware_profile`)
+/// Retrieves the complete hardware profile, cached via `OnceLock`.
+/// Subsequent calls are instantaneous with zero syscall overhead.
 pub fn get_hardware_profile() -> HardwareProfile {
-    detect_hardware_profile()
+    HARDWARE_PROFILE_CACHE
+        .get_or_init(detect_hardware_profile)
+        .clone()
 }
 
 /// Recommends the optimal optimization preset based on hardware characteristics
