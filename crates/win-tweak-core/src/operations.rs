@@ -307,14 +307,17 @@ where
                 .iter()
                 .filter(|r| {
                     r.status == BatchItemStatus::Applied
-                        && !r.reversible
                         && zero_baseline_applied.iter().any(|k| k == &r.key)
                 })
                 .map(|r| {
-                    format!(
-                        "Irreversible action applied (no rollback baseline): {}",
-                        r.key
-                    )
+                    if r.reversible {
+                        format!("No rollback baseline was captured for: {}", r.key)
+                    } else {
+                        format!(
+                            "Irreversible action applied (no rollback baseline): {}",
+                            r.key
+                        )
+                    }
                 }),
         )
         .chain(
@@ -325,6 +328,15 @@ where
         )
         .collect();
 
+    for item in &mut results {
+        if item.status == BatchItemStatus::Applied
+            && zero_baseline_applied.iter().any(|key| key == &item.key)
+        {
+            // This execution cannot roll back changes without a matching baseline,
+            // even if the catalog ordinarily supports undoing this option.
+            item.reversible = false;
+        }
+    }
     journal.complete_snapshot(status, &notes)?;
     tx_guard.disarm();
 

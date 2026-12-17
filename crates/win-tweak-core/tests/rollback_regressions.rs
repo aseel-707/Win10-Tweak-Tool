@@ -893,9 +893,8 @@ fn storage_latency_is_reversible_and_trim_registry_is_allowlisted() {
     dry.set_current_key(Some("storage_latency".into()));
     (def.apply)(&dry).unwrap();
     let diffs = dry.get_recorded_diffs();
-    assert_eq!(diffs.len(), 2);
+    assert_eq!(diffs.len(), 1);
     assert_eq!(diffs[0].name, "NtfsMemoryUsage");
-    assert_eq!(diffs[1].name, "DisableDeleteNotification");
 }
 
 #[test]

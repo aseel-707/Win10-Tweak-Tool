@@ -272,11 +272,8 @@ fn snapshot_has_unrestored_baseline(snapshot: &Snapshot) -> bool {
             .as_ref()
             .is_some_and(|e| entry_unrestored(&e.owners))
         || snapshot.power.as_ref().is_some_and(|p| {
-            let scheme_unrestored = if p.owners.is_empty() {
-                p.settings.is_empty()
-            } else {
-                has_unrestored_owner(&p.owners, &restored)
-            };
+            let scheme_unrestored = (!p.scheme.is_empty() || !p.created_schemes.is_empty())
+                && entry_unrestored(&p.owners);
             scheme_unrestored || p.settings.values().any(|e| entry_unrestored(&e.owners))
         })
 }
@@ -3445,7 +3442,32 @@ mod power_rollback_tests {
     }
 
     #[test]
-    fn test_storage_latency_is_reversible_journals_both_values_and_passes_allowlist() {
+    fn test_ownerless_power_scheme_is_pending_after_owned_settings_restore() {
+        let mut settings = IndexMap::new();
+        settings.insert(
+            "setting".to_string(),
+            make_setting(SCHEME_A, crate::power::CPMINCORES, true, &["owned"]),
+        );
+        let mut snapshot = Snapshot {
+            version: 3,
+            status: "PartiallyRestored".to_string(),
+            options: vec!["owned".to_string()],
+            restored_keys: vec!["owned".to_string()],
+            power: Some(PowerSnapshot {
+                scheme: SCHEME_A.to_string(),
+                created_schemes: Vec::new(),
+                settings,
+                owners: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        assert!(snapshot_has_unrestored_baseline(&snapshot));
+        snapshot.status = "Restored".to_string();
+        assert!(!snapshot_has_unrestored_baseline(&snapshot));
+    }
+
+    #[test]
+    fn test_storage_latency_rollback_baselines_are_allowlisted() {
         let def = crate::catalog::find_tweak("storage_latency")
             .expect("storage_latency must exist in catalog");
         assert!(def.reversible, "storage_latency must be marked reversible");
@@ -3458,10 +3480,7 @@ mod power_rollback_tests {
             diffs.iter().any(|d| d.name == "NtfsMemoryUsage"),
             "storage_latency must record NtfsMemoryUsage diff"
         );
-        assert!(
-            diffs.iter().any(|d| d.name == "DisableDeleteNotification"),
-            "storage_latency must record DisableDeleteNotification diff"
-        );
+        assert!(!diffs.iter().any(|d| d.name == "DisableDeleteNotification"));
 
         let mut snap = Snapshot {
             version: 3,

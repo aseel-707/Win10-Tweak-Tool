@@ -241,6 +241,32 @@ fn test_invoke_tweak_batch_empty_unknown_unsupported_and_dry_run() {
 }
 
 #[test]
+fn test_rollback_omits_an_applied_option_without_a_baseline() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let saved = tmp.path().join("fixture.lnk");
+    let moved = tmp.path().join("fixture.lnk.disabled");
+    let batch = invoke_tweak_batch_with_applier(
+        &["gamemode".to_string(), "telemetry".to_string()],
+        true,
+        &journal,
+        |def, journal| {
+            assert!(def.reversible);
+            if def.key == "gamemode" {
+                journal.record_file_move(saved.to_str().unwrap(), moved.to_str().unwrap())?;
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(batch.applied_count(), 2);
+    assert_eq!(batch.rollback_applied_keys(), vec!["gamemode".to_string()]);
+    let snapshot = Journal::read_json_snapshot(batch.snapshot_path.as_ref().unwrap()).unwrap();
+    assert_eq!(snapshot.options, vec!["gamemode".to_string()]);
+}
+
+#[test]
 fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback() {
     let tmp = tempdir().unwrap();
     let startup_dir = tmp.path().join("startup");

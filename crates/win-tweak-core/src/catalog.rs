@@ -823,13 +823,11 @@ static CATALOG: &[TweakDefinition] = &[
                 &json!(2),
                 "DWord",
             )?;
-            j.set_reg(
-                "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
-                "DisableDeleteNotification",
-                &json!(0),
-                "DWord",
-            )?;
             if !j.is_dry_run() {
+                j.save_registry_original_state(
+                    "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+                    "DisableDeleteNotification",
+                )?;
                 let fsutil = crate::get_system32_exe("fsutil.exe")?;
                 let status = std::process::Command::new(fsutil)
                     .args(["behavior", "set", "DisableDeleteNotify", "0"])
