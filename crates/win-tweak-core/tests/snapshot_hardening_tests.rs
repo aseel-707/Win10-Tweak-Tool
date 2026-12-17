@@ -387,3 +387,370 @@ fn test_journal_new_sets_protected_admin_dacl_and_revert_rejects_user_writable_d
         "Journal::revert must refuse to read from a user-writable directory"
     );
 }
+
+#[test]
+fn test_validate_snapshot_rejects_unsupported_service_statuses() {
+    for start_mode in ["2", "3", "4"] {
+        for bad_status in ["Paused", "StartPending", "StopPending", "Unknown", ""] {
+            let mut snap = Snapshot {
+                version: 3,
+                options: vec!["services".to_string()],
+                ..Snapshot::default()
+            };
+            snap.services.insert(
+                "DiagTrack".to_string(),
+                ServiceSnapshotEntry {
+                    name: "DiagTrack".to_string(),
+                    start_mode: start_mode.to_string(),
+                    status: bad_status.to_string(),
+                    has_delayed_auto_start: false,
+                    delayed_auto_start: 0,
+                    owners: vec!["services".to_string()],
+                },
+            );
+
+            let res = Journal::validate_snapshot_for_restore_with_startup_dir(&snap, &[], None);
+            assert!(
+                matches!(res, Err(TweakError::Journal(_))),
+                "Expected TweakError::Journal for start_mode='{}', status='{}', got {:?}",
+                start_mode,
+                bad_status,
+                res
+            );
+            let msg = res.unwrap_err().to_string();
+            assert!(
+                msg.contains("DiagTrack") && msg.contains(bad_status),
+                "Validation error must name service and status, got: {}",
+                msg
+            );
+        }
+    }
+}
+
+#[test]
+fn test_validate_snapshot_accepts_running_stopped_and_not_found_sentinel_for_v2_and_v3() {
+    for version in [2u32, 3u32] {
+        for (start_mode, status) in [
+            ("2", "Running"),
+            ("2", "Stopped"),
+            ("3", "running"),
+            ("4", "STOPPED"),
+            ("Unknown", "NotFound"),
+            ("unknown", "notfound"),
+        ] {
+            let mut snap = Snapshot {
+                version,
+                options: vec!["services".to_string()],
+                ..Snapshot::default()
+            };
+            snap.services.insert(
+                "DiagTrack".to_string(),
+                ServiceSnapshotEntry {
+                    name: "DiagTrack".to_string(),
+                    start_mode: start_mode.to_string(),
+                    status: status.to_string(),
+                    has_delayed_auto_start: false,
+                    delayed_auto_start: 0,
+                    owners: vec!["services".to_string()],
+                },
+            );
+
+            let res = Journal::validate_snapshot_for_restore_with_startup_dir(&snap, &[], None);
+            assert!(
+                res.is_ok(),
+                "Expected v{} snapshot with start_mode='{}', status='{}' to pass validation, got {:?}",
+                version,
+                start_mode,
+                status,
+                res
+            );
+        }
+    }
+}
+
+#[test]
+fn test_restore_service_entries_uses_scm_delayed_autostart_with_noop_detection() {
+    use std::collections::HashSet;
+    use win_tweak_core::journal::{restore_service_entries_with, ServiceRestoreOps};
+
+    // 1. Auto service with no delayed autostart change -> skips set_delayed_autostart
+    {
+        let entries = vec![ServiceSnapshotEntry {
+            name: "DiagTrack".to_string(),
+            start_mode: "2".to_string(),
+            status: "Running".to_string(),
+            has_delayed_auto_start: false,
+            delayed_auto_start: 0,
+            owners: vec!["services".to_string()],
+        }];
+        let mut startup_calls = Vec::new();
+        let mut set_delayed_calls = Vec::new();
+        let mut started = Vec::new();
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+
+        restore_service_entries_with(
+            entries,
+            |_| true,
+            ServiceRestoreOps {
+                set_startup: |name: &str, mode: u32| {
+                    startup_calls.push((name.to_string(), mode));
+                    Ok(())
+                },
+                query_delayed_autostart: |_: &str| Ok(false),
+                set_delayed_autostart: |name: &str, delayed: bool| {
+                    set_delayed_calls.push((name.to_string(), delayed));
+                    Ok(())
+                },
+                start_service: |name: &str| {
+                    started.push(name.to_string());
+                    Ok(())
+                },
+                stop_service: |_: &str| Ok(()),
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        assert_eq!(startup_calls, vec![("DiagTrack".to_string(), 2)]);
+        assert!(
+            set_delayed_calls.is_empty(),
+            "Must skip ChangeServiceConfig2W when current SCM state already matches"
+        );
+        assert_eq!(started, vec!["DiagTrack".to_string()]);
+        assert!(failed_keys.is_empty());
+        assert!(errors.is_empty());
+    }
+
+    // 2. Auto service with DelayedAutoStart=1 and current=false -> calls set_delayed_autostart(true)
+    {
+        let entries = vec![ServiceSnapshotEntry {
+            name: "DiagTrack".to_string(),
+            start_mode: "2".to_string(),
+            status: "Running".to_string(),
+            has_delayed_auto_start: true,
+            delayed_auto_start: 1,
+            owners: vec!["services".to_string()],
+        }];
+        let mut set_delayed_calls = Vec::new();
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+
+        restore_service_entries_with(
+            entries,
+            |_| true,
+            ServiceRestoreOps {
+                set_startup: |_: &str, _: u32| Ok(()),
+                query_delayed_autostart: |_: &str| Ok(false),
+                set_delayed_autostart: |name: &str, delayed: bool| {
+                    set_delayed_calls.push((name.to_string(), delayed));
+                    Ok(())
+                },
+                start_service: |_: &str| Ok(()),
+                stop_service: |_: &str| Ok(()),
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        assert_eq!(set_delayed_calls, vec![("DiagTrack".to_string(), true)]);
+        assert!(failed_keys.is_empty());
+        assert!(errors.is_empty());
+    }
+
+    // 3. Manual/disabled service restores do not touch delayed autostart.
+    for start_mode in ["3", "4"] {
+        let entries = vec![ServiceSnapshotEntry {
+            name: "SysMain".to_string(),
+            start_mode: start_mode.to_string(),
+            status: "Stopped".to_string(),
+            has_delayed_auto_start: true,
+            delayed_auto_start: 1,
+            owners: vec!["services".to_string()],
+        }];
+        let mut set_delayed_calls = Vec::new();
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+
+        restore_service_entries_with(
+            entries,
+            |_| true,
+            ServiceRestoreOps {
+                set_startup: |_: &str, _: u32| Ok(()),
+                query_delayed_autostart: |_: &str| {
+                    panic!("non-auto restore must not query delayed autostart")
+                },
+                set_delayed_autostart: |name: &str, delayed: bool| {
+                    set_delayed_calls.push((name.to_string(), delayed));
+                    Ok(())
+                },
+                start_service: |_: &str| Ok(()),
+                stop_service: |_: &str| Ok(()),
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        assert!(
+            set_delayed_calls.is_empty(),
+            "Must not set DelayedAutoStart for non-auto start_mode='{}'",
+            start_mode
+        );
+        assert!(failed_keys.is_empty());
+        assert!(errors.is_empty());
+    }
+
+    // 4. Auto service with DelayedAutoStart=0 and current=true -> disables delayed autostart via SCM
+    {
+        let entries = vec![ServiceSnapshotEntry {
+            name: "DiagTrack".to_string(),
+            start_mode: "2".to_string(),
+            status: "Stopped".to_string(),
+            has_delayed_auto_start: true,
+            delayed_auto_start: 0,
+            owners: vec!["services".to_string()],
+        }];
+        let mut set_delayed_calls = Vec::new();
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+
+        restore_service_entries_with(
+            entries,
+            |_| true,
+            ServiceRestoreOps {
+                set_startup: |_: &str, _: u32| Ok(()),
+                query_delayed_autostart: |_: &str| Ok(true),
+                set_delayed_autostart: |name: &str, delayed: bool| {
+                    set_delayed_calls.push((name.to_string(), delayed));
+                    Ok(())
+                },
+                start_service: |_: &str| Ok(()),
+                stop_service: |_: &str| Ok(()),
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        assert_eq!(set_delayed_calls, vec![("DiagTrack".to_string(), false)]);
+        assert!(failed_keys.is_empty());
+        assert!(errors.is_empty());
+    }
+
+    // 5. SCM delayed autostart error records error and marks owners in failed_keys
+    {
+        let entries = vec![ServiceSnapshotEntry {
+            name: "DiagTrack".to_string(),
+            start_mode: "2".to_string(),
+            status: "Running".to_string(),
+            has_delayed_auto_start: true,
+            delayed_auto_start: 1,
+            owners: vec!["services".to_string()],
+        }];
+        let mut set_delayed_called = false;
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+
+        restore_service_entries_with(
+            entries,
+            |_| true,
+            ServiceRestoreOps {
+                set_startup: |_: &str, _: u32| Ok(()),
+                query_delayed_autostart: |_: &str| {
+                    Err(TweakError::Service("access denied".to_string()))
+                },
+                set_delayed_autostart: |_: &str, _: bool| {
+                    set_delayed_called = true;
+                    Ok(())
+                },
+                start_service: |_: &str| Ok(()),
+                stop_service: |_: &str| Ok(()),
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        assert!(!set_delayed_called);
+        assert!(failed_keys.contains("services"));
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("Delayed start restore error for DiagTrack"));
+    }
+}
+
+#[test]
+fn test_restore_snapshot_does_not_use_direct_registry_calls_for_delayed_autostart() {
+    let journal_src = include_str!("../src/journal.rs");
+    let restore_fn_idx = journal_src
+        .find("fn restore_snapshot_unlocked(")
+        .expect("restore_snapshot_unlocked must exist in journal.rs");
+    let restore_section = &journal_src[restore_fn_idx..];
+
+    assert!(
+        !restore_section.contains("\"DelayedAutoStart\""),
+        "restore_snapshot_unlocked must not directly read, write, or delete DelayedAutoStart in the registry"
+    );
+    assert!(
+        restore_section.contains("query_service_delayed_autostart")
+            && restore_section.contains("set_service_delayed_autostart"),
+        "restore_snapshot_unlocked must route DelayedAutoStart through SCM helpers"
+    );
+}
+
+#[test]
+fn test_restore_service_entries_records_error_and_failed_keys_for_unexpected_status() {
+    use std::collections::HashSet;
+    use win_tweak_core::journal::{restore_service_entries_with, ServiceRestoreOps};
+
+    for unexpected_status in ["Paused", "StartPending", "StopPending", "Unknown", ""] {
+        let entries = vec![ServiceSnapshotEntry {
+            name: "DiagTrack".to_string(),
+            start_mode: "2".to_string(),
+            status: unexpected_status.to_string(),
+            has_delayed_auto_start: false,
+            delayed_auto_start: 0,
+            owners: vec!["services".to_string(), "telemetry".to_string()],
+        }];
+        let mut started = false;
+        let mut stopped = false;
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+
+        restore_service_entries_with(
+            entries,
+            |_| true,
+            ServiceRestoreOps {
+                set_startup: |_: &str, _: u32| Ok(()),
+                query_delayed_autostart: |_: &str| Ok(false),
+                set_delayed_autostart: |_: &str, _: bool| Ok(()),
+                start_service: |_: &str| {
+                    started = true;
+                    Ok(())
+                },
+                stop_service: |_: &str| {
+                    stopped = true;
+                    Ok(())
+                },
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        assert!(!started, "Unexpected status must not call start_service");
+        assert!(!stopped, "Unexpected status must not call stop_service");
+        assert!(
+            failed_keys.contains("services") && failed_keys.contains("telemetry"),
+            "Unexpected status '{}' must mark all entry owners in failed_keys",
+            unexpected_status
+        );
+        assert_eq!(
+            errors.len(),
+            1,
+            "Unexpected status '{}' must record a restore error",
+            unexpected_status
+        );
+        assert!(
+            errors[0].contains("DiagTrack") && errors[0].contains(unexpected_status),
+            "Restore error must mention service and unexpected status, got: {}",
+            errors[0]
+        );
+    }
+}

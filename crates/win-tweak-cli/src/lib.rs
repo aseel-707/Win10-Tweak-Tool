@@ -7,6 +7,8 @@ use win_tweak_core::operations::{invoke_tweak_batch, BatchItemStatus, BatchResul
 use win_tweak_core::plan::{get_catalog_readiness, get_tweak_plan};
 use win_tweak_core::presets::presets_map;
 
+const DEFAULT_DAEMON_INTERVAL_MS: u64 = 5000;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "win-tweak-cli",
@@ -194,10 +196,9 @@ pub struct CliArgs {
 
     #[arg(
         long = "daemon-interval",
-        default_value_t = 5000,
         help = "Auto-boost daemon polling interval in milliseconds"
     )]
-    pub daemon_interval: u64,
+    pub daemon_interval: Option<u64>,
 
     #[arg(
         long = "daemon-once",
@@ -227,7 +228,68 @@ pub fn run_cli() -> i32 {
     run_cli_with_args(args)
 }
 
-pub fn run_cli_with_args(args: CliArgs) -> i32 {
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    ListSnapshots,
+    Recommend,
+    HardwareDiag,
+    FlushRam,
+    CleanCaches,
+    Startup,
+    Repair(String),
+    DiskHealth,
+    ExportReport(String),
+    UpgradeApps,
+    Dpc,
+    DnsBench,
+    RestorePoint,
+    DebloatList,
+    AnticheatCheck,
+    DiffProfile(PathBuf),
+    Daemon { once: bool, interval_ms: u64 },
+    Check,
+    ExportProfile(PathBuf),
+    Plan,
+    RestoreDefaults { snapshot: Option<PathBuf> },
+    Apply,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CliUsageError {
+    prefix: &'static str,
+    message: String,
+}
+
+const MISSING_ACTION_MESSAGE: &str = "Select an action, preset, tweak, or profile (--safe, --gaming, --performance, --balanced, --privacy, --max, --restore-defaults, --check, --profile <path>, or tweak names).";
+
+fn emit_usage_error(json: bool, err: &CliUsageError) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "Success": false,
+                "Message": err.message
+            })
+        );
+    } else {
+        eprintln!("{}: {}", err.prefix, err.message);
+    }
+    2
+}
+
+fn has_tweak_selectors(args: &CliArgs) -> bool {
+    args.safe
+        || args.gaming
+        || args.performance
+        || args.balanced
+        || args.privacy
+        || args.max
+        || args.profile.is_some()
+        || !args.tweaks.is_empty()
+        || !args.keys.is_empty()
+}
+
+fn resolve_cli_action(args: &CliArgs) -> Result<CliAction, CliUsageError> {
     if args.plan
         && (args.list_snapshots
             || args.check
@@ -246,6 +308,7 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             || args.restore_point
             || args.daemon
             || args.daemon_once
+            || args.daemon_interval.is_some()
             || args.export_profile.is_some()
             || args.repair.is_some()
             || args.upgrade_apps
@@ -253,965 +316,176 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             || args.flush_ram
             || args.export_report.is_some())
     {
-        let msg =
-            "--plan accepts presets, tweak keys and --profile only. Run other actions separately.";
-        if args.json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "Success": false,
-                    "Message": msg
-                })
-            );
-        } else {
-            eprintln!("Plan error: {}", msg);
-        }
-        return 2;
+        return Err(CliUsageError {
+            prefix: "Plan error",
+            message:
+                "--plan accepts presets, tweak keys and --profile only. Run other actions separately."
+                    .to_string(),
+        });
     }
 
-    // List snapshots action (100% read-only, does not require elevation or create backup dir)
-    if args.list_snapshots {
-        let dir = Journal::default_dir();
-        match Journal::list_snapshots_in_dir(&dir) {
-            Ok(snapshots) => {
-                if args.json {
-                    let output = serde_json::json!({
-                        "Success": true,
-                        "Directory": dir.display().to_string(),
-                        "Count": snapshots.len(),
-                        "Snapshots": snapshots
-                    });
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&output)
-                            .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
-                    );
-                } else {
-                    println!("== Saved Transaction Snapshots ({}) ==", snapshots.len());
-                    println!("Directory: {}", dir.display());
-                    if snapshots.is_empty() {
-                        println!("No saved snapshots found.");
-                    } else {
-                        for snap in &snapshots {
-                            if let Some(err) = &snap.error {
-                                println!("- {} [Corrupt] Error: {}", snap.filename, err);
-                            } else {
-                                let ver = snap
-                                    .version
-                                    .map(|v| format!("v{v}"))
-                                    .unwrap_or_else(|| "v?".to_string());
-                                let created = snap.created_at.as_deref().unwrap_or("unknown");
-                                let pending = if snap.pending_keys.is_empty() {
-                                    "none".to_string()
-                                } else {
-                                    snap.pending_keys.join(", ")
-                                };
-                                println!(
-                                    "- {} [{}] ({}, {}) | Pending ({}/{}): {}",
-                                    snap.filename,
-                                    snap.status,
-                                    ver,
-                                    created,
-                                    snap.pending_keys.len(),
-                                    snap.options.len(),
-                                    pending
-                                );
-                            }
-                        }
-                    }
-                }
-                return 0;
-            }
-            Err(e) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "Success": false,
-                            "Message": e.to_string()
-                        })
-                    );
-                } else {
-                    eprintln!("Failed to list snapshots: {}", e);
-                }
-                return 1;
-            }
-        }
+    if args.gui {
+        return Err(CliUsageError {
+            prefix: "Error",
+            message: "--gui / -g launches the desktop GUI via win-tweak-tool only and cannot be combined with CLI actions or run via win-tweak-cli.".to_string(),
+        });
     }
 
     if args.snapshot.is_some() && !args.restore_defaults {
-        let msg = "--snapshot must be combined with --restore-defaults.";
-        if args.json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "Success": false,
-                    "Message": msg
-                })
-            );
-        } else {
-            eprintln!("Error: {}", msg);
-        }
-        return 2;
+        return Err(CliUsageError {
+            prefix: "Error",
+            message: "--snapshot must be combined with --restore-defaults.".to_string(),
+        });
     }
 
-    // Recommend action
+    if args.daemon_interval.is_some() && !(args.daemon || args.daemon_once) {
+        return Err(CliUsageError {
+            prefix: "Error",
+            message: "--daemon-interval can only be used with --daemon or --daemon-once."
+                .to_string(),
+        });
+    }
+
+    let mut actions: Vec<(&'static str, CliAction)> = Vec::new();
+    if args.list_snapshots {
+        actions.push(("--list-snapshots", CliAction::ListSnapshots));
+    }
     if args.recommend {
-        let profile = win_tweak_core::get_hardware_profile();
-        let recommendation = win_tweak_core::recommend_preset(&profile);
-
-        if args.json {
-            let output = serde_json::json!({
-                "Success": true,
-                "Profile": profile,
-                "Recommendation": recommendation
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output)
-                    .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
-            );
-        } else {
-            println!("== Hardware Architecture & Recommendation ==");
-            println!("CPU: {}", profile.cpu.brand_name);
-            println!(
-                "Vendor: {:?} | Physical Cores: {} | Logical Cores: {}",
-                profile.cpu.vendor, profile.cpu.physical_cores, profile.cpu.logical_cores
-            );
-            if profile.cpu.is_intel_hybrid {
-                println!(
-                    "Architecture: Intel Hybrid (P-cores: {}, E-cores: {})",
-                    profile.cpu.p_cores, profile.cpu.e_cores
-                );
-            }
-            if profile.cpu.is_amd_x3d {
-                println!("Architecture: AMD 3D V-Cache (High Cache Gaming Optimized)");
-            }
-            println!(
-                "RAM: {:.1} GB | System: {} | Battery: {}",
-                profile.system.total_ram_gb,
-                if profile.system.is_laptop {
-                    "Laptop"
-                } else {
-                    "Desktop"
-                },
-                if profile.system.is_on_battery {
-                    "Yes"
-                } else {
-                    "No / AC"
-                }
-            );
-            println!(
-                "Windows: {} (Build {})",
-                if profile.system.is_windows_11 {
-                    "Windows 11"
-                } else {
-                    "Windows 10"
-                },
-                profile.system.windows_build
-            );
-            println!("--------------------------------------------------");
-            println!("Recommended Preset: {}", recommendation.name_en);
-            println!("Rationale: {}", recommendation.reason_en);
-        }
-        return 0;
+        actions.push(("--recommend", CliAction::Recommend));
     }
-
-    // Hardware diagnostics action
     if args.hardware_diag {
-        let diag = win_tweak_core::get_hardware_diagnostics();
-        if args.json {
-            let output = serde_json::json!({
-                "Success": true,
-                "Diagnostics": diag
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output)
-                    .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
-            );
-        } else {
-            println!("== Hardware Diagnostics Report ==");
-            println!("{}", diag.summary_text_en);
-            println!("--------------------------------------------------");
-            for detail in &diag.details {
-                println!("  {}", detail);
-            }
-        }
-        return 0;
+        actions.push(("--hardware-diag", CliAction::HardwareDiag));
     }
-
-    // Flush RAM convenience action
     if args.flush_ram {
-        let trimmed_count = win_tweak_core::trim_all_background_working_sets();
-        let (ws_mb, priv_mb) = win_tweak_core::get_current_process_memory_mb();
-        if args.json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "Success": true,
-                    "Message": "Eligible idle working sets trimmed. The Windows standby list was not purged.",
-                    "TrimmedCount": trimmed_count,
-                    "WorkingSetMB": ws_mb,
-                    "PrivateBytesMB": priv_mb
-                })
-            );
-        } else {
-            println!(
-                "Eligible idle working sets trimmed ({} processes). The Windows standby list was not purged.",
-                trimmed_count
-            );
-            println!(
-                "Current process footprint: {:.2} MB Working Set / {:.2} MB Private",
-                ws_mb, priv_mb
-            );
-        }
-        return 0;
+        actions.push(("--flush-ram", CliAction::FlushRam));
     }
-
-    // Clean caches convenience action
     if args.clean_caches {
-        let mut total_freed = 0u64;
-        let mut errors: Vec<String> = Vec::new();
-        match win_tweak_core::cleaner::temporary_cache_dirs() {
-            Ok(dirs) => {
-                for dir in dirs {
-                    match win_tweak_core::clear_safe_directory(&dir) {
-                        Ok(bytes) => total_freed += bytes,
-                        Err(e) => errors.push(format!("{}: {}", dir.display(), e)),
-                    }
-                }
-            }
-            Err(e) => errors.push(e.to_string()),
-        }
-        if let Err(e) = win_tweak_core::empty_recycle_bin() {
-            errors.push(format!("Recycle Bin: {}", e));
-        }
-        let mb = total_freed as f64 / (1024.0 * 1024.0);
-        let success = errors.is_empty();
-        if args.json {
-            let msg = if success {
-                format!("Cleaned safe temporary caches ({:.1} MB freed).", mb)
-            } else {
-                format!(
-                    "Cleaned safe temporary caches ({:.1} MB freed) with {} error(s).",
-                    mb,
-                    errors.len()
-                )
-            };
-            println!(
-                "{}",
-                serde_json::json!({
-                    "Success": success,
-                    "BytesFreed": total_freed,
-                    "MegabytesFreed": mb,
-                    "Errors": errors,
-                    "Message": msg
-                })
-            );
-        } else {
-            println!("Cleaned safe temporary caches ({:.1} MB freed).", mb);
-            if success {
-                println!("Recycle Bin emptied.");
-            } else {
-                for err in &errors {
-                    eprintln!("Cleanup error: {}", err);
-                }
-            }
-        }
-        return if success { 0 } else { 1 };
+        actions.push(("--clean-caches", CliAction::CleanCaches));
     }
-
-    // Startup programs listing action
     if args.startup {
-        match win_tweak_core::get_startup_programs() {
-            Ok(programs) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "Success": true,
-                            "Count": programs.len(),
-                            "Programs": programs
-                        })
-                    );
-                } else {
-                    println!("== Windows Startup Programs ({}) ==", programs.len());
-                    for prog in &programs {
-                        let status = if prog.enabled { "ENABLED " } else { "DISABLED" };
-                        println!(
-                            "[{}] [{}] {} -> {}",
-                            status, prog.location, prog.name, prog.command
-                        );
-                    }
-                }
-                return 0;
-            }
-            Err(e) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "Success": false, "Message": e.to_string() })
-                    );
-                } else {
-                    eprintln!("Failed to enumerate startup programs: {}", e);
-                }
-                return 1;
-            }
-        }
+        actions.push(("--startup", CliAction::Startup));
     }
-
-    // Maintenance repair actions
     if let Some(task) = &args.repair {
-        if !is_elevated() {
-            let msg = "Administrator privileges required to run system repair tasks.";
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "Success": false, "Task": task, "Message": msg })
-                );
-            } else {
-                eprintln!("Error: {}", msg);
-            }
-            return 5;
-        }
-
-        let task_lower = task.to_ascii_lowercase();
-        let res = match task_lower.as_str() {
-            "sfc" | "dism" | "system" => win_tweak_core::repair_system_files(),
-            "store" | "wsreset" => win_tweak_core::repair_microsoft_store(),
-            "update" | "wuauserv" => win_tweak_core::repair_windows_update(),
-            "audio-net" | "network" | "audio" => win_tweak_core::repair_audio_and_network(),
-            "spooler" | "print" => win_tweak_core::repair_spooler(),
-            other => Err(win_tweak_core::TweakError::Safety(format!(
-                "Unknown repair task: '{}'. Available tasks: sfc, store, update, audio-net, spooler",
-                other
-            ))),
-        };
-
-        match res {
-            Ok(msg) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "Success": true, "Task": task, "Message": msg })
-                    );
-                } else {
-                    println!("[Repair: {}] {}", task, msg);
-                }
-                return 0;
-            }
-            Err(e) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "Success": false, "Task": task, "Message": e.to_string() })
-                    );
-                } else {
-                    eprintln!("[Repair Error: {}] {}", task, e);
-                }
-                return 1;
-            }
-        }
+        actions.push(("--repair", CliAction::Repair(task.clone())));
     }
-
-    // Disk health diagnostic action
     if args.disk_health {
-        match win_tweak_core::test_disk_health() {
-            Ok(disks) => {
-                let all_healthy = disks.iter().all(|d| d.is_healthy);
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "Success": true,
-                            "AllHealthy": all_healthy,
-                            "Disks": disks
-                        })
-                    );
-                } else {
-                    println!("== Physical Disk Health Check ==");
-                    for d in &disks {
-                        let status = if d.is_healthy { "HEALTHY" } else { "WARNING" };
-                        println!(
-                            "[{}] {}: {} ({})",
-                            status, d.friendly_name, d.health_status, d.operational_status
-                        );
-                    }
-                }
-                return 0;
-            }
-            Err(e) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "Success": false, "Message": e.to_string() })
-                    );
-                } else {
-                    eprintln!("Disk health check error: {}", e);
-                }
-                return 1;
-            }
-        }
+        actions.push(("--disk-health", CliAction::DiskHealth));
     }
-
-    // Export report action
-    if let Some(format_str) = &args.export_report {
-        let format_lower = format_str.trim().to_ascii_lowercase();
-        let path_res = match format_lower.as_str() {
-            "html" => {
-                let reports_dir = win_tweak_core::Journal::default_dir().join("reports");
-                win_tweak_core::export_html_benchmark_report(&reports_dir, true)
-            }
-            "txt" => {
-                let reports_dir = win_tweak_core::Journal::default_dir().join("reports");
-                win_tweak_core::export_system_report(&reports_dir, true)
-            }
-            _ => {
-                let msg = format!(
-                    "Unsupported report format '{}'. Supported formats: txt, html.",
-                    format_str.trim()
-                );
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "Success": false, "Message": msg })
-                    );
-                } else {
-                    eprintln!("Error: {}", msg);
-                }
-                return 2;
-            }
-        };
-
-        match path_res {
-            Ok(path) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "Success": true, "ReportPath": path.display().to_string() })
-                    );
-                } else {
-                    println!("Exported system report to: {}", path.display());
-                }
-                return 0;
-            }
-            Err(e) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "Success": false, "Message": e.to_string() })
-                    );
-                } else {
-                    eprintln!("Failed to export system report: {}", e);
-                }
-                return 1;
-            }
-        }
+    if let Some(fmt) = &args.export_report {
+        actions.push(("--export-report", CliAction::ExportReport(fmt.clone())));
     }
-
-    // Upgrade apps via winget
     if args.upgrade_apps {
-        match win_tweak_core::upgrade_all_winget_apps() {
-            Ok(msg) => {
-                if args.json {
-                    println!("{}", serde_json::json!({ "Success": true, "Message": msg }));
-                } else {
-                    println!("{}", msg);
-                }
-                return 0;
-            }
-            Err(e) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "Success": false, "Message": e.to_string() })
-                    );
-                } else {
-                    eprintln!("Application upgrade error: {}", e);
-                }
-                return 1;
-            }
-        }
+        actions.push(("--upgrade-apps", CliAction::UpgradeApps));
     }
-
-    // DPC latency measurement action
     if args.dpc {
-        let report = win_tweak_core::measure_system_responsiveness(1000);
-
-        if args.json {
-            let output = serde_json::json!({
-                "Success": true,
-                "DpcReport": report
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output)
-                    .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
-            );
-        } else {
-            println!("== DPC Latency & System Responsiveness Check ==");
-            println!(
-                "Samples: {} | Sampling Duration: {} ms",
-                report.samples_count, report.elapsed_ms
-            );
-            println!("Max Interrupt Spike: {:.2} µs", report.max_latency_us);
-            println!("Average Latency:     {:.2} µs", report.avg_latency_us);
-            println!(
-                "Responsiveness Score: {}/100 ({:?})",
-                report.responsiveness_score, report.rating
-            );
-            println!("Assessment: {}", report.message_en);
-        }
-        return 0;
+        actions.push(("--dpc", CliAction::Dpc));
     }
-
-    // DNS benchmark action
     if args.dns_bench {
-        let results = win_tweak_core::network::benchmark_dns_providers(1200);
-
-        if args.json {
-            let output = serde_json::json!({
-                "Success": true,
-                "DnsRankings": results
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output)
-                    .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
-            );
-        } else {
-            println!("== DNS Provider Latency Rankings ==");
-            println!(
-                "{:<25} {:<16} {:<10} {:<10}",
-                "Provider", "IP", "Status", "Latency"
-            );
-            println!("{:-<65}", "");
-            for r in results {
-                let status_str = if r.reachable { "OK" } else { "Unreachable" };
-                let lat_str = match r.ping_ms {
-                    Some(ms) => format!("{:.1} ms", ms),
-                    None => "TIMEOUT".to_string(),
-                };
-                println!(
-                    "{:<25} {:<16} {:<10} {:<10}",
-                    r.name, r.primary_ip, status_str, lat_str
-                );
-            }
-        }
-        return 0;
+        actions.push(("--dns-bench", CliAction::DnsBench));
     }
-
-    // System restore point action
     if args.restore_point {
-        let elevated = is_elevated();
-        if !elevated {
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "Success": false,
-                        "Message": "Administrator role required to create a System Restore Point."
-                    })
-                );
-            } else {
-                eprintln!("Error: Administrator role required to create a System Restore Point.");
-            }
-            return 5;
-        }
-
-        match win_tweak_core::create_system_restore_point(
-            "Manual Restore Point from Win10-Tweak-Tool",
-        ) {
-            Ok(outcome) => {
-                let failed = outcome == win_tweak_core::RestorePointResult::Failed;
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "Success": !failed,
-                            "RestorePointCreated": outcome.is_success(),
-                            "RestorePointStatus": outcome,
-                            "Message": outcome.message_en()
-                        })
-                    );
-                } else {
-                    println!("{}", outcome.message_en());
-                }
-                return i32::from(failed);
-            }
-            Err(e) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "Success": false,
-                            "Message": e.to_string()
-                        })
-                    );
-                } else {
-                    eprintln!("Failed to create restore point: {}", e);
-                }
-                return 1;
-            }
-        }
+        actions.push(("--restore-point", CliAction::RestorePoint));
     }
-
-    // Debloat list action
     if args.debloat_list {
-        let pkgs = match win_tweak_core::debloat::installed_packages_checked() {
-            Ok(pkgs) => pkgs,
-            Err(e) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({"Success":false,"Message":e.to_string()})
-                    );
-                } else {
-                    eprintln!("{e}");
-                }
-                return 1;
-            }
-        };
-        let bloat: Vec<_> = pkgs
-            .into_iter()
-            .filter(|p| {
-                win_tweak_core::debloat::is_safe_to_remove(&p.name)
-                    || win_tweak_core::debloat::is_safe_to_remove(&p.package_full_name)
-            })
-            .collect();
-
-        if args.json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "Success": true,
-                    "Count": bloat.len(),
-                    "Packages": bloat
-                })
-            );
-        } else {
-            println!("== Installed UWP Bloatware Candidates ({}) ==", bloat.len());
-            for b in bloat {
-                println!("  - {} ({})", b.name, b.package_family_name);
-            }
-        }
-        return 0;
+        actions.push(("--debloat-list", CliAction::DebloatList));
     }
-
-    // Anti-Cheat safety audit action
     if args.anticheat_check {
-        let report = win_tweak_core::audit_anticheat_compliance();
-        let timer = win_tweak_core::query_timer_resolution();
-
-        if args.json {
-            let output = serde_json::json!({
-                "Success": true,
-                "ComplianceReport": report,
-                "TimerResolution": timer
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output)
-                    .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
-            );
-        } else {
-            println!("== Gaming & Anti-Cheat Compliance Audit ==");
-            println!(
-                "Supported Engines: {}",
-                report.supported_anticheats.join(" | ")
-            );
-            println!(
-                "Score: {}/100 | Safe to Play: {} | Fully Compliant: {}",
-                report.compliance_score,
-                if report.is_safe_to_play {
-                    "YES"
-                } else {
-                    "NO (Critical Issues Found)"
-                },
-                if report.is_fully_compliant {
-                    "YES"
-                } else {
-                    "Partial"
-                }
-            );
-            println!("{:-<76}", "");
-            for item in &report.checks {
-                let badge = match item.status {
-                    win_tweak_core::ComplianceStatus::Compliant => "PASS",
-                    win_tweak_core::ComplianceStatus::Warning => "WARN",
-                    win_tweak_core::ComplianceStatus::NonCompliant => "FAIL",
-                    win_tweak_core::ComplianceStatus::Unknown => "UNKN",
-                };
-                println!("[{}] {:<42} -> {}", badge, item.name, item.current_value);
-                println!("       Requirement: {}", item.requirement);
-                println!("       Details:     {}", item.details_en);
-            }
-            println!("{:-<76}", "");
-            println!(
-                "Multimedia Timer Resolution: {:.3} ms (Range: {:.3} ms .. {:.3} ms){}",
-                timer.current_resolution_ms,
-                timer.min_resolution_ms,
-                timer.max_resolution_ms,
-                if timer.is_high_resolution {
-                    " [High-Res Active]"
-                } else {
-                    ""
-                }
-            );
-            println!("Summary: {}", report.summary_en);
-        }
-        return 0;
+        actions.push(("--anticheat-check", CliAction::AnticheatCheck));
     }
-
-    // Profile cryptographic verification & dry-run diff preview action
-    if let Some(diff_path) = &args.diff_profile {
-        match win_tweak_core::presets::diff_profile(diff_path) {
-            Ok(report) => {
-                if args.json {
-                    let output = serde_json::json!({
-                        "Success": true,
-                        "Diff": report
-                    });
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&output)
-                            .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
-                    );
-                } else {
-                    println!("== Profile Cryptographic Verification & Registry Diff Preview ==");
-                    println!("Profile Path: {}", diff_path.display());
-                    println!("Selected Options: {}", report.total_options);
-                    let integrity_str = match report.checksum_verified {
-                        Some(true) => format!(
-                            "Verified (SHA-256 OK: {})",
-                            report.calculated_checksum.as_deref().unwrap_or("")
-                        ),
-                        Some(false) => "FAILED".to_string(),
-                        None => format!(
-                            "Unsigned Legacy Profile (Calculated {})",
-                            report.calculated_checksum.as_deref().unwrap_or("")
-                        ),
-                    };
-                    println!("Integrity: {}", integrity_str);
-                    println!(
-                        "Registry Operations: {} total ({} will change, {} already match)",
-                        report.items.len(),
-                        report.changes_count,
-                        report.unchanged_count
-                    );
-                    println!("{:-<76}", "");
-                    for item in &report.items {
-                        let tag = if item.will_change { "CHANGE" } else { "OK    " };
-                        let cur_str = match &item.current_value {
-                            Some(v) => v.to_string(),
-                            None => "<Not Set>".to_string(),
-                        };
-                        let val_name = if item.name.is_empty() {
-                            "(Default)"
-                        } else {
-                            &item.name
-                        };
-                        println!(
-                            "[{}] [{}] {}\\{} ({}): {} -> {}",
-                            tag,
-                            item.tweak_key,
-                            item.path,
-                            val_name,
-                            item.kind,
-                            cur_str,
-                            item.proposed_value
-                        );
-                    }
-                    if !report.uncovered_operations.is_empty() {
-                        println!("{:-<76}", "");
-                        println!(
-                            "Non-Registry / System Operations ({}):",
-                            report.uncovered_operations.len()
-                        );
-                        for op in &report.uncovered_operations {
-                            println!("  - {}", op);
-                        }
-                    }
-                }
-                return 0;
-            }
-            Err(e) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "Success": false,
-                            "Message": e.to_string()
-                        })
-                    );
-                } else {
-                    eprintln!("Profile diff preview error: {}", e);
-                }
-                return 1;
-            }
-        }
+    if let Some(path) = &args.diff_profile {
+        actions.push(("--diff-profile", CliAction::DiffProfile(path.clone())));
     }
-
-    // Lightweight background Auto-Boost Daemon mode
     if args.daemon || args.daemon_once {
-        let config = win_tweak_core::DaemonConfig {
-            poll_interval_ms: args.daemon_interval,
-            ..Default::default()
+        let label = if args.daemon_once && !args.daemon {
+            "--daemon-once"
+        } else {
+            "--daemon"
         };
-
-        if args.daemon_once {
-            let mut state = win_tweak_core::DaemonState::default();
-            let events = win_tweak_core::run_daemon_single_cycle(&mut state, &config);
-            let restored = win_tweak_core::restore_daemon_boosted_processes(&mut state);
-            let (ws_mb, priv_mb) = win_tweak_core::get_current_process_memory_mb();
-
-            if args.json {
-                let output = serde_json::json!({
-                    "Success": true,
-                    "Mode": "SingleCycle",
-                    "WorkingSetMB": ws_mb,
-                    "PrivateBytesMB": priv_mb,
-                    "Events": events,
-                    "RestoredEvents": restored
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&output)
-                        .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
-                );
-            } else {
-                println!("== Auto-Boost Daemon (Single Cycle) ==");
-                println!(
-                    "Memory Footprint: {:.2} MB Working Set / {:.2} MB Private",
-                    ws_mb, priv_mb
-                );
-                for ev in &events {
-                    println!("  Event: {:?}", ev);
-                }
-                for ev in &restored {
-                    println!("  Restored: {:?}", ev);
-                }
-            }
-            return 0;
-        } else {
-            let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            if !win_tweak_core::install_ctrl_c_handler(stop_flag.clone()) {
-                let message = "Cannot install the console stop handler for the daemon.";
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({"Success": false, "Message": message})
-                    );
-                } else {
-                    eprintln!("{message}");
-                }
-                return 1;
-            }
-            let (ws_mb, priv_mb) = win_tweak_core::get_current_process_memory_mb();
-
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "Event": "DaemonStarted",
-                        "PollIntervalMs": config.poll_interval_ms,
-                        "KnownGamesCount": config.known_games.len(),
-                        "WorkingSetMB": ws_mb,
-                        "PrivateBytesMB": priv_mb
-                    })
-                );
-            } else {
-                println!("== Background Auto-Boost Daemon Started ==");
-                println!(
-                    "Polling: {} ms | Monitored Games: {} | Footprint: {:.2} MB WS / {:.2} MB Private",
-                    config.poll_interval_ms,
-                    config.known_games.len(),
-                    ws_mb,
-                    priv_mb
-                );
-                println!("Press Ctrl+C to restore normal process/timer state and exit.");
-            }
-
-            let json_mode = args.json;
-            win_tweak_core::run_auto_boost_daemon(config, stop_flag, move |ev| {
-                let skip = matches!(ev, win_tweak_core::DaemonEvent::CycleCompleted { .. });
-                if !skip {
-                    if json_mode {
-                        if let Ok(line) = serde_json::to_string(&ev) {
-                            println!("{}", line);
-                        }
-                    } else {
-                        println!("[Daemon] {:?}", ev);
-                    }
-                }
-            });
-
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "Event": "DaemonStopped", "Success": true })
-                );
-            } else {
-                println!("Daemon stopped cleanly and restored normal state.");
-            }
-            return 0;
-        }
+        actions.push((
+            label,
+            CliAction::Daemon {
+                once: args.daemon_once,
+                interval_ms: args.daemon_interval.unwrap_or(DEFAULT_DAEMON_INTERVAL_MS),
+            },
+        ));
     }
-
-    // Check action
     if args.check {
-        let catalog = catalog_slice();
-        let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
-        let plan = get_catalog_readiness(&catalog_keys);
-        let elevated = is_elevated();
-
-        if args.json {
-            let output = serde_json::json!({
-                "Success": true,
-                "Administrator": elevated,
-                "Engine": "Rust Native Win32 (x86_64)",
-                "Version": env!("CARGO_PKG_VERSION"),
-                "Plan": plan
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output)
-                    .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
-            );
-        } else {
-            println!(
-                "== Windows Tweak Tool {} (Native Rust Engine) ==",
-                env!("CARGO_PKG_VERSION")
-            );
-            println!(
-                "Administrator: {}",
-                if elevated {
-                    "Yes"
-                } else {
-                    "No (Read-only mode)"
-                }
-            );
-            println!("Readiness: All core engine files and Win32 subsystems active.");
-            let unsupported_count = plan.items.iter().filter(|i| !i.supported).count();
-            if unsupported_count > 0 {
-                println!("System Capability Advisories ({}):", unsupported_count);
-                for item in plan.items.iter().filter(|i| !i.supported) {
-                    println!("  [ADVISORY] {}: {}", item.key, item.reasons.join(", "));
-                }
-            } else {
-                println!(
-                    "All {} system tweaks fully supported on this Windows build.",
-                    catalog.len()
-                );
-            }
-        }
-        return 0;
+        actions.push(("--check", CliAction::Check));
+    }
+    if let Some(path) = &args.export_profile {
+        actions.push(("--export-profile", CliAction::ExportProfile(path.clone())));
+    }
+    if args.plan {
+        actions.push(("--plan", CliAction::Plan));
+    }
+    if args.restore_defaults {
+        actions.push((
+            "--restore-defaults",
+            CliAction::RestoreDefaults {
+                snapshot: args.snapshot.clone(),
+            },
+        ));
     }
 
-    // Determine target keys from selected preset, profile, or individual tweaks
+    if actions.len() > 1 {
+        let labels: Vec<&str> = actions.iter().map(|(label, _)| *label).collect();
+        return Err(CliUsageError {
+            prefix: "Error",
+            message: format!(
+                "Conflicting CLI actions: {} cannot be combined. Run one action at a time.",
+                labels.join(", ")
+            ),
+        });
+    }
+
+    let has_selectors = has_tweak_selectors(args);
+
+    if let Some((label, action)) = actions.pop() {
+        match &action {
+            CliAction::ExportProfile(_) => {
+                if !has_selectors {
+                    return Err(CliUsageError {
+                        prefix: "Error",
+                        message: "No tweaks or preset selected to export. Select a preset or tweaks to export (--safe, --gaming, etc.).".to_string(),
+                    });
+                }
+            }
+            CliAction::Plan => {
+                if !has_selectors {
+                    return Err(CliUsageError {
+                        prefix: "Error",
+                        message: MISSING_ACTION_MESSAGE.to_string(),
+                    });
+                }
+            }
+            CliAction::RestoreDefaults { .. } => {}
+            _ => {
+                if has_selectors {
+                    return Err(CliUsageError {
+                        prefix: "Error",
+                        message: format!(
+                            "Conflicting CLI actions: {} cannot be combined with preset, tweak, or --profile selectors. Run one action at a time.",
+                            label
+                        ),
+                    });
+                }
+            }
+        }
+        return Ok(action);
+    }
+
+    if has_selectors {
+        return Ok(CliAction::Apply);
+    }
+
+    Err(CliUsageError {
+        prefix: "Error",
+        message: MISSING_ACTION_MESSAGE.to_string(),
+    })
+}
+
+fn collect_selected_keys(args: &CliArgs) -> Result<Vec<String>, i32> {
     let mut selected_keys: Vec<String> = Vec::new();
-    let mut is_restore = false;
 
     if args.safe || args.gaming || args.performance || args.balanced || args.privacy || args.max {
         let presets = presets_map();
@@ -1234,9 +508,6 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             selected_keys.extend(presets["Max"].keys.clone());
         }
     }
-    if args.restore_defaults {
-        is_restore = true;
-    }
 
     if let Some(profile_path) = &args.profile {
         match win_tweak_core::presets::import_profile(profile_path) {
@@ -1253,7 +524,7 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                 } else {
                     eprintln!("Profile error: {}", e);
                 }
-                return 1;
+                return Err(1);
             }
         }
     }
@@ -1265,134 +536,14 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
         selected_keys.extend(args.keys.clone());
     }
 
-    // Deduplicate selected keys while preserving order
     let mut seen = std::collections::HashSet::new();
     selected_keys.retain(|k| seen.insert(k.clone()));
 
-    // Export profile action
-    if let Some(export_path) = &args.export_profile {
-        if selected_keys.is_empty() {
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "Success": false,
-                        "Message": "No tweaks or preset selected to export."
-                    })
-                );
-            } else {
-                eprintln!("Error: Select a preset or tweaks to export (--safe, --gaming, etc.).");
-            }
-            return 2;
-        }
+    Ok(selected_keys)
+}
 
-        let catalog_keys: Vec<&str> = catalog_slice().iter().map(|t| t.key).collect();
-        if let Err(e) = win_tweak_core::presets::validate_keys(&selected_keys, &catalog_keys, true)
-        {
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "Success": false,
-                        "Message": e.to_string()
-                    })
-                );
-            } else {
-                eprintln!("Export error: {}", e);
-            }
-            return 2;
-        }
-
-        match win_tweak_core::presets::export_profile(export_path, &selected_keys) {
-            Ok(()) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "Success": true,
-                            "Path": export_path.display().to_string(),
-                            "Count": selected_keys.len(),
-                            "Message": format!("Exported {} option(s) to {:?}", selected_keys.len(), export_path)
-                        })
-                    );
-                } else {
-                    println!(
-                        "Successfully exported {} option(s) to {:?}",
-                        selected_keys.len(),
-                        export_path
-                    );
-                }
-                return 0;
-            }
-            Err(e) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "Success": false,
-                            "Message": e.to_string()
-                        })
-                    );
-                } else {
-                    eprintln!("Export error: {}", e);
-                }
-                return 1;
-            }
-        }
-    }
-
-    if selected_keys.is_empty() && !is_restore {
-        if args.json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "Success": false,
-                    "Message": "Select an action, preset, tweak, or profile (--safe, --gaming, --performance, --balanced, --privacy, --max, --restore-defaults, --check, --profile <path>, or tweak names)."
-                })
-            );
-        } else {
-            eprintln!("Error: Select an action, preset, tweak, or profile (--safe, --gaming, --performance, --balanced, --privacy, --max, --restore-defaults, --check, --profile <path>, or tweak names).");
-        }
-        return 2;
-    }
-
-    // Plan preview mode
-    if args.plan && !is_restore {
-        let catalog_keys: Vec<&str> = catalog_slice().iter().map(|t| t.key).collect();
-        let plan = get_tweak_plan(&selected_keys, &catalog_keys, false);
-        if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&plan)
-                    .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
-            );
-        } else {
-            println!("== Execution Plan Preview ==");
-            println!("Options selected: {}", selected_keys.len());
-            for error in &plan.errors {
-                println!("Error: {}", error);
-            }
-            for item in &plan.items {
-                let status = if item.supported {
-                    "SUPPORTED"
-                } else {
-                    "UNSUPPORTED"
-                };
-                println!("- [{}] {}", status, item.key);
-                for reason in &item.reasons {
-                    println!("    Reason: {}", reason);
-                }
-                for adv in &item.advisories {
-                    println!("    Notice: {}", adv);
-                }
-            }
-        }
-        return if plan.success { 0 } else { 1 };
-    }
-
-    // Admin elevation check for mutative operations
-    let elevated = is_elevated();
-    if !elevated {
+fn require_elevated_and_journal(args: &CliArgs) -> Result<Journal, i32> {
+    if !is_elevated() {
         if args.json {
             println!(
                 "{}",
@@ -1406,54 +557,82 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
         } else {
             eprintln!("Administrator privileges required. Please run from an elevated shell.");
         }
-        return 2;
+        return Err(2);
     }
 
-    let journal = match Journal::new(None) {
-        Ok(j) => j,
-        Err(e) => {
-            let msg = format!("Failed to initialize transaction journal: {}", e);
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "Success": false, "Message": msg })
-                );
-            } else {
-                eprintln!("{}", msg);
-            }
-            return 1;
+    Journal::new(None).map_err(|e| {
+        let msg = format!("Failed to initialize transaction journal: {}", e);
+        if args.json {
+            println!(
+                "{}",
+                serde_json::json!({ "Success": false, "Message": msg })
+            );
+        } else {
+            eprintln!("{}", msg);
         }
+        1
+    })
+}
+
+pub fn run_cli_with_args(args: CliArgs) -> i32 {
+    let action = match resolve_cli_action(&args) {
+        Ok(action) => action,
+        Err(err) => return emit_usage_error(args.json, &err),
     };
 
-    // Restore Defaults Action
-    if is_restore {
-        if let Some(snapshot_arg) = &args.snapshot {
-            let resolved_path = resolve_snapshot_path(&journal, snapshot_arg);
-            match journal.restore_snapshot(&resolved_path, &selected_keys) {
-                Ok(()) => {
-                    let msg = if selected_keys.is_empty() {
-                        format!("Restored full snapshot: {}", resolved_path.display())
-                    } else {
-                        format!(
-                            "Restored {} selected option(s) from snapshot: {}",
-                            selected_keys.len(),
-                            resolved_path.display()
-                        )
-                    };
+    match action {
+        // List snapshots action (100% read-only, does not require elevation or create backup dir)
+        CliAction::ListSnapshots => {
+            let dir = Journal::default_dir();
+            match Journal::list_snapshots_in_dir(&dir) {
+                Ok(snapshots) => {
                     if args.json {
+                        let output = serde_json::json!({
+                            "Success": true,
+                            "Directory": dir.display().to_string(),
+                            "Count": snapshots.len(),
+                            "Snapshots": snapshots
+                        });
                         println!(
                             "{}",
-                            serde_json::json!({
-                                "Success": true,
-                                "Snapshot": resolved_path.display().to_string(),
-                                "SelectedKeys": selected_keys,
-                                "Message": msg
-                            })
+                            serde_json::to_string_pretty(&output)
+                                .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
                         );
                     } else {
-                        println!("{}", msg);
+                        println!("== Saved Transaction Snapshots ({}) ==", snapshots.len());
+                        println!("Directory: {}", dir.display());
+                        if snapshots.is_empty() {
+                            println!("No saved snapshots found.");
+                        } else {
+                            for snap in &snapshots {
+                                if let Some(err) = &snap.error {
+                                    println!("- {} [Corrupt] Error: {}", snap.filename, err);
+                                } else {
+                                    let ver = snap
+                                        .version
+                                        .map(|v| format!("v{v}"))
+                                        .unwrap_or_else(|| "v?".to_string());
+                                    let created = snap.created_at.as_deref().unwrap_or("unknown");
+                                    let pending = if snap.pending_keys.is_empty() {
+                                        "none".to_string()
+                                    } else {
+                                        snap.pending_keys.join(", ")
+                                    };
+                                    println!(
+                                        "- {} [{}] ({}, {}) | Pending ({}/{}): {}",
+                                        snap.filename,
+                                        snap.status,
+                                        ver,
+                                        created,
+                                        snap.pending_keys.len(),
+                                        snap.options.len(),
+                                        pending
+                                    );
+                                }
+                            }
+                        }
                     }
-                    return 0;
+                    0
                 }
                 Err(e) => {
                     if args.json {
@@ -1461,36 +640,893 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                             "{}",
                             serde_json::json!({
                                 "Success": false,
-                                "Snapshot": resolved_path.display().to_string(),
                                 "Message": e.to_string()
                             })
                         );
                     } else {
-                        eprintln!("Rollback error: {}", e);
+                        eprintln!("Failed to list snapshots: {}", e);
                     }
-                    return 1;
+                    1
                 }
             }
         }
 
-        match journal.revert(&selected_keys) {
-            Ok(count) => {
+        // Recommend action
+        CliAction::Recommend => {
+            let profile = win_tweak_core::get_hardware_profile();
+            let recommendation = win_tweak_core::recommend_preset(&profile);
+
+            if args.json {
+                let output = serde_json::json!({
+                    "Success": true,
+                    "Profile": profile,
+                    "Recommendation": recommendation
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output)
+                        .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
+                );
+            } else {
+                println!("== Hardware Architecture & Recommendation ==");
+                println!("CPU: {}", profile.cpu.brand_name);
+                println!(
+                    "Vendor: {:?} | Physical Cores: {} | Logical Cores: {}",
+                    profile.cpu.vendor, profile.cpu.physical_cores, profile.cpu.logical_cores
+                );
+                if profile.cpu.is_intel_hybrid {
+                    println!(
+                        "Architecture: Intel Hybrid (P-cores: {}, E-cores: {})",
+                        profile.cpu.p_cores, profile.cpu.e_cores
+                    );
+                }
+                if profile.cpu.is_amd_x3d {
+                    println!("Architecture: AMD 3D V-Cache (High Cache Gaming Optimized)");
+                }
+                println!(
+                    "RAM: {:.1} GB | System: {} | Battery: {}",
+                    profile.system.total_ram_gb,
+                    if profile.system.is_laptop {
+                        "Laptop"
+                    } else {
+                        "Desktop"
+                    },
+                    if profile.system.is_on_battery {
+                        "Yes"
+                    } else {
+                        "No / AC"
+                    }
+                );
+                println!(
+                    "Windows: {} (Build {})",
+                    if profile.system.is_windows_11 {
+                        "Windows 11"
+                    } else {
+                        "Windows 10"
+                    },
+                    profile.system.windows_build
+                );
+                println!("--------------------------------------------------");
+                println!("Recommended Preset: {}", recommendation.name_en);
+                println!("Rationale: {}", recommendation.reason_en);
+            }
+            0
+        }
+
+        // Hardware diagnostics action
+        CliAction::HardwareDiag => {
+            let diag = win_tweak_core::get_hardware_diagnostics();
+            if args.json {
+                let output = serde_json::json!({
+                    "Success": true,
+                    "Diagnostics": diag
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output)
+                        .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
+                );
+            } else {
+                println!("== Hardware Diagnostics Report ==");
+                println!("{}", diag.summary_text_en);
+                println!("--------------------------------------------------");
+                for detail in &diag.details {
+                    println!("  {}", detail);
+                }
+            }
+            0
+        }
+
+        // Flush RAM convenience action
+        CliAction::FlushRam => {
+            let trimmed_count = win_tweak_core::trim_all_background_working_sets();
+            let (ws_mb, priv_mb) = win_tweak_core::get_current_process_memory_mb();
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "Success": true,
+                        "Message": "Eligible idle working sets trimmed. The Windows standby list was not purged.",
+                        "TrimmedCount": trimmed_count,
+                        "WorkingSetMB": ws_mb,
+                        "PrivateBytesMB": priv_mb
+                    })
+                );
+            } else {
+                println!(
+                "Eligible idle working sets trimmed ({} processes). The Windows standby list was not purged.",
+                trimmed_count
+            );
+                println!(
+                    "Current process footprint: {:.2} MB Working Set / {:.2} MB Private",
+                    ws_mb, priv_mb
+                );
+            }
+            0
+        }
+
+        // Clean caches convenience action
+        CliAction::CleanCaches => {
+            let mut total_freed = 0u64;
+            let mut errors: Vec<String> = Vec::new();
+            match win_tweak_core::cleaner::temporary_cache_dirs() {
+                Ok(dirs) => {
+                    for dir in dirs {
+                        match win_tweak_core::clear_safe_directory(&dir) {
+                            Ok(bytes) => total_freed += bytes,
+                            Err(e) => errors.push(format!("{}: {}", dir.display(), e)),
+                        }
+                    }
+                }
+                Err(e) => errors.push(e.to_string()),
+            }
+            if let Err(e) = win_tweak_core::empty_recycle_bin() {
+                errors.push(format!("Recycle Bin: {}", e));
+            }
+            let mb = total_freed as f64 / (1024.0 * 1024.0);
+            let success = errors.is_empty();
+            if args.json {
+                let msg = if success {
+                    format!("Cleaned safe temporary caches ({:.1} MB freed).", mb)
+                } else {
+                    format!(
+                        "Cleaned safe temporary caches ({:.1} MB freed) with {} error(s).",
+                        mb,
+                        errors.len()
+                    )
+                };
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "Success": success,
+                        "BytesFreed": total_freed,
+                        "MegabytesFreed": mb,
+                        "Errors": errors,
+                        "Message": msg
+                    })
+                );
+            } else {
+                println!("Cleaned safe temporary caches ({:.1} MB freed).", mb);
+                if success {
+                    println!("Recycle Bin emptied.");
+                } else {
+                    for err in &errors {
+                        eprintln!("Cleanup error: {}", err);
+                    }
+                }
+            }
+            if success {
+                0
+            } else {
+                1
+            }
+        }
+
+        // Startup programs listing action
+        CliAction::Startup => match win_tweak_core::get_startup_programs() {
+            Ok(programs) => {
                 if args.json {
                     println!(
                         "{}",
                         serde_json::json!({
                             "Success": true,
-                            "RestoredCount": count,
-                            "SelectedKeys": selected_keys,
-                            "Message": format!("Restored {} recorded option(s).", count)
+                            "Count": programs.len(),
+                            "Programs": programs
                         })
                     );
                 } else {
-                    println!("Restored {} recorded option(s) from journal.", count);
+                    println!("== Windows Startup Programs ({}) ==", programs.len());
+                    for prog in &programs {
+                        let status = if prog.enabled { "ENABLED " } else { "DISABLED" };
+                        println!(
+                            "[{}] [{}] {} -> {}",
+                            status, prog.location, prog.name, prog.command
+                        );
+                    }
                 }
-                return 0;
+                0
             }
             Err(e) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "Success": false, "Message": e.to_string() })
+                    );
+                } else {
+                    eprintln!("Failed to enumerate startup programs: {}", e);
+                }
+                1
+            }
+        },
+
+        // Maintenance repair actions
+        CliAction::Repair(task) => {
+            if !is_elevated() {
+                let msg = "Administrator privileges required to run system repair tasks.";
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "Success": false, "Task": task, "Message": msg })
+                    );
+                } else {
+                    eprintln!("Error: {}", msg);
+                }
+                return 5;
+            }
+
+            let task_lower = task.to_ascii_lowercase();
+            let res = match task_lower.as_str() {
+            "sfc" | "dism" | "system" => win_tweak_core::repair_system_files(),
+            "store" | "wsreset" => win_tweak_core::repair_microsoft_store(),
+            "update" | "wuauserv" => win_tweak_core::repair_windows_update(),
+            "audio-net" | "network" | "audio" => win_tweak_core::repair_audio_and_network(),
+            "spooler" | "print" => win_tweak_core::repair_spooler(),
+            other => Err(win_tweak_core::TweakError::Safety(format!(
+                "Unknown repair task: '{}'. Available tasks: sfc, store, update, audio-net, spooler",
+                other
+            ))),
+        };
+
+            match res {
+                Ok(msg) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "Success": true, "Task": task, "Message": msg })
+                        );
+                    } else {
+                        println!("[Repair: {}] {}", task, msg);
+                    }
+                    0
+                }
+                Err(e) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "Success": false, "Task": task, "Message": e.to_string() })
+                        );
+                    } else {
+                        eprintln!("[Repair Error: {}] {}", task, e);
+                    }
+                    1
+                }
+            }
+        }
+
+        // Disk health diagnostic action
+        CliAction::DiskHealth => match win_tweak_core::test_disk_health() {
+            Ok(disks) => {
+                let all_healthy = disks.iter().all(|d| d.is_healthy);
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "Success": true,
+                            "AllHealthy": all_healthy,
+                            "Disks": disks
+                        })
+                    );
+                } else {
+                    println!("== Physical Disk Health Check ==");
+                    for d in &disks {
+                        let status = if d.is_healthy { "HEALTHY" } else { "WARNING" };
+                        println!(
+                            "[{}] {}: {} ({})",
+                            status, d.friendly_name, d.health_status, d.operational_status
+                        );
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "Success": false, "Message": e.to_string() })
+                    );
+                } else {
+                    eprintln!("Disk health check error: {}", e);
+                }
+                1
+            }
+        },
+
+        // Export report action
+        CliAction::ExportReport(format_str) => {
+            let format_lower = format_str.trim().to_ascii_lowercase();
+            let path_res = match format_lower.as_str() {
+                "html" => {
+                    let reports_dir = win_tweak_core::Journal::default_dir().join("reports");
+                    win_tweak_core::export_html_benchmark_report(&reports_dir, true)
+                }
+                "txt" => {
+                    let reports_dir = win_tweak_core::Journal::default_dir().join("reports");
+                    win_tweak_core::export_system_report(&reports_dir, true)
+                }
+                _ => {
+                    let msg = format!(
+                        "Unsupported report format '{}'. Supported formats: txt, html.",
+                        format_str.trim()
+                    );
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "Success": false, "Message": msg })
+                        );
+                    } else {
+                        eprintln!("Error: {}", msg);
+                    }
+                    return 2;
+                }
+            };
+
+            match path_res {
+                Ok(path) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "Success": true, "ReportPath": path.display().to_string() })
+                        );
+                    } else {
+                        println!("Exported system report to: {}", path.display());
+                    }
+                    0
+                }
+                Err(e) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "Success": false, "Message": e.to_string() })
+                        );
+                    } else {
+                        eprintln!("Failed to export system report: {}", e);
+                    }
+                    1
+                }
+            }
+        }
+
+        // Upgrade apps via winget
+        CliAction::UpgradeApps => match win_tweak_core::upgrade_all_winget_apps() {
+            Ok(msg) => {
+                if args.json {
+                    println!("{}", serde_json::json!({ "Success": true, "Message": msg }));
+                } else {
+                    println!("{}", msg);
+                }
+                0
+            }
+            Err(e) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "Success": false, "Message": e.to_string() })
+                    );
+                } else {
+                    eprintln!("Application upgrade error: {}", e);
+                }
+                1
+            }
+        },
+
+        // DPC latency measurement action
+        CliAction::Dpc => {
+            let report = win_tweak_core::measure_system_responsiveness(1000);
+
+            if args.json {
+                let output = serde_json::json!({
+                    "Success": true,
+                    "DpcReport": report
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output)
+                        .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
+                );
+            } else {
+                println!("== DPC Latency & System Responsiveness Check ==");
+                println!(
+                    "Samples: {} | Sampling Duration: {} ms",
+                    report.samples_count, report.elapsed_ms
+                );
+                println!("Max Interrupt Spike: {:.2} µs", report.max_latency_us);
+                println!("Average Latency:     {:.2} µs", report.avg_latency_us);
+                println!(
+                    "Responsiveness Score: {}/100 ({:?})",
+                    report.responsiveness_score, report.rating
+                );
+                println!("Assessment: {}", report.message_en);
+            }
+            0
+        }
+
+        // DNS benchmark action
+        CliAction::DnsBench => {
+            let results = win_tweak_core::network::benchmark_dns_providers(1200);
+
+            if args.json {
+                let output = serde_json::json!({
+                    "Success": true,
+                    "DnsRankings": results
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output)
+                        .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
+                );
+            } else {
+                println!("== DNS Provider Latency Rankings ==");
+                println!(
+                    "{:<25} {:<16} {:<10} {:<10}",
+                    "Provider", "IP", "Status", "Latency"
+                );
+                println!("{:-<65}", "");
+                for r in results {
+                    let status_str = if r.reachable { "OK" } else { "Unreachable" };
+                    let lat_str = match r.ping_ms {
+                        Some(ms) => format!("{:.1} ms", ms),
+                        None => "TIMEOUT".to_string(),
+                    };
+                    println!(
+                        "{:<25} {:<16} {:<10} {:<10}",
+                        r.name, r.primary_ip, status_str, lat_str
+                    );
+                }
+            }
+            0
+        }
+
+        // System restore point action
+        CliAction::RestorePoint => {
+            let elevated = is_elevated();
+            if !elevated {
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "Success": false,
+                            "Message": "Administrator role required to create a System Restore Point."
+                        })
+                    );
+                } else {
+                    eprintln!(
+                        "Error: Administrator role required to create a System Restore Point."
+                    );
+                }
+                return 5;
+            }
+
+            match win_tweak_core::create_system_restore_point(
+                "Manual Restore Point from Win10-Tweak-Tool",
+            ) {
+                Ok(outcome) => {
+                    let failed = outcome == win_tweak_core::RestorePointResult::Failed;
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "Success": !failed,
+                                "RestorePointCreated": outcome.is_success(),
+                                "RestorePointStatus": outcome,
+                                "Message": outcome.message_en()
+                            })
+                        );
+                    } else {
+                        println!("{}", outcome.message_en());
+                    }
+                    i32::from(failed)
+                }
+                Err(e) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "Success": false,
+                                "Message": e.to_string()
+                            })
+                        );
+                    } else {
+                        eprintln!("Failed to create restore point: {}", e);
+                    }
+                    1
+                }
+            }
+        }
+
+        // Debloat list action
+        CliAction::DebloatList => {
+            let pkgs = match win_tweak_core::debloat::installed_packages_checked() {
+                Ok(pkgs) => pkgs,
+                Err(e) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"Success":false,"Message":e.to_string()})
+                        );
+                    } else {
+                        eprintln!("{e}");
+                    }
+                    return 1;
+                }
+            };
+            let bloat: Vec<_> = pkgs
+                .into_iter()
+                .filter(|p| {
+                    win_tweak_core::debloat::is_safe_to_remove(&p.name)
+                        || win_tweak_core::debloat::is_safe_to_remove(&p.package_full_name)
+                })
+                .collect();
+
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "Success": true,
+                        "Count": bloat.len(),
+                        "Packages": bloat
+                    })
+                );
+            } else {
+                println!("== Installed UWP Bloatware Candidates ({}) ==", bloat.len());
+                for b in bloat {
+                    println!("  - {} ({})", b.name, b.package_family_name);
+                }
+            }
+            0
+        }
+
+        // Anti-Cheat safety audit action
+        CliAction::AnticheatCheck => {
+            let report = win_tweak_core::audit_anticheat_compliance();
+            let timer = win_tweak_core::query_timer_resolution();
+
+            if args.json {
+                let output = serde_json::json!({
+                    "Success": true,
+                    "ComplianceReport": report,
+                    "TimerResolution": timer
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output)
+                        .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
+                );
+            } else {
+                println!("== Gaming & Anti-Cheat Compliance Audit ==");
+                println!(
+                    "Supported Engines: {}",
+                    report.supported_anticheats.join(" | ")
+                );
+                println!(
+                    "Score: {}/100 | Safe to Play: {} | Fully Compliant: {}",
+                    report.compliance_score,
+                    if report.is_safe_to_play {
+                        "YES"
+                    } else {
+                        "NO (Critical Issues Found)"
+                    },
+                    if report.is_fully_compliant {
+                        "YES"
+                    } else {
+                        "Partial"
+                    }
+                );
+                println!("{:-<76}", "");
+                for item in &report.checks {
+                    let badge = match item.status {
+                        win_tweak_core::ComplianceStatus::Compliant => "PASS",
+                        win_tweak_core::ComplianceStatus::Warning => "WARN",
+                        win_tweak_core::ComplianceStatus::NonCompliant => "FAIL",
+                        win_tweak_core::ComplianceStatus::Unknown => "UNKN",
+                    };
+                    println!("[{}] {:<42} -> {}", badge, item.name, item.current_value);
+                    println!("       Requirement: {}", item.requirement);
+                    println!("       Details:     {}", item.details_en);
+                }
+                println!("{:-<76}", "");
+                println!(
+                    "Multimedia Timer Resolution: {:.3} ms (Range: {:.3} ms .. {:.3} ms){}",
+                    timer.current_resolution_ms,
+                    timer.min_resolution_ms,
+                    timer.max_resolution_ms,
+                    if timer.is_high_resolution {
+                        " [High-Res Active]"
+                    } else {
+                        ""
+                    }
+                );
+                println!("Summary: {}", report.summary_en);
+            }
+            0
+        }
+
+        // Profile cryptographic verification & dry-run diff preview action
+        CliAction::DiffProfile(diff_path) => {
+            match win_tweak_core::presets::diff_profile(&diff_path) {
+                Ok(report) => {
+                    if args.json {
+                        let output = serde_json::json!({
+                            "Success": true,
+                            "Diff": report
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&output)
+                                .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
+                        );
+                    } else {
+                        println!(
+                            "== Profile Cryptographic Verification & Registry Diff Preview =="
+                        );
+                        println!("Profile Path: {}", diff_path.display());
+                        println!("Selected Options: {}", report.total_options);
+                        let integrity_str = match report.checksum_verified {
+                            Some(true) => format!(
+                                "Verified (SHA-256 OK: {})",
+                                report.calculated_checksum.as_deref().unwrap_or("")
+                            ),
+                            Some(false) => "FAILED".to_string(),
+                            None => format!(
+                                "Unsigned Legacy Profile (Calculated {})",
+                                report.calculated_checksum.as_deref().unwrap_or("")
+                            ),
+                        };
+                        println!("Integrity: {}", integrity_str);
+                        println!(
+                            "Registry Operations: {} total ({} will change, {} already match)",
+                            report.items.len(),
+                            report.changes_count,
+                            report.unchanged_count
+                        );
+                        println!("{:-<76}", "");
+                        for item in &report.items {
+                            let tag = if item.will_change { "CHANGE" } else { "OK    " };
+                            let cur_str = match &item.current_value {
+                                Some(v) => v.to_string(),
+                                None => "<Not Set>".to_string(),
+                            };
+                            let val_name = if item.name.is_empty() {
+                                "(Default)"
+                            } else {
+                                &item.name
+                            };
+                            println!(
+                                "[{}] [{}] {}\\{} ({}): {} -> {}",
+                                tag,
+                                item.tweak_key,
+                                item.path,
+                                val_name,
+                                item.kind,
+                                cur_str,
+                                item.proposed_value
+                            );
+                        }
+                        if !report.uncovered_operations.is_empty() {
+                            println!("{:-<76}", "");
+                            println!(
+                                "Non-Registry / System Operations ({}):",
+                                report.uncovered_operations.len()
+                            );
+                            for op in &report.uncovered_operations {
+                                println!("  - {}", op);
+                            }
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "Success": false,
+                                "Message": e.to_string()
+                            })
+                        );
+                    } else {
+                        eprintln!("Profile diff preview error: {}", e);
+                    }
+                    1
+                }
+            }
+        }
+
+        // Lightweight background Auto-Boost Daemon mode
+        CliAction::Daemon { once, interval_ms } => {
+            let config = win_tweak_core::DaemonConfig {
+                poll_interval_ms: interval_ms,
+                ..Default::default()
+            };
+
+            if once {
+                let mut state = win_tweak_core::DaemonState::default();
+                let events = win_tweak_core::run_daemon_single_cycle(&mut state, &config);
+                let restored = win_tweak_core::restore_daemon_boosted_processes(&mut state);
+                let (ws_mb, priv_mb) = win_tweak_core::get_current_process_memory_mb();
+
+                if args.json {
+                    let output = serde_json::json!({
+                        "Success": true,
+                        "Mode": "SingleCycle",
+                        "WorkingSetMB": ws_mb,
+                        "PrivateBytesMB": priv_mb,
+                        "Events": events,
+                        "RestoredEvents": restored
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&output)
+                            .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
+                    );
+                } else {
+                    println!("== Auto-Boost Daemon (Single Cycle) ==");
+                    println!(
+                        "Memory Footprint: {:.2} MB Working Set / {:.2} MB Private",
+                        ws_mb, priv_mb
+                    );
+                    for ev in &events {
+                        println!("  Event: {:?}", ev);
+                    }
+                    for ev in &restored {
+                        println!("  Restored: {:?}", ev);
+                    }
+                }
+                0
+            } else {
+                let stop_signal = std::sync::Arc::new(win_tweak_core::DaemonStopSignal::new());
+                if !win_tweak_core::install_ctrl_c_signal_handler(stop_signal.clone()) {
+                    let message = "Cannot install the console stop handler for the daemon.";
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"Success": false, "Message": message})
+                        );
+                    } else {
+                        eprintln!("{message}");
+                    }
+                    return 1;
+                }
+                let (ws_mb, priv_mb) = win_tweak_core::get_current_process_memory_mb();
+
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "Event": "DaemonStarted",
+                            "PollIntervalMs": config.poll_interval_ms,
+                            "KnownGamesCount": config.known_games.len(),
+                            "WorkingSetMB": ws_mb,
+                            "PrivateBytesMB": priv_mb
+                        })
+                    );
+                } else {
+                    println!("== Background Auto-Boost Daemon Started ==");
+                    println!(
+                    "Polling: {} ms | Monitored Games: {} | Footprint: {:.2} MB WS / {:.2} MB Private",
+                    config.poll_interval_ms,
+                    config.known_games.len(),
+                    ws_mb,
+                    priv_mb
+                );
+                    println!("Press Ctrl+C to restore normal process/timer state and exit.");
+                }
+
+                let json_mode = args.json;
+                win_tweak_core::run_auto_boost_daemon_with_signal(config, stop_signal, move |ev| {
+                    let skip = matches!(ev, win_tweak_core::DaemonEvent::CycleCompleted { .. });
+                    if !skip {
+                        if json_mode {
+                            if let Ok(line) = serde_json::to_string(&ev) {
+                                println!("{}", line);
+                            }
+                        } else {
+                            println!("[Daemon] {:?}", ev);
+                        }
+                    }
+                });
+
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "Event": "DaemonStopped", "Success": true })
+                    );
+                } else {
+                    println!("Daemon stopped cleanly and restored normal state.");
+                }
+                0
+            }
+        }
+
+        // Check action
+        CliAction::Check => {
+            let catalog = catalog_slice();
+            let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
+            let plan = get_catalog_readiness(&catalog_keys);
+            let elevated = is_elevated();
+
+            if args.json {
+                let output = serde_json::json!({
+                    "Success": true,
+                    "Administrator": elevated,
+                    "Engine": "Rust Native Win32 (x86_64)",
+                    "Version": env!("CARGO_PKG_VERSION"),
+                    "Plan": plan
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output)
+                        .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
+                );
+            } else {
+                println!(
+                    "== Windows Tweak Tool {} (Native Rust Engine) ==",
+                    env!("CARGO_PKG_VERSION")
+                );
+                println!(
+                    "Administrator: {}",
+                    if elevated {
+                        "Yes"
+                    } else {
+                        "No (Read-only mode)"
+                    }
+                );
+                println!("Readiness: All core engine files and Win32 subsystems active.");
+                let unsupported_count = plan.items.iter().filter(|i| !i.supported).count();
+                if unsupported_count > 0 {
+                    println!("System Capability Advisories ({}):", unsupported_count);
+                    for item in plan.items.iter().filter(|i| !i.supported) {
+                        println!("  [ADVISORY] {}: {}", item.key, item.reasons.join(", "));
+                    }
+                } else {
+                    println!(
+                        "All {} system tweaks fully supported on this Windows build.",
+                        catalog.len()
+                    );
+                }
+            }
+            0
+        }
+
+        // Export profile action
+        CliAction::ExportProfile(export_path) => {
+            let selected_keys = match collect_selected_keys(&args) {
+                Ok(keys) => keys,
+                Err(code) => return code,
+            };
+            if selected_keys.is_empty() {
+                return emit_usage_error(
+                    args.json,
+                    &CliUsageError {
+                        prefix: "Error",
+                        message: "No tweaks or preset selected to export.".to_string(),
+                    },
+                );
+            }
+
+            let catalog_keys: Vec<&str> = catalog_slice().iter().map(|t| t.key).collect();
+            if let Err(e) =
+                win_tweak_core::presets::validate_keys(&selected_keys, &catalog_keys, true)
+            {
                 if args.json {
                     println!(
                         "{}",
@@ -1500,44 +1536,241 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                         })
                     );
                 } else {
-                    eprintln!("Rollback error: {}", e);
+                    eprintln!("Export error: {}", e);
                 }
-                return 1;
+                return 2;
+            }
+
+            match win_tweak_core::presets::export_profile(&export_path, &selected_keys) {
+                Ok(()) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "Success": true,
+                                "Path": export_path.display().to_string(),
+                                "Count": selected_keys.len(),
+                                "Message": format!("Exported {} option(s) to {:?}", selected_keys.len(), export_path)
+                            })
+                        );
+                    } else {
+                        println!(
+                            "Successfully exported {} option(s) to {:?}",
+                            selected_keys.len(),
+                            export_path
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "Success": false,
+                                "Message": e.to_string()
+                            })
+                        );
+                    } else {
+                        eprintln!("Export error: {}", e);
+                    }
+                    1
+                }
             }
         }
-    }
 
-    // Batch Apply Action
-    match invoke_tweak_batch(&selected_keys, false, &journal) {
-        Ok(res) => {
+        // Plan preview mode
+        CliAction::Plan => {
+            let selected_keys = match collect_selected_keys(&args) {
+                Ok(keys) => keys,
+                Err(code) => return code,
+            };
+            if selected_keys.is_empty() {
+                return emit_usage_error(
+                    args.json,
+                    &CliUsageError {
+                        prefix: "Error",
+                        message: MISSING_ACTION_MESSAGE.to_string(),
+                    },
+                );
+            }
+            let catalog_keys: Vec<&str> = catalog_slice().iter().map(|t| t.key).collect();
+            let plan = get_tweak_plan(&selected_keys, &catalog_keys, false);
             if args.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&res)
+                    serde_json::to_string_pretty(&plan)
                         .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
                 );
             } else {
-                print!("{}", format_batch_result_text(&res));
+                println!("== Execution Plan Preview ==");
+                println!("Options selected: {}", selected_keys.len());
+                for error in &plan.errors {
+                    println!("Error: {}", error);
+                }
+                for item in &plan.items {
+                    let status = if item.supported {
+                        "SUPPORTED"
+                    } else {
+                        "UNSUPPORTED"
+                    };
+                    println!("- [{}] {}", status, item.key);
+                    for reason in &item.reasons {
+                        println!("    Reason: {}", reason);
+                    }
+                    for adv in &item.advisories {
+                        println!("    Notice: {}", adv);
+                    }
+                }
             }
-            if res.success {
+            if plan.success {
                 0
             } else {
                 1
             }
         }
-        Err(e) => {
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "Success": false,
-                        "Message": e.to_string()
-                    })
-                );
-            } else {
-                eprintln!("Apply error: {}", e);
+
+        // Restore Defaults Action
+        CliAction::RestoreDefaults { snapshot } => {
+            let selected_keys = match collect_selected_keys(&args) {
+                Ok(keys) => keys,
+                Err(code) => return code,
+            };
+            let journal = match require_elevated_and_journal(&args) {
+                Ok(j) => j,
+                Err(code) => return code,
+            };
+            if let Some(snapshot_arg) = &snapshot {
+                let resolved_path = resolve_snapshot_path(&journal, snapshot_arg);
+                return match journal.restore_snapshot(&resolved_path, &selected_keys) {
+                    Ok(()) => {
+                        let msg = if selected_keys.is_empty() {
+                            format!("Restored full snapshot: {}", resolved_path.display())
+                        } else {
+                            format!(
+                                "Restored {} selected option(s) from snapshot: {}",
+                                selected_keys.len(),
+                                resolved_path.display()
+                            )
+                        };
+                        if args.json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "Success": true,
+                                    "Snapshot": resolved_path.display().to_string(),
+                                    "SelectedKeys": selected_keys,
+                                    "Message": msg
+                                })
+                            );
+                        } else {
+                            println!("{}", msg);
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        if args.json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "Success": false,
+                                    "Snapshot": resolved_path.display().to_string(),
+                                    "Message": e.to_string()
+                                })
+                            );
+                        } else {
+                            eprintln!("Rollback error: {}", e);
+                        }
+                        1
+                    }
+                };
             }
-            1
+
+            match journal.revert(&selected_keys) {
+                Ok(count) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "Success": true,
+                                "RestoredCount": count,
+                                "SelectedKeys": selected_keys,
+                                "Message": format!("Restored {} recorded option(s).", count)
+                            })
+                        );
+                    } else {
+                        println!("Restored {} recorded option(s) from journal.", count);
+                    }
+                    0
+                }
+                Err(e) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "Success": false,
+                                "Message": e.to_string()
+                            })
+                        );
+                    } else {
+                        eprintln!("Rollback error: {}", e);
+                    }
+                    1
+                }
+            }
+        }
+
+        // Batch Apply Action
+        CliAction::Apply => {
+            let selected_keys = match collect_selected_keys(&args) {
+                Ok(keys) => keys,
+                Err(code) => return code,
+            };
+            if selected_keys.is_empty() {
+                return emit_usage_error(
+                    args.json,
+                    &CliUsageError {
+                        prefix: "Error",
+                        message: MISSING_ACTION_MESSAGE.to_string(),
+                    },
+                );
+            }
+            let journal = match require_elevated_and_journal(&args) {
+                Ok(j) => j,
+                Err(code) => return code,
+            };
+            match invoke_tweak_batch(&selected_keys, false, &journal) {
+                Ok(res) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res)
+                                .unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e))
+                        );
+                    } else {
+                        print!("{}", format_batch_result_text(&res));
+                    }
+                    if res.success {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                Err(e) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "Success": false,
+                                "Message": e.to_string()
+                            })
+                        );
+                    } else {
+                        eprintln!("Apply error: {}", e);
+                    }
+                    1
+                }
+            }
         }
     }
 }

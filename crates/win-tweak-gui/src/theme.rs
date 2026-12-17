@@ -38,6 +38,16 @@ impl AppTheme {
                 inactive_border: egui::Color32::from_rgb(110, 122, 138),
                 hovered_border: egui::Color32::from_rgb(148, 163, 184),
                 focus_stroke: egui::Color32::from_rgb(56, 189, 248),
+                active_stroke: egui::Color32::from_rgb(9, 13, 18),
+                selection_fill: egui::Color32::from_rgb(58, 98, 150),
+                modal_backdrop: egui::Color32::from_rgba_premultiplied(6, 8, 12, 195),
+                modal_surface: egui::Color32::from_rgb(22, 27, 34),
+                modal_header_fill: egui::Color32::from_rgb(13, 17, 23),
+                modal_border: egui::Color32::from_rgb(110, 122, 138),
+                primary_btn_fill: egui::Color32::from_rgb(16, 185, 129),
+                primary_btn_fg: egui::Color32::from_rgb(9, 13, 18),
+                warn_btn_fill: egui::Color32::from_rgb(245, 158, 11),
+                warn_btn_fg: egui::Color32::from_rgb(9, 13, 18),
                 danger_fg: egui::Color32::from_rgb(248, 113, 113),
                 success_fg: egui::Color32::from_rgb(52, 211, 153),
                 warning_fg: egui::Color32::from_rgb(251, 191, 36),
@@ -57,6 +67,16 @@ impl AppTheme {
                 inactive_border: egui::Color32::from_rgb(118, 118, 118),
                 hovered_border: egui::Color32::from_rgb(163, 163, 163),
                 focus_stroke: egui::Color32::from_rgb(0, 255, 136),
+                active_stroke: egui::Color32::from_rgb(0, 0, 0),
+                selection_fill: egui::Color32::from_rgb(47, 99, 75),
+                modal_backdrop: egui::Color32::from_rgba_premultiplied(0, 0, 0, 215),
+                modal_surface: egui::Color32::from_rgb(8, 8, 8),
+                modal_header_fill: egui::Color32::from_rgb(0, 0, 0),
+                modal_border: egui::Color32::from_rgb(118, 118, 118),
+                primary_btn_fill: egui::Color32::from_rgb(0, 255, 136),
+                primary_btn_fg: egui::Color32::from_rgb(0, 0, 0),
+                warn_btn_fill: egui::Color32::from_rgb(245, 158, 11),
+                warn_btn_fg: egui::Color32::from_rgb(0, 0, 0),
                 danger_fg: egui::Color32::from_rgb(248, 113, 113),
                 success_fg: egui::Color32::from_rgb(52, 211, 153),
                 warning_fg: egui::Color32::from_rgb(251, 191, 36),
@@ -76,6 +96,16 @@ impl AppTheme {
                 inactive_border: egui::Color32::from_rgb(110, 125, 150),
                 hovered_border: egui::Color32::from_rgb(0, 240, 255),
                 focus_stroke: egui::Color32::from_rgb(0, 240, 255),
+                active_stroke: egui::Color32::from_rgb(240, 253, 255),
+                selection_fill: egui::Color32::from_rgb(101, 83, 156),
+                modal_backdrop: egui::Color32::from_rgba_premultiplied(5, 7, 14, 205),
+                modal_surface: egui::Color32::from_rgb(18, 24, 38),
+                modal_header_fill: egui::Color32::from_rgb(12, 18, 32),
+                modal_border: egui::Color32::from_rgb(168, 85, 247),
+                primary_btn_fill: egui::Color32::from_rgb(168, 85, 247),
+                primary_btn_fg: egui::Color32::from_rgb(10, 14, 23),
+                warn_btn_fill: egui::Color32::from_rgb(245, 158, 11),
+                warn_btn_fg: egui::Color32::from_rgb(10, 14, 23),
                 danger_fg: egui::Color32::from_rgb(252, 129, 129),
                 success_fg: egui::Color32::from_rgb(52, 211, 153),
                 warning_fg: egui::Color32::from_rgb(251, 191, 36),
@@ -101,6 +131,18 @@ pub struct ThemePalette {
     pub inactive_border: egui::Color32,
     pub hovered_border: egui::Color32,
     pub focus_stroke: egui::Color32,
+    /// Stroke paired with the active widget fill.
+    pub active_stroke: egui::Color32,
+    /// Text selection background, separate from active buttons.
+    pub selection_fill: egui::Color32,
+    pub modal_backdrop: egui::Color32,
+    pub modal_surface: egui::Color32,
+    pub modal_header_fill: egui::Color32,
+    pub modal_border: egui::Color32,
+    pub primary_btn_fill: egui::Color32,
+    pub primary_btn_fg: egui::Color32,
+    pub warn_btn_fill: egui::Color32,
+    pub warn_btn_fg: egui::Color32,
     pub danger_fg: egui::Color32,
     pub success_fg: egui::Color32,
     pub warning_fg: egui::Color32,
@@ -115,7 +157,7 @@ impl ThemePalette {
     /// and applies 2.0px high-contrast focus strokes for WCAG 2.2 SC 2.4.11 / 2.4.13.
     pub fn to_visuals(&self) -> egui::Visuals {
         let mut visuals = egui::Visuals::dark();
-        let focus_stroke = egui::Stroke::new(2.0_f32, self.focus_stroke);
+        let active_stroke = egui::Stroke::new(2.0_f32, self.active_stroke);
 
         visuals.panel_fill = self.panel_fill;
         visuals.window_fill = self.window_fill;
@@ -140,7 +182,7 @@ impl ThemePalette {
 
         visuals.widgets.active.bg_fill = self.active_bg;
         visuals.widgets.active.weak_bg_fill = self.active_bg;
-        visuals.widgets.active.bg_stroke = focus_stroke;
+        visuals.widgets.active.bg_stroke = active_stroke;
         visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, self.active_fg);
 
         visuals.widgets.open.bg_fill = self.hovered_bg;
@@ -148,8 +190,9 @@ impl ThemePalette {
         visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, self.focus_stroke);
         visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, self.text_primary);
 
-        visuals.selection.bg_fill = self.active_bg;
-        visuals.selection.stroke = focus_stroke;
+        visuals.selection.bg_fill = self.selection_fill;
+        // egui also uses this stroke to outline focused text fields.
+        visuals.selection.stroke = egui::Stroke::new(2.0, self.text_primary);
 
         visuals
     }
@@ -173,8 +216,13 @@ impl ThemePalette {
     }
 
     /// Returns a translucent tint derived from a semantic palette color.
+    ///
+    /// Uses gamma-space premultiplication (`Color32::gamma_multiply`) so tint
+    /// opacity scales perceptually under `egui-wgpu`'s preferred non-sRGB
+    /// (`Rgba8Unorm`/`Bgra8Unorm`) gamma framebuffer blending instead of
+    /// washing out translucent badge and banner backgrounds.
     pub fn tint(color: egui::Color32, alpha: u8) -> egui::Color32 {
-        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+        color.gamma_multiply(f32::from(alpha) / 255.0)
     }
 }
 
@@ -189,6 +237,37 @@ pub fn relative_luminance(color: egui::Color32) -> f64 {
         }
     }
     0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+}
+
+/// Composites a premultiplied `egui::Color32` foreground over an opaque background
+/// in gamma space, matching `egui-wgpu`'s preferred `Rgba8Unorm`/`Bgra8Unorm`
+/// (`fs_main_gamma_framebuffer`) Porter-Duff `source-over` GPU blending.
+pub fn composite_over(fg: egui::Color32, bg: egui::Color32) -> egui::Color32 {
+    let inv_alpha = 1.0 - f64::from(fg.a()) / 255.0;
+    let r = (f64::from(fg.r()) + f64::from(bg.r()) * inv_alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let g = (f64::from(fg.g()) + f64::from(bg.g()) * inv_alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let b = (f64::from(fg.b()) + f64::from(bg.b()) * inv_alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    egui::Color32::from_rgb(r, g, b)
+}
+
+/// Composites a premultiplied `egui::Color32` foreground over an opaque background
+/// in linear space, matching `egui-wgpu`'s sRGB (`fs_main_linear_framebuffer`) fallback.
+pub fn composite_over_linear(fg: egui::Color32, bg: egui::Color32) -> egui::Color32 {
+    let src = egui::Rgba::from(fg);
+    let dst = egui::Rgba::from(bg);
+    let inv_alpha = 1.0 - src.a();
+    egui::Color32::from(egui::Rgba::from_rgba_premultiplied(
+        (src.r() + dst.r() * inv_alpha).clamp(0.0, 1.0),
+        (src.g() + dst.g() * inv_alpha).clamp(0.0, 1.0),
+        (src.b() + dst.b() * inv_alpha).clamp(0.0, 1.0),
+        1.0,
+    ))
 }
 
 /// Computes the WCAG 2.2 contrast ratio between two sRGB colors in `[1.0, 21.0]`.
