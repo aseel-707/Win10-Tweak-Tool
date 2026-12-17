@@ -657,7 +657,7 @@ fn assert_no_arabic_presentation_forms_in_tree(update: &TreeUpdate, context: &st
 
 #[test]
 fn test_semantic_headings_and_levels_across_views_and_modals() {
-    let mut app = TweakToolApp::default();
+    let mut app = TweakToolApp::new_without_background_workers();
     let ctx = egui::Context::default();
 
     for lang in [AppLang::English, AppLang::Arabic] {
@@ -766,7 +766,7 @@ fn test_semantic_headings_and_levels_across_views_and_modals() {
 fn test_status_live_region_node_id_stable_when_has_batch_errors_toggles_true() {
     use win_tweak_core::operations::{BatchItemStatus, BatchResult, BatchResultItem};
 
-    let mut app = TweakToolApp::default();
+    let mut app = TweakToolApp::new_without_background_workers();
     let ctx = egui::Context::default();
 
     for lang in [AppLang::English, AppLang::Arabic] {
@@ -844,7 +844,7 @@ fn test_registry_diffs_and_batch_results_expose_semantic_table_roles() {
     use win_tweak_core::models::{ProfileDiffReport, RegistryDiffItem};
     use win_tweak_core::operations::{BatchItemStatus, BatchResult, BatchResultItem};
 
-    let mut app = TweakToolApp::default();
+    let mut app = TweakToolApp::new_without_background_workers();
     let ctx = egui::Context::default();
 
     let diff_report = ProfileDiffReport {
@@ -984,7 +984,7 @@ fn test_registry_diffs_and_batch_results_expose_semantic_table_roles() {
 fn test_expandable_live_probe_details_and_checkbox_probe_summary() {
     use win_tweak_core::{TweakLiveState, TweakLiveStatus, TweakProbeEntry, TweakScope};
 
-    let mut app = TweakToolApp::default();
+    let mut app = TweakToolApp::new_without_background_workers();
     let ctx = egui::Context::default();
     app.set_active_tab(ActiveTab::Gaming);
     app.set_risk_filter(RiskFilter::All);
@@ -1054,6 +1054,18 @@ fn test_expandable_live_probe_details_and_checkbox_probe_summary() {
             .map(|(_, n)| n)
             .expect("Probed tweak card must expose a disclosure toggle button");
         assert_eq!(toggle_node.is_expanded(), Some(false));
+        let collapsed_state_token = match lang {
+            AppLang::English => "Collapsed",
+            AppLang::Arabic => "مطوي",
+        };
+        assert!(
+            toggle_node
+                .name()
+                .is_some_and(|s| s.contains(collapsed_state_token)),
+            "Collapsed disclosure button name {:?} must include localized state {:?}",
+            toggle_node.name(),
+            collapsed_state_token
+        );
         let bounds = toggle_node
             .bounds()
             .expect("Disclosure button must have bounds");
@@ -1083,6 +1095,18 @@ fn test_expandable_live_probe_details_and_checkbox_probe_summary() {
             .map(|(_, n)| n)
             .expect("Disclosure toggle button must remain present when expanded");
         assert_eq!(toggle_expanded.is_expanded(), Some(true));
+        let expanded_state_token = match lang {
+            AppLang::English => "Expanded",
+            AppLang::Arabic => "موسّع",
+        };
+        assert!(
+            toggle_expanded
+                .name()
+                .is_some_and(|s| s.contains(expanded_state_token)),
+            "Expanded disclosure button name {:?} must include localized state {:?}",
+            toggle_expanded.name(),
+            expanded_state_token
+        );
 
         assert!(
             upd_expanded
@@ -1109,7 +1133,7 @@ fn test_expandable_live_probe_details_and_checkbox_probe_summary() {
 
 #[test]
 fn test_preset_tooltips_visible_on_keyboard_focus_without_hover() {
-    let mut app = TweakToolApp::default();
+    let mut app = TweakToolApp::new_without_background_workers();
     let ctx = egui::Context::default();
 
     for (lang, preset_btn_name, expected_tooltip_substr) in [
@@ -1193,7 +1217,7 @@ fn test_dns_benchmark_and_timer_widgets_expose_bilingual_text_badges() {
     use win_tweak_core::network::DnsBenchmarkResult;
     use win_tweak_core::TimerResolutionInfo;
 
-    let mut app = TweakToolApp::default();
+    let mut app = TweakToolApp::new_without_background_workers();
     let ctx = egui::Context::default();
 
     // 1. DNS Benchmark badges on Network tab
@@ -1291,7 +1315,7 @@ fn test_dns_benchmark_and_timer_widgets_expose_bilingual_text_badges() {
 fn test_snapshot_cards_have_no_unnamed_wrappers_and_controls_expose_descriptions() {
     use win_tweak_core::SnapshotSummary;
 
-    let mut app = TweakToolApp::default();
+    let mut app = TweakToolApp::new_without_background_workers();
     let ctx = egui::Context::default();
 
     app.set_snapshots_for_display(vec![SnapshotSummary {
@@ -1383,7 +1407,7 @@ fn test_snapshot_cards_have_no_unnamed_wrappers_and_controls_expose_descriptions
 
 #[test]
 fn test_rtl_landmark_mirroring_and_modal_header_direction() {
-    let mut app = TweakToolApp::default();
+    let mut app = TweakToolApp::new_without_background_workers();
     let ctx = egui::Context::default();
 
     // Arabic mode: Navigation landmark docks on the right, Main landmark sits to its left

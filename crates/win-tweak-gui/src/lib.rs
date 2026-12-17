@@ -833,6 +833,7 @@ pub struct TweakToolApp {
     next_plan_request_id: u64,
     pending_restart_keys: Vec<String>,
     profile_diff_modal: Option<ProfileDiffModalState>,
+    background_workers_disabled: bool,
     worker_tx: mpsc::Sender<WorkerMessage>,
     worker_rx: mpsc::Receiver<WorkerMessage>,
 }
@@ -1006,7 +1007,21 @@ impl TweakToolApp {
         Self::with_journal_and_ctx(journal, None)
     }
 
+    /// Creates a deterministic `TweakToolApp` without spawning background probe/audit
+    /// initialization workers or periodic telemetry refreshes (useful for UI/a11y tests).
+    pub fn new_without_background_workers() -> Self {
+        Self::with_journal_and_ctx_opts(Arc::new(Journal::default()), None, false)
+    }
+
     fn with_journal_and_ctx(journal: Arc<Journal>, ctx: Option<egui::Context>) -> Self {
+        Self::with_journal_and_ctx_opts(journal, ctx, true)
+    }
+
+    fn with_journal_and_ctx_opts(
+        journal: Arc<Journal>,
+        ctx: Option<egui::Context>,
+        spawn_init_workers: bool,
+    ) -> Self {
         let is_admin = is_elevated();
         let mut sys = System::new();
         sys.refresh_cpu_usage();
@@ -1026,43 +1041,48 @@ impl TweakToolApp {
         let default_en = "Ready to apply or rollback tweaks safely.".to_string();
 
         let (worker_tx, worker_rx) = mpsc::channel();
-        let init_tx = worker_tx.clone();
-        let anticheat_ctx = ctx.clone();
-        let anticheat_probing = std::thread::Builder::new()
-            .name("win-tweak-init-anticheat".to_string())
-            .spawn(move || {
-                let report = audit_anticheat_compliance();
-                let timer = query_timer_resolution();
-                let _ = init_tx.send(WorkerMessage::AntiCheatAudit {
-                    report,
-                    timer,
-                    announce: false,
-                    clears_busy: false,
-                });
-                if let Some(c) = anticheat_ctx {
-                    c.request_repaint();
-                }
-            })
-            .is_ok();
-
         let live_state_generation = 0u64;
-        let live_tx = worker_tx.clone();
-        let live_ctx = ctx;
-        let live_state_probing = std::thread::Builder::new()
-            .name("win-tweak-init-live-state".to_string())
-            .spawn(move || {
-                let report = probe_all_tweaks();
-                let _ = live_tx.send(WorkerMessage::LiveStateProbed {
-                    generation: live_state_generation,
-                    report,
-                    announce: false,
-                    clears_busy: false,
-                });
-                if let Some(c) = live_ctx {
-                    c.request_repaint();
-                }
-            })
-            .is_ok();
+        let (anticheat_probing, live_state_probing) = if spawn_init_workers {
+            let init_tx = worker_tx.clone();
+            let anticheat_ctx = ctx.clone();
+            let anticheat_ok = std::thread::Builder::new()
+                .name("win-tweak-init-anticheat".to_string())
+                .spawn(move || {
+                    let report = audit_anticheat_compliance();
+                    let timer = query_timer_resolution();
+                    let _ = init_tx.send(WorkerMessage::AntiCheatAudit {
+                        report,
+                        timer,
+                        announce: false,
+                        clears_busy: false,
+                    });
+                    if let Some(c) = anticheat_ctx {
+                        c.request_repaint();
+                    }
+                })
+                .is_ok();
+
+            let live_tx = worker_tx.clone();
+            let live_ctx = ctx;
+            let live_ok = std::thread::Builder::new()
+                .name("win-tweak-init-live-state".to_string())
+                .spawn(move || {
+                    let report = probe_all_tweaks();
+                    let _ = live_tx.send(WorkerMessage::LiveStateProbed {
+                        generation: live_state_generation,
+                        report,
+                        announce: false,
+                        clears_busy: false,
+                    });
+                    if let Some(c) = live_ctx {
+                        c.request_repaint();
+                    }
+                })
+                .is_ok();
+            (anticheat_ok, live_ok)
+        } else {
+            (false, false)
+        };
 
         Self {
             journal,
@@ -1118,6 +1138,7 @@ impl TweakToolApp {
             next_plan_request_id: 0,
             pending_restart_keys: Vec::new(),
             profile_diff_modal: None,
+            background_workers_disabled: !spawn_init_workers,
             worker_tx,
             worker_rx,
         }
@@ -1262,6 +1283,8 @@ impl TweakToolApp {
 
     /// Inserts or updates a tweak's live probe state (useful for deterministic UI tests).
     pub fn set_live_state(&mut self, key: impl Into<String>, state: TweakLiveState) {
+        self.live_state_generation = self.live_state_generation.wrapping_add(1);
+        self.pending_live_state_probe = None;
         self.live_states.insert(key.into(), state);
     }
 
@@ -1286,11 +1309,14 @@ impl TweakToolApp {
 
     /// Sets the displayed Windows timer resolution info (useful for deterministic UI tests).
     pub fn set_timer_info(&mut self, info: Option<TimerResolutionInfo>) {
+        self.last_telemetry_refresh = std::time::Instant::now();
         self.timer_info = info;
     }
 
     /// Sets the displayed snapshots list (useful for deterministic UI tests).
     pub fn set_snapshots_for_display(&mut self, snapshots: Vec<SnapshotSummary>) {
+        self.snapshots_generation = self.snapshots_generation.wrapping_add(1);
+        self.pending_snapshots_load = None;
         self.selected_snapshot_path = snapshots.first().map(|s| s.path.clone());
         self.snapshots = Some(snapshots);
         self.snapshots_loading = false;
@@ -3296,7 +3322,9 @@ impl TweakToolApp {
         self.poll_worker_results(Some(ctx));
         self.apply_theme(ctx);
         set_root_language(ctx, self.lang.bcp47_code());
-        if self.last_telemetry_refresh.elapsed() >= std::time::Duration::from_secs(3) {
+        if !self.background_workers_disabled
+            && self.last_telemetry_refresh.elapsed() >= std::time::Duration::from_secs(3)
+        {
             self.system.refresh_cpu_usage();
             self.system.refresh_memory();
             self.process_memory_mb = get_current_process_memory_mb();
@@ -6255,21 +6283,6 @@ impl TweakToolApp {
                                 || format!("{} {}", chevron, live_badge.logical()),
                                 || format!("{} {}", chevron, live_badge.logical()),
                             );
-                            let btn_accessible_name = if lang == AppLang::Arabic {
-                                format!(
-                                    "{} — تفاصيل الفحص ({}/{})",
-                                    live_badge.logical(),
-                                    st.matched_checks,
-                                    st.total_checks
-                                )
-                            } else {
-                                format!(
-                                    "{} — Probe details ({}/{})",
-                                    live_badge.logical(),
-                                    st.matched_checks,
-                                    st.total_checks
-                                )
-                            };
                             let toggle_resp = ui.add(
                                 egui::Button::new(
                                     egui::RichText::new(pill_visual.visual())
@@ -6291,6 +6304,29 @@ impl TweakToolApp {
                                     self.expanded_probe_keys.remove(def.key);
                                 }
                             }
+                            let btn_accessible_name = if lang == AppLang::Arabic {
+                                let state_word = if next_expanded { "موسّع" } else { "مطوي" };
+                                format!(
+                                    "{} — تفاصيل الفحص ({}/{}) — {}",
+                                    live_badge.logical(),
+                                    st.matched_checks,
+                                    st.total_checks,
+                                    state_word
+                                )
+                            } else {
+                                let state_word = if next_expanded {
+                                    "Expanded"
+                                } else {
+                                    "Collapsed"
+                                };
+                                format!(
+                                    "{} — Probe details ({}/{}) — {}",
+                                    live_badge.logical(),
+                                    st.matched_checks,
+                                    st.total_checks,
+                                    state_word
+                                )
+                            };
                             toggle_resp.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button,
@@ -6545,7 +6581,8 @@ impl TweakToolApp {
 
         let lang = self.lang;
         let palette = self.palette();
-        let can_mutate = self.is_admin && !self.is_busy && !self.daemon_stopping;
+        let is_admin = self.is_admin;
+        let can_mutate = is_admin && !self.is_busy && !self.daemon_stopping;
         let can_refresh = !self.is_busy && !self.snapshots_loading;
         let snapshots_loading = self.snapshots_loading;
         let is_loaded = self.snapshots.is_some();
@@ -6944,11 +6981,17 @@ impl TweakToolApp {
                                                             "نشط — الاسترجاع الانتقائي غير مدعوم لهذا الإصدار",
                                                             "Active — selective rollback unsupported for legacy schema",
                                                         )
-                                                    } else if !can_mutate {
+                                                    } else if !is_admin {
                                                         raw_text(
                                                             lang,
                                                             "نشط — يتطلب صلاحيات المسؤول للاسترجاع",
                                                             "Active — Administrator privileges required to restore",
+                                                        )
+                                                    } else if !can_mutate {
+                                                        raw_text(
+                                                            lang,
+                                                            "نشط — عملية قيد التنفيذ، يرجى الانتظار حتى تكتمل",
+                                                            "Active — operation in progress, wait until it finishes",
                                                         )
                                                     } else {
                                                         raw_text(
