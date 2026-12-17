@@ -3680,47 +3680,31 @@ impl TweakToolApp {
                         .last_batch_result
                         .as_ref()
                         .is_some_and(|res| !res.success);
+                    let status_max_chars =
+                        ((ui.available_width() - 20.0) / 10.5).max(18.0) as usize;
+                    let shaped_status =
+                        shape_arabic_wrapped(&self.status_message, status_max_chars);
+                    a11y::accessible_status_region(
+                        ui,
+                        "a11y_status_region",
+                        &mut self.status_a11y,
+                        &self.status_message,
+                        shaped_status,
+                        self.status_is_error,
+                        self.is_busy,
+                        color,
+                    );
                     if has_batch_errors {
-                        let status_max_chars =
-                            ((ui.available_width() - 180.0) / 9.5).max(20.0) as usize;
-                        let shaped_status =
-                            shape_arabic_wrapped(&self.status_message, status_max_chars);
+                        ui.add_space(2.0);
                         let view_btn_label =
                             self.tr_fmt("📋 عرض نتائج الدفعة", "📋 View Batch Results");
-                        ui.horizontal_wrapped(|ui| {
-                            a11y::accessible_status_region(
-                                ui,
-                                "a11y_status_region",
-                                &mut self.status_a11y,
-                                &self.status_message,
-                                shaped_status,
-                                self.status_is_error,
-                                self.is_busy,
-                                color,
-                            );
-                            if localized_button_styled(ui, &view_btn_label, true, |rt| {
-                                rt.color(egui::Color32::from_rgb(255, 179, 173))
-                            })
-                            .clicked()
-                            {
-                                self.show_batch_results_modal = true;
-                            }
-                        });
-                    } else {
-                        let status_max_chars =
-                            ((ui.available_width() - 16.0) / 9.5).max(20.0) as usize;
-                        let shaped_status =
-                            shape_arabic_wrapped(&self.status_message, status_max_chars);
-                        a11y::accessible_status_region(
-                            ui,
-                            "a11y_status_region",
-                            &mut self.status_a11y,
-                            &self.status_message,
-                            shaped_status,
-                            self.status_is_error,
-                            self.is_busy,
-                            color,
-                        );
+                        if localized_button_styled(ui, &view_btn_label, true, |rt| {
+                            rt.color(egui::Color32::from_rgb(255, 179, 173))
+                        })
+                        .clicked()
+                        {
+                            self.show_batch_results_modal = true;
+                        }
                     }
                     ui.add_space(if is_compact { 4.0 } else { 6.0 });
                 },
@@ -5358,7 +5342,7 @@ impl TweakToolApp {
                         "Scanning SecureBoot and Anti-Cheat compliance in background...",
                         loading_max_chars.saturating_sub(4).max(18),
                     );
-                    localized_label_styled(ui, &loading, true, |rt| rt.color(palette.text_muted));
+                    localized_label_styled(ui, &loading, false, |rt| rt.color(palette.text_muted));
                 });
             });
             ui.add_space(8.0);
@@ -5440,43 +5424,32 @@ impl TweakToolApp {
             }
 
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if let Some(t) = timer {
-                    let timer_color = if t.is_high_resolution {
-                        palette.success_fg
-                    } else {
-                        palette.text_muted
-                    };
-                    let timer_str = tr_text_lazy(
-                        lang,
-                        || {
-                            format!(
-                                "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
-                                t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
-                            )
-                        },
-                        || {
-                            format!(
-                                "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
-                                t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
-                            )
-                        },
-                    );
-                    localized_label_styled(ui, &timer_str, false, |rt| {
-                        rt.small().color(timer_color)
-                    });
-                    ui.add(egui::Label::new(" | ").extend());
-                }
-
-                let engines_str = tr_text_wrapped(
-                    lang,
-                    "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
-                    "Targets: Vanguard • EAC • BattlEye • Ricochet",
-                    outer_max_chars,
+            if let Some(t) = timer {
+                let timer_color = if t.is_high_resolution {
+                    palette.success_fg
+                } else {
+                    palette.text_muted
+                };
+                let timer_ar = format!(
+                    "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
+                    t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
                 );
-                localized_label_styled(ui, &engines_str, true, |rt| {
-                    rt.small().color(palette.text_muted)
-                });
+                let timer_en = format!(
+                    "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
+                    t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
+                );
+                let timer_str = tr_text_wrapped(lang, &timer_ar, &timer_en, outer_max_chars);
+                localized_label_styled(ui, &timer_str, true, |rt| rt.small().color(timer_color));
+            }
+
+            let engines_str = tr_text_wrapped(
+                lang,
+                "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
+                "Targets: Vanguard • EAC • BattlEye • Ricochet",
+                outer_max_chars,
+            );
+            localized_label_styled(ui, &engines_str, true, |rt| {
+                rt.small().color(palette.text_muted)
             });
 
             ui.add_space(6.0);
@@ -6404,8 +6377,8 @@ impl TweakToolApp {
         let mut newly_selected_path: Option<std::path::PathBuf> = None;
 
         // Top Header: Title, Subtitle, Refresh & Restore Point actions
-        let max_chars = ((ui.available_width() - 24.0) / 9.5).max(20.0) as usize;
-        let heading_max_chars = ((ui.available_width() - 24.0) / 11.0).max(18.0) as usize;
+        let max_chars = ((ui.available_width() - 24.0) / 10.5).max(18.0) as usize;
+        let heading_max_chars = ((ui.available_width() - 24.0) / 13.5).max(16.0) as usize;
         let heading = tr_text_wrapped(
             lang,
             "💾 نظام اللقطات والاسترجاع الآمن (Snapshots & Rollback)",
@@ -6487,7 +6460,7 @@ impl TweakToolApp {
                                 "Loading saved snapshots...",
                                 left_max_chars.saturating_sub(4).max(16),
                             );
-                            localized_label_styled(ui, &loading_txt, true, |rt| {
+                            localized_label_styled(ui, &loading_txt, false, |rt| {
                                 rt.color(palette.text_muted)
                             });
                         });
