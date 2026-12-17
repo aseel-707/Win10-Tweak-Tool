@@ -4097,9 +4097,11 @@ impl TweakToolApp {
                 ui.separator();
                 ui.add_space(6.0);
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.render_content(ui);
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt(("main_content_scroll", self.active_tab.index()))
+                    .show(ui, |ui| {
+                        self.render_content(ui);
+                    });
             });
         });
 
@@ -11090,8 +11092,9 @@ mod tests {
         app.winget_available = Some(true);
 
         let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
         ctx.enable_accesskit();
-        let size = egui::vec2(1280.0, 820.0);
+        let size = egui::vec2(1280.0, 1400.0);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             ..Default::default()
@@ -11219,6 +11222,7 @@ mod tests {
 
             // Dismiss via Cancel and restore English for next repair button
             app.set_lang(AppLang::English);
+            let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
             let en_out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
             let cancel_pos = find_text_center(&en_out.shapes, "Cancel")
                 .expect("Cancel button must render in ActionConfirm modal");
@@ -11234,7 +11238,9 @@ mod tests {
         wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
         app.is_admin = true;
         let ctx = egui::Context::default();
-        let size = egui::vec2(1280.0, 820.0);
+        load_windows_fonts(&ctx);
+        // Tall viewport so Gaming tab's DPC card (below Anti-Cheat & Auto-Boost cards) is visible.
+        let size = egui::vec2(1280.0, 1600.0);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             ..Default::default()
@@ -11245,6 +11251,7 @@ mod tests {
         app.active_tab = ActiveTab::Startup;
         app.startup_programs = None;
         app.startup_loading = true;
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         assert!(find_text_center(&out.shapes, "Loading startup programs...").is_some());
 
@@ -11260,6 +11267,7 @@ mod tests {
         app.winget_available = None;
         app.winget_probing = true;
         app.active_bg_task = Some(ActiveBackgroundTask::AppsAction);
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         assert!(
             find_text_center(&out.shapes, "WinGet Status: Checking in background...").is_some()
@@ -11273,6 +11281,7 @@ mod tests {
         // 3. Repair loading
         app.active_tab = ActiveTab::Repair;
         app.active_bg_task = Some(ActiveBackgroundTask::RepairAction);
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         assert!(
             find_text_center(&out.shapes, "Running system repair tool in background...").is_some()
@@ -11281,6 +11290,7 @@ mod tests {
         // 4. DPC loading on Gaming tab
         app.active_tab = ActiveTab::Gaming;
         app.active_bg_task = Some(ActiveBackgroundTask::DpcTest);
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         assert!(find_text_center(
             &out.shapes,
@@ -11291,6 +11301,7 @@ mod tests {
         // 5. DNS loading on Network tab
         app.active_tab = ActiveTab::Network;
         app.active_bg_task = Some(ActiveBackgroundTask::DnsBenchmark);
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let out = ctx.run(input, |ctx| app.render_ui(ctx));
         assert!(find_text_center(&out.shapes, "Benchmarking DNS servers...").is_some());
     }
@@ -11395,7 +11406,9 @@ mod tests {
         ]);
 
         let ctx = egui::Context::default();
-        let size = egui::vec2(1280.0, 820.0);
+        load_windows_fonts(&ctx);
+        // Tall viewport so Gaming tab's DPC card (below Anti-Cheat & Auto-Boost cards) is visible.
+        let size = egui::vec2(1280.0, 1600.0);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             ..Default::default()
@@ -11404,14 +11417,20 @@ mod tests {
         // Arabic DPC + DNS rendering (no raw Debug format or hardcoded English)
         app.set_lang(AppLang::Arabic);
         app.active_tab = ActiveTab::Gaming;
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let dpc_ar = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         assert!(find_text_center(&dpc_ar.shapes, "HighLatency").is_none());
         assert!(find_text_center(&dpc_ar.shapes, "Max Spike").is_none());
         assert!(find_text_center(&dpc_ar.shapes, "Avg:").is_none());
+        let expected_score_ar = bidi::shape_arabic("التقييم: 52/100 (تأخير مرتفع)");
+        assert!(find_text_center(&dpc_ar.shapes, &expected_score_ar).is_some());
         let expected_max_ar = bidi::shape_arabic("أقصى ارتفاع: 1450.5 µs");
         assert!(find_text_center(&dpc_ar.shapes, &expected_max_ar).is_some());
+        let expected_avg_ar = bidi::shape_arabic("المتوسط: 312.4 µs");
+        assert!(find_text_center(&dpc_ar.shapes, &expected_avg_ar).is_some());
 
         app.active_tab = ActiveTab::Network;
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let dns_ar = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         assert!(find_text_center(&dns_ar.shapes, "Offline").is_none());
         let expected_offline_ar = bidi::shape_arabic("Quad9: غير متصل");
@@ -11419,10 +11438,12 @@ mod tests {
 
         // English DPC + DNS rendering
         app.set_lang(AppLang::English);
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let dns_en = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         assert!(find_text_center(&dns_en.shapes, "Quad9: Offline").is_some());
 
         app.active_tab = ActiveTab::Gaming;
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
         let dpc_en = ctx.run(input, |ctx| app.render_ui(ctx));
         assert!(find_text_center(&dpc_en.shapes, "Score: 52/100 (High Latency)").is_some());
         assert!(find_text_center(&dpc_en.shapes, "Max Spike: 1450.5 µs").is_some());
