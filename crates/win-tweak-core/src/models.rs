@@ -608,13 +608,24 @@ impl Snapshot {
     }
 
     pub(crate) fn has_ownerless_entries(&self) -> bool {
+        self.has_ownerless_entries_with_provisioned(true)
+    }
+
+    pub(crate) fn has_ownerless_reversible_entries(&self) -> bool {
+        self.has_ownerless_entries_with_provisioned(false)
+    }
+
+    fn has_ownerless_entries_with_provisioned(&self, include_provisioned: bool) -> bool {
         self.registry.values().any(|e| e.owners.is_empty())
             || self.services.values().any(|e| e.owners.is_empty())
             || self.dns.values().any(|e| e.owners.is_empty())
             || self.doh.values().any(|e| e.owners.is_empty())
             || self.bcd.values().any(|e| e.owners.is_empty())
             || self.file_moves.values().any(|e| e.owners.is_empty())
-            || self.appx.values().any(|e| e.owners.is_empty())
+            || self
+                .appx
+                .values()
+                .any(|e| e.owners.is_empty() && (include_provisioned || !e.is_provisioned))
             || self.tcp.as_ref().is_some_and(|e| e.owners.is_empty())
             || self.power.as_ref().is_some_and(|p| {
                 ((!p.scheme.is_empty() || !p.created_schemes.is_empty()) && p.owners.is_empty())

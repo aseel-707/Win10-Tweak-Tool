@@ -845,9 +845,20 @@ fn snapshot_list_distinguishes_ownerless_full_restore_from_an_empty_snapshot() {
     snapshot.file_moves.clear();
     save("snapshot_002_empty.json", &snapshot);
     std::fs::write(snaps.join("snapshot_003_corrupt.json"), b"{ broken").unwrap();
+    snapshot.appx.insert(
+        "fixture".to_string(),
+        win_tweak_core::models::AppxSnapshotEntry {
+            package_name: "fixture".to_string(),
+            package_family_name: "fixture".to_string(),
+            is_provisioned: true,
+            manifest_path: None,
+            owners: Vec::new(),
+        },
+    );
+    save("snapshot_004_provisioned.json", &snapshot);
 
     let list = journal.list_snapshots().unwrap();
-    assert_eq!(list.len(), 4);
+    assert_eq!(list.len(), 5);
     assert!(list.iter().all(|entry| entry.pending_keys.is_empty()));
     for entry in list {
         let expected = entry.filename == "snapshot_000_pending.json";
