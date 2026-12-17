@@ -230,12 +230,11 @@ struct SnapshotHeader {
     pending_keys: Vec<String>,
 }
 
-fn canonical_registry_map_key(key: &str) -> String {
-    if let Some((p, n)) = key.split_once('|') {
-        canonical_registry_id(p, n)
-    } else {
-        key.to_ascii_lowercase()
-    }
+fn registry_entry_identity(entry: &RegistrySnapshotEntry) -> (String, String) {
+    (
+        canonical_registry_id(&entry.path, ""),
+        entry.name.to_ascii_lowercase(),
+    )
 }
 
 /// Compact representation of a newer snapshot's unrestored targets and flags needed by
@@ -245,7 +244,7 @@ struct NewerSnapshotOverlapIndex {
     is_restored: bool,
     is_empty_failed_batch: bool,
     is_empty_in_progress_batch: bool,
-    unrestored_registry: HashSet<String>,
+    unrestored_registry: HashSet<(String, String)>,
     unrestored_services: HashSet<String>,
     unrestored_bcd: HashSet<String>,
     unrestored_dns_aliases: HashSet<String>,
@@ -286,10 +285,13 @@ impl NewerSnapshotOverlapIndex {
         let newer_restored_keys: HashSet<&str> =
             snap.restored_keys.iter().map(String::as_str).collect();
 
+        // A legacy snapshot can contain multiple stored aliases for one target.
+        // Index all pending records by normalized (path, name) identity instead of letting
+        // one restored alias or opaque map key hide another pending entry.
         let mut unrestored_registry = HashSet::new();
-        for (k, entry) in &snap.registry {
+        for entry in snap.registry.values() {
             if has_unrestored_owner(&entry.owners, &newer_restored_keys) {
-                unrestored_registry.insert(canonical_registry_map_key(k));
+                unrestored_registry.insert(registry_entry_identity(entry));
             }
         }
 
@@ -524,7 +526,7 @@ fn check_newer_snapshot_overlaps(
         |entry| {
             newer_overlaps
                 .unrestored_registry
-                .contains(&canonical_registry_id(&entry.path, &entry.name))
+                .contains(&registry_entry_identity(entry))
         },
         |_| "Registry".to_string(),
     )?;
@@ -4304,6 +4306,146 @@ mod power_rollback_tests {
             1,
             "revert_inner must open the present .wal sidecar exactly once"
         );
+    }
+
+    #[test]
+    fn test_check_newer_snapshot_overlaps_detects_hive_aliases_and_trailing_slashes() {
+        let mut older = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["opt_old".to_string()],
+            ..Default::default()
+        };
+        older.registry.insert(
+            canonical_registry_id(
+                r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+                "AllowTelemetry",
+            ),
+            RegistrySnapshotEntry {
+                path: r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection".to_string(),
+                name: "AllowTelemetry".to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(1)),
+                owners: vec!["opt_old".to_string()],
+            },
+        );
+
+        let selected: HashSet<&str> = ["opt_old"].into_iter().collect();
+
+        for (newer_map_key, newer_path) in [
+            (
+                r"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection|AllowTelemetry",
+                r"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+            ),
+            (
+                r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection\|AllowTelemetry",
+                r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection\",
+            ),
+            (
+                r"Microsoft.PowerShell.Core\Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection|AllowTelemetry",
+                r"Microsoft.PowerShell.Core\Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+            ),
+            (
+                "legacy_opaque_key",
+                r"Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection\",
+            ),
+        ] {
+            let mut newer = Snapshot {
+                version: 3,
+                status: "Completed".to_string(),
+                options: vec!["opt_new".to_string()],
+                restored_keys: vec!["already_restored".to_string()],
+                ..Default::default()
+            };
+            let canonical_path = r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection";
+            newer.registry.insert(
+                canonical_registry_id(canonical_path, "AllowTelemetry"),
+                RegistrySnapshotEntry {
+                    path: canonical_path.to_string(),
+                    name: "AllowTelemetry".to_string(),
+                    key_existed: true,
+                    exists: true,
+                    kind: Some("DWord".to_string()),
+                    value: Some(serde_json::json!(0)),
+                    owners: vec!["already_restored".to_string()],
+                },
+            );
+            newer.registry.insert(
+                newer_map_key.to_string(),
+                RegistrySnapshotEntry {
+                    path: newer_path.to_string(),
+                    name: "AllowTelemetry".to_string(),
+                    key_existed: true,
+                    exists: true,
+                    kind: Some("DWord".to_string()),
+                    value: Some(serde_json::json!(0)),
+                    owners: vec!["opt_new".to_string()],
+                },
+            );
+
+            let newer_overlaps = NewerSnapshotOverlapIndex::from_snapshot(&newer);
+            let res = check_newer_snapshot_overlaps(
+                &older,
+                &newer_overlaps,
+                &selected,
+                "snapshot_20260102_000001.json",
+            );
+            assert!(
+                res.is_err(),
+                "Expected overlap block for newer path '{}' (key '{}')",
+                newer_path,
+                newer_map_key
+            );
+            let msg = res.unwrap_err().to_string();
+            assert!(
+                msg.contains("Restore newer dependent options first"),
+                "Unexpected overlap error message: {msg}"
+            );
+
+            newer.restored_keys.push("opt_new".to_string());
+            let all_restored_overlaps = NewerSnapshotOverlapIndex::from_snapshot(&newer);
+            check_newer_snapshot_overlaps(
+                &older,
+                &all_restored_overlaps,
+                &selected,
+                "snapshot_20260102_000001.json",
+            )
+            .expect("all newer owners were restored");
+        }
+    }
+
+    #[test]
+    fn test_wal_add_registry_owner_replays_across_hive_aliases() {
+        let mut snap = Snapshot::default();
+        let entry = RegistrySnapshotEntry {
+            path: r"HKCU:\Software\WinTweakWalAlias".to_string(),
+            name: "SharedVal".to_string(),
+            key_existed: true,
+            exists: true,
+            kind: Some("DWord".to_string()),
+            value: Some(serde_json::json!(7)),
+            owners: vec!["opt_a".to_string()],
+        };
+        WalRecord::Registry {
+            id: canonical_registry_id(&entry.path, &entry.name),
+            entry,
+        }
+        .apply(&mut snap);
+
+        WalRecord::AddRegistryOwner {
+            path: r"HKEY_CURRENT_USER\Software\WinTweakWalAlias\".to_string(),
+            name: "sharedval".to_string(),
+            owner: "opt_b".to_string(),
+        }
+        .apply(&mut snap);
+
+        assert_eq!(snap.registry.len(), 1);
+        let recovered = snap
+            .find_registry_entry(r"HKCU\Software\WinTweakWalAlias", "SharedVal")
+            .expect("Entry must be found across aliases");
+        assert_eq!(recovered.owners, vec!["opt_a", "opt_b"]);
     }
 
     #[test]
