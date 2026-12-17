@@ -846,11 +846,24 @@ fn test_revert_blocked_by_corrupt_newer_snapshot() {
     let older_path = snap_dir.join("snapshot_20260101_000001.json");
     let newer_corrupt_path = snap_dir.join("snapshot_20260102_000001.json");
 
-    let older = win_tweak_core::models::Snapshot {
+    let mut older = win_tweak_core::models::Snapshot {
         status: "Completed".to_string(),
         options: vec!["older_opt".to_string()],
         ..win_tweak_core::models::Snapshot::default()
     };
+    older.registry.insert(
+        r"hkcu:\software\microsoft\windows\currentversion\run_disabled|wintweaktest_corruptnewer"
+            .to_string(),
+        win_tweak_core::models::RegistrySnapshotEntry {
+            path: r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled".to_string(),
+            name: "WinTweakTest_CorruptNewer".to_string(),
+            key_existed: true,
+            exists: false,
+            kind: None,
+            value: None,
+            owners: vec!["older_opt".to_string()],
+        },
+    );
     std::fs::write(&older_path, serde_json::to_string_pretty(&older).unwrap()).unwrap();
     std::fs::write(&newer_corrupt_path, "{ not valid json !!!").unwrap();
 
@@ -1115,6 +1128,23 @@ fn test_revert_skips_historical_empty_error_v3_snapshot_with_lingering_key() {
 
 #[test]
 fn test_non_exempt_snapshots_still_block_older_full_restore() {
+    let with_unrestored_baseline = |mut snap: win_tweak_core::models::Snapshot| {
+        snap.registry.insert(
+            r"hkcu:\software\microsoft\windows\currentversion\run_disabled|wintweaktest_nonexempt"
+                .to_string(),
+            win_tweak_core::models::RegistrySnapshotEntry {
+                path: r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled".to_string(),
+                name: "WinTweakTest_NonExempt".to_string(),
+                key_existed: true,
+                exists: false,
+                kind: None,
+                value: None,
+                owners: vec!["startup_item:Demo".to_string()],
+            },
+        );
+        snap
+    };
+
     for (label, newer) in [
         (
             "v2 CompletedWithErrors",
@@ -1128,34 +1158,21 @@ fn test_non_exempt_snapshots_still_block_older_full_restore() {
         (
             // Empty v3 InProgress snapshots are exempt; non-empty ones must still block.
             "v3 InProgress (non-empty)",
-            {
-                let mut snap = win_tweak_core::models::Snapshot {
-                    version: 3,
-                    status: "InProgress".to_string(),
-                    options: vec!["startup_item:Demo".to_string()],
-                    ..win_tweak_core::models::Snapshot::default()
-                };
-                snap.file_moves.insert(
-                    "demo".to_string(),
-                    win_tweak_core::models::FileMoveSnapshotEntry {
-                        source: r"C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\demo.lnk"
-                            .to_string(),
-                        destination: r"C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\demo.lnk.disabled"
-                            .to_string(),
-                        owners: vec!["startup_item:Demo".to_string()],
-                    },
-                );
-                snap
-            },
+            with_unrestored_baseline(win_tweak_core::models::Snapshot {
+                version: 3,
+                status: "InProgress".to_string(),
+                options: vec!["startup_item:Demo".to_string()],
+                ..win_tweak_core::models::Snapshot::default()
+            }),
         ),
         (
             "v3 Completed",
-            win_tweak_core::models::Snapshot {
+            with_unrestored_baseline(win_tweak_core::models::Snapshot {
                 version: 3,
                 status: "Completed".to_string(),
                 options: vec!["startup_item:Demo".to_string()],
                 ..win_tweak_core::models::Snapshot::default()
-            },
+            }),
         ),
     ] {
         let tmp = tempdir().unwrap();
