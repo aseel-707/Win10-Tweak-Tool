@@ -796,6 +796,7 @@ pub struct TweakToolApp {
     status_a11y: a11y::StatusLiveState,
     last_snapshot: Option<String>,
     last_batch_result: Option<BatchResult>,
+    last_batch_result_is_worker_produced: bool,
     show_batch_results_modal: bool,
     batch_report_copied_at: Option<std::time::Instant>,
     last_telemetry_refresh: std::time::Instant,
@@ -1010,7 +1011,7 @@ impl TweakToolApp {
     /// Creates a deterministic `TweakToolApp` without spawning background probe/audit
     /// initialization workers or periodic telemetry refreshes (useful for UI/a11y tests).
     pub fn new_without_background_workers() -> Self {
-        Self::with_journal_and_ctx_opts(Arc::new(Journal::default()), None, false)
+        Self::with_journal_and_ctx_opts(Arc::new(Journal::new_dry_run()), None, false)
     }
 
     fn with_journal_and_ctx(journal: Arc<Journal>, ctx: Option<egui::Context>) -> Self {
@@ -1101,6 +1102,7 @@ impl TweakToolApp {
             status_a11y: a11y::StatusLiveState::new(default_ar, false),
             last_snapshot: None,
             last_batch_result: None,
+            last_batch_result_is_worker_produced: false,
             show_batch_results_modal: false,
             batch_report_copied_at: None,
             last_telemetry_refresh: std::time::Instant::now(),
@@ -1275,9 +1277,10 @@ impl TweakToolApp {
         self.live_state_filter = filter;
     }
 
-    /// Sets the last batch execution result and optionally opens the batch results modal.
+    /// Sets a display-only batch result and optionally opens the results modal.
     pub fn set_last_batch_result(&mut self, result: Option<BatchResult>, show_modal: bool) {
         self.last_batch_result = result;
+        self.last_batch_result_is_worker_produced = false;
         self.show_batch_results_modal = show_modal;
     }
 
@@ -1529,6 +1532,7 @@ impl TweakToolApp {
                                 }
                             }
                             self.last_batch_result = Some(res.clone());
+                            self.last_batch_result_is_worker_produced = true;
                             if res.success {
                                 self.show_batch_results_modal = false;
                                 if enable_auto_booster || enable_auto_ram {
@@ -3031,7 +3035,11 @@ impl TweakToolApp {
     }
 
     fn retry_remaining_batch(&mut self, ctx: &egui::Context) {
-        if self.is_busy || self.daemon_stopping || !self.is_admin {
+        if !self.last_batch_result_is_worker_produced
+            || self.is_busy
+            || self.daemon_stopping
+            || !self.is_admin
+        {
             return;
         }
         let Some(remaining) = self
@@ -3048,7 +3056,11 @@ impl TweakToolApp {
     }
 
     fn rollback_applied_batch(&mut self, ctx: &egui::Context) {
-        if self.is_busy || self.daemon_stopping || !self.is_admin {
+        if !self.last_batch_result_is_worker_produced
+            || self.is_busy
+            || self.daemon_stopping
+            || !self.is_admin
+        {
             return;
         }
         let Some(batch) = self.last_batch_result.as_ref() else {
@@ -4217,13 +4229,17 @@ impl TweakToolApp {
         let skipped_count = res.skipped_count();
         let rollback_keys = res.rollback_applied_keys();
         let remaining_keys = res.remaining_keys();
-        let can_rollback = res.snapshot_path.is_some()
+        let can_rollback = self.last_batch_result_is_worker_produced
+            && res.snapshot_path.is_some()
             && !rollback_keys.is_empty()
             && !self.is_busy
             && !self.daemon_stopping
             && self.is_admin;
-        let can_retry =
-            !remaining_keys.is_empty() && !self.is_busy && !self.daemon_stopping && self.is_admin;
+        let can_retry = self.last_batch_result_is_worker_produced
+            && !remaining_keys.is_empty()
+            && !self.is_busy
+            && !self.daemon_stopping
+            && self.is_admin;
 
         let modal_width = (screen_rect.width() - 32.0).clamp(480.0, 760.0);
         let modal_frame = egui::Frame::window(&ctx.style())
@@ -5374,7 +5390,7 @@ impl TweakToolApp {
     }
 
     fn render_anticheat_widget(&mut self, ui: &mut egui::Ui) {
-        if self.anticheat_report.is_none() && !self.anticheat_probing {
+        if !self.background_workers_disabled && self.anticheat_report.is_none() && !self.anticheat_probing {
             self.start_anticheat_audit(ui.ctx(), false);
         }
         let lang = self.lang;
@@ -6575,7 +6591,7 @@ impl TweakToolApp {
     }
 
     fn render_snapshots_view(&mut self, ui: &mut egui::Ui) {
-        if self.snapshots.is_none() && !self.snapshots_loading {
+        if !self.background_workers_disabled && self.snapshots.is_none() && !self.snapshots_loading {
             self.start_snapshots_load(ui.ctx(), false);
         }
 
@@ -7195,7 +7211,7 @@ impl TweakToolApp {
     }
 
     fn render_startup_tab(&mut self, ui: &mut egui::Ui) {
-        if self.startup_programs.is_none() && !self.startup_loading {
+        if !self.background_workers_disabled && self.startup_programs.is_none() && !self.startup_loading {
             self.start_startup_programs_load(ui.ctx(), false);
         }
 
@@ -7370,7 +7386,7 @@ impl TweakToolApp {
     }
 
     fn render_apps_tab(&mut self, ui: &mut egui::Ui) {
-        if self.winget_available.is_none() && !self.winget_probing {
+        if !self.background_workers_disabled && self.winget_available.is_none() && !self.winget_probing {
             self.start_winget_probe(ui.ctx());
         }
         let winget_ok = self.winget_available.unwrap_or(false);
@@ -11163,6 +11179,54 @@ mod tests {
     }
 
     #[test]
+    fn test_display_batch_result_cannot_trigger_recovery() {
+        use win_tweak_core::operations::BatchResultItem;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = TweakToolApp::new_without_background_workers();
+        app.is_admin = true;
+        let result = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 1,
+            blocked_count: 0,
+            success: false,
+            results: vec![
+                BatchResultItem {
+                    key: "fixture_not_a_real_tweak".to_string(),
+                    status: BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                    verified: true,
+                    block_cause: None,
+                },
+                BatchResultItem {
+                    key: "fixture_not_a_real_remaining_tweak".to_string(),
+                    status: BatchItemStatus::Failed,
+                    success: false,
+                    message: "Denied".to_string(),
+                    reversible: true,
+                    verified: false,
+                    block_cause: None,
+                },
+            ],
+            snapshot_path: Some(tmp.path().join("snapshot_fixture_missing.json")),
+            message: "Applied 1, Failed 1, Skipped 0.\ntelemetry: Denied".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        };
+        app.last_batch_result_is_worker_produced = true;
+        app.set_last_batch_result(Some(result), true);
+        assert!(!app.last_batch_result_is_worker_produced);
+
+        let ctx = egui::Context::default();
+        app.retry_remaining_batch(&ctx);
+        assert!(!app.is_busy);
+        app.rollback_applied_batch(&ctx);
+        assert!(!app.is_busy);
+    }
+
+    #[test]
     fn test_batch_results_modal_recovery_guards_when_non_reversible_or_busy() {
         use win_tweak_core::operations::BatchResultItem;
 
@@ -11203,6 +11267,7 @@ mod tests {
             title: "Apply".to_string(),
             icon: "Error".to_string(),
         });
+        app.last_batch_result_is_worker_produced = true;
         app.show_batch_results_modal = true;
 
         let ctx = egui::Context::default();
@@ -11517,6 +11582,7 @@ mod tests {
             title: "Apply".to_string(),
             icon: "Error".to_string(),
         });
+        app.last_batch_result_is_worker_produced = true;
 
         let ctx = egui::Context::default();
 
