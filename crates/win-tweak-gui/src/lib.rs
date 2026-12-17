@@ -4697,54 +4697,52 @@ impl TweakToolApp {
                                     .profile_path
                                     .as_deref()
                                     .unwrap_or("<in-memory profile>");
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(path_str)
-                                                .monospace()
-                                                .color(palette.info_fg),
-                                        )
-                                        .wrap(),
-                                    );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(path_str)
+                                            .monospace()
+                                            .color(palette.info_fg),
+                                    )
+                                    .wrap(),
+                                );
 
-                                    let (badge_text, badge_color) = match report.checksum_verified {
-                                        Some(true) => (
-                                            tr_text(
-                                                lang,
-                                                "✓ تم التحقق من SHA-256",
-                                                "✓ SHA-256 Verified",
-                                            ),
-                                            palette.success_fg,
+                                let (badge_text, badge_color) = match report.checksum_verified {
+                                    Some(true) => (
+                                        tr_text(
+                                            lang,
+                                            "✓ تم التحقق من SHA-256",
+                                            "✓ SHA-256 Verified",
                                         ),
-                                        None => (
-                                            tr_text_lazy(
-                                                lang,
-                                                || {
-                                                    format!(
-                                                        "⚠ ملف قديم غير موقّع (v{})",
-                                                        state.payload.profile_version
-                                                    )
-                                                },
-                                                || {
-                                                    format!(
-                                                        "⚠ Unsigned Legacy Profile (v{})",
-                                                        state.payload.profile_version
-                                                    )
-                                                },
-                                            ),
-                                            palette.warning_fg,
+                                        palette.success_fg,
+                                    ),
+                                    None => (
+                                        tr_text_lazy(
+                                            lang,
+                                            || {
+                                                format!(
+                                                    "⚠ ملف قديم غير موقّع (v{})",
+                                                    state.payload.profile_version
+                                                )
+                                            },
+                                            || {
+                                                format!(
+                                                    "⚠ Unsigned Legacy Profile (v{})",
+                                                    state.payload.profile_version
+                                                )
+                                            },
                                         ),
-                                        Some(false) => (
-                                            tr_text(
-                                                lang,
-                                                "✖ فشل التحقق من SHA-256",
-                                                "✖ SHA-256 Verification Failed",
-                                            ),
-                                            palette.danger_fg,
+                                        palette.warning_fg,
+                                    ),
+                                    Some(false) => (
+                                        tr_text(
+                                            lang,
+                                            "✖ فشل التحقق من SHA-256",
+                                            "✖ SHA-256 Verification Failed",
                                         ),
-                                    };
-                                    localized_colored_label(ui, badge_color, &badge_text);
-                                });
+                                        palette.danger_fg,
+                                    ),
+                                };
+                                localized_colored_label(ui, badge_color, &badge_text);
 
                                 ui.add_space(2.0);
                                 let summary = tr_text_lazy(
@@ -4892,46 +4890,47 @@ impl TweakToolApp {
 
                                         sub_card_frame(&palette).show(ui, |ui| {
                                             ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(tag)
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(tag)
+                                                            .monospace()
+                                                            .strong()
+                                                            .color(accent),
+                                                    )
+                                                    .extend(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&item.tweak_key)
+                                                            .monospace()
+                                                            .strong(),
+                                                    )
+                                                    .extend(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!(
+                                                            "{} -> {}",
+                                                            cur_str, item.proposed_value
+                                                        ))
                                                         .monospace()
-                                                        .strong()
                                                         .color(accent),
+                                                    )
+                                                    .extend(),
                                                 );
-                                                ui.label(
-                                                    egui::RichText::new(&item.tweak_key)
-                                                        .monospace()
-                                                        .strong(),
-                                                );
-                                                ui.label(
+                                            });
+                                            ui.add(
+                                                egui::Label::new(
                                                     egui::RichText::new(format!(
-                                                        "{} -> {}",
-                                                        cur_str, item.proposed_value
+                                                        "{}  ·  {}",
+                                                        item.path, val_name
                                                     ))
                                                     .monospace()
-                                                    .color(accent),
-                                                );
-                                            });
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&item.path)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(val_name)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.info_fg),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            });
+                                                    .small()
+                                                    .color(palette.text_muted),
+                                                )
+                                                .wrap(),
+                                            );
                                         });
                                         ui.add_space(4.0);
                                     }
@@ -5367,7 +5366,7 @@ impl TweakToolApp {
         let timer = self.timer_info.as_ref();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 16.0) / 9.0).max(22.0) as usize;
+            let outer_max_chars = ((ui.available_width() - 28.0) / 10.5).max(18.0) as usize;
             let title = tr_text_wrapped(
                 lang,
                 "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
@@ -5397,7 +5396,7 @@ impl TweakToolApp {
             let btn_text = tr_text(lang, "🔄 فحص التوافق الآن", "🔄 Run Audit");
 
             if ui.available_width() < 640.0 {
-                localized_strong(ui, &title);
+                localized_label_styled(ui, &title, true, |rt| rt.strong());
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     localized_label_styled(ui, &score_label, false, |rt| {
@@ -5523,9 +5522,14 @@ impl TweakToolApp {
 
                     if ui.available_width() < 580.0 {
                         ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(
-                                badge_color,
-                                egui::RichText::new(badge_str).monospace().strong(),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(badge_str)
+                                        .monospace()
+                                        .strong()
+                                        .color(badge_color),
+                                )
+                                .extend(),
                             );
                             localized_strong(ui, &check_title);
                         });
@@ -5951,8 +5955,11 @@ impl TweakToolApp {
                         };
 
                         let label = format!("{}: {}", r.name, ping_str);
-                        ui.colored_label(badge_color, label);
-                        ui.label("  ");
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(label).color(badge_color))
+                                .extend(),
+                        );
+                        ui.add_space(6.0);
                     }
                 });
             }
@@ -6359,7 +6366,7 @@ impl TweakToolApp {
                             .inner_margin(egui::Margin::symmetric(8.0, 4.0))
                             .show(ui, |ui| {
                                 let alert_max =
-                                    ((ui.available_width() - 16.0) / 7.5).max(32.0) as usize;
+                                    ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
                                 let alert_text = tr_text_wrapped(
                                     lang,
                                     &format!("⚠ {}", detail),
@@ -6584,11 +6591,14 @@ impl TweakToolApp {
                                                 };
 
                                                 ui.horizontal_wrapped(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(&ts)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&ts)
+                                                                .monospace()
+                                                                .small()
+                                                                .color(palette.text_muted),
+                                                        )
+                                                        .extend(),
                                                     );
                                                     ui.add_space(6.0);
                                                     localized_label_styled(
@@ -6627,11 +6637,14 @@ impl TweakToolApp {
 
                     // Detail Header
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(&snap.filename)
-                                .monospace()
-                                .strong()
-                                .color(palette.info_fg),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&snap.filename)
+                                    .monospace()
+                                    .strong()
+                                    .color(palette.info_fg),
+                            )
+                            .extend(),
                         );
                         ui.add_space(6.0);
                         if snap.is_corrupt() {
@@ -7086,6 +7099,7 @@ impl TweakToolApp {
                     );
                     localized_label(ui, &empty_text);
                 } else {
+                    let startup_row_max = ((ui.available_width() - 28.0) / 10.0).max(18.0) as usize;
                     egui::ScrollArea::vertical()
                         .max_height(250.0)
                         .show(ui, |ui| {
@@ -7100,7 +7114,7 @@ impl TweakToolApp {
                                 let row_text =
                                     format!("{}  {} ({})", status_badge, prog.name, prog.location);
                                 let row_label = if lang == AppLang::Arabic {
-                                    LocalizedText::shaped(row_text)
+                                    LocalizedText::shaped_wrapped(row_text, startup_row_max)
                                 } else {
                                     LocalizedText::plain(row_text)
                                 };
@@ -10938,8 +10952,28 @@ mod tests {
 
         let scale = 2.0_f32;
         ctx.set_pixels_per_point(scale);
-        let size = egui::vec2(512.0, 384.0);
         let raw_input = raw_input_for_dpi(1024.0, 768.0, scale);
+        let click_at_dpi = |app: &mut TweakToolApp, pos: egui::Pos2| {
+            let mut press = raw_input.clone();
+            press.events.push(egui::Event::PointerMoved(pos));
+            press.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(press, |ctx| app.render_ui(ctx));
+
+            let mut release = raw_input.clone();
+            release.events.push(egui::Event::PointerMoved(pos));
+            release.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            ctx.run(release, |ctx| app.render_ui(ctx))
+        };
 
         for lang in [AppLang::English, AppLang::Arabic] {
             app.set_lang(lang);
@@ -10961,7 +10995,7 @@ mod tests {
             };
             let btn_pos = find_text_center(&out.shapes, &btn_needle)
                 .expect("Header category toggle button must be visible");
-            let _ = click_at(&ctx, &mut app, size, btn_pos);
+            let _ = click_at_dpi(&mut app, btn_pos);
             assert!(
                 app.is_sidebar_open(),
                 "Clicking category toggle must open sidebar ({:?})",
@@ -10971,7 +11005,7 @@ mod tests {
             let out_open = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
             let btn_pos_open = find_text_center(&out_open.shapes, &btn_needle)
                 .expect("Header category toggle button must remain visible when open");
-            let _ = click_at(&ctx, &mut app, size, btn_pos_open);
+            let _ = click_at_dpi(&mut app, btn_pos_open);
             assert!(
                 !app.is_sidebar_open(),
                 "Clicking category toggle again must close sidebar ({:?})",

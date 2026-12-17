@@ -508,7 +508,7 @@ fn render_plan_review_window(
                                 let count = state.selected_keys.len();
                                 let title_size = if is_compact_modal { 15.0 } else { 17.0 };
                                 let title_max_chars =
-                                    ((modal_width - pad_x * 2.0 - 56.0) / 10.5).max(18.0) as usize;
+                                    ((modal_width - pad_x * 2.0 - 56.0) / 11.5).max(16.0) as usize;
                                 let (title_ar, title_en) = if state.confirm_mode {
                                     (
                                         format!("✅ مراجعة وتأكيد التعديلات ({} تعديل)", count),
@@ -741,10 +741,13 @@ fn render_plan_review_window(
                         .fill(palette.header_fill)
                         .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                         .show(ui, |ui| {
-                            let rp_label = tr_text(
+                            let rp_max_chars =
+                                ((modal_width - pad_x * 2.0 - 44.0) / 10.0).max(18.0) as usize;
+                            let rp_label = tr_text_wrapped(
                                 lang,
                                 "إنشاء نقطة استعادة نظام ويندوز قبل التطبيق",
                                 "Create a Windows System Restore point before applying",
+                                rp_max_chars,
                             );
                             let count = state.selected_keys.len();
                             let confirm_label = tr_text_lazy(
@@ -977,18 +980,21 @@ fn render_plan_item_card(
 ) {
     let def = find_tweak(&item.key);
     sub_card_frame(palette).show(ui, |ui| {
+        let title = if let Some(d) = def {
+            tr_text_wrapped(lang, d.name_ar, d.name_en, max_chars)
+        } else {
+            LocalizedText::plain(&item.key)
+        };
+        localized_label_styled(ui, &title, true, |rt| rt.strong());
         ui.horizontal_wrapped(|ui| {
-            let title = if let Some(d) = def {
-                tr_text(lang, d.name_ar, d.name_en)
-            } else {
-                LocalizedText::plain(&item.key)
-            };
-            localized_strong(ui, &title);
-            ui.label(
-                egui::RichText::new(format!("[{}]", item.key))
-                    .monospace()
-                    .size(11.5)
-                    .color(palette.accent_secondary),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("[{}]", item.key))
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.accent_secondary),
+                )
+                .extend(),
             );
 
             if let Some(d) = def {
@@ -1359,7 +1365,7 @@ fn render_restore_confirm_window(
                             ui.horizontal(|ui| {
                                 let title_size = if is_compact_modal { 14.5 } else { 16.5 };
                                 let title_max_chars =
-                                    ((modal_width - pad_x * 2.0 - 56.0) / 10.5).max(18.0) as usize;
+                                    ((modal_width - pad_x * 2.0 - 56.0) / 11.5).max(16.0) as usize;
                                 let title = tr_text_wrapped(
                                     lang,
                                     "⏮️ تأكيد استرجاع الإعدادات الافتراضية (Rollback)",
