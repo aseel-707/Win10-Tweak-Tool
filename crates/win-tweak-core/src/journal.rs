@@ -618,7 +618,48 @@ where
     Ok(())
 }
 
+/// Deliberately overinclusive proof of disjoint typed snapshot domains.
+/// Keep this mask in sync with the exact checker; do not filter owners here.
+fn overlap_domain_mask(snapshot: &Snapshot) -> u16 {
+    [
+        !snapshot.registry.is_empty(),
+        !snapshot.services.is_empty(),
+        !snapshot.bcd.is_empty(),
+        !snapshot.dns.is_empty(),
+        !snapshot.appx.is_empty(),
+        snapshot.tcp.is_some(),
+        snapshot.power.is_some(),
+        !snapshot.doh.is_empty(),
+        !snapshot.file_moves.is_empty(),
+    ]
+    .into_iter()
+    .enumerate()
+    .fold(0, |mask, (index, present)| {
+        mask | (u16::from(present) << index)
+    })
+}
+
 fn check_newer_snapshot_overlaps(
+    snapshot: &Snapshot,
+    newer_snap: &Snapshot,
+    selected_keys: &HashSet<&str>,
+    newer_restored_keys: &HashSet<&str>,
+    newer_filename: &str,
+) -> Result<()> {
+    // The caller checks nonselective, legacy, no-op and ordering gates first.
+    if overlap_domain_mask(snapshot) & overlap_domain_mask(newer_snap) == 0 {
+        return Ok(());
+    }
+    check_exact_newer_snapshot_overlaps(
+        snapshot,
+        newer_snap,
+        selected_keys,
+        newer_restored_keys,
+        newer_filename,
+    )
+}
+
+fn check_exact_newer_snapshot_overlaps(
     snapshot: &Snapshot,
     newer_snap: &Snapshot,
     selected_keys: &HashSet<&str>,
@@ -1093,12 +1134,9 @@ impl Journal {
     }
 
     /// Scans `snapshot_*.json` files in `dir` in descending filename order (newest first)
-    /// without creating `dir` if it does not exist. Reuses `Journal::read_json_snapshot` so
-    /// reparse-point checks and the 16 MiB size cap remain enforced.
+    /// without creating `dir` if it does not exist. Verify the directory once
+    /// while retaining typed snapshot and WAL validation for every entry.
     pub fn list_snapshots_in_dir(dir: &Path) -> Result<Vec<SnapshotSummary>> {
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
         if crate::cleaner::is_reparse_point(dir) {
             return Err(TweakError::Safety(format!(
                 "Refusing to scan snapshot directory through reparse point or symlink: {:?}",
@@ -1106,24 +1144,19 @@ impl Journal {
             )));
         }
 
-        let mut files = Vec::new();
-        for item in fs::read_dir(dir)?.flatten() {
-            let p = item.path();
-            let name = p
-                .file_name()
-                .and_then(|f| f.to_str())
-                .unwrap_or_default()
-                .to_string();
-            if name.starts_with("snapshot_") && name.ends_with(".json") {
-                files.push((name, p));
-            }
+        if !dir.try_exists()? {
+            return Ok(Vec::new());
         }
+        let verified_dir = crate::snapshot_security::VerifiedJournalDir::open(dir)?;
+        let mut files = Self::collect_rollback_snapshot_paths(
+            fs::read_dir(dir)?.map(|entry| entry.map(|item| item.path())),
+        )?;
 
         files.sort_by(|a, b| b.0.cmp(&a.0)); // Descending order (newest first)
 
         let mut summaries = Vec::with_capacity(files.len());
         for (filename, path) in files {
-            match Self::read_json_snapshot(&path) {
+            match Self::read_json_snapshot_in_dir(&verified_dir, &path) {
                 Ok(snap) => {
                     let pending_keys = pending_keys_for_snapshot(&snap);
                     let has_pending_ownerless =
@@ -2530,9 +2563,20 @@ impl Journal {
     }
 
     pub fn read_json_snapshot(path: &Path) -> Result<Snapshot> {
-        let file = crate::snapshot_security::open_verified_snapshot_file(path)?;
+        let verified_dir = crate::snapshot_security::VerifiedJournalDir::open_parent_of(path)?;
+        Self::read_json_snapshot_in_dir(&verified_dir, path)
+    }
+
+    fn read_json_snapshot_in_dir(
+        verified_dir: &crate::snapshot_security::VerifiedJournalDir,
+        path: &Path,
+    ) -> Result<Snapshot> {
+        // Keep the snapshot pinned while looking up and replaying its WAL.
+        let mut file = verified_dir.open_verified_snapshot_file(path)?;
         let mut bytes = Vec::new();
-        file.take(MAX_SNAPSHOT_BYTES + 1).read_to_end(&mut bytes)?;
+        (&mut file)
+            .take(MAX_SNAPSHOT_BYTES + 1)
+            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
             return Err(TweakError::Journal(format!(
                 "Snapshot {:?} exceeds maximum allowed size ({} bytes).",
@@ -2547,9 +2591,7 @@ impl Journal {
         let mut snapshot: Snapshot = serde_json::from_slice(slice)?;
 
         let wal_path = Self::wal_path_for(path);
-        if let Some(wal_file) =
-            crate::snapshot_security::open_verified_optional_wal_file(&wal_path)?
-        {
+        if let Some(wal_file) = verified_dir.open_verified_optional_wal_file(&wal_path)? {
             let remaining_budget = MAX_SNAPSHOT_BYTES.saturating_sub(bytes.len() as u64);
             let mut wal_bytes = Vec::new();
             wal_file
@@ -2912,8 +2954,8 @@ impl Journal {
                 "Finish the active transaction before restoring.".to_string(),
             ));
         }
-        let _dir_guards = if !self.is_dry_run() {
-            Some(crate::snapshot_security::verify_directory_for_journal(
+        let verified_dir = if !self.is_dry_run() {
+            Some(crate::snapshot_security::VerifiedJournalDir::open(
                 &self.snapshot_dir,
             )?)
         } else {
@@ -2924,8 +2966,14 @@ impl Journal {
         } else {
             None
         };
-        let mut outcome =
-            self.restore_snapshot_unlocked(snapshot_path, None, keys, startup_dir_override, None)?;
+        let mut outcome = self.restore_snapshot_unlocked(
+            snapshot_path,
+            None,
+            keys,
+            startup_dir_override,
+            None,
+            verified_dir.as_ref(),
+        )?;
         if keys.is_empty() && !self.is_dry_run() && outcome.snapshot.status != "Restored" {
             let done: HashSet<&str> = outcome
                 .snapshot
@@ -3044,6 +3092,7 @@ impl Journal {
         keys: &[String],
         startup_dir_override: Option<&Path>,
         newer_snapshots: Option<&[TrackedNewerSnapshot]>,
+        verified_dir: Option<&crate::snapshot_security::VerifiedJournalDir>,
     ) -> Result<RestoreSnapshotOutcome> {
         if self.is_active() {
             return Err(TweakError::Journal(
@@ -3053,7 +3102,7 @@ impl Journal {
 
         let mut snapshot = match preloaded {
             Some(s) => s,
-            None => Self::read_json_snapshot(snapshot_path)?,
+            None => Self::read_snapshot_with_optional_session(verified_dir, snapshot_path)?,
         };
         Self::validate_snapshot_for_restore_with_startup_dir(
             &snapshot,
@@ -3074,28 +3123,28 @@ impl Journal {
                 return Err(TweakError::Journal(blocked));
             }
         } else {
-            for item in fs::read_dir(&self.snapshot_dir)? {
-                let file_p = item?.path();
-                let f_name = file_p
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .unwrap_or_default();
-                if f_name.starts_with("snapshot_") && f_name.ends_with(".json") && f_name > filename
-                {
-                    let newer_snap = Self::read_json_snapshot(&file_p).map_err(|e| {
-                        TweakError::Journal(format!(
-                            "Cannot evaluate rollback safety because newer snapshot {} is corrupt: {}",
-                            f_name, e
-                        ))
-                    })?;
-                    Self::check_newer_snapshot_overlap(
-                        &snapshot,
-                        &newer_snap,
-                        f_name,
-                        keys,
-                        &selected_keys,
-                    )?;
+            let files = Self::collect_rollback_snapshot_paths(
+                fs::read_dir(&self.snapshot_dir)?.map(|entry| entry.map(|item| item.path())),
+            )?;
+            for (newer_name, file_p) in files {
+                let f_name = newer_name.as_str();
+                if f_name <= filename {
+                    continue;
                 }
+                let newer_snap = Self::read_snapshot_with_optional_session(verified_dir, &file_p)
+                    .map_err(|e| {
+                    TweakError::Journal(format!(
+                        "Cannot evaluate rollback safety because newer snapshot {} is corrupt: {}",
+                        f_name, e
+                    ))
+                })?;
+                Self::check_newer_snapshot_overlap(
+                    &snapshot,
+                    &newer_snap,
+                    f_name,
+                    keys,
+                    &selected_keys,
+                )?;
             }
         }
 
@@ -3568,9 +3617,38 @@ impl Journal {
             })
     }
 
+    fn collect_rollback_snapshot_paths(
+        items: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+    ) -> std::io::Result<Vec<(String, PathBuf)>> {
+        let mut files = Vec::new();
+        for item in items {
+            let path = item?;
+            let name = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or_default();
+            if name.starts_with("snapshot_") && name.ends_with(".json") {
+                files.push((name.to_owned(), path));
+            }
+        }
+        Ok(files)
+    }
+
+    fn read_snapshot_with_optional_session(
+        verified_dir: Option<&crate::snapshot_security::VerifiedJournalDir>,
+        path: &Path,
+    ) -> Result<Snapshot> {
+        match verified_dir {
+            Some(dir) if dir.contains_direct_child(path) => {
+                Self::read_json_snapshot_in_dir(dir, path)
+            }
+            _ => Self::read_json_snapshot(path),
+        }
+    }
+
     fn revert_inner(&self, keys: &[String], startup_dir_override: Option<&Path>) -> Result<usize> {
-        let _dir_guards = if !self.is_dry_run() {
-            Some(crate::snapshot_security::verify_directory_for_journal(
+        let verified_dir = if !self.is_dry_run() {
+            Some(crate::snapshot_security::VerifiedJournalDir::open(
                 &self.snapshot_dir,
             )?)
         } else {
@@ -3585,20 +3663,9 @@ impl Journal {
         let mut remaining = keys.to_vec();
         let mut restored_count = 0;
 
-        let mut files = Vec::new();
-        if let Ok(entries) = fs::read_dir(&self.snapshot_dir) {
-            for item in entries.flatten() {
-                let p = item.path();
-                let name = p
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                if name.starts_with("snapshot_") && name.ends_with(".json") {
-                    files.push((name, p));
-                }
-            }
-        }
+        let mut files = Self::collect_rollback_snapshot_paths(
+            fs::read_dir(&self.snapshot_dir)?.map(|entry| entry.map(|item| item.path())),
+        )?;
 
         files.sort_by(|a, b| b.0.cmp(&a.0)); // Descending order
 
@@ -3607,7 +3674,8 @@ impl Journal {
         let mut skipped_irreversible_provisioned_snapshots = 0usize;
 
         for (name, path) in files {
-            let snap = match Self::read_json_snapshot(&path) {
+            let snap = match Self::read_snapshot_with_optional_session(verified_dir.as_ref(), &path)
+            {
                 Ok(s) => s,
                 Err(e @ TweakError::Safety(_)) => return Err(e),
                 Err(e) => {
@@ -3734,6 +3802,7 @@ impl Journal {
                 restore_keys,
                 startup_dir_override,
                 Some(&newer_snapshots),
+                verified_dir.as_ref(),
             )?;
             let ownerless_restored = usize::from(
                 needs_full_restore
@@ -4464,6 +4533,118 @@ mod power_rollback_tests {
             pending_keys_for_snapshot(&v2),
             vec!["telemetry".to_string()]
         );
+    }
+
+    #[test]
+    fn test_verified_listing_checks_typed_bodies_and_committed_wal() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("snapshots");
+        let _journal = Journal::new(Some(dir.clone())).unwrap();
+        let fixture = Snapshot {
+            version: 3,
+            status: "Completed".into(),
+            ..Default::default()
+        };
+        let bad_wal = dir.join("snapshot_c_bad_wal.json");
+        let healthy = dir.join("snapshot_a_healthy.json");
+        for path in [&bad_wal, &healthy] {
+            fs::write(path, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        }
+        fs::write(Journal::wal_path_for(&bad_wal), b"{invalid}\n").unwrap();
+        // An unterminated tail is not a committed WAL record.
+        fs::write(Journal::wal_path_for(&healthy), b"{unfinished").unwrap();
+        let mut invalid_body = serde_json::to_value(&fixture).unwrap();
+        invalid_body["Notes"] = serde_json::json!(42);
+        fs::write(
+            dir.join("snapshot_b_invalid_body.json"),
+            serde_json::to_vec(&invalid_body).unwrap(),
+        )
+        .unwrap();
+
+        crate::snapshot_security::reset_test_security_counters();
+        let list = Journal::list_snapshots_in_dir(&dir).unwrap();
+        assert_eq!(crate::snapshot_security::test_dir_verify_count(), 1);
+        assert_eq!(crate::snapshot_security::test_wal_open_attempt_count(), 2);
+        assert_eq!(list.len(), 3);
+        assert!(list[0].is_corrupt());
+        assert!(list[1].is_corrupt());
+        assert!(!list[2].is_corrupt());
+    }
+
+    #[test]
+    fn test_rollback_path_collection_does_not_ignore_unreadable_entries() {
+        let entries = [
+            Ok(PathBuf::from("snapshot_valid.json")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "unreadable entry",
+            )),
+        ];
+        let error = Journal::collect_rollback_snapshot_paths(entries).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn test_disjoint_hint_matches_exact_typed_overlap_results() {
+        let mut registry = Snapshot::default();
+        registry.registry.insert(
+            "legacy-key".into(),
+            RegistrySnapshotEntry {
+                path: r"HKCU:\Software\Fixture".into(),
+                name: "Value".into(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".into()),
+                value: Some(serde_json::json!(1)),
+                owners: vec!["selected".into()],
+            },
+        );
+        let mut alias = registry.clone();
+        alias.registry["legacy-key"].path = r"HKEY_CURRENT_USER\Software\Fixture\".into();
+        let mut ownerless = alias.clone();
+        ownerless.registry["legacy-key"].owners.clear();
+        let mut ownerless_done = ownerless.clone();
+        ownerless_done.ownerless_reversible_restored = true;
+        let mut service = Snapshot::default();
+        service.services.insert(
+            "legacy-service-key".into(),
+            crate::models::ServiceSnapshotEntry {
+                name: "FixtureService".into(),
+                start_mode: "Auto".into(),
+                status: "Stopped".into(),
+                has_delayed_auto_start: false,
+                delayed_auto_start: 0,
+                owners: vec!["selected".into()],
+            },
+        );
+        assert_eq!(
+            overlap_domain_mask(&registry) & overlap_domain_mask(&service),
+            0
+        );
+        let snapshots = [
+            Snapshot::default(),
+            registry,
+            alias,
+            ownerless,
+            ownerless_done,
+            service,
+        ];
+        let selected = HashSet::from(["selected"]);
+        for older in &snapshots {
+            for newer in &snapshots {
+                for restored in [HashSet::new(), HashSet::from(["selected"])] {
+                    let filename = "snapshot_newer.json";
+                    let fast =
+                        check_newer_snapshot_overlaps(older, newer, &selected, &restored, filename)
+                            .map_err(|err| err.to_string());
+                    let exact = check_exact_newer_snapshot_overlaps(
+                        older, newer, &selected, &restored, filename,
+                    )
+                    .map_err(|err| err.to_string());
+                    assert_eq!(fast, exact);
+                }
+            }
+        }
     }
 
     #[test]
