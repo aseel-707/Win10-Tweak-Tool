@@ -507,8 +507,8 @@ fn render_plan_review_window(
                             ui.horizontal(|ui| {
                                 let count = state.selected_keys.len();
                                 let title_size = if is_compact_modal { 15.0 } else { 17.0 };
-                                let title_max_chars =
-                                    ((modal_width - pad_x * 2.0 - 56.0) / 11.5).max(16.0) as usize;
+                                let title_max_w = (modal_width - pad_x * 2.0 - 44.0).max(120.0);
+                                let title_max_chars = ((title_max_w - 8.0) / 11.5).max(16.0) as usize;
                                 let (title_ar, title_en) = if state.confirm_mode {
                                     (
                                         format!("✅ مراجعة وتأكيد التعديلات ({} تعديل)", count),
@@ -522,9 +522,18 @@ fn render_plan_review_window(
                                 };
                                 let title =
                                     tr_text_wrapped(lang, &title_ar, &title_en, title_max_chars);
-                                localized_label_styled(ui, &title, true, |rt| {
-                                    rt.strong().size(title_size)
-                                });
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(title_max_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        localized_label_styled(
+                                            ui,
+                                            &title,
+                                            lang != AppLang::Arabic,
+                                            |rt| rt.strong().size(title_size),
+                                        );
+                                    },
+                                );
 
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -545,7 +554,7 @@ fn render_plan_review_window(
 
                     // Compute dynamic body scroll height from modal height minus header, chrome, and footer
                     let footer_reserved = if is_compact_modal {
-                        if is_admin { 74.0 } else { 102.0 }
+                        if is_admin { 90.0 } else { 116.0 }
                     } else if is_admin {
                         58.0
                     } else {
@@ -1111,85 +1120,61 @@ fn render_diffs_tab(
 
     let filtered = filter_diff_items(report, *show_changed_only, diff_search);
 
-    // Scrollable Monospace Diff Table (scrolls both axes on narrow viewports)
+    // Scrollable Monospace Diff Table (stacked cards on narrow viewports, 4-column grid on wide viewports)
     sub_card_frame(palette).show(ui, |ui| {
-        egui::ScrollArea::both()
-            .id_salt("plan_diffs_table_scroll")
-            .max_height(table_max_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if filtered.is_empty() {
-                    let empty = tr_text(
-                        lang,
-                        "لا توجد فروقات سجل مطابقة للتصفية الحالية.",
-                        "No registry diffs match the current filter.",
-                    );
-                    localized_colored_label(ui, palette.muted_text, &empty);
-                } else {
-                    let min_col_w = if is_narrow { 52.0 } else { 70.0 };
-                    let col_gap = if is_narrow { 6.0 } else { 12.0 };
-                    let path_col_w = if is_narrow {
-                        (avail_w - 220.0).clamp(110.0, 220.0)
+        if avail_w < 580.0 {
+            egui::ScrollArea::vertical()
+                .id_salt("plan_diffs_table_scroll")
+                .max_height(table_max_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if filtered.is_empty() {
+                        let empty = tr_text(
+                            lang,
+                            "لا توجد فروقات سجل مطابقة للتصفية الحالية.",
+                            "No registry diffs match the current filter.",
+                        );
+                        localized_colored_label(ui, palette.muted_text, &empty);
                     } else {
-                        (avail_w - 300.0).clamp(180.0, 360.0)
-                    };
-                    egui::Grid::new("plan_registry_diffs_grid")
-                        .num_columns(4)
-                        .striped(true)
-                        .spacing([col_gap, 6.0])
-                        .min_col_width(min_col_w)
-                        .show(ui, |ui| {
-                            let h_tweak = tr_text(lang, "التعديل", "TWEAK");
-                            let h_path =
-                                tr_text(lang, "مسار السجل والقيمة", "REGISTRY PATH & VALUE");
-                            let h_cur = tr_text(lang, "الحالي", "CURRENT");
-                            let h_prop = tr_text(lang, "المقترح", "PROPOSED");
+                        for item in filtered {
+                            let val_name = if item.name.is_empty() {
+                                "(Default)"
+                            } else {
+                                item.name.as_str()
+                            };
+                            let full_path = format!("{}\\{}", item.path, val_name);
+                            let prop_str = format_diff_value(&item.proposed_value);
+                            let prop_color = if item.will_change {
+                                palette.accent_primary
+                            } else {
+                                palette.muted_text
+                            };
 
-                            localized_label_styled(ui, &h_tweak, false, |rt| {
-                                rt.strong().size(11.5).color(palette.muted_text)
-                            });
-                            localized_label_styled(ui, &h_path, false, |rt| {
-                                rt.strong().size(11.5).color(palette.muted_text)
-                            });
-                            localized_label_styled(ui, &h_cur, false, |rt| {
-                                rt.strong().size(11.5).color(palette.muted_text)
-                            });
-                            localized_label_styled(ui, &h_prop, false, |rt| {
-                                rt.strong().size(11.5).color(palette.muted_text)
-                            });
-                            ui.end_row();
-
-                            for item in filtered {
-                                ui.label(
-                                    egui::RichText::new(&item.tweak_key)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(palette.accent_secondary),
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&item.tweak_key)
+                                            .monospace()
+                                            .strong()
+                                            .size(12.0)
+                                            .color(palette.accent_secondary),
+                                    )
+                                    .extend(),
                                 );
-
-                                let val_name = if item.name.is_empty() {
-                                    "(Default)"
-                                } else {
-                                    item.name.as_str()
-                                };
-                                let full_path = format!("{}\\{}", item.path, val_name);
-                                ui.scope(|ui| {
-                                    ui.set_max_width(path_col_w);
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(full_path).monospace().size(12.0),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-
                                 match &item.current_value {
                                     Some(v) => {
-                                        ui.label(
-                                            egui::RichText::new(format_diff_value(v))
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "{} -> {}",
+                                                    format_diff_value(v),
+                                                    prop_str
+                                                ))
                                                 .monospace()
                                                 .size(12.0)
-                                                .color(palette.muted_text),
+                                                .color(prop_color),
+                                            )
+                                            .extend(),
                                         );
                                     }
                                     None => {
@@ -1197,37 +1182,146 @@ fn render_diffs_tab(
                                         localized_label_styled(ui, &not_set, false, |rt| {
                                             rt.italics().size(12.0).color(palette.muted_text)
                                         });
-                                    }
-                                }
-
-                                let prop_str = format_diff_value(&item.proposed_value);
-                                if item.will_change {
-                                    egui::Frame::none()
-                                        .fill(palette.proposed_fill)
-                                        .stroke(egui::Stroke::new(1.0, palette.proposed_border))
-                                        .rounding(egui::Rounding::same(4.0))
-                                        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(prop_str)
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("-> {}", prop_str))
                                                     .monospace()
                                                     .size(12.0)
-                                                    .color(palette.accent_primary),
-                                            );
-                                        });
-                                } else {
+                                                    .color(prop_color),
+                                            )
+                                            .extend(),
+                                        );
+                                    }
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(full_path)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(palette.muted_text),
+                                )
+                                .wrap(),
+                            );
+                            ui.separator();
+                        }
+                    }
+                });
+        } else {
+            egui::ScrollArea::both()
+                .id_salt("plan_diffs_table_scroll")
+                .max_height(table_max_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if filtered.is_empty() {
+                        let empty = tr_text(
+                            lang,
+                            "لا توجد فروقات سجل مطابقة للتصفية الحالية.",
+                            "No registry diffs match the current filter.",
+                        );
+                        localized_colored_label(ui, palette.muted_text, &empty);
+                    } else {
+                        let min_col_w = 70.0;
+                        let col_gap = 12.0;
+                        let path_col_w = (avail_w - 310.0).clamp(150.0, 360.0);
+                        egui::Grid::new("plan_registry_diffs_grid")
+                            .num_columns(4)
+                            .striped(true)
+                            .spacing([col_gap, 6.0])
+                            .min_col_width(min_col_w)
+                            .show(ui, |ui| {
+                                let h_tweak = tr_text(lang, "التعديل", "TWEAK");
+                                let h_path =
+                                    tr_text(lang, "مسار السجل والقيمة", "REGISTRY PATH & VALUE");
+                                let h_cur = tr_text(lang, "الحالي", "CURRENT");
+                                let h_prop = tr_text(lang, "المقترح", "PROPOSED");
+
+                                localized_label_styled(ui, &h_tweak, false, |rt| {
+                                    rt.strong().size(11.5).color(palette.muted_text)
+                                });
+                                localized_label_styled(ui, &h_path, false, |rt| {
+                                    rt.strong().size(11.5).color(palette.muted_text)
+                                });
+                                localized_label_styled(ui, &h_cur, false, |rt| {
+                                    rt.strong().size(11.5).color(palette.muted_text)
+                                });
+                                localized_label_styled(ui, &h_prop, false, |rt| {
+                                    rt.strong().size(11.5).color(palette.muted_text)
+                                });
+                                ui.end_row();
+
+                                for item in filtered {
                                     ui.label(
-                                        egui::RichText::new(prop_str)
+                                        egui::RichText::new(&item.tweak_key)
                                             .monospace()
                                             .size(12.0)
-                                            .color(palette.muted_text),
+                                            .color(palette.accent_secondary),
                                     );
+
+                                    let val_name = if item.name.is_empty() {
+                                        "(Default)"
+                                    } else {
+                                        item.name.as_str()
+                                    };
+                                    let full_path = format!("{}\\{}", item.path, val_name);
+                                    ui.scope(|ui| {
+                                        ui.set_max_width(path_col_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(full_path)
+                                                    .monospace()
+                                                    .size(12.0),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+
+                                    match &item.current_value {
+                                        Some(v) => {
+                                            ui.label(
+                                                egui::RichText::new(format_diff_value(v))
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(palette.muted_text),
+                                            );
+                                        }
+                                        None => {
+                                            let not_set = tr_text(lang, "<غير محدد>", "<Not Set>");
+                                            localized_label_styled(ui, &not_set, false, |rt| {
+                                                rt.italics().size(12.0).color(palette.muted_text)
+                                            });
+                                        }
+                                    }
+
+                                    let prop_str = format_diff_value(&item.proposed_value);
+                                    if item.will_change {
+                                        egui::Frame::none()
+                                            .fill(palette.proposed_fill)
+                                            .stroke(egui::Stroke::new(1.0, palette.proposed_border))
+                                            .rounding(egui::Rounding::same(4.0))
+                                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(prop_str)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(palette.accent_primary),
+                                                );
+                                            });
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(prop_str)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(palette.muted_text),
+                                        );
+                                    }
+                                    ui.end_row();
                                 }
-                                ui.end_row();
-                            }
-                        });
-                }
-            });
+                            });
+                    }
+                });
+        }
     });
 
     // Collapsible Non-Registry System Operations section
@@ -1349,17 +1443,27 @@ fn render_restore_confirm_window(
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let title_size = if is_compact_modal { 14.5 } else { 16.5 };
+                                let title_max_w = (modal_width - pad_x * 2.0 - 44.0).max(120.0);
                                 let title_max_chars =
-                                    ((modal_width - pad_x * 2.0 - 56.0) / 11.5).max(16.0) as usize;
+                                    ((title_max_w - 8.0) / 11.5).max(16.0) as usize;
                                 let title = tr_text_wrapped(
                                     lang,
                                     "⏮️ تأكيد استرجاع الإعدادات الافتراضية (Rollback)",
                                     "⏮️ Confirm Restore Defaults (Rollback)",
                                     title_max_chars,
                                 );
-                                localized_label_styled(ui, &title, true, |rt| {
-                                    rt.strong().size(title_size)
-                                });
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(title_max_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        localized_label_styled(
+                                            ui,
+                                            &title,
+                                            lang != AppLang::Arabic,
+                                            |rt| rt.strong().size(title_size),
+                                        );
+                                    },
+                                );
 
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),

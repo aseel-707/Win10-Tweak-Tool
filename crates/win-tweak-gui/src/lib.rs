@@ -4287,7 +4287,7 @@ impl TweakToolApp {
                 ui.separator();
 
                 // 3-column per-tweak table (dynamic height + horizontal scroll on narrow viewports)
-                let chrome_reserved = if is_compact_modal { 210.0 } else { 196.0 };
+                let chrome_reserved = if is_compact_modal { 224.0 } else { 196.0 };
                 let table_max_h = (modal_max_height - chrome_reserved).clamp(56.0, 320.0);
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(30, 32, 35))
@@ -4301,13 +4301,13 @@ impl TweakToolApp {
                             .show(ui, |ui| {
                                 let inner_table_w = (modal_width - pad_x * 2.0 - 40.0).max(240.0);
                                 let tweak_col_width = if is_compact_modal {
-                                    (inner_table_w * 0.28).clamp(88.0, 150.0)
+                                    (inner_table_w * 0.28).clamp(84.0, 145.0)
                                 } else {
                                     180.0
                                 };
                                 let tweak_max_chars = (tweak_col_width / 10.5).max(10.0) as usize;
                                 let detail_col_width = if is_compact_modal {
-                                    (inner_table_w - tweak_col_width - 96.0).max(140.0)
+                                    (inner_table_w - tweak_col_width - 110.0).max(120.0)
                                 } else {
                                     (inner_table_w - tweak_col_width - 130.0).max(180.0)
                                 };
@@ -6392,7 +6392,7 @@ impl TweakToolApp {
             max_chars,
         );
 
-        localized_heading(ui, &heading);
+        localized_label_styled(ui, &heading, lang != AppLang::Arabic, |rt| rt.heading());
         localized_label_styled(ui, &subtitle, true, |rt| rt.color(palette.text_muted));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
