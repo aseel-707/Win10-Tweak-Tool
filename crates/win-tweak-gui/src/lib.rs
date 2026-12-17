@@ -11182,7 +11182,9 @@ mod tests {
     fn test_display_batch_result_cannot_trigger_recovery() {
         use win_tweak_core::operations::BatchResultItem;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let missing_snapshot = std::env::temp_dir()
+            .join(format!("win-tweak-missing-fixture-{}", std::process::id()))
+            .join("snapshot_fixture_missing.json");
         let mut app = TweakToolApp::new_without_background_workers();
         app.is_admin = true;
         let result = BatchResult {
@@ -11210,7 +11212,7 @@ mod tests {
                     block_cause: None,
                 },
             ],
-            snapshot_path: Some(tmp.path().join("snapshot_fixture_missing.json")),
+            snapshot_path: Some(missing_snapshot),
             message: "Applied 1, Failed 1, Skipped 0.\ntelemetry: Denied".to_string(),
             title: "Apply".to_string(),
             icon: "Error".to_string(),
