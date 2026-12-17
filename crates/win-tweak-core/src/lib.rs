@@ -1,6 +1,7 @@
 pub mod allowlist;
 pub mod anticheat;
 pub mod bcd;
+pub mod bench_baseline;
 pub mod catalog;
 pub mod cleaner;
 pub mod crypto;
@@ -37,9 +38,10 @@ pub use cleaner::{
 };
 pub use crypto::{compute_sha256, verify_sha256};
 pub use daemon::{
-    get_current_process_memory_mb, install_ctrl_c_handler, restore_daemon_boosted_processes,
-    run_auto_boost_daemon, run_daemon_single_cycle, trim_all_background_working_sets,
-    trim_current_process_working_set, BoostedProcessInfo, DaemonConfig, DaemonEvent, DaemonState,
+    get_current_process_memory_mb, install_ctrl_c_handler, install_ctrl_c_signal_handler,
+    restore_daemon_boosted_processes, run_auto_boost_daemon, run_auto_boost_daemon_with_signal,
+    run_daemon_single_cycle, trim_all_background_working_sets, trim_current_process_working_set,
+    BoostedProcessInfo, DaemonConfig, DaemonEvent, DaemonState, DaemonStopSignal,
 };
 pub use error::{Result, TweakError};
 pub use hardware::{
