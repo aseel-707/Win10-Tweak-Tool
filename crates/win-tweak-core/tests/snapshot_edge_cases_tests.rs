@@ -839,6 +839,10 @@ fn snapshot_list_distinguishes_ownerless_full_restore_from_an_empty_snapshot() {
         std::fs::write(snaps.join(name), serde_json::to_vec(value).unwrap()).unwrap();
     };
     save("snapshot_000_pending.json", &snapshot);
+    snapshot.status = "PartiallyRestored".to_string();
+    snapshot.ownerless_reversible_restored = true;
+    save("snapshot_005_durable_marker.json", &snapshot);
+    snapshot.ownerless_reversible_restored = false;
     snapshot.status = "Restored".to_string();
     save("snapshot_001_restored.json", &snapshot);
     snapshot.status = "Completed".to_string();
@@ -858,7 +862,7 @@ fn snapshot_list_distinguishes_ownerless_full_restore_from_an_empty_snapshot() {
     save("snapshot_004_provisioned.json", &snapshot);
 
     let list = journal.list_snapshots().unwrap();
-    assert_eq!(list.len(), 5);
+    assert_eq!(list.len(), 6);
     assert!(list.iter().all(|entry| entry.pending_keys.is_empty()));
     for entry in list {
         let expected = entry.filename == "snapshot_000_pending.json";
