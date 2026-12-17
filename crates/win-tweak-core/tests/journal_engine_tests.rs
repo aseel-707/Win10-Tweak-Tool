@@ -1126,12 +1126,26 @@ fn test_non_exempt_snapshots_still_block_older_full_restore() {
             },
         ),
         (
-            "v3 InProgress",
-            win_tweak_core::models::Snapshot {
-                version: 3,
-                status: "InProgress".to_string(),
-                options: vec!["startup_item:Demo".to_string()],
-                ..win_tweak_core::models::Snapshot::default()
+            // Empty v3 InProgress snapshots are exempt; non-empty ones must still block.
+            "v3 InProgress (non-empty)",
+            {
+                let mut snap = win_tweak_core::models::Snapshot {
+                    version: 3,
+                    status: "InProgress".to_string(),
+                    options: vec!["startup_item:Demo".to_string()],
+                    ..win_tweak_core::models::Snapshot::default()
+                };
+                snap.file_moves.insert(
+                    "demo".to_string(),
+                    win_tweak_core::models::FileMoveSnapshotEntry {
+                        source: r"C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\demo.lnk"
+                            .to_string(),
+                        destination: r"C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\demo.lnk.disabled"
+                            .to_string(),
+                        owners: vec!["startup_item:Demo".to_string()],
+                    },
+                );
+                snap
             },
         ),
         (
