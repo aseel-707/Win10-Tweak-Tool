@@ -2448,8 +2448,8 @@ impl Journal {
 
         // Selective restores do not visit ownerless baselines. Keep those
         // snapshots pending until a successful full restore.
-        let ownerless_pending = snapshot.has_ownerless_entries()
-            && (!keys.is_empty() || !errors.is_empty());
+        let ownerless_pending =
+            snapshot.has_ownerless_entries() && (!keys.is_empty() || !errors.is_empty());
         if !ownerless_pending
             && snapshot
                 .options
