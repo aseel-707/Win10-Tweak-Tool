@@ -1248,6 +1248,26 @@ impl TweakToolApp {
         self.live_states.get(key).map(|s| s.status)
     }
 
+    /// Recomputes `(active, partial, inactive, blocked)` status bar counts across the
+    /// catalog using each tweak's effective live status so `last_apply_blocks` overrides
+    /// move tweaks out of their probed bucket instead of double-counting them.
+    fn effective_live_state_counts(&self) -> (usize, usize, usize, usize) {
+        let mut active = 0usize;
+        let mut partial = 0usize;
+        let mut inactive = 0usize;
+        let mut blocked = 0usize;
+        for def in catalog_slice() {
+            match self.effective_live_status(def.key) {
+                Some(TweakLiveStatus::Active) => active += 1,
+                Some(TweakLiveStatus::Partial) => partial += 1,
+                Some(TweakLiveStatus::Inactive) => inactive += 1,
+                Some(TweakLiveStatus::Blocked) => blocked += 1,
+                Some(TweakLiveStatus::ActionOnly | TweakLiveStatus::Error) | None => {}
+            }
+        }
+        (active, partial, inactive, blocked)
+    }
+
     fn start_live_state_probe(&mut self, ctx: Option<&egui::Context>, announce: bool) {
         if self.live_state_probing || (announce && self.is_busy) {
             return;
@@ -1804,12 +1824,10 @@ impl TweakToolApp {
                     if clears_busy {
                         self.is_busy = false;
                     }
-                    let active = report.active_count;
-                    let partial = report.partial_count;
-                    let inactive = report.inactive_count;
-                    let blocked = report.blocked_count + self.last_apply_blocks.len();
                     self.live_states = report.states.into_iter().collect();
                     if announce {
+                        let (active, partial, inactive, blocked) =
+                            self.effective_live_state_counts();
                         self.set_status(
                             format!(
                                 "تم تحديث حالة النظام: {} نشط، {} جزئي، {} غير نشط، {} محظور.",
@@ -10900,6 +10918,187 @@ mod tests {
         app.daemon.stop();
     }
 
+    fn make_live_state(key: &str, status: TweakLiveStatus) -> TweakLiveState {
+        TweakLiveState {
+            key: key.to_string(),
+            status,
+            scope: win_tweak_core::models::TweakScope::Hklm,
+            total_checks: 1,
+            matched_checks: usize::from(status == TweakLiveStatus::Active),
+            mismatched_checks: usize::from(status != TweakLiveStatus::Active),
+            block_cause: (status == TweakLiveStatus::Blocked)
+                .then_some(WriteBlockCause::GroupPolicy),
+            detail: None,
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_live_state_probed_status_counts_do_not_double_count_apply_blocks() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(90));
+        app.set_lang(AppLang::English);
+
+        let catalog = catalog_slice();
+        assert!(
+            catalog.len() >= 9,
+            "catalog must have at least 9 tweaks for overlapping status test"
+        );
+
+        // Assign deterministic probed statuses across the entire catalog so we also
+        // verify totals never exceed catalog.len().
+        // Indices 0..=8 cover every status both with and without last_apply_blocks overlap:
+        //   0: Active   + in last_apply_blocks  -> effective Blocked
+        //   1: Active   (untouched)             -> effective Active
+        //   2: Partial  + in last_apply_blocks  -> effective Blocked
+        //   3: Partial  (untouched)             -> effective Partial
+        //   4: Inactive + in last_apply_blocks  -> effective Blocked
+        //   5: Inactive (untouched)             -> effective Inactive
+        //   6: Blocked  + in last_apply_blocks  -> effective Blocked (must NOT double-count)
+        //   7: Blocked  (untouched)             -> effective Blocked
+        //   8: ActionOnly (untouched)           -> not in 4 buckets
+        //   9..: Inactive (untouched)           -> effective Inactive
+        let mut report = LiveStateReport::default();
+        for (idx, def) in catalog.iter().enumerate() {
+            let status = match idx {
+                0 | 1 => TweakLiveStatus::Active,
+                2 | 3 => TweakLiveStatus::Partial,
+                4 | 5 => TweakLiveStatus::Inactive,
+                6 | 7 => TweakLiveStatus::Blocked,
+                8 => TweakLiveStatus::ActionOnly,
+                _ => TweakLiveStatus::Inactive,
+            };
+            match status {
+                TweakLiveStatus::Active => report.active_count += 1,
+                TweakLiveStatus::Partial => report.partial_count += 1,
+                TweakLiveStatus::Inactive => report.inactive_count += 1,
+                TweakLiveStatus::ActionOnly => report.action_only_count += 1,
+                TweakLiveStatus::Blocked => report.blocked_count += 1,
+                TweakLiveStatus::Error => report.error_count += 1,
+            }
+            report
+                .states
+                .insert(def.key.to_string(), make_live_state(def.key, status));
+        }
+
+        // Pre-populate last_apply_blocks with entries overlapping Active, Partial, Inactive,
+        // and already-Blocked tweaks (plus a non-catalog key that must not inflate totals).
+        app.last_apply_blocks.clear();
+        for &idx in &[0usize, 2, 4, 6] {
+            app.last_apply_blocks.insert(
+                catalog[idx].key.to_string(),
+                (
+                    WriteBlockCause::GroupPolicy,
+                    "Blocked by Group Policy".to_string(),
+                ),
+            );
+        }
+        app.last_apply_blocks.insert(
+            "nonexistent_retired_key".to_string(),
+            (
+                WriteBlockCause::RevertedByOs,
+                "Stale non-catalog entry".to_string(),
+            ),
+        );
+
+        app.live_state_probing = true;
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::LiveStateProbed {
+            report,
+            announce: true,
+            clears_busy: true,
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.live_state_probing);
+        assert!(!app.is_busy);
+
+        let expected_active = 1; // idx 1
+        let expected_partial = 1; // idx 3
+        let expected_inactive = 1 + (catalog.len() - 9); // idx 5 + idx 9..
+        let expected_blocked = 5; // idx 0, 2, 4, 6 (overlapped), 7 (probed Blocked)
+
+        assert_eq!(
+            app.effective_live_state_counts(),
+            (
+                expected_active,
+                expected_partial,
+                expected_inactive,
+                expected_blocked,
+            )
+        );
+        // Every catalog tweak is counted in at most one bucket (idx 8 is ActionOnly).
+        assert_eq!(
+            expected_active + expected_partial + expected_inactive + expected_blocked,
+            catalog.len() - 1
+        );
+        assert!(
+            expected_active + expected_partial + expected_inactive + expected_blocked
+                <= catalog.len()
+        );
+
+        let expected_en = format!(
+            "System state refreshed: {} active, {} partial, {} inactive, {} blocked.",
+            expected_active, expected_partial, expected_inactive, expected_blocked
+        );
+        let expected_ar = format!(
+            "تم تحديث حالة النظام: {} نشط، {} جزئي، {} غير نشط، {} محظور.",
+            expected_active, expected_partial, expected_inactive, expected_blocked
+        );
+        assert_eq!(app.status_message, expected_en);
+        assert_eq!(
+            app.status_bilingual.as_ref(),
+            Some(&(expected_ar, expected_en))
+        );
+    }
+
+    #[test]
+    fn test_live_state_probed_all_blocked_overlap_never_exceeds_catalog_size() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(90));
+        app.set_lang(AppLang::English);
+
+        let catalog = catalog_slice();
+        let mut report = LiveStateReport::default();
+        app.last_apply_blocks.clear();
+
+        // Mark every catalog tweak as both probed Blocked and present in last_apply_blocks.
+        for def in catalog {
+            report.blocked_count += 1;
+            report.states.insert(
+                def.key.to_string(),
+                make_live_state(def.key, TweakLiveStatus::Blocked),
+            );
+            app.last_apply_blocks.insert(
+                def.key.to_string(),
+                (
+                    WriteBlockCause::DefenderTamperProtection,
+                    "Tamper Protection".to_string(),
+                ),
+            );
+        }
+
+        let _ = app.worker_tx.send(WorkerMessage::LiveStateProbed {
+            report,
+            announce: true,
+            clears_busy: false,
+        });
+        app.poll_worker_results(None);
+
+        let (active, partial, inactive, blocked) = app.effective_live_state_counts();
+        assert_eq!(
+            (active, partial, inactive, blocked),
+            (0, 0, 0, catalog.len())
+        );
+        assert_eq!(
+            app.status_message,
+            format!(
+                "System state refreshed: 0 active, 0 partial, 0 inactive, {} blocked.",
+                catalog.len()
+            )
+        );
+    }
+
     struct TempFontsDir {
         path: std::path::PathBuf,
     }
@@ -11041,7 +11240,10 @@ mod tests {
         let empty_dir = TempFontsDir::new("empty");
         let bundled = egui::FontDefinitions::default();
         assert!(!bundled.font_data.is_empty());
-        for dir in [empty_dir.path.clone(), empty_dir.path.join("does_not_exist")] {
+        for dir in [
+            empty_dir.path.clone(),
+            empty_dir.path.join("does_not_exist"),
+        ] {
             let mut fonts = load_primary_windows_fonts(&dir);
             assert!(!merge_secondary_windows_fonts(&mut fonts, &dir));
             assert_eq!(fonts.families, bundled.families);
