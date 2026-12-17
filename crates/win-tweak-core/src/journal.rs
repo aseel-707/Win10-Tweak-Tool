@@ -206,10 +206,162 @@ struct ActiveSnapshot {
     base_snapshot_bytes: u64,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SnapshotHeader {
+    version: u32,
+    created_at: String,
+    status: String,
+    options: Vec<String>,
+    #[serde(default)]
+    restored_keys: Vec<String>,
+}
+
+fn canonical_registry_map_key(key: &str) -> String {
+    if let Some((p, n)) = key.split_once('|') {
+        canonical_registry_id(p, n)
+    } else {
+        key.to_ascii_lowercase()
+    }
+}
+
+/// Compact representation of a newer snapshot's unrestored targets and flags needed by
+/// `check_newer_snapshot_overlap`, avoiding retaining full `Snapshot` bodies in memory.
+struct NewerSnapshotOverlapIndex {
+    version: u32,
+    is_restored: bool,
+    is_empty_failed_batch: bool,
+    unrestored_registry: HashSet<String>,
+    unrestored_services: HashSet<String>,
+    unrestored_bcd: HashSet<String>,
+    unrestored_dns_aliases: HashSet<String>,
+    unrestored_dns_guids: HashSet<String>,
+    unrestored_appx: HashSet<String>,
+    unrestored_doh: HashSet<String>,
+    has_unrestored_tcp: bool,
+    has_unrestored_power: bool,
+}
+
+impl NewerSnapshotOverlapIndex {
+    fn from_snapshot(snap: &Snapshot) -> Self {
+        let is_restored = snap.status == "Restored";
+        let is_empty_failed_batch = snap.version == 3
+            && snap.status == "CompletedWithErrors"
+            && snap.options.is_empty()
+            && snap.registry.is_empty()
+            && snap.services.is_empty()
+            && snap.dns.is_empty()
+            && snap.doh.is_empty()
+            && snap.file_moves.is_empty()
+            && snap.bcd.is_empty()
+            && snap.appx.is_empty()
+            && snap.power.is_none()
+            && snap.tcp.is_none();
+
+        if is_restored || is_empty_failed_batch || snap.version != 3 {
+            return Self {
+                version: snap.version,
+                is_restored,
+                is_empty_failed_batch,
+                unrestored_registry: HashSet::new(),
+                unrestored_services: HashSet::new(),
+                unrestored_bcd: HashSet::new(),
+                unrestored_dns_aliases: HashSet::new(),
+                unrestored_dns_guids: HashSet::new(),
+                unrestored_appx: HashSet::new(),
+                unrestored_doh: HashSet::new(),
+                has_unrestored_tcp: false,
+                has_unrestored_power: false,
+            };
+        }
+
+        let newer_restored_keys: HashSet<&str> =
+            snap.restored_keys.iter().map(String::as_str).collect();
+
+        let mut unrestored_registry = HashSet::new();
+        for (k, entry) in &snap.registry {
+            if has_unrestored_owner(&entry.owners, &newer_restored_keys) {
+                unrestored_registry.insert(canonical_registry_map_key(k));
+            }
+        }
+
+        let mut unrestored_services = HashSet::new();
+        for (k, entry) in &snap.services {
+            if has_unrestored_owner(&entry.owners, &newer_restored_keys) {
+                unrestored_services.insert(k.to_ascii_lowercase());
+            }
+        }
+
+        let mut unrestored_bcd = HashSet::new();
+        for (k, entry) in &snap.bcd {
+            if has_unrestored_owner(&entry.owners, &newer_restored_keys) {
+                unrestored_bcd.insert(k.to_ascii_lowercase());
+            }
+        }
+
+        let mut unrestored_dns_aliases = HashSet::new();
+        let mut unrestored_dns_guids = HashSet::new();
+        for entry in snap.dns.values() {
+            if has_unrestored_owner(&entry.owners, &newer_restored_keys) {
+                unrestored_dns_aliases.insert(entry.interface_alias.to_ascii_lowercase());
+                if !entry.interface_guid.is_empty() {
+                    unrestored_dns_guids.insert(entry.interface_guid.to_ascii_lowercase());
+                }
+            }
+        }
+
+        let mut unrestored_appx = HashSet::new();
+        for (k, entry) in &snap.appx {
+            if has_unrestored_owner(&entry.owners, &newer_restored_keys) {
+                unrestored_appx.insert(k.to_ascii_lowercase());
+                unrestored_appx.insert(entry.package_name.to_ascii_lowercase());
+                if !entry.package_family_name.is_empty() {
+                    unrestored_appx.insert(entry.package_family_name.to_ascii_lowercase());
+                }
+            }
+        }
+
+        let mut unrestored_doh = HashSet::new();
+        for (k, entry) in &snap.doh {
+            if has_unrestored_owner(&entry.owners, &newer_restored_keys) {
+                unrestored_doh.insert(k.to_ascii_lowercase());
+                unrestored_doh.insert(entry.server_address.to_ascii_lowercase());
+            }
+        }
+
+        let has_unrestored_tcp = snap
+            .tcp
+            .as_ref()
+            .is_some_and(|t| has_unrestored_owner(&t.owners, &newer_restored_keys));
+
+        let has_unrestored_power = snap.power.as_ref().is_some_and(|p| {
+            has_unrestored_owner(&p.owners, &newer_restored_keys)
+                || p.settings
+                    .values()
+                    .any(|s| has_unrestored_owner(&s.owners, &newer_restored_keys))
+        });
+
+        Self {
+            version: snap.version,
+            is_restored,
+            is_empty_failed_batch,
+            unrestored_registry,
+            unrestored_services,
+            unrestored_bcd,
+            unrestored_dns_aliases,
+            unrestored_dns_guids,
+            unrestored_appx,
+            unrestored_doh,
+            has_unrestored_tcp,
+            has_unrestored_power,
+        }
+    }
+}
+
 enum TrackedNewerSnapshot {
-    Loaded {
+    Indexed {
         filename: String,
-        snapshot: Box<Snapshot>,
+        overlaps: Box<NewerSnapshotOverlapIndex>,
     },
     Corrupt {
         filename: String,
@@ -244,33 +396,28 @@ fn has_unrestored_owner(owners: &[String], restored_keys: &HashSet<&str>) -> boo
     owners.iter().any(|o| !restored_keys.contains(o.as_str()))
 }
 
-fn check_collection_overlaps<'a, 'b, T, I, FOwners, FFind, FLabel>(
+fn check_collection_overlaps<'a, T, I, FOwners, FMatches, FLabel>(
     entries: I,
     selected_keys: &HashSet<&str>,
-    newer_restored_keys: &HashSet<&str>,
     newer_filename: &str,
     owners: FOwners,
-    find_newer: FFind,
+    matches_newer: FMatches,
     label: FLabel,
 ) -> Result<()>
 where
-    T: 'a + 'b,
+    T: 'a,
     I: IntoIterator<Item = &'a T>,
     FOwners: Fn(&T) -> &[String],
-    FFind: Fn(&T) -> Option<&'b T>,
+    FMatches: Fn(&T) -> bool,
     FLabel: Fn(&T) -> String,
 {
     for entry in entries {
-        if has_selected_owner(owners(entry), selected_keys) {
-            if let Some(newer_entry) = find_newer(entry) {
-                if has_unrestored_owner(owners(newer_entry), newer_restored_keys) {
-                    return Err(TweakError::Journal(format!(
-                        "Restore newer dependent options first: {} ({}).",
-                        newer_filename,
-                        label(entry)
-                    )));
-                }
-            }
+        if has_selected_owner(owners(entry), selected_keys) && matches_newer(entry) {
+            return Err(TweakError::Journal(format!(
+                "Restore newer dependent options first: {} ({}).",
+                newer_filename,
+                label(entry)
+            )));
         }
     }
     Ok(())
@@ -278,19 +425,21 @@ where
 
 fn check_newer_snapshot_overlaps(
     snapshot: &Snapshot,
-    newer_snap: &Snapshot,
+    newer_overlaps: &NewerSnapshotOverlapIndex,
     selected_keys: &HashSet<&str>,
-    newer_restored_keys: &HashSet<&str>,
     newer_filename: &str,
 ) -> Result<()> {
     // 1. Check registry overlaps
     check_collection_overlaps(
         snapshot.registry.values(),
         selected_keys,
-        newer_restored_keys,
         newer_filename,
         |entry| &entry.owners,
-        |entry| newer_snap.find_registry_entry(&entry.path, &entry.name),
+        |entry| {
+            newer_overlaps
+                .unrestored_registry
+                .contains(&canonical_registry_id(&entry.path, &entry.name))
+        },
         |_| "Registry".to_string(),
     )?;
 
@@ -298,10 +447,13 @@ fn check_newer_snapshot_overlaps(
     check_collection_overlaps(
         snapshot.services.values(),
         selected_keys,
-        newer_restored_keys,
         newer_filename,
         |entry| &entry.owners,
-        |entry| newer_snap.find_service_entry(&entry.name),
+        |entry| {
+            newer_overlaps
+                .unrestored_services
+                .contains(&entry.name.to_ascii_lowercase())
+        },
         |entry| format!("Service {}", entry.name),
     )?;
 
@@ -309,10 +461,13 @@ fn check_newer_snapshot_overlaps(
     check_collection_overlaps(
         snapshot.bcd.values(),
         selected_keys,
-        newer_restored_keys,
         newer_filename,
         |entry| &entry.owners,
-        |entry| newer_snap.find_bcd_entry(&entry.name),
+        |entry| {
+            newer_overlaps
+                .unrestored_bcd
+                .contains(&entry.name.to_ascii_lowercase())
+        },
         |entry| format!("BCD {}", entry.name),
     )?;
 
@@ -320,19 +475,16 @@ fn check_newer_snapshot_overlaps(
     check_collection_overlaps(
         snapshot.dns.values(),
         selected_keys,
-        newer_restored_keys,
         newer_filename,
         |entry| &entry.owners,
         |entry| {
-            newer_snap.dns.values().find(|newer| {
-                newer
-                    .interface_alias
-                    .eq_ignore_ascii_case(&entry.interface_alias)
-                    || (!entry.interface_guid.is_empty()
-                        && newer
-                            .interface_guid
-                            .eq_ignore_ascii_case(&entry.interface_guid))
-            })
+            newer_overlaps
+                .unrestored_dns_aliases
+                .contains(&entry.interface_alias.to_ascii_lowercase())
+                || (!entry.interface_guid.is_empty()
+                    && newer_overlaps
+                        .unrestored_dns_guids
+                        .contains(&entry.interface_guid.to_ascii_lowercase()))
         },
         |entry| format!("DNS {}", entry.interface_alias),
     )?;
@@ -341,39 +493,37 @@ fn check_newer_snapshot_overlaps(
     check_collection_overlaps(
         snapshot.appx.values(),
         selected_keys,
-        newer_restored_keys,
         newer_filename,
         |entry| &entry.owners,
-        |entry| newer_snap.find_appx_entry(&entry.package_name),
+        |entry| {
+            newer_overlaps
+                .unrestored_appx
+                .contains(&entry.package_name.to_ascii_lowercase())
+        },
         |entry| format!("AppX {}", entry.package_name),
     )?;
 
     // 6. Check TCP global settings overlaps
-    if let (Some(tcp_entry), Some(newer_tcp)) = (&snapshot.tcp, &newer_snap.tcp) {
-        if has_selected_owner(&tcp_entry.owners, selected_keys)
-            && has_unrestored_owner(&newer_tcp.owners, newer_restored_keys)
-        {
-            return Err(TweakError::Journal(format!(
-                "Restore newer dependent options first: {} (TCP Global Settings).",
-                newer_filename
-            )));
+    if newer_overlaps.has_unrestored_tcp {
+        if let Some(tcp_entry) = &snapshot.tcp {
+            if has_selected_owner(&tcp_entry.owners, selected_keys) {
+                return Err(TweakError::Journal(format!(
+                    "Restore newer dependent options first: {} (TCP Global Settings).",
+                    newer_filename
+                )));
+            }
         }
     }
 
     // 7. Check Power overlaps
-    if let (Some(power_snap), Some(newer_power)) = (&snapshot.power, &newer_snap.power) {
-        let has_selected = has_selected_owner(&power_snap.owners, selected_keys)
-            || power_snap
-                .settings
-                .values()
-                .any(|s| has_selected_owner(&s.owners, selected_keys));
-        if has_selected {
-            let has_unrestored = has_unrestored_owner(&newer_power.owners, newer_restored_keys)
-                || newer_power
+    if newer_overlaps.has_unrestored_power {
+        if let Some(power_snap) = &snapshot.power {
+            let has_selected = has_selected_owner(&power_snap.owners, selected_keys)
+                || power_snap
                     .settings
                     .values()
-                    .any(|s| has_unrestored_owner(&s.owners, newer_restored_keys));
-            if has_unrestored {
+                    .any(|s| has_selected_owner(&s.owners, selected_keys));
+            if has_selected {
                 return Err(TweakError::Journal(format!(
                     "Restore newer dependent options first: {} (Power policy changes).",
                     newer_filename
@@ -386,10 +536,13 @@ fn check_newer_snapshot_overlaps(
     check_collection_overlaps(
         snapshot.doh.values(),
         selected_keys,
-        newer_restored_keys,
         newer_filename,
         |entry| &entry.owners,
-        |entry| newer_snap.find_doh_entry(&entry.server_address),
+        |entry| {
+            newer_overlaps
+                .unrestored_doh
+                .contains(&entry.server_address.to_ascii_lowercase())
+        },
         |entry| format!("DoH {}", entry.server_address),
     )?;
 
@@ -567,18 +720,21 @@ impl Journal {
     }
 
     /// Scans `snapshot_*.json` files in `dir` in descending filename order (newest first)
-    /// without creating `dir` if it does not exist. Reuses `Journal::read_json_snapshot` so
-    /// reparse-point checks and the 16 MiB size cap remain enforced.
+    /// without creating `dir` if it does not exist. Verifies and pins `dir` once per scan,
+    /// opens each snapshot through that verified session, validates full JSON syntax within
+    /// the 16 MiB cap, and parses only header fields without probing `.wal` sidecars.
     pub fn list_snapshots_in_dir(dir: &Path) -> Result<Vec<SnapshotSummary>> {
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
         if crate::cleaner::is_reparse_point(dir) {
             return Err(TweakError::Safety(format!(
                 "Refusing to scan snapshot directory through reparse point or symlink: {:?}",
                 dir
             )));
         }
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+
+        let verified_dir = crate::snapshot_security::VerifiedJournalDir::open(dir)?;
 
         let mut files = Vec::new();
         for item in fs::read_dir(dir)?.flatten() {
@@ -597,22 +753,22 @@ impl Journal {
 
         let mut summaries = Vec::with_capacity(files.len());
         for (filename, path) in files {
-            match Self::read_json_snapshot(&path) {
-                Ok(snap) => {
-                    let pending_keys: Vec<String> = snap
+            match Self::read_snapshot_header_in_dir(&verified_dir, &path) {
+                Ok(header) => {
+                    let pending_keys: Vec<String> = header
                         .options
                         .iter()
-                        .filter(|o| !snap.restored_keys.contains(o))
+                        .filter(|o| !header.restored_keys.contains(o))
                         .cloned()
                         .collect();
                     summaries.push(SnapshotSummary {
                         filename,
                         path,
-                        created_at: Some(snap.created_at),
-                        version: Some(snap.version),
-                        status: snap.status,
-                        options: snap.options,
-                        restored_keys: snap.restored_keys,
+                        created_at: Some(header.created_at),
+                        version: Some(header.version),
+                        status: header.status,
+                        options: header.options,
+                        restored_keys: header.restored_keys,
                         pending_keys,
                         error: None,
                     });
@@ -1445,6 +1601,15 @@ impl Journal {
     }
 
     fn write_snapshot_to_disk(&self, path: &Path, snapshot: &Snapshot) -> Result<u64> {
+        self.write_snapshot_to_disk_in_dir(path, snapshot, None)
+    }
+
+    fn write_snapshot_to_disk_in_dir(
+        &self,
+        path: &Path,
+        snapshot: &Snapshot,
+        verified_dir: Option<&crate::snapshot_security::VerifiedJournalDir>,
+    ) -> Result<u64> {
         if crate::cleaner::is_reparse_point(path) {
             return Err(TweakError::Safety(format!(
                 "Refusing to overwrite snapshot reparse point: {:?}",
@@ -1453,7 +1618,13 @@ impl Journal {
         }
 
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let _parent_guards = crate::snapshot_security::verify_directory_for_journal(parent)?;
+        let _parent_guards = if verified_dir.is_some_and(|vd| vd.contains_direct_child(path)) {
+            None
+        } else {
+            Some(crate::snapshot_security::verify_directory_for_journal(
+                parent,
+            )?)
+        };
         let temp_name = format!(".snapshot_{}.tmp", Uuid::new_v4().simple());
         let temp_path = parent.join(temp_name);
 
@@ -1504,8 +1675,7 @@ impl Journal {
         Ok(())
     }
 
-    pub fn read_json_snapshot(path: &Path) -> Result<Snapshot> {
-        let file = crate::snapshot_security::open_verified_snapshot_file(path)?;
+    fn read_bounded_snapshot_bytes(file: fs::File, path: &Path) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         file.take(MAX_SNAPSHOT_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
@@ -1514,32 +1684,56 @@ impl Journal {
                 path, MAX_SNAPSHOT_BYTES
             )));
         }
-        let slice = if bytes.starts_with(b"\xef\xbb\xbf") {
-            &bytes[3..]
-        } else {
-            &bytes[..]
-        };
-        let mut snapshot: Snapshot = serde_json::from_slice(slice)?;
+        Ok(bytes)
+    }
 
-        let wal_path = Self::wal_path_for(path);
-        if let Some(wal_file) =
-            crate::snapshot_security::open_verified_optional_wal_file(&wal_path)?
-        {
-            let remaining_budget = MAX_SNAPSHOT_BYTES.saturating_sub(bytes.len() as u64);
-            let mut wal_bytes = Vec::new();
-            wal_file
-                .take(remaining_budget + 1)
-                .read_to_end(&mut wal_bytes)?;
-            if wal_bytes.len() as u64 > remaining_budget {
-                return Err(TweakError::Journal(format!(
-                    "Combined snapshot and WAL {:?} exceeds maximum allowed size ({} bytes).",
-                    wal_path, MAX_SNAPSHOT_BYTES
-                )));
+    fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+        bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+    }
+
+    fn read_snapshot_header_in_dir(
+        verified_dir: &crate::snapshot_security::VerifiedJournalDir,
+        path: &Path,
+    ) -> Result<SnapshotHeader> {
+        let file = verified_dir.open_verified_snapshot_file(path)?;
+        let bytes = Self::read_bounded_snapshot_bytes(file, path)?;
+        let header: SnapshotHeader = serde_json::from_slice(Self::strip_utf8_bom(&bytes))?;
+        Ok(header)
+    }
+
+    fn read_json_snapshot_in_dir(
+        verified_dir: &crate::snapshot_security::VerifiedJournalDir,
+        path: &Path,
+        maybe_has_wal: bool,
+    ) -> Result<Snapshot> {
+        let file = verified_dir.open_verified_snapshot_file(path)?;
+        let bytes = Self::read_bounded_snapshot_bytes(file, path)?;
+        let mut snapshot: Snapshot = serde_json::from_slice(Self::strip_utf8_bom(&bytes))?;
+
+        if maybe_has_wal {
+            let wal_path = Self::wal_path_for(path);
+            if let Some(wal_file) = verified_dir.open_verified_optional_wal_file(&wal_path)? {
+                let remaining_budget = MAX_SNAPSHOT_BYTES.saturating_sub(bytes.len() as u64);
+                let mut wal_bytes = Vec::new();
+                wal_file
+                    .take(remaining_budget + 1)
+                    .read_to_end(&mut wal_bytes)?;
+                if wal_bytes.len() as u64 > remaining_budget {
+                    return Err(TweakError::Journal(format!(
+                        "Combined snapshot and WAL {:?} exceeds maximum allowed size ({} bytes).",
+                        wal_path, MAX_SNAPSHOT_BYTES
+                    )));
+                }
+                Self::replay_wal_bytes(&mut snapshot, &wal_bytes)?;
             }
-            Self::replay_wal_bytes(&mut snapshot, &wal_bytes)?;
         }
 
         Ok(snapshot)
+    }
+
+    pub fn read_json_snapshot(path: &Path) -> Result<Snapshot> {
+        let verified_dir = crate::snapshot_security::VerifiedJournalDir::open_parent_of(path)?;
+        Self::read_json_snapshot_in_dir(&verified_dir, path, true)
     }
 
     fn parse_allowed_service_startup_mode(start_mode: &str, status: &str) -> Option<Option<u32>> {
@@ -1872,8 +2066,8 @@ impl Journal {
                 "Finish the active transaction before restoring.".to_string(),
             ));
         }
-        let _dir_guards = if !self.is_dry_run() {
-            Some(crate::snapshot_security::verify_directory_for_journal(
+        let verified_dir = if !self.is_dry_run() {
+            Some(crate::snapshot_security::VerifiedJournalDir::open(
                 &self.snapshot_dir,
             )?)
         } else {
@@ -1884,54 +2078,36 @@ impl Journal {
         } else {
             None
         };
-        self.restore_snapshot_unlocked(snapshot_path, None, keys, startup_dir_override, None)
-            .map(|_| ())
+        self.restore_snapshot_unlocked(
+            snapshot_path,
+            None,
+            keys,
+            startup_dir_override,
+            None,
+            verified_dir.as_ref(),
+        )
+        .map(|_| ())
     }
 
     fn check_newer_snapshot_overlap(
         snapshot: &Snapshot,
-        newer_snap: &Snapshot,
+        newer_overlaps: &NewerSnapshotOverlapIndex,
         f_name: &str,
         keys: &[String],
         selected_keys: &HashSet<&str>,
     ) -> Result<()> {
         // An empty failed batch has no baseline to undo. It must not block
         // a full restore of the preceding transaction.
-        if newer_snap.status == "Restored"
-            || (newer_snap.version == 3
-                && newer_snap.status == "CompletedWithErrors"
-                && newer_snap.options.is_empty()
-                && newer_snap.registry.is_empty()
-                && newer_snap.services.is_empty()
-                && newer_snap.dns.is_empty()
-                && newer_snap.doh.is_empty()
-                && newer_snap.file_moves.is_empty()
-                && newer_snap.bcd.is_empty()
-                && newer_snap.appx.is_empty()
-                && newer_snap.power.is_none()
-                && newer_snap.tcp.is_none())
-        {
+        if newer_overlaps.is_restored || newer_overlaps.is_empty_failed_batch {
             return Ok(());
         }
-        if keys.is_empty() || newer_snap.version != 3 {
+        if keys.is_empty() || newer_overlaps.version != 3 {
             return Err(TweakError::Journal(format!(
                 "Restore newer snapshot first: {f_name}"
             )));
         }
 
-        let newer_restored_keys: HashSet<&str> = newer_snap
-            .restored_keys
-            .iter()
-            .map(String::as_str)
-            .collect();
-
-        check_newer_snapshot_overlaps(
-            snapshot,
-            newer_snap,
-            selected_keys,
-            &newer_restored_keys,
-            f_name,
-        )
+        check_newer_snapshot_overlaps(snapshot, newer_overlaps, selected_keys, f_name)
     }
 
     fn restore_snapshot_unlocked(
@@ -1941,6 +2117,7 @@ impl Journal {
         keys: &[String],
         startup_dir_override: Option<&Path>,
         newer_snapshots: Option<&[TrackedNewerSnapshot]>,
+        verified_dir: Option<&crate::snapshot_security::VerifiedJournalDir>,
     ) -> Result<Snapshot> {
         if self.is_active() {
             return Err(TweakError::Journal(
@@ -1950,7 +2127,12 @@ impl Journal {
 
         let mut snapshot = match preloaded {
             Some(s) => s,
-            None => Self::read_json_snapshot(snapshot_path)?,
+            None => match verified_dir {
+                Some(vd) if vd.contains_direct_child(snapshot_path) => {
+                    Self::read_json_snapshot_in_dir(vd, snapshot_path, true)?
+                }
+                _ => Self::read_json_snapshot(snapshot_path)?,
+            },
         };
         Self::validate_snapshot_for_restore_with_startup_dir(
             &snapshot,
@@ -1978,14 +2160,14 @@ impl Journal {
                             )));
                         }
                     }
-                    TrackedNewerSnapshot::Loaded {
+                    TrackedNewerSnapshot::Indexed {
                         filename: f_name,
-                        snapshot: newer_snap,
+                        overlaps,
                     } => {
                         if f_name.as_str() > filename {
                             Self::check_newer_snapshot_overlap(
                                 &snapshot,
-                                newer_snap,
+                                overlaps,
                                 f_name,
                                 keys,
                                 &selected_keys,
@@ -1995,28 +2177,51 @@ impl Journal {
                 }
             }
         } else {
+            let mut newer_files = Vec::new();
+            let mut wal_names: HashSet<String> = HashSet::new();
             for item in fs::read_dir(&self.snapshot_dir)? {
                 let file_p = item?.path();
                 let f_name = file_p
                     .file_name()
                     .and_then(|f| f.to_str())
-                    .unwrap_or_default();
-                if f_name.starts_with("snapshot_") && f_name.ends_with(".json") && f_name > filename
+                    .unwrap_or_default()
+                    .to_string();
+                let f_name_lower = f_name.to_ascii_lowercase();
+                if f_name.starts_with("snapshot_")
+                    && f_name.ends_with(".json")
+                    && f_name.as_str() > filename
                 {
-                    let newer_snap = Self::read_json_snapshot(&file_p).map_err(|e| {
-                        TweakError::Journal(format!(
-                            "Cannot evaluate rollback safety because newer snapshot {} is corrupt: {}",
-                            f_name, e
-                        ))
-                    })?;
-                    Self::check_newer_snapshot_overlap(
-                        &snapshot,
-                        &newer_snap,
-                        f_name,
-                        keys,
-                        &selected_keys,
-                    )?;
+                    newer_files.push((f_name, file_p));
+                } else if f_name_lower.starts_with("snapshot_")
+                    && f_name_lower.ends_with(".json.wal")
+                {
+                    wal_names.insert(f_name_lower);
                 }
+            }
+
+            for (f_name, file_p) in newer_files {
+                let has_wal = wal_names.contains(&format!("{}.wal", f_name.to_ascii_lowercase()));
+                let read_res = match verified_dir {
+                    Some(vd) if vd.contains_direct_child(&file_p) => {
+                        Self::read_json_snapshot_in_dir(vd, &file_p, has_wal)
+                    }
+                    _ => Self::read_json_snapshot(&file_p),
+                };
+                let newer_snap = read_res.map_err(|e| {
+                    TweakError::Journal(format!(
+                        "Cannot evaluate rollback safety because newer snapshot {} is corrupt: {}",
+                        f_name, e
+                    ))
+                })?;
+                let overlaps = NewerSnapshotOverlapIndex::from_snapshot(&newer_snap);
+                drop(newer_snap);
+                Self::check_newer_snapshot_overlap(
+                    &snapshot,
+                    &overlaps,
+                    &f_name,
+                    keys,
+                    &selected_keys,
+                )?;
             }
         }
 
@@ -2434,7 +2639,7 @@ impl Journal {
             snapshot.status = "PartiallyRestored".to_string();
         }
 
-        self.write_snapshot_to_disk(snapshot_path, &snapshot)?;
+        self.write_snapshot_to_disk_in_dir(snapshot_path, &snapshot, verified_dir)?;
         Self::remove_wal_if_exists(&Self::wal_path_for(snapshot_path))?;
 
         if !errors.is_empty() {
@@ -2474,8 +2679,8 @@ impl Journal {
     }
 
     fn revert_inner(&self, keys: &[String], startup_dir_override: Option<&Path>) -> Result<usize> {
-        let _dir_guards = if !self.is_dry_run() {
-            Some(crate::snapshot_security::verify_directory_for_journal(
+        let verified_dir = if !self.is_dry_run() {
+            Some(crate::snapshot_security::VerifiedJournalDir::open(
                 &self.snapshot_dir,
             )?)
         } else {
@@ -2491,6 +2696,7 @@ impl Journal {
         let mut restored_count = 0;
 
         let mut files = Vec::new();
+        let mut wal_names: HashSet<String> = HashSet::new();
         if let Ok(entries) = fs::read_dir(&self.snapshot_dir) {
             for item in entries.flatten() {
                 let p = item.path();
@@ -2499,8 +2705,11 @@ impl Journal {
                     .and_then(|f| f.to_str())
                     .unwrap_or_default()
                     .to_string();
+                let name_lower = name.to_ascii_lowercase();
                 if name.starts_with("snapshot_") && name.ends_with(".json") {
                     files.push((name, p));
+                } else if name_lower.starts_with("snapshot_") && name_lower.ends_with(".json.wal") {
+                    wal_names.insert(name_lower);
                 }
             }
         }
@@ -2510,7 +2719,12 @@ impl Journal {
         let mut newer_snapshots: Vec<TrackedNewerSnapshot> = Vec::new();
 
         for (name, path) in files {
-            let snap = match Self::read_json_snapshot(&path) {
+            let has_wal = wal_names.contains(&format!("{}.wal", name.to_ascii_lowercase()));
+            let read_res = match verified_dir.as_ref() {
+                Some(vd) => Self::read_json_snapshot_in_dir(vd, &path, has_wal),
+                None => Self::read_json_snapshot(&path),
+            };
+            let snap = match read_res {
                 Ok(s) => s,
                 Err(e @ TweakError::Safety(_)) => return Err(e),
                 Err(e) => {
@@ -2523,18 +2737,18 @@ impl Journal {
             };
             if snap.version < 2 || snap.version > 3 {
                 if snap.status != "Restored" {
-                    newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                    newer_snapshots.push(TrackedNewerSnapshot::Indexed {
                         filename: name,
-                        snapshot: Box::new(snap),
+                        overlaps: Box::new(NewerSnapshotOverlapIndex::from_snapshot(&snap)),
                     });
                 }
                 continue;
             }
             if snap.version != 3 && !keys.is_empty() {
                 if snap.status != "Restored" {
-                    newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                    newer_snapshots.push(TrackedNewerSnapshot::Indexed {
                         filename: name,
-                        snapshot: Box::new(snap),
+                        overlaps: Box::new(NewerSnapshotOverlapIndex::from_snapshot(&snap)),
                     });
                 }
                 continue;
@@ -2557,9 +2771,9 @@ impl Journal {
 
             if selected.is_empty() {
                 if snap.status != "Restored" {
-                    newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                    newer_snapshots.push(TrackedNewerSnapshot::Indexed {
                         filename: name,
-                        snapshot: Box::new(snap),
+                        overlaps: Box::new(NewerSnapshotOverlapIndex::from_snapshot(&snap)),
                     });
                 }
                 continue;
@@ -2573,11 +2787,12 @@ impl Journal {
                 restore_keys,
                 startup_dir_override,
                 Some(&newer_snapshots),
+                verified_dir.as_ref(),
             )?;
             if updated_snap.status != "Restored" {
-                newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                newer_snapshots.push(TrackedNewerSnapshot::Indexed {
                     filename: name,
-                    snapshot: Box::new(updated_snap),
+                    overlaps: Box::new(NewerSnapshotOverlapIndex::from_snapshot(&updated_snap)),
                 });
             }
             restored_count += selected.len();
@@ -3162,5 +3377,670 @@ mod power_rollback_tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("DNS restore error for Wi-Fi"));
         assert!(errors[0].contains("Wi-Fi adapter disconnected"));
+    }
+
+    #[test]
+    fn test_list_snapshots_verifies_dir_once_skips_wal_and_handles_edge_cases() {
+        use crate::models::{
+            AppxSnapshotEntry, BcdSnapshotEntry, DnsSnapshotEntry, DohSnapshotEntry, PowerSnapshot,
+            RegistrySnapshotEntry, ServiceSnapshotEntry, TcpGlobalSnapshotEntry,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snapshots");
+        let _journal = Journal::new(Some(snap_dir.clone())).unwrap();
+
+        // 1. Valid snapshot with rich body + a corrupt WAL sidecar that must NOT be opened
+        let mut rich = Snapshot {
+            version: 3,
+            created_at: "2026-12-09T10:00:00Z".to_string(),
+            status: "PartiallyRestored".to_string(),
+            options: vec!["telemetry".to_string(), "gamemode".to_string()],
+            restored_keys: vec!["gamemode".to_string()],
+            notes: vec!["rich body".to_string()],
+            ..Default::default()
+        };
+        rich.registry.insert(
+            r"hkcu:\software\test|val".to_string(),
+            RegistrySnapshotEntry {
+                path: r"HKCU:\Software\Test".to_string(),
+                name: "Val".to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(1)),
+                owners: vec!["telemetry".to_string()],
+            },
+        );
+        rich.services.insert(
+            "DiagTrack".to_string(),
+            ServiceSnapshotEntry {
+                name: "DiagTrack".to_string(),
+                start_mode: "2".to_string(),
+                status: "Running".to_string(),
+                has_delayed_auto_start: false,
+                delayed_auto_start: 0,
+                owners: vec!["telemetry".to_string()],
+            },
+        );
+        rich.dns.insert(
+            "Ethernet".to_string(),
+            DnsSnapshotEntry {
+                interface_alias: "Ethernet".to_string(),
+                interface_guid: "11111111-1111-1111-1111-111111111111".to_string(),
+                address_family: "IPv4".to_string(),
+                automatic: true,
+                server_addresses: vec![],
+                owners: vec!["telemetry".to_string()],
+            },
+        );
+        rich.doh.insert(
+            "1.1.1.1".to_string(),
+            DohSnapshotEntry {
+                server_address: "1.1.1.1".to_string(),
+                doh_template: "https://cloudflare-dns.com/dns-query".to_string(),
+                auto_upgrade: true,
+                allow_fallback_to_udp: false,
+                exists: true,
+                owners: vec!["telemetry".to_string()],
+            },
+        );
+        rich.bcd.insert(
+            "disabledynamictick".to_string(),
+            BcdSnapshotEntry {
+                name: "disabledynamictick".to_string(),
+                exists: false,
+                value: None,
+                owners: vec!["telemetry".to_string()],
+            },
+        );
+        rich.appx.insert(
+            "Microsoft.XboxApp".to_string(),
+            AppxSnapshotEntry {
+                package_name: "Microsoft.XboxApp".to_string(),
+                package_family_name: "Microsoft.XboxApp_8wekyb3d8bbwe".to_string(),
+                is_provisioned: false,
+                manifest_path: None,
+                owners: vec!["telemetry".to_string()],
+            },
+        );
+        rich.power = Some(PowerSnapshot {
+            scheme: "381b4222-f694-41f0-9685-ff5bb260df2e".to_string(),
+            created_schemes: vec![],
+            settings: IndexMap::new(),
+            owners: vec!["telemetry".to_string()],
+        });
+        rich.tcp = Some(TcpGlobalSnapshotEntry {
+            autotuninglevel: "normal".to_string(),
+            ecncapability: "disabled".to_string(),
+            rss: "enabled".to_string(),
+            congestionprovider: "default".to_string(),
+            owners: vec!["telemetry".to_string()],
+        });
+
+        let rich_path = snap_dir.join("snapshot_20261209_100000.json");
+        fs::write(&rich_path, serde_json::to_string_pretty(&rich).unwrap()).unwrap();
+        fs::write(Journal::wal_path_for(&rich_path), b"{ not valid wal json\n").unwrap();
+
+        // 2. UTF-8 BOM prefixed valid snapshot
+        let bom_snap = Snapshot {
+            version: 3,
+            created_at: "2026-12-08T10:00:00Z".to_string(),
+            status: "Completed".to_string(),
+            options: vec!["stickykeys".to_string()],
+            ..Default::default()
+        };
+        let mut bom_bytes = b"\xef\xbb\xbf".to_vec();
+        bom_bytes.extend_from_slice(serde_json::to_string(&bom_snap).unwrap().as_bytes());
+        fs::write(snap_dir.join("snapshot_20261208_100000.json"), bom_bytes).unwrap();
+
+        // 3. Empty file
+        fs::write(snap_dir.join("snapshot_20261207_100000.json"), b"").unwrap();
+
+        // 4. Valid header followed by truncated/malformed JSON body
+        fs::write(
+            snap_dir.join("snapshot_20261206_100000.json"),
+            br#"{"Version":3,"CreatedAt":"2026-12-06T10:00:00Z","Status":"Completed","Options":["telemetry"],"Registry":{"k":{"Path":"#,
+        )
+        .unwrap();
+
+        // 5. Oversized snapshot (> 16 MiB MAX_SNAPSHOT_BYTES)
+        let mut oversized =
+            br#"{"Version":3,"CreatedAt":"2026-12-05T10:00:00Z","Status":"Completed","Options":[],"Notes":[""#.to_vec();
+        oversized.resize(MAX_SNAPSHOT_BYTES as usize + 64, b'a');
+        oversized.extend_from_slice(br#""]}"#);
+        fs::write(snap_dir.join("snapshot_20261205_100000.json"), oversized).unwrap();
+
+        crate::snapshot_security::reset_test_security_counters();
+        let list = Journal::list_snapshots_in_dir(&snap_dir).unwrap();
+
+        assert_eq!(
+            crate::snapshot_security::test_dir_verify_count(),
+            1,
+            "list_snapshots_in_dir must verify the parent directory once per batch"
+        );
+        assert_eq!(
+            crate::snapshot_security::test_wal_open_attempt_count(),
+            0,
+            "list_snapshots_in_dir must perform zero WAL file opens"
+        );
+
+        assert_eq!(list.len(), 5);
+
+        // Descending order: 20261209 -> 20261208 -> 20261207 -> 20261206 -> 20261205
+        assert_eq!(list[0].filename, "snapshot_20261209_100000.json");
+        assert!(!list[0].is_corrupt());
+        assert_eq!(list[0].version, Some(3));
+        assert_eq!(list[0].status, "PartiallyRestored");
+        assert_eq!(list[0].options, vec!["telemetry", "gamemode"]);
+        assert_eq!(list[0].restored_keys, vec!["gamemode"]);
+        assert_eq!(list[0].pending_keys, vec!["telemetry"]);
+
+        assert_eq!(list[1].filename, "snapshot_20261208_100000.json");
+        assert!(!list[1].is_corrupt());
+        assert_eq!(list[1].version, Some(3));
+        assert_eq!(list[1].status, "Completed");
+        assert_eq!(list[1].pending_keys, vec!["stickykeys"]);
+
+        assert_eq!(list[2].filename, "snapshot_20261207_100000.json");
+        assert!(list[2].is_corrupt());
+        assert_eq!(list[2].status, "Corrupt");
+
+        assert_eq!(list[3].filename, "snapshot_20261206_100000.json");
+        assert!(list[3].is_corrupt());
+        assert_eq!(list[3].status, "Corrupt");
+
+        assert_eq!(list[4].filename, "snapshot_20261205_100000.json");
+        assert!(list[4].is_corrupt());
+        assert_eq!(list[4].status, "Corrupt");
+        assert!(list[4]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("exceeds maximum allowed size")));
+    }
+
+    #[test]
+    fn test_compact_overlap_index_covers_all_resource_types_and_flags() {
+        use crate::models::{
+            AppxSnapshotEntry, BcdSnapshotEntry, DnsSnapshotEntry, DohSnapshotEntry,
+            PowerSettingEntry, PowerSnapshot, RegistrySnapshotEntry, ServiceSnapshotEntry,
+            TcpGlobalSnapshotEntry,
+        };
+
+        let sel = ["opt_a".to_string()];
+        let selected_keys: HashSet<&str> = sel.iter().map(String::as_str).collect();
+
+        // Empty failed v3 batch must NOT block full restore
+        let empty_failed = Snapshot {
+            version: 3,
+            status: "CompletedWithErrors".to_string(),
+            options: vec![],
+            ..Default::default()
+        };
+        let empty_failed_idx = NewerSnapshotOverlapIndex::from_snapshot(&empty_failed);
+        assert!(Journal::check_newer_snapshot_overlap(
+            &Snapshot::default(),
+            &empty_failed_idx,
+            "newer.json",
+            &[],
+            &HashSet::new(),
+        )
+        .is_ok());
+
+        // Legacy v2 snapshot must block selective restore
+        let legacy_v2 = Snapshot {
+            version: 2,
+            status: "Completed".to_string(),
+            options: vec!["other".to_string()],
+            ..Default::default()
+        };
+        let legacy_idx = NewerSnapshotOverlapIndex::from_snapshot(&legacy_v2);
+        let err = Journal::check_newer_snapshot_overlap(
+            &Snapshot::default(),
+            &legacy_idx,
+            "newer_v2.json",
+            &sel,
+            &selected_keys,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Restore newer snapshot first: newer_v2.json"));
+
+        // 1. Registry overlap (mixed case, forward slashes, Registry:: prefix)
+        let mut older = Snapshot::default();
+        older.registry.insert(
+            canonical_registry_id(r"HKCU:\Software\WinTweak", "ValueA"),
+            RegistrySnapshotEntry {
+                path: r"HKCU:\Software\WinTweak".to_string(),
+                name: "ValueA".to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(1)),
+                owners: vec!["opt_a".to_string()],
+            },
+        );
+        let mut newer = Snapshot {
+            status: "Completed".to_string(),
+            ..Default::default()
+        };
+        newer.registry.insert(
+            r"Registry::HKCU:/SOFTWARE/WINTWEAK|valuea".to_string(),
+            RegistrySnapshotEntry {
+                path: r"HKCU:\Software\WinTweak".to_string(),
+                name: "valuea".to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(2)),
+                owners: vec!["opt_b".to_string()],
+            },
+        );
+        let idx = NewerSnapshotOverlapIndex::from_snapshot(&newer);
+        assert!(Journal::check_newer_snapshot_overlap(
+            &older,
+            &idx,
+            "newer.json",
+            &sel,
+            &selected_keys,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("(Registry)"));
+        newer.restored_keys.push("opt_b".to_string());
+        let restored_idx = NewerSnapshotOverlapIndex::from_snapshot(&newer);
+        assert!(Journal::check_newer_snapshot_overlap(
+            &older,
+            &restored_idx,
+            "newer.json",
+            &sel,
+            &selected_keys,
+        )
+        .is_ok());
+
+        // 2. Service overlap (case-insensitive)
+        let mut older = Snapshot::default();
+        older.services.insert(
+            "DiagTrack".to_string(),
+            ServiceSnapshotEntry {
+                name: "DiagTrack".to_string(),
+                start_mode: "2".to_string(),
+                status: "Running".to_string(),
+                has_delayed_auto_start: false,
+                delayed_auto_start: 0,
+                owners: vec!["opt_a".to_string()],
+            },
+        );
+        let mut newer = Snapshot {
+            status: "Completed".to_string(),
+            ..Default::default()
+        };
+        newer.services.insert(
+            "diagtrack".to_string(),
+            ServiceSnapshotEntry {
+                name: "diagtrack".to_string(),
+                start_mode: "4".to_string(),
+                status: "Stopped".to_string(),
+                has_delayed_auto_start: false,
+                delayed_auto_start: 0,
+                owners: vec!["opt_b".to_string()],
+            },
+        );
+        let idx = NewerSnapshotOverlapIndex::from_snapshot(&newer);
+        assert!(Journal::check_newer_snapshot_overlap(
+            &older,
+            &idx,
+            "newer.json",
+            &sel,
+            &selected_keys,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("(Service DiagTrack)"));
+
+        // 3. BCD overlap
+        let mut older = Snapshot::default();
+        older.bcd.insert(
+            "disabledynamictick".to_string(),
+            BcdSnapshotEntry {
+                name: "disabledynamictick".to_string(),
+                exists: false,
+                value: None,
+                owners: vec!["opt_a".to_string()],
+            },
+        );
+        let mut newer = Snapshot {
+            status: "Completed".to_string(),
+            ..Default::default()
+        };
+        newer.bcd.insert(
+            "DisableDynamicTick".to_string(),
+            BcdSnapshotEntry {
+                name: "DisableDynamicTick".to_string(),
+                exists: true,
+                value: Some("Yes".to_string()),
+                owners: vec!["opt_b".to_string()],
+            },
+        );
+        let idx = NewerSnapshotOverlapIndex::from_snapshot(&newer);
+        assert!(Journal::check_newer_snapshot_overlap(
+            &older,
+            &idx,
+            "newer.json",
+            &sel,
+            &selected_keys,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("(BCD disabledynamictick)"));
+
+        // 4. DNS overlap by GUID (even when alias differs)
+        let mut older = Snapshot::default();
+        older.dns.insert(
+            "Ethernet".to_string(),
+            DnsSnapshotEntry {
+                interface_alias: "Ethernet".to_string(),
+                interface_guid: "{AAAA-BBBB}".to_string(),
+                address_family: "IPv4".to_string(),
+                automatic: true,
+                server_addresses: vec![],
+                owners: vec!["opt_a".to_string()],
+            },
+        );
+        let mut newer = Snapshot {
+            status: "Completed".to_string(),
+            ..Default::default()
+        };
+        newer.dns.insert(
+            "RenamedNIC".to_string(),
+            DnsSnapshotEntry {
+                interface_alias: "RenamedNIC".to_string(),
+                interface_guid: "{aaaa-bbbb}".to_string(),
+                address_family: "IPv4".to_string(),
+                automatic: false,
+                server_addresses: vec!["1.1.1.1".to_string()],
+                owners: vec!["opt_b".to_string()],
+            },
+        );
+        let idx = NewerSnapshotOverlapIndex::from_snapshot(&newer);
+        assert!(Journal::check_newer_snapshot_overlap(
+            &older,
+            &idx,
+            "newer.json",
+            &sel,
+            &selected_keys,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("(DNS Ethernet)"));
+
+        // 5. AppX overlap (matched via package_family_name)
+        let mut older = Snapshot::default();
+        older.appx.insert(
+            "pkg".to_string(),
+            AppxSnapshotEntry {
+                package_name: "Microsoft.XboxApp_8wekyb3d8bbwe".to_string(),
+                package_family_name: "Microsoft.XboxApp_8wekyb3d8bbwe".to_string(),
+                is_provisioned: false,
+                manifest_path: None,
+                owners: vec!["opt_a".to_string()],
+            },
+        );
+        let mut newer = Snapshot {
+            status: "Completed".to_string(),
+            ..Default::default()
+        };
+        newer.appx.insert(
+            "other_key".to_string(),
+            AppxSnapshotEntry {
+                package_name: "Microsoft.XboxApp".to_string(),
+                package_family_name: "microsoft.xboxapp_8wekyb3d8bbwe".to_string(),
+                is_provisioned: false,
+                manifest_path: None,
+                owners: vec!["opt_b".to_string()],
+            },
+        );
+        let idx = NewerSnapshotOverlapIndex::from_snapshot(&newer);
+        assert!(Journal::check_newer_snapshot_overlap(
+            &older,
+            &idx,
+            "newer.json",
+            &sel,
+            &selected_keys,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("(AppX Microsoft.XboxApp_8wekyb3d8bbwe)"));
+
+        // 6. TCP overlap
+        let older = Snapshot {
+            tcp: Some(TcpGlobalSnapshotEntry {
+                autotuninglevel: "normal".to_string(),
+                ecncapability: "disabled".to_string(),
+                rss: "enabled".to_string(),
+                congestionprovider: "default".to_string(),
+                owners: vec!["opt_a".to_string()],
+            }),
+            ..Default::default()
+        };
+        let newer = Snapshot {
+            status: "Completed".to_string(),
+            tcp: Some(TcpGlobalSnapshotEntry {
+                autotuninglevel: "disabled".to_string(),
+                ecncapability: "disabled".to_string(),
+                rss: "enabled".to_string(),
+                congestionprovider: "default".to_string(),
+                owners: vec!["opt_b".to_string()],
+            }),
+            ..Default::default()
+        };
+        let idx = NewerSnapshotOverlapIndex::from_snapshot(&newer);
+        assert!(Journal::check_newer_snapshot_overlap(
+            &older,
+            &idx,
+            "newer.json",
+            &sel,
+            &selected_keys,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("(TCP Global Settings)"));
+
+        // 7. Power overlap via setting owners
+        let mut older_settings = IndexMap::new();
+        older_settings.insert(
+            "s1".to_string(),
+            PowerSettingEntry {
+                scheme_guid: SCHEME_A.to_string(),
+                subgroup_guid: crate::power::SUB_PROCESSOR.to_string(),
+                setting_guid: crate::power::CPMINCORES.to_string(),
+                ac_value_index: Some(10),
+                dc_value_index: Some(10),
+                exists: true,
+                owners: vec!["opt_a".to_string()],
+            },
+        );
+        let older = Snapshot {
+            power: Some(PowerSnapshot {
+                scheme: SCHEME_A.to_string(),
+                created_schemes: vec![],
+                settings: older_settings,
+                owners: vec![],
+            }),
+            ..Default::default()
+        };
+        let mut newer_settings = IndexMap::new();
+        newer_settings.insert(
+            "s2".to_string(),
+            PowerSettingEntry {
+                scheme_guid: SCHEME_B.to_string(),
+                subgroup_guid: crate::power::SUB_PROCESSOR.to_string(),
+                setting_guid: crate::power::CPMAXCORES.to_string(),
+                ac_value_index: Some(100),
+                dc_value_index: Some(100),
+                exists: true,
+                owners: vec!["opt_b".to_string()],
+            },
+        );
+        let newer = Snapshot {
+            status: "Completed".to_string(),
+            power: Some(PowerSnapshot {
+                scheme: SCHEME_B.to_string(),
+                created_schemes: vec![],
+                settings: newer_settings,
+                owners: vec![],
+            }),
+            ..Default::default()
+        };
+        let idx = NewerSnapshotOverlapIndex::from_snapshot(&newer);
+        assert!(Journal::check_newer_snapshot_overlap(
+            &older,
+            &idx,
+            "newer.json",
+            &sel,
+            &selected_keys,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("(Power policy changes)"));
+
+        // 8. DoH overlap
+        let mut older = Snapshot::default();
+        older.doh.insert(
+            "1.1.1.1".to_string(),
+            DohSnapshotEntry {
+                server_address: "1.1.1.1".to_string(),
+                doh_template: "https://cloudflare-dns.com/dns-query".to_string(),
+                auto_upgrade: true,
+                allow_fallback_to_udp: false,
+                exists: true,
+                owners: vec!["opt_a".to_string()],
+            },
+        );
+        let mut newer = Snapshot {
+            status: "Completed".to_string(),
+            ..Default::default()
+        };
+        newer.doh.insert(
+            "1.1.1.1".to_string(),
+            DohSnapshotEntry {
+                server_address: "1.1.1.1".to_string(),
+                doh_template: "https://cloudflare-dns.com/dns-query".to_string(),
+                auto_upgrade: false,
+                allow_fallback_to_udp: true,
+                exists: true,
+                owners: vec!["opt_b".to_string()],
+            },
+        );
+        let idx = NewerSnapshotOverlapIndex::from_snapshot(&newer);
+        assert!(Journal::check_newer_snapshot_overlap(
+            &older,
+            &idx,
+            "newer.json",
+            &sel,
+            &selected_keys,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("(DoH 1.1.1.1)"));
+    }
+
+    #[test]
+    fn test_revert_verifies_dir_once_and_skips_absent_wal_opens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snap_dir = tmp.path().join("snapshots");
+        let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+
+        let src = tmp.path().join("demo.lnk");
+        let dst = tmp.path().join("demo.lnk.disabled");
+        fs::write(&dst, b"demo").unwrap();
+
+        let mut older = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["startup".to_string()],
+            ..Default::default()
+        };
+        older.file_moves.insert(
+            "demo".to_string(),
+            crate::models::FileMoveSnapshotEntry {
+                source: src.to_string_lossy().to_string(),
+                destination: dst.to_string_lossy().to_string(),
+                owners: vec!["startup".to_string()],
+            },
+        );
+        let newer = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["telemetry".to_string()],
+            ..Default::default()
+        };
+
+        fs::write(
+            snap_dir.join("snapshot_20261208_100000.json"),
+            serde_json::to_string_pretty(&older).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            snap_dir.join("snapshot_20261209_100000.json"),
+            serde_json::to_string_pretty(&newer).unwrap(),
+        )
+        .unwrap();
+
+        crate::snapshot_security::reset_test_security_counters();
+        let restored = journal
+            .revert_with_startup_dir(&["startup".to_string()], tmp.path())
+            .unwrap();
+        assert_eq!(restored, 1);
+        assert!(src.exists());
+        assert_eq!(
+            crate::snapshot_security::test_dir_verify_count(),
+            1,
+            "revert_inner must verify self.snapshot_dir once per revert"
+        );
+        assert_eq!(
+            crate::snapshot_security::test_wal_open_attempt_count(),
+            0,
+            "revert_inner must not probe .wal files when none exist in directory listing"
+        );
+    }
+
+    #[test]
+    fn test_revert_replays_present_wal_sidecar_with_single_dir_verify() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snap_dir = tmp.path().join("snapshots");
+        let src = tmp.path().join("wal_demo.lnk");
+        let dst = tmp.path().join("wal_demo.lnk.disabled");
+        fs::write(&dst, b"wal_demo").unwrap();
+
+        {
+            let writer_journal = Journal::new(Some(snap_dir.clone())).unwrap();
+            let _path = writer_journal
+                .start_snapshot(&["startup".to_string()])
+                .unwrap();
+            writer_journal.set_current_key(Some("startup".to_string()));
+            writer_journal
+                .record_file_move(&src.to_string_lossy(), &dst.to_string_lossy())
+                .unwrap();
+            // Drop without complete_snapshot so the .wal sidecar remains on disk.
+        }
+
+        let recovery_journal = Journal::new(Some(snap_dir)).unwrap();
+        crate::snapshot_security::reset_test_security_counters();
+        let restored = recovery_journal
+            .revert_with_startup_dir(&["startup".to_string()], tmp.path())
+            .unwrap();
+        assert_eq!(restored, 1);
+        assert!(src.exists());
+        assert_eq!(
+            crate::snapshot_security::test_dir_verify_count(),
+            1,
+            "revert_inner must verify self.snapshot_dir once even when replaying a WAL"
+        );
+        assert_eq!(
+            crate::snapshot_security::test_wal_open_attempt_count(),
+            1,
+            "revert_inner must open the present .wal sidecar exactly once"
+        );
     }
 }
