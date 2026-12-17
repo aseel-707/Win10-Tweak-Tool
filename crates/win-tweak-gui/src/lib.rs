@@ -641,6 +641,13 @@ enum WorkerMessage {
         announce: bool,
         clears_busy: bool,
     },
+    RamFlushed {
+        trimmed: usize,
+        process_memory_mb: (f64, f64),
+    },
+    AdminRelaunchComplete {
+        succeeded: bool,
+    },
 }
 
 fn tr_text(lang: AppLang, ar: &str, en: &str) -> LocalizedText {
@@ -810,6 +817,7 @@ pub struct TweakToolApp {
     profile_diff_modal: Option<ProfileDiffModalState>,
     worker_tx: mpsc::Sender<WorkerMessage>,
     worker_rx: mpsc::Receiver<WorkerMessage>,
+    lang_pref_writer: Option<LangPrefWriter>,
 }
 
 fn lang_pref_path() -> Option<std::path::PathBuf> {
@@ -840,17 +848,61 @@ fn load_lang_pref() -> AppLang {
         })
 }
 
-fn save_lang_pref(lang: AppLang) {
+fn save_lang_pref_to(path: &std::path::Path, lang: AppLang) {
     // Best-effort: a failed write only means the default language is used next launch.
-    if let Some(path) = lang_pref_path() {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let code = match lang {
+        AppLang::English => "en",
+        AppLang::Arabic => "ar",
+    };
+    let _ = std::fs::write(path, code);
+}
+
+struct LangPrefWriter {
+    tx: Option<mpsc::Sender<AppLang>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LangPrefWriter {
+    fn spawn_with<F>(mut write_fn: F) -> Option<Self>
+    where
+        F: FnMut(AppLang) + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<AppLang>();
+        let handle = std::thread::Builder::new()
+            .name("win-tweak-lang-pref".to_string())
+            .spawn(move || {
+                while let Ok(mut latest) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        latest = newer;
+                    }
+                    write_fn(latest);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    fn spawn_for_path(path: std::path::PathBuf) -> Option<Self> {
+        Self::spawn_with(move |lang| save_lang_pref_to(&path, lang))
+    }
+
+    fn send(&self, lang: AppLang) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(lang).is_ok())
+    }
+}
+
+impl Drop for LangPrefWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
-        let code = match lang {
-            AppLang::English => "en",
-            AppLang::Arabic => "ar",
-        };
-        let _ = std::fs::write(path, code);
     }
 }
 
@@ -1065,6 +1117,7 @@ impl Default for TweakToolApp {
             profile_diff_modal: None,
             worker_tx,
             worker_rx,
+            lang_pref_writer: None,
         }
     }
 }
@@ -1511,6 +1564,30 @@ impl TweakToolApp {
                     self.dns_benchmarks = Some(results);
                     if let Some((ar, en, is_err)) = fastest_status {
                         self.set_status(ar, en, is_err);
+                    }
+                }
+                WorkerMessage::RamFlushed {
+                    trimmed,
+                    process_memory_mb,
+                } => {
+                    self.is_busy = false;
+                    self.process_memory_mb = process_memory_mb;
+                    let (ws, _priv_b) = process_memory_mb;
+                    self.set_status(
+                        format!(
+                            "تم تحرير ذاكرة العمل لـ {} عملية بنجاح ({:.2} MB). لم يتم تفريغ Standby list.",
+                            trimmed, ws
+                        ),
+                        format!(
+                            "Trimmed working sets of {} processes successfully ({:.2} MB). Standby list was not purged.",
+                            trimmed, ws
+                        ),
+                        false,
+                    );
+                }
+                WorkerMessage::AdminRelaunchComplete { succeeded } => {
+                    if self.handle_admin_relaunch_complete(succeeded) {
+                        std::process::exit(0);
                     }
                 }
                 WorkerMessage::DiskHealthChecked(res) => {
@@ -2189,6 +2266,40 @@ impl TweakToolApp {
         }
     }
 
+    fn start_flush_ram(&mut self, ctx: &egui::Context) {
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        self.set_status(
+            "جارٍ تفريغ ذاكرة العمل للعمليات في الخلفية...",
+            "Flushing background process working sets...",
+            false,
+        );
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+        if std::thread::Builder::new()
+            .name("win-tweak-flush-ram".to_string())
+            .spawn(move || {
+                let trimmed = trim_all_background_working_sets();
+                let process_memory_mb = get_current_process_memory_mb();
+                let _ = tx.send(WorkerMessage::RamFlushed {
+                    trimmed,
+                    process_memory_mb,
+                });
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.is_busy = false;
+            self.set_status(
+                "تعذر بدء مهمة تفريغ الرام في الخلفية.",
+                "Failed to start background RAM flush worker.",
+                true,
+            );
+        }
+    }
+
     fn start_disk_health_check(&mut self, ctx: &egui::Context) {
         if self.is_busy {
             return;
@@ -2373,37 +2484,90 @@ impl TweakToolApp {
         self.restore_relaunch_session_from(&path, unix_timestamp_now())
     }
 
-    fn relaunch_as_admin_with<F>(&mut self, session_path: Option<&std::path::Path>, relaunch: F)
-    where
-        F: FnOnce(&str) -> bool,
-    {
-        let saved = session_path
-            .map(|path| {
-                let session = self.capture_relaunch_session(unix_timestamp_now());
-                save_relaunch_session_to(path, &session)
-            })
-            .unwrap_or(false);
-
-        if relaunch(RELAUNCH_ADMIN_ARGS) {
-            self.daemon.stop();
-            std::process::exit(0);
-        } else {
-            if saved {
-                if let Some(path) = session_path {
-                    remove_relaunch_session_at(path);
+    fn save_lang_pref_async(&mut self, lang: AppLang) {
+        if let Some(writer) = &self.lang_pref_writer {
+            if writer.send(lang) {
+                return;
+            }
+            self.lang_pref_writer = None;
+        }
+        if let Some(path) = lang_pref_path() {
+            if let Some(writer) = LangPrefWriter::spawn_for_path(path) {
+                if writer.send(lang) {
+                    self.lang_pref_writer = Some(writer);
                 }
             }
+        }
+    }
+
+    fn handle_admin_relaunch_complete(&mut self, succeeded: bool) -> bool {
+        self.is_busy = false;
+        if succeeded {
+            self.daemon.stop();
+            true
+        } else {
             self.set_status(
                 "تم إلغاء أو فشل طلب الترقية لمسؤول (UAC).",
                 "UAC elevation was cancelled or failed.",
                 true,
             );
+            false
         }
     }
 
-    fn relaunch_as_admin(&mut self) {
-        self.relaunch_as_admin_with(
-            relaunch_session_path().as_deref(),
+    fn start_relaunch_as_admin_with<F>(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        session_path: Option<std::path::PathBuf>,
+        relaunch: F,
+    ) where
+        F: FnOnce(&str) -> bool + Send + 'static,
+    {
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        self.set_status(
+            "جارٍ طلب صلاحيات المسؤول (UAC)...",
+            "Requesting Administrator privileges (UAC)...",
+            false,
+        );
+        let session = self.capture_relaunch_session(unix_timestamp_now());
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.cloned();
+        if std::thread::Builder::new()
+            .name("win-tweak-admin-relaunch".to_string())
+            .spawn(move || {
+                let saved = session_path
+                    .as_deref()
+                    .map(|path| save_relaunch_session_to(path, &session))
+                    .unwrap_or(false);
+                let succeeded = relaunch(RELAUNCH_ADMIN_ARGS);
+                if !succeeded && saved {
+                    if let Some(path) = session_path.as_deref() {
+                        remove_relaunch_session_at(path);
+                    }
+                }
+                let _ = tx.send(WorkerMessage::AdminRelaunchComplete { succeeded });
+                if let Some(ctx) = ctx_clone {
+                    ctx.request_repaint();
+                }
+            })
+            .is_err()
+        {
+            self.is_busy = false;
+            self.set_status(
+                "تعذر بدء مهمة الترقية لمسؤول في الخلفية.",
+                "Failed to start background UAC elevation worker.",
+                true,
+            );
+        }
+    }
+
+    fn start_relaunch_as_admin(&mut self, ctx: &egui::Context) {
+        self.start_relaunch_as_admin_with(
+            Some(ctx),
+            relaunch_session_path(),
             win_tweak_core::relaunch_as_admin_with_args,
         );
     }
@@ -3117,7 +3281,7 @@ impl TweakToolApp {
                             };
                             this.set_lang(next);
                             set_root_language(ui.ctx(), next.bcp47_code());
-                            save_lang_pref(next);
+                            this.save_lang_pref_async(next);
                         }
 
                         // Theme selector
@@ -3161,12 +3325,12 @@ impl TweakToolApp {
                             localized_colored_label(ui, palette.danger_fg, &badge);
 
                             let elevate_btn = this.tr_fmt("🛡️ الترقية لمسؤول", "🛡️ Run as Admin");
-                            if localized_button_styled(ui, &elevate_btn, true, |rt| {
+                            if localized_button_styled(ui, &elevate_btn, !this.is_busy, |rt| {
                                 rt.color(palette.warning_fg)
                             })
                             .clicked()
                             {
-                                this.relaunch_as_admin();
+                                this.start_relaunch_as_admin(ui.ctx());
                             }
                         }
                     };
@@ -3399,12 +3563,12 @@ impl TweakToolApp {
                                 "🛡️ تشغيل كمسؤول لتطبيق التعديلات",
                                 "🛡️ Run as Admin to Apply",
                             );
-                            if localized_button_styled(ui, &elevate_label, true, |rt| {
+                            if localized_button_styled(ui, &elevate_label, !self.is_busy, |rt| {
                                 rt.color(palette.warning_fg)
                             })
                             .clicked()
                             {
-                                self.relaunch_as_admin();
+                                self.start_relaunch_as_admin(ctx);
                             }
                         }
 
@@ -3430,24 +3594,11 @@ impl TweakToolApp {
                         }
 
                         // Quick Flush RAM
-                        let flush_label =
-                            self.tr_fmt("🧹 تفريغ الرام (Flush RAM)", "🧹 Flush RAM");
+                        let flush_label = self.tr_fmt("🧹 تفريغ الرام (Flush RAM)", "🧹 Flush RAM");
                         if localized_button_styled(ui, &flush_label, !self.is_busy, |rt| rt)
                             .clicked()
                         {
-                            let trimmed = trim_all_background_working_sets();
-                            let (ws, _priv_b) = get_current_process_memory_mb();
-                            self.set_status(
-                                format!(
-                                    "تم تحرير ذاكرة العمل لـ {} عملية بنجاح ({:.2} MB). لم يتم تفريغ Standby list.",
-                                    trimmed, ws
-                                ),
-                                format!(
-                                    "Trimmed working sets of {} processes successfully ({:.2} MB). Standby list was not purged.",
-                                    trimmed, ws
-                                ),
-                                false,
-                            );
+                            self.start_flush_ram(ctx);
                         }
 
                         // Quick Disk Health
@@ -3469,8 +3620,7 @@ impl TweakToolApp {
 
                         // Quick Text Report
                         let txt_label = self.tr_fmt("📄 تقرير نصي", "📄 Text Report");
-                        if localized_button_styled(ui, &txt_label, !self.is_busy, |rt| rt)
-                            .clicked()
+                        if localized_button_styled(ui, &txt_label, !self.is_busy, |rt| rt).clicked()
                         {
                             self.start_report_export(ctx, false);
                         }
@@ -7882,6 +8032,8 @@ mod tests {
         let flush_pos = find_text_center(&out.shapes, "Flush RAM")
             .expect("Flush RAM button must be present in bottom panel");
         let _ = click_at(&ctx, &mut app, size, flush_pos);
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(10));
+        assert!(!app.is_busy, "Flush RAM timed out: {}", app.status_message);
         assert!(app.status_message.contains("Standby list was not purged"));
 
         // The new status can reflow the bottom panel after the first click.
@@ -8901,17 +9053,29 @@ mod tests {
         app.active_tab = ActiveTab::Cleanup;
         app.search_query = "cache".to_string();
 
-        let mut saw_file_during_relaunch = false;
-        let mut captured_args = String::new();
-        app.relaunch_as_admin_with(Some(&path), |args| {
-            captured_args = args.to_string();
-            saw_file_during_relaunch = path.exists();
+        let saw_file_during_relaunch =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let captured_args = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let saw_flag = std::sync::Arc::clone(&saw_file_during_relaunch);
+        let args_slot = std::sync::Arc::clone(&captured_args);
+        let check_path = path.clone();
+
+        app.start_relaunch_as_admin_with(None, Some(path.clone()), move |args| {
+            *args_slot.lock().unwrap() = args.to_string();
+            saw_flag.store(check_path.exists(), std::sync::atomic::Ordering::SeqCst);
             false
         });
-
-        assert_eq!(captured_args, RELAUNCH_ADMIN_ARGS);
         assert!(
-            saw_file_during_relaunch,
+            app.is_busy,
+            "relaunch worker must mark UI busy while UAC runs"
+        );
+
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+
+        assert!(!app.is_busy, "AdminRelaunchComplete must clear busy state");
+        assert_eq!(*captured_args.lock().unwrap(), RELAUNCH_ADMIN_ARGS);
+        assert!(
+            saw_file_during_relaunch.load(std::sync::atomic::Ordering::SeqCst),
             "session file must be persisted before ShellExecuteW"
         );
         assert!(
@@ -8920,6 +9084,126 @@ mod tests {
         );
         assert!(app.status_is_error);
         assert_eq!(app.status_message, "UAC elevation was cancelled or failed.");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_worker_message_ram_flushed_updates_state_and_status() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_busy = true;
+
+        app.worker_tx
+            .send(WorkerMessage::RamFlushed {
+                trimmed: 17,
+                process_memory_mb: (42.5, 18.25),
+            })
+            .unwrap();
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert_eq!(app.process_memory_mb, (42.5, 18.25));
+        assert!(!app.status_is_error);
+        assert_eq!(
+            app.status_message,
+            "Trimmed working sets of 17 processes successfully (42.50 MB). Standby list was not purged."
+        );
+
+        app.set_lang(AppLang::Arabic);
+        assert_eq!(
+            app.status_message,
+            "تم تحرير ذاكرة العمل لـ 17 عملية بنجاح (42.50 MB). لم يتم تفريغ Standby list."
+        );
+    }
+
+    #[test]
+    fn test_worker_message_admin_relaunch_complete_handles_failure_and_success() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_busy = true;
+
+        app.worker_tx
+            .send(WorkerMessage::AdminRelaunchComplete { succeeded: false })
+            .unwrap();
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert_eq!(app.status_message, "UAC elevation was cancelled or failed.");
+
+        app.set_lang(AppLang::Arabic);
+        assert_eq!(
+            app.status_message,
+            "تم إلغاء أو فشل طلب الترقية لمسؤول (UAC)."
+        );
+
+        app.is_busy = true;
+        assert!(app.handle_admin_relaunch_complete(true));
+        assert!(!app.is_busy);
+    }
+
+    #[test]
+    fn test_lang_pref_writer_persists_latest_click_in_order() {
+        let path = unique_test_session_path("lang_pref_order")
+            .parent()
+            .unwrap()
+            .join("language.txt");
+
+        {
+            let writer =
+                LangPrefWriter::spawn_for_path(path.clone()).expect("LangPrefWriter should spawn");
+            for lang in [
+                AppLang::English,
+                AppLang::Arabic,
+                AppLang::English,
+                AppLang::Arabic,
+                AppLang::English,
+            ] {
+                assert!(writer.send(lang));
+            }
+        }
+        let saved = std::fs::read_to_string(&path).expect("language.txt should be written");
+        assert_eq!(parse_lang_pref(&saved), Some(AppLang::English));
+
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_clone = std::sync::Arc::clone(&observed);
+        let (first_started_tx, first_started_rx) = mpsc::channel();
+        let (release_first_tx, release_first_rx) = mpsc::channel();
+        let first_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_done_clone = std::sync::Arc::clone(&first_done);
+
+        {
+            let writer = LangPrefWriter::spawn_with(move |lang| {
+                observed_clone.lock().unwrap().push(lang);
+                if !first_done_clone.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = first_started_tx.send(());
+                    let _ = release_first_rx.recv();
+                }
+            })
+            .expect("LangPrefWriter should spawn");
+
+            assert!(writer.send(AppLang::English));
+            first_started_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("first write should start on background thread");
+            // Rapidly toggle while the first write is in flight; final write must be Arabic.
+            assert!(writer.send(AppLang::Arabic));
+            assert!(writer.send(AppLang::English));
+            assert!(writer.send(AppLang::Arabic));
+            let _ = release_first_tx.send(());
+        }
+
+        let writes = observed.lock().unwrap();
+        assert_eq!(writes.first(), Some(&AppLang::English));
+        assert_eq!(writes.last(), Some(&AppLang::Arabic));
+        assert_eq!(
+            writes.len(),
+            2,
+            "queued rapid toggles should coalesce to latest"
+        );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
