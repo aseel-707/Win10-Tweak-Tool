@@ -40,10 +40,8 @@ fn apply_service_startup_batch(j: &Journal, services: &[&str], startup_type: u32
         return Ok(());
     }
 
-    let staged = j.stage_services_original_state_batch(&targets, true)?;
-
-    for s in staged {
-        if let Err(e) = ServiceManager::set_service_startup(&s, startup_type) {
+    for s in targets {
+        if let Err(e) = j.set_service_startup(s, startup_type) {
             let msg = e.to_string();
             if msg.contains("1060") || msg.contains("0x80070424") || msg.contains("does not exist")
             {
@@ -51,7 +49,7 @@ fn apply_service_startup_batch(j: &Journal, services: &[&str], startup_type: u32
             }
             return Err(e);
         }
-        if let Err(e) = ServiceManager::stop_service(&s) {
+        if let Err(e) = ServiceManager::stop_service(s) {
             let msg = e.to_string();
             if !msg.contains("1060")
                 && !msg.contains("0x80070424")

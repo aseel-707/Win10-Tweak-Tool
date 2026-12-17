@@ -90,6 +90,13 @@ enum WalRecord {
     },
 }
 
+fn apply_batch_in_order<T>(entries: &[T], mut apply: impl FnMut(&T) -> Result<()>) -> Result<()> {
+    for entry in entries {
+        apply(entry)?;
+    }
+    Ok(())
+}
+
 impl WalRecord {
     fn apply(&self, snapshot: &mut Snapshot) {
         match self {
@@ -204,6 +211,7 @@ struct ActiveSnapshot {
     wal_path: PathBuf,
     wal_file: fs::File,
     wal_synced_len: u64,
+    wal_failed: bool,
     pending_wal_records: Vec<WalRecord>,
     wal_encode_buf: Vec<u8>,
     base_snapshot_bytes: u64,
@@ -751,6 +759,7 @@ impl Journal {
             wal_path,
             wal_file,
             wal_synced_len: 0,
+            wal_failed: false,
             pending_wal_records: Vec::new(),
             wal_encode_buf: Vec::new(),
             base_snapshot_bytes,
@@ -798,6 +807,12 @@ impl Journal {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if let Some(state) = active.as_mut() {
+            if state.wal_failed {
+                return Err(TweakError::Journal(
+                    "Cannot complete a snapshot after a WAL error; the durable log remains available for recovery."
+                        .to_string(),
+                ));
+            }
             let prev_status = std::mem::replace(&mut state.snapshot.status, status.to_string());
             let prev_notes_len = state.snapshot.notes.len();
             state.snapshot.notes.extend_from_slice(notes);
@@ -998,99 +1013,11 @@ impl Journal {
         })
     }
 
-    /// Captures all original registry baselines for `entries`, flushes them in a single WAL
-    /// `sync_data()` call, and then applies each registry write in exact order.
+    /// Applies writes in order, capturing each target immediately before attempting its write.
     pub fn set_reg_batch(&self, entries: &[(&str, &str, Value, &str)]) -> Result<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        if self.is_dry_run() {
-            for (path, name, value, kind) in entries {
-                self.record_dry_run_set_reg(path, name, value, kind);
-            }
-            return Ok(());
-        }
-
-        if !self.should_skip_capture() {
-            let ids: Vec<String> = entries
-                .iter()
-                .map(|(path, name, _, _)| canonical_registry_id(path, name))
-                .collect();
-
-            // Phase 1: determine which entries are missing while holding `active_snapshot` briefly.
-            let mut missing: Vec<(usize, &str, &str)> = Vec::new();
-            {
-                let active_lock = self
-                    .active_snapshot
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                let active_state = active_lock.as_ref().ok_or_else(|| {
-                    TweakError::Journal(
-                        "A saved configuration transaction is required before changing settings."
-                            .to_string(),
-                    )
-                })?;
-
-                let mut seen_missing: HashSet<&str> = HashSet::new();
-                for (idx, (path, name, _, _)) in entries.iter().enumerate() {
-                    let id = ids[idx].as_str();
-                    if !active_state.snapshot.registry.contains_key(id) && seen_missing.insert(id) {
-                        missing.push((idx, *path, *name));
-                    }
-                }
-            }
-
-            // Phase 2: probe missing baselines outside `active_snapshot`.
-            let mut probed: HashMap<usize, (bool, Option<(String, Value)>)> =
-                HashMap::with_capacity(missing.len());
-            for (idx, path, name) in missing {
-                let probe = reg_get_raw_with_key_status(path, name)?;
-                probed.insert(idx, probe);
-            }
-
-            // Phase 3: commit all baselines and owner updates in one WAL flush.
-            self.with_active_snapshot_mut(|snapshot, current_key| {
-                let mut records = Vec::with_capacity(entries.len());
-                for (idx, (path, name, _, _)) in entries.iter().enumerate() {
-                    let id = &ids[idx];
-                    if let Some(entry) = snapshot.registry.get_mut(id) {
-                        if add_owner(&mut entry.owners, current_key) {
-                            records.push(WalRecord::AddRegistryOwner {
-                                path: (*path).to_string(),
-                                name: (*name).to_string(),
-                                owner: current_key.unwrap().to_string(),
-                            });
-                        }
-                    } else if let Some((key_existed, raw_opt)) = probed.remove(&idx) {
-                        let (exists, kind, value) = match raw_opt {
-                            Some((k, v)) => (true, Some(k), Some(v)),
-                            None => (false, None, None),
-                        };
-                        let entry = RegistrySnapshotEntry {
-                            path: (*path).to_string(),
-                            name: (*name).to_string(),
-                            key_existed,
-                            exists,
-                            kind,
-                            value,
-                            owners: initial_owners(current_key),
-                        };
-                        snapshot.registry.insert(id.clone(), entry.clone());
-                        records.push(WalRecord::Registry {
-                            id: id.clone(),
-                            entry,
-                        });
-                    }
-                }
-                Ok((records, ()))
-            })?;
-        }
-
-        // Phase 4: apply OS mutations in exact order after the WAL is durable.
-        for (path, name, value, kind) in entries {
-            reg_set_raw(path, name, value, kind)?;
-        }
-        Ok(())
+        apply_batch_in_order(entries, |(path, name, value, kind)| {
+            self.set_reg(path, name, value, kind)
+        })
     }
 
     pub fn record_file_move(&self, source: &str, destination: &str) -> Result<()> {
@@ -1276,100 +1203,6 @@ impl Journal {
         })
     }
 
-    /// Probes all uncaptured services in `names` outside `active_snapshot`, commits all baselines
-    /// and owner additions in a single WAL `sync_data()` flush, and returns the staged service
-    /// names in order. When `skip_missing` is true, services whose SCM probe fails with
-    /// "does not exist" (1060 / 0x80070424) are omitted instead of failing the batch.
-    pub(crate) fn stage_services_original_state_batch(
-        &self,
-        names: &[&str],
-        skip_missing: bool,
-    ) -> Result<Vec<String>> {
-        if names.is_empty() {
-            return Ok(Vec::new());
-        }
-        for &name in names {
-            crate::services::validate_service_write_target(name)?;
-        }
-        if self.should_skip_capture() {
-            return Ok(names.iter().map(|s| (*s).to_string()).collect());
-        }
-
-        let mut missing: Vec<&str> = Vec::new();
-        {
-            let active_lock = self
-                .active_snapshot
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let active_state = active_lock.as_ref().ok_or_else(|| {
-                TweakError::Journal(
-                    "A saved configuration transaction is required before changing settings."
-                        .to_string(),
-                )
-            })?;
-
-            let mut seen_missing: HashSet<String> = HashSet::new();
-            for &name in names {
-                if active_state.snapshot.find_service_entry(name).is_none()
-                    && seen_missing.insert(name.to_ascii_lowercase())
-                {
-                    missing.push(name);
-                }
-            }
-        }
-
-        let mut probed: HashMap<String, ServiceSnapshotEntry> =
-            HashMap::with_capacity(missing.len());
-        let mut skipped: HashSet<String> = HashSet::new();
-        for name in missing {
-            match Self::probe_service_baseline(name) {
-                Ok(entry) => {
-                    probed.insert(name.to_ascii_lowercase(), entry);
-                }
-                Err(e) if skip_missing => {
-                    let msg = e.to_string();
-                    if msg.contains("1060")
-                        || msg.contains("0x80070424")
-                        || msg.contains("does not exist")
-                    {
-                        skipped.insert(name.to_ascii_lowercase());
-                    } else {
-                        return Err(e);
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        let mut staged = Vec::with_capacity(names.len());
-        self.with_active_snapshot_mut(|snapshot, current_key| {
-            let mut records = Vec::with_capacity(names.len());
-            for &name in names {
-                let lower = name.to_ascii_lowercase();
-                if skipped.contains(&lower) {
-                    continue;
-                }
-                staged.push(name.to_string());
-                if let Some(entry) = snapshot.find_service_entry_mut(name) {
-                    if add_owner(&mut entry.owners, current_key) {
-                        records.push(WalRecord::AddServiceOwner {
-                            name: name.to_string(),
-                            owner: current_key.unwrap().to_string(),
-                        });
-                    }
-                } else if let Some(mut entry) = probed.remove(&lower) {
-                    entry.owners = initial_owners(current_key);
-                    let key = name.to_string();
-                    snapshot.services.insert(key.clone(), entry.clone());
-                    records.push(WalRecord::Service { key, entry });
-                }
-            }
-            Ok((records, ()))
-        })?;
-
-        Ok(staged)
-    }
-
     pub fn set_service_startup(&self, name: &str, startup_type: u32) -> Result<()> {
         crate::services::validate_service_write_target(name)?;
         if !matches!(startup_type, 2..=4) {
@@ -1541,15 +1374,11 @@ impl Journal {
         crate::power::set_scheme_values(&scheme, &[(subgroup, setting, value)])
     }
 
-    /// Captures all power setting baselines for `settings`, flushes them in a single WAL
-    /// `sync_data()` call, and applies all values to the active power scheme.
+    /// Applies power values in order, capturing each target before the corresponding write.
     pub fn set_power_settings_batch(&self, settings: &[(&str, &str, u32)]) -> Result<()> {
-        if self.is_dry_run() || settings.is_empty() {
-            return Ok(());
-        }
-        let pairs: Vec<(&str, &str)> = settings.iter().map(|&(sg, st, _)| (sg, st)).collect();
-        let scheme = self.capture_power_settings_batch(&pairs)?;
-        crate::power::set_scheme_values(&scheme, settings)
+        apply_batch_in_order(settings, |&(subgroup, setting, value)| {
+            self.set_power_setting(subgroup, setting, value)
+        })
     }
 
     pub fn save_bcd_original_state(&self, name: &str) -> Result<()> {
@@ -1879,6 +1708,23 @@ impl Journal {
 
     // Callers hold active_snapshot while editing and persisting the same baseline.
     fn persist_wal_records(
+        &self,
+        active: &mut ActiveSnapshot,
+        new_records: Vec<WalRecord>,
+    ) -> Result<()> {
+        if active.wal_failed {
+            return Err(TweakError::Journal(
+                "The active snapshot WAL previously failed".to_string(),
+            ));
+        }
+        let result = self.persist_wal_records_inner(active, new_records);
+        if result.is_err() {
+            active.wal_failed = true;
+        }
+        result
+    }
+
+    fn persist_wal_records_inner(
         &self,
         active: &mut ActiveSnapshot,
         new_records: Vec<WalRecord>,
@@ -3723,47 +3569,59 @@ mod power_rollback_tests {
     }
 
     #[test]
-    fn test_set_reg_batch_flushes_wal_once_and_replays_all_entries() {
-        let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    fn test_mid_batch_error_does_not_capture_the_unattempted_suffix() {
         let tmp = tempfile::tempdir().unwrap();
-        let snap_dir = tmp.path().join("snapshots");
-        let journal = Journal::new(Some(snap_dir)).unwrap();
-
-        let opt = "batch_wal_test".to_string();
-        let snap_path = journal.start_snapshot(std::slice::from_ref(&opt)).unwrap();
+        let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+        let opt = "batch_fixture".to_string();
+        let path = journal.start_snapshot(std::slice::from_ref(&opt)).unwrap();
         journal.set_current_key(Some(opt.clone()));
+        let entries = ["one", "two", "three"].map(|n| tmp.path().join(n));
+        let mut attempts = 0;
+        let result = apply_batch_in_order(&entries, |target| {
+            let source = target.to_str().unwrap();
+            let moved = target.with_extension("disabled");
+            journal.record_file_move(source, moved.to_str().unwrap())?;
+            attempts += 1;
+            if attempts == 2 {
+                return Err(TweakError::Journal("fixture write failed".to_string()));
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 2);
+        assert_eq!(journal.wal_flush_count(), 2);
 
-        let v1 = "WinTweakWalBatch_1";
-        let v2 = "WinTweakWalBatch_2";
-        let v3 = "WinTweakWalBatch_3";
-        let _ = reg_remove_value(test_key, v1);
-        let _ = reg_remove_value(test_key, v2);
-        let _ = reg_remove_value(test_key, v3);
+        let replayed = Journal::read_json_snapshot(&path).unwrap();
+        for attempted in &entries[..2] {
+            let baseline = &replayed.file_moves[attempted.to_str().unwrap()];
+            assert_eq!(baseline.owners.as_slice(), std::slice::from_ref(&opt));
+        }
+        assert!(!replayed.file_moves.contains_key(entries[2].to_str().unwrap()));
+    }
 
+    #[test]
+    fn test_wal_capture_error_cannot_promote_undurable_baseline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+        let path = journal.start_snapshot(&["fixture".to_string()]).unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
         journal
-            .set_reg_batch(&[
-                (test_key, v1, serde_json::json!(1), "DWord"),
-                (test_key, v2, serde_json::json!(2), "DWord"),
-                (test_key, v3, serde_json::json!(3), "DWord"),
-            ])
+            .record_file_move(first.to_str().unwrap(), "first.disabled")
             .unwrap();
+        {
+            let mut active = journal.active_snapshot.lock().unwrap();
+            active.as_mut().unwrap().wal_synced_len = MAX_SNAPSHOT_BYTES;
+        }
+        assert!(journal
+            .record_file_move(second.to_str().unwrap(), "second.disabled")
+            .is_err());
+        assert!(journal.complete_snapshot("Completed", &[]).is_err());
+        journal.abort_snapshot();
 
-        assert_eq!(
-            journal.wal_flush_count(),
-            1,
-            "Multi-entry set_reg_batch must execute exactly one WAL sync_data() flush"
-        );
-
-        let replayed = Journal::read_json_snapshot(&snap_path).unwrap();
-        assert!(replayed.find_registry_entry(test_key, v1).is_some());
-        assert!(replayed.find_registry_entry(test_key, v2).is_some());
-        assert!(replayed.find_registry_entry(test_key, v3).is_some());
-
-        journal.set_current_key(None);
-        journal.complete_snapshot("Completed", &[]).unwrap();
-        let _ = reg_remove_value(test_key, v1);
-        let _ = reg_remove_value(test_key, v2);
-        let _ = reg_remove_value(test_key, v3);
+        let recovered = Journal::read_json_snapshot(&path).unwrap();
+        assert!(recovered.file_moves.contains_key(first.to_str().unwrap()));
+        assert!(!recovered.file_moves.contains_key(second.to_str().unwrap()));
     }
 
     #[test]
