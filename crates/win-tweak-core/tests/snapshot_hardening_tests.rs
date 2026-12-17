@@ -155,25 +155,89 @@ fn test_validate_snapshot_rejects_non_catalog_registry_service_bcd_dns_doh() {
         "Non-catalog BCD element must be rejected"
     );
 
-    // 5. DNS entry with missing or non-existent adapter GUID must be rejected
-    let mut bad_dns = Snapshot {
-        options: vec!["dns_cf".to_string()],
-        ..Snapshot::default()
+    // 5. Static DNS pre-validation must reject empty/malformed GUIDs, unsafe aliases,
+    // unauthorized owners, and disallowed IPv4 addresses, while runtime target resolution
+    // must reject absent host adapter GUIDs before any netsh command runs.
+    let make_dns_snap = |entry: DnsSnapshotEntry| {
+        let mut snap = Snapshot {
+            options: vec!["dns_cf".to_string()],
+            ..Snapshot::default()
+        };
+        snap.dns.insert("Ethernet".to_string(), entry);
+        snap
     };
-    bad_dns.dns.insert(
-        "Ethernet".to_string(),
-        DnsSnapshotEntry {
-            interface_alias: "Ethernet".to_string(),
-            interface_guid: "11111111-2222-3333-4444-555555555555".to_string(),
-            address_family: "IPv4".to_string(),
-            automatic: false,
-            server_addresses: vec!["1.1.1.1".to_string()],
-            owners: vec!["dns_cf".to_string()],
-        },
+
+    let base_dns_entry = DnsSnapshotEntry {
+        interface_alias: "Ethernet".to_string(),
+        interface_guid: "11111111-2222-3333-4444-555555555555".to_string(),
+        address_family: "IPv4".to_string(),
+        automatic: false,
+        server_addresses: vec!["1.1.1.1".to_string()],
+        owners: vec!["dns_cf".to_string()],
+    };
+
+    let empty_guid_dns = make_dns_snap(DnsSnapshotEntry {
+        interface_guid: String::new(),
+        ..base_dns_entry.clone()
+    });
+    assert!(
+        Journal::validate_snapshot_for_restore_with_startup_dir(&empty_guid_dns, &[], None)
+            .is_err(),
+        "DNS entry with empty adapter GUID must be rejected by static validation"
+    );
+
+    let malformed_guid_dns = make_dns_snap(DnsSnapshotEntry {
+        interface_guid: "not-a-valid-guid".to_string(),
+        ..base_dns_entry.clone()
+    });
+    assert!(
+        Journal::validate_snapshot_for_restore_with_startup_dir(&malformed_guid_dns, &[], None)
+            .is_err(),
+        "DNS entry with malformed adapter GUID must be rejected by static validation"
+    );
+
+    let unsafe_alias_dns = make_dns_snap(DnsSnapshotEntry {
+        interface_alias: "Ethernet; calc.exe".to_string(),
+        ..base_dns_entry.clone()
+    });
+    assert!(
+        Journal::validate_snapshot_for_restore_with_startup_dir(&unsafe_alias_dns, &[], None)
+            .is_err(),
+        "DNS entry with unsafe adapter alias must be rejected by static validation"
+    );
+
+    let unauthorized_owner_dns = make_dns_snap(DnsSnapshotEntry {
+        owners: vec!["evil_owner".to_string()],
+        ..base_dns_entry.clone()
+    });
+    assert!(
+        Journal::validate_snapshot_for_restore_with_startup_dir(&unauthorized_owner_dns, &[], None)
+            .is_err(),
+        "DNS entry with unauthorized owner key must be rejected by static validation"
+    );
+
+    let disallowed_ipv4_dns = make_dns_snap(DnsSnapshotEntry {
+        server_addresses: vec!["0.0.0.0".to_string()],
+        ..base_dns_entry.clone()
+    });
+    assert!(
+        Journal::validate_snapshot_for_restore_with_startup_dir(&disallowed_ipv4_dns, &[], None)
+            .is_err(),
+        "DNS entry with disallowed IPv4 server address must be rejected by static validation"
+    );
+
+    let absent_guid_dns = make_dns_snap(base_dns_entry.clone());
+    assert!(
+        Journal::validate_snapshot_for_restore_with_startup_dir(&absent_guid_dns, &[], None)
+            .is_ok(),
+        "Statically valid DNS entry with disconnected adapter GUID must pass static pre-validation"
     );
     assert!(
-        Journal::validate_snapshot_for_restore_with_startup_dir(&bad_dns, &[], None).is_err(),
-        "DNS entry with non-existent adapter GUID must be rejected"
+        matches!(
+            win_tweak_core::network::resolve_dns_entry_target(&base_dns_entry),
+            Err(TweakError::Safety(_))
+        ),
+        "Runtime DNS target resolution must reject non-existent adapter GUID before netsh runs"
     );
 
     // 6. DoH entry with untrusted server IP or untrusted template must be rejected
