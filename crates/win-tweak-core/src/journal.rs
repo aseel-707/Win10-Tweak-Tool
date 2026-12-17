@@ -244,6 +244,127 @@ fn has_unrestored_owner(owners: &[String], restored_keys: &HashSet<&str>) -> boo
     owners.iter().any(|o| !restored_keys.contains(o.as_str()))
 }
 
+fn is_entry_pending(owners: &[String], restored_keys: &HashSet<&str>) -> bool {
+    if owners.is_empty() {
+        true
+    } else {
+        has_unrestored_owner(owners, restored_keys)
+    }
+}
+
+fn pending_provisioned_owner_keys(snapshot: &Snapshot) -> HashSet<&str> {
+    let restored: HashSet<&str> = snapshot.restored_keys.iter().map(String::as_str).collect();
+    let mut keys = HashSet::new();
+    let mut has_unowned_provisioned = false;
+
+    for entry in snapshot.appx.values() {
+        if entry.is_provisioned && is_entry_pending(&entry.owners, &restored) {
+            if entry.owners.is_empty() {
+                has_unowned_provisioned = true;
+            } else {
+                for owner in &entry.owners {
+                    if !restored.contains(owner.as_str()) {
+                        keys.insert(owner.as_str());
+                    }
+                }
+            }
+        }
+    }
+
+    if has_unowned_provisioned
+        && snapshot.options.iter().any(|o| o == "provisioned_app")
+        && !restored.contains("provisioned_app")
+    {
+        keys.insert("provisioned_app");
+    }
+
+    keys
+}
+
+fn has_only_irreversible_provisioned_pending(snapshot: &Snapshot) -> bool {
+    if snapshot.status == "Restored" {
+        return false;
+    }
+
+    let restored: HashSet<&str> = snapshot.restored_keys.iter().map(String::as_str).collect();
+    let mut has_pending_provisioned = false;
+    let mut has_unowned_provisioned = false;
+    let mut provisioned_owners: HashSet<&str> = HashSet::new();
+
+    for entry in snapshot.appx.values() {
+        if !is_entry_pending(&entry.owners, &restored) {
+            continue;
+        }
+        if entry.is_provisioned {
+            has_pending_provisioned = true;
+            if entry.owners.is_empty() {
+                has_unowned_provisioned = true;
+            } else {
+                for owner in &entry.owners {
+                    if !restored.contains(owner.as_str()) {
+                        provisioned_owners.insert(owner.as_str());
+                    }
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+
+    if !has_pending_provisioned {
+        return false;
+    }
+
+    let has_pending_reversible = snapshot
+        .registry
+        .values()
+        .any(|e| is_entry_pending(&e.owners, &restored))
+        || snapshot
+            .services
+            .values()
+            .any(|e| is_entry_pending(&e.owners, &restored))
+        || snapshot
+            .dns
+            .values()
+            .any(|e| is_entry_pending(&e.owners, &restored))
+        || snapshot
+            .doh
+            .values()
+            .any(|e| is_entry_pending(&e.owners, &restored))
+        || snapshot
+            .bcd
+            .values()
+            .any(|e| is_entry_pending(&e.owners, &restored))
+        || snapshot
+            .file_moves
+            .values()
+            .any(|e| is_entry_pending(&e.owners, &restored))
+        || snapshot
+            .tcp
+            .as_ref()
+            .is_some_and(|e| is_entry_pending(&e.owners, &restored))
+        || snapshot.power.as_ref().is_some_and(|p| {
+            ((!p.scheme.is_empty() || !p.created_schemes.is_empty())
+                && is_entry_pending(&p.owners, &restored))
+                || p.settings
+                    .values()
+                    .any(|s| is_entry_pending(&s.owners, &restored))
+        });
+
+    if has_pending_reversible {
+        return false;
+    }
+
+    snapshot
+        .options
+        .iter()
+        .filter(|o| !restored.contains(o.as_str()))
+        .all(|o| {
+            provisioned_owners.contains(o.as_str())
+                || (has_unowned_provisioned && o == "provisioned_app")
+        })
+}
+
 fn check_collection_overlaps<'a, 'b, T, I, FOwners, FFind, FLabel>(
     entries: I,
     selected_keys: &HashSet<&str>,
@@ -1896,7 +2017,9 @@ impl Journal {
         selected_keys: &HashSet<&str>,
     ) -> Result<()> {
         // An empty failed batch has no baseline to undo. It must not block
-        // a full restore of the preceding transaction.
+        // a full restore of the preceding transaction. Likewise, a newer snapshot
+        // whose only unrestored entries are irreversible provisioned AppX packages
+        // must not block full rollback of older reversible snapshots.
         if newer_snap.status == "Restored"
             || (newer_snap.version == 3
                 && newer_snap.status == "CompletedWithErrors"
@@ -1910,6 +2033,7 @@ impl Journal {
                 && newer_snap.appx.is_empty()
                 && newer_snap.power.is_none()
                 && newer_snap.tcp.is_none())
+            || (keys.is_empty() && has_only_irreversible_provisioned_pending(newer_snap))
         {
             return Ok(());
         }
@@ -2364,13 +2488,35 @@ impl Journal {
             }
         }
 
-        // Restore AppX entries in a single batched PowerShell invocation
-        let mut appx_entries: Vec<crate::models::AppxSnapshotEntry> = snapshot
+        // Restore AppX entries in a single batched PowerShell invocation.
+        // During full rollback (empty keys), skip irreversible provisioned packages
+        // rather than treating them as fatal errors so reversible entries and older
+        // snapshots can still be restored.
+        let mut skipped_provisioned_keys: HashSet<String> = HashSet::new();
+        let mut skipped_provisioned_notes: Vec<String> = Vec::new();
+        let mut appx_entries: Vec<crate::models::AppxSnapshotEntry> = Vec::new();
+        for entry in snapshot
             .appx
             .values()
             .filter(|entry| should_restore(&entry.owners))
-            .cloned()
-            .collect();
+        {
+            if keys.is_empty() && entry.is_provisioned {
+                for o in &entry.owners {
+                    skipped_provisioned_keys.insert(o.clone());
+                }
+                if entry.owners.is_empty()
+                    && snapshot.options.iter().any(|o| o == "provisioned_app")
+                {
+                    skipped_provisioned_keys.insert("provisioned_app".to_string());
+                }
+                skipped_provisioned_notes.push(format!(
+                    "Skipped irreversible provisioned AppX package during full rollback: {}",
+                    entry.package_name
+                ));
+                continue;
+            }
+            appx_entries.push(entry.clone());
+        }
         appx_entries.reverse();
 
         let appx_results = crate::debloat::restore_appx_packages(&appx_entries);
@@ -2408,6 +2554,13 @@ impl Journal {
             );
         }
 
+        let had_skipped_provisioned = !skipped_provisioned_notes.is_empty();
+        for note in skipped_provisioned_notes {
+            if !snapshot.notes.contains(&note) {
+                snapshot.notes.push(note);
+            }
+        }
+
         // Mark restored keys
         let candidate_keys = if keys.is_empty() {
             snapshot.options.clone()
@@ -2419,15 +2572,19 @@ impl Journal {
             failed_keys.extend(candidate_keys.iter().cloned());
         }
         for k in candidate_keys {
-            if !failed_keys.contains(&k) && !snapshot.restored_keys.contains(&k) {
+            if !failed_keys.contains(&k)
+                && !skipped_provisioned_keys.contains(&k)
+                && !snapshot.restored_keys.contains(&k)
+            {
                 snapshot.restored_keys.push(k);
             }
         }
 
-        if snapshot
-            .options
-            .iter()
-            .all(|o| snapshot.restored_keys.contains(o))
+        if !had_skipped_provisioned
+            && snapshot
+                .options
+                .iter()
+                .all(|o| snapshot.restored_keys.contains(o))
         {
             snapshot.status = "Restored".to_string();
         } else if !snapshot.restored_keys.is_empty() {
@@ -2508,6 +2665,7 @@ impl Journal {
         files.sort_by(|a, b| b.0.cmp(&a.0)); // Descending order
 
         let mut newer_snapshots: Vec<TrackedNewerSnapshot> = Vec::new();
+        let mut skipped_irreversible_provisioned_snapshots = 0usize;
 
         for (name, path) in files {
             let snap = match Self::read_json_snapshot(&path) {
@@ -2539,6 +2697,14 @@ impl Journal {
                 }
                 continue;
             }
+            if keys.is_empty() && has_only_irreversible_provisioned_pending(&snap) {
+                skipped_irreversible_provisioned_snapshots += 1;
+                newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                    filename: name,
+                    snapshot: Box::new(snap),
+                });
+                continue;
+            }
             let pending: Vec<String> = snap
                 .options
                 .iter()
@@ -2566,6 +2732,16 @@ impl Journal {
             }
 
             let restore_keys: &[String] = if keys.is_empty() { &[] } else { &selected };
+            let before_restored_len = snap.restored_keys.len();
+            let dry_run_expected_restored = if self.is_dry_run() && keys.is_empty() {
+                let provisioned_owners = pending_provisioned_owner_keys(&snap);
+                selected
+                    .iter()
+                    .filter(|k| !provisioned_owners.contains(k.as_str()))
+                    .count()
+            } else {
+                selected.len()
+            };
 
             let updated_snap = self.restore_snapshot_unlocked(
                 &path,
@@ -2574,13 +2750,21 @@ impl Journal {
                 startup_dir_override,
                 Some(&newer_snapshots),
             )?;
+            let newly_restored = if self.is_dry_run() {
+                dry_run_expected_restored
+            } else {
+                updated_snap
+                    .restored_keys
+                    .len()
+                    .saturating_sub(before_restored_len)
+            };
             if updated_snap.status != "Restored" {
                 newer_snapshots.push(TrackedNewerSnapshot::Loaded {
                     filename: name,
                     snapshot: Box::new(updated_snap),
                 });
             }
-            restored_count += selected.len();
+            restored_count += newly_restored;
 
             remaining.retain(|k| !selected.contains(k));
             if !keys.is_empty() && remaining.is_empty() {
@@ -2595,7 +2779,13 @@ impl Journal {
                 ""
             };
             let msg = if remaining.is_empty() {
-                format!("No unrestored journal found. No guessed defaults written.{legacy_note}")
+                if skipped_irreversible_provisioned_snapshots > 0 {
+                    format!("No unrestored journal found (only irreversible provisioned package removals remain). No guessed defaults written.{legacy_note}")
+                } else {
+                    format!(
+                        "No unrestored journal found. No guessed defaults written.{legacy_note}"
+                    )
+                }
             } else {
                 format!(
                     "No unrestored journal found for: {}. No guessed defaults written.{legacy_note}",
@@ -3162,5 +3352,82 @@ mod power_rollback_tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("DNS restore error for Wi-Fi"));
         assert!(errors[0].contains("Wi-Fi adapter disconnected"));
+    }
+
+    #[test]
+    fn test_has_only_irreversible_provisioned_pending_and_overlap_checks() {
+        use crate::models::AppxSnapshotEntry;
+
+        let mut provisioned_only = Snapshot {
+            status: "Completed".to_string(),
+            options: vec!["provisioned_app".to_string()],
+            ..Default::default()
+        };
+        provisioned_only.appx.insert(
+            "Microsoft.BingNews_4.55.0_neutral_~_8wekyb3d8bbwe".to_string(),
+            AppxSnapshotEntry {
+                package_name: "Microsoft.BingNews_4.55.0_neutral_~_8wekyb3d8bbwe".to_string(),
+                package_family_name: "Microsoft.BingNews".to_string(),
+                is_provisioned: true,
+                manifest_path: None,
+                owners: vec!["provisioned_app".to_string()],
+            },
+        );
+        assert!(has_only_irreversible_provisioned_pending(&provisioned_only));
+
+        // Mixed snapshot with pending reversible registry entry is NOT provisioned-only
+        let mut mixed = provisioned_only.clone();
+        mixed.options.push("telemetry".to_string());
+        mixed.registry.insert(
+            "hkcu\\software\\test|val".to_string(),
+            RegistrySnapshotEntry {
+                path: r"HKCU:\Software\Test".to_string(),
+                name: "Val".to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(1)),
+                owners: vec!["telemetry".to_string()],
+            },
+        );
+        assert!(!has_only_irreversible_provisioned_pending(&mixed));
+
+        // Once the reversible key is restored, only irreversible provisioned entries remain
+        mixed.restored_keys.push("telemetry".to_string());
+        mixed.status = "PartiallyRestored".to_string();
+        assert!(has_only_irreversible_provisioned_pending(&mixed));
+
+        // Newer snapshot with only irreversible provisioned entries must not block full rollback
+        let older = Snapshot {
+            status: "Completed".to_string(),
+            options: vec!["older_opt".to_string()],
+            ..Default::default()
+        };
+        let empty_selected: HashSet<&str> = HashSet::new();
+        assert!(Journal::check_newer_snapshot_overlap(
+            &older,
+            &mixed,
+            "snapshot_20261210_000001.json",
+            &[],
+            &empty_selected,
+        )
+        .is_ok());
+
+        // Newer snapshot with an unrestored reversible entry still blocks full rollback
+        mixed.restored_keys.clear();
+        mixed.status = "Completed".to_string();
+        let err = Journal::check_newer_snapshot_overlap(
+            &older,
+            &mixed,
+            "snapshot_20261210_000001.json",
+            &[],
+            &empty_selected,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Restore newer snapshot first"));
+
+        // Non-provisioned empty-resources snapshot is NOT treated as provisioned-only
+        assert!(!has_only_irreversible_provisioned_pending(&older));
     }
 }
