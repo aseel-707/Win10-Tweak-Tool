@@ -401,19 +401,31 @@ pub fn canonical_registry_id(path: &str, name: &str) -> String {
     out
 }
 
-pub(crate) fn canonicalize_registry_map_key(key: &str) -> String {
-    if let Some((p, n)) = key.split_once('|') {
-        canonical_registry_id(p, n)
+pub(crate) fn merge_registry_baseline(
+    registry: &mut IndexMap<String, RegistrySnapshotEntry>,
+    incoming: RegistrySnapshotEntry,
+) -> Result<(), String> {
+    let id = canonical_registry_id(&incoming.path, &incoming.name);
+    if let Some(existing) = registry.get_mut(&id) {
+        if existing.key_existed != incoming.key_existed
+            || existing.exists != incoming.exists
+            || existing.kind != incoming.kind
+            || existing.value != incoming.value
+        {
+            return Err(format!("Conflicting registry baselines for {id}"));
+        }
+        if existing.owners.is_empty() != incoming.owners.is_empty() {
+            return Err(format!("Conflicting registry rollback scope for {id}"));
+        }
+        for owner in incoming.owners {
+            if !existing.owners.contains(&owner) {
+                existing.owners.push(owner);
+            }
+        }
     } else {
-        key.to_ascii_lowercase()
+        registry.insert(id, incoming);
     }
-}
-
-fn is_canonical_registry_map_key(key: &str) -> bool {
-    if key.bytes().any(|b| b.is_ascii_uppercase() || b == b'/') {
-        return false;
-    }
-    !key.starts_with("microsoft.powershell.core\\registry::") && !key.starts_with("registry::")
+    Ok(())
 }
 
 fn deserialize_registry_map<'de, D>(
@@ -422,46 +434,32 @@ fn deserialize_registry_map<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let raw = IndexMap::<String, RegistrySnapshotEntry>::deserialize(deserializer)?;
-    if raw.keys().all(|k| is_canonical_registry_map_key(k)) {
-        return Ok(raw);
+    struct RegistryVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for RegistryVisitor {
+        type Value = IndexMap<String, RegistrySnapshotEntry>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of original registry values")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut normalized = IndexMap::new();
+            while let Some((_, entry)) = map.next_entry::<String, RegistrySnapshotEntry>()? {
+                merge_registry_baseline(&mut normalized, entry)
+                    .map_err(serde::de::Error::custom)?;
+            }
+            Ok(normalized)
+        }
     }
-    let mut normalized = IndexMap::with_capacity(raw.len());
-    for (k, v) in raw {
-        let canon = if is_canonical_registry_map_key(&k) {
-            k
-        } else {
-            canonicalize_registry_map_key(&k)
-        };
-        normalized.insert(canon, v);
-    }
-    Ok(normalized)
+
+    deserializer.deserialize_map(RegistryVisitor)
 }
 
 impl Snapshot {
-    /// Normalizes any legacy non-canonical registry map keys in place so subsequent
-    /// lookups via `find_registry_entry` / `find_registry_entry_mut` resolve in O(1).
-    pub fn normalize_registry_keys(&mut self) {
-        if self
-            .registry
-            .keys()
-            .all(|k| is_canonical_registry_map_key(k))
-        {
-            return;
-        }
-        let old = std::mem::take(&mut self.registry);
-        let mut normalized = IndexMap::with_capacity(old.len());
-        for (k, v) in old {
-            let canon = if is_canonical_registry_map_key(&k) {
-                k
-            } else {
-                canonicalize_registry_map_key(&k)
-            };
-            normalized.insert(canon, v);
-        }
-        self.registry = normalized;
-    }
-
     pub fn find_registry_entry_mut(
         &mut self,
         path: &str,
@@ -665,6 +663,50 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_snapshot_registry_aliases_preserve_owners_and_reject_conflicts() {
+        let first = RegistrySnapshotEntry {
+            path: r"HKCU:\Software\Demo".to_string(),
+            name: "Example".to_string(),
+            key_existed: true,
+            exists: true,
+            kind: Some("DWord".to_string()),
+            value: Some(serde_json::json!(1)),
+            owners: vec!["first".to_string()],
+        };
+        let mut second = first.clone();
+        second.path = r"Registry::HKCU:/software/demo".to_string();
+        second.name = "EXAMPLE".to_string();
+        second.owners = vec!["second".to_string()];
+        let fixture = |duplicate: &RegistrySnapshotEntry| {
+            let base = serde_json::to_string(&Snapshot::default()).unwrap();
+            let first = serde_json::to_string(&first).unwrap();
+            let second = serde_json::to_string(duplicate).unwrap();
+            let records = format!(r#""Registry":{{"same":{first},"same":{second}}}"#);
+            assert!(base.contains(r#""Registry":{}"#));
+            serde_json::from_str::<Snapshot>(&base.replacen(r#""Registry":{}"#, &records, 1))
+        };
+
+        let loaded = fixture(&second).unwrap();
+        assert_eq!(loaded.registry.len(), 1);
+        let entry = loaded.registry.values().next().unwrap();
+        assert_eq!(entry.path, first.path);
+        assert_eq!(entry.owners, vec!["first", "second"]);
+
+        let mut ambiguous = second.clone();
+        ambiguous.owners.clear();
+        assert!(fixture(&ambiguous)
+            .unwrap_err()
+            .to_string()
+            .contains("Conflicting registry rollback scope"));
+        second.value = Some(serde_json::json!(2));
+        assert!(fixture(&second)
+            .unwrap_err()
+            .to_string()
+            .contains("Conflicting registry baselines"));
+    }
+
     use serde_json::json;
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::error::{Result, TweakError};
 use crate::models::{
-    canonical_registry_id, canonicalize_registry_map_key, BcdSnapshotEntry, RegistrySnapshotEntry,
+    canonical_registry_id, merge_registry_baseline, BcdSnapshotEntry, RegistrySnapshotEntry,
     ServiceSnapshotEntry, Snapshot, SnapshotSummary,
 };
 use crate::registry::{
@@ -98,11 +98,11 @@ fn apply_batch_in_order<T>(entries: &[T], mut apply: impl FnMut(&T) -> Result<()
 }
 
 impl WalRecord {
-    fn apply(&self, snapshot: &mut Snapshot) {
+    fn apply(&self, snapshot: &mut Snapshot) -> Result<()> {
         match self {
-            Self::Registry { id, entry } => {
-                let canon_id = canonicalize_registry_map_key(id);
-                snapshot.registry.insert(canon_id, entry.clone());
+            Self::Registry { entry, .. } => {
+                merge_registry_baseline(&mut snapshot.registry, entry.clone())
+                    .map_err(TweakError::Journal)?;
             }
             Self::AddRegistryOwner { path, name, owner } => {
                 if let Some(entry) = snapshot.find_registry_entry_mut(path, name) {
@@ -202,6 +202,7 @@ impl WalRecord {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1831,7 +1832,7 @@ impl Journal {
                 continue;
             }
             let record: WalRecord = serde_json::from_slice(trimmed)?;
-            record.apply(snapshot);
+            record.apply(snapshot)?;
         }
         Ok(())
     }
@@ -3572,6 +3573,44 @@ mod power_rollback_tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("DNS restore error for Wi-Fi"));
         assert!(errors[0].contains("Wi-Fi adapter disconnected"));
+    }
+
+    #[test]
+    fn test_wal_replay_keeps_shared_baseline_and_rejects_conflicting_alias() {
+        let record = |path: &str, value: u32, owner: &str| WalRecord::Registry {
+            id: path.to_string(),
+            entry: RegistrySnapshotEntry {
+                path: path.to_string(),
+                name: "Example".to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(value)),
+                owners: vec![owner.to_string()],
+            },
+        };
+        let first = record(r"HKCU:\Software\Demo", 1, "first");
+        let second = record(r"Registry::HKCU:/software/demo", 1, "second");
+        let conflicting = record(r"Registry::HKCU:/software/demo", 2, "third");
+        let full_line = |record: WalRecord| format!("{}\n", serde_json::to_string(&record).unwrap());
+        let mut snapshot = Snapshot::default();
+        Journal::replay_wal_bytes(
+            &mut snapshot,
+            format!("{}{}", full_line(first), full_line(second)).as_bytes(),
+        )
+        .unwrap();
+        let before = snapshot.registry.clone();
+        assert_eq!(before.len(), 1);
+        assert_eq!(
+            before.values().next().unwrap().owners,
+            vec!["first", "second"]
+        );
+        assert!(Journal::replay_wal_bytes(
+            &mut snapshot,
+            full_line(conflicting).as_bytes()
+        )
+        .is_err());
+        assert_eq!(snapshot.registry, before);
     }
 
     #[test]
