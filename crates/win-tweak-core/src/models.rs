@@ -365,34 +365,32 @@ impl SnapshotSummary {
 }
 
 pub fn canonical_registry_id(path: &str, name: &str) -> String {
-    let trimmed = if path.len() >= "microsoft.powershell.core\\registry::".len()
-        && path.as_bytes()[.."microsoft.powershell.core\\registry::".len()]
-            .iter()
-            .zip(b"microsoft.powershell.core\\registry::")
-            .all(|(&a, &b)| {
-                let norm = if a == b'/' {
-                    b'\\'
-                } else {
-                    a.to_ascii_lowercase()
-                };
-                norm == b
-            }) {
-        &path["microsoft.powershell.core\\registry::".len()..]
-    } else if path.len() >= "registry::".len()
-        && path.as_bytes()[.."registry::".len()].eq_ignore_ascii_case(b"registry::")
-    {
-        &path["registry::".len()..]
+    if let Some(normalized) = crate::registry::normalize_registry_path(path) {
+        let prefix = normalized.hive.canonical_prefix_lower();
+        let sub = normalized.subpath.as_ref();
+        let mut out = String::with_capacity(prefix.len() + sub.len() + 1 + name.len());
+        out.push_str(prefix);
+        for ch in sub.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+        out.push('|');
+        for ch in name.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+        return out;
+    }
+
+    // Infallible normalized fallback for unrecognized/unauthorized hives (e.g. HKCR:\.exe)
+    let clean: std::borrow::Cow<'_, str> = if path.contains('/') {
+        std::borrow::Cow::Owned(path.replace('/', "\\"))
     } else {
-        path
+        std::borrow::Cow::Borrowed(path)
     };
+    let trimmed = crate::registry::strip_registry_provider_prefix(&clean).trim_end_matches('\\');
 
     let mut out = String::with_capacity(trimmed.len() + 1 + name.len());
     for ch in trimmed.chars() {
-        if ch == '/' {
-            out.push('\\');
-        } else {
-            out.push(ch.to_ascii_lowercase());
-        }
+        out.push(ch.to_ascii_lowercase());
     }
     out.push('|');
     for ch in name.chars() {
@@ -400,6 +398,7 @@ pub fn canonical_registry_id(path: &str, name: &str) -> String {
     }
     out
 }
+
 
 pub(crate) fn merge_registry_baseline(
     registry: &mut IndexMap<String, RegistrySnapshotEntry>,
@@ -744,7 +743,7 @@ mod tests {
             .contains_key("hkcu:\\software\\wintweaklegacy\\subkey|legacyval"));
         assert!(snap
             .registry
-            .contains_key("hklm\\software\\policies\\test|prefixedval"));
+            .contains_key("hklm:\\software\\policies\\test|prefixedval"));
 
         assert!(snap
             .find_registry_entry("HKCU:\\Software\\WinTweakLegacy\\SubKey", "LegacyVal")
