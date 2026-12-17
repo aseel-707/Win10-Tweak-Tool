@@ -227,6 +227,8 @@ fn test_headless_gui_idle_repaint_behavior() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
+    assert!(settled, "GUI did not reach idle within the settle window");
+
     // Run 2 extra settle frames after probes complete so egui layout converges
     for _ in 0..2 {
         sim_time += 0.05;
@@ -282,14 +284,12 @@ fn test_headless_gui_idle_repaint_behavior() {
         frame_metric.p95
     );
 
-    if settled {
-        assert!(
-            immediate_repaints <= 1,
-            "Steady-state idle GUI must not spam immediate repaints (got {} / {})",
-            immediate_repaints,
-            IDLE_FRAMES
-        );
-    }
+    assert!(
+        immediate_repaints <= 1,
+        "Steady-state idle GUI must not spam immediate repaints (got {} / {})",
+        immediate_repaints,
+        IDLE_FRAMES
+    );
     assert!(
         frame_metric.max < 2_000.0,
         "Idle GUI frame exceeded 2s sanity ceiling: {:.2} ms",
