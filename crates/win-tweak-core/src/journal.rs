@@ -283,16 +283,31 @@ fn check_newer_snapshot_overlaps(
     newer_restored_keys: &HashSet<&str>,
     newer_filename: &str,
 ) -> Result<()> {
-    // 1. Check registry overlaps
-    check_collection_overlaps(
-        snapshot.registry.values(),
-        selected_keys,
-        newer_restored_keys,
-        newer_filename,
-        |entry| &entry.owners,
-        |entry| newer_snap.find_registry_entry(&entry.path, &entry.name),
-        |_| "Registry".to_string(),
-    )?;
+    // A legacy snapshot can contain multiple stored aliases for one target.
+    // Index all pending records instead of letting one restored alias hide another.
+    let registry_identity = |entry: &RegistrySnapshotEntry| {
+        (
+            canonical_registry_id(&entry.path, ""),
+            entry.name.to_ascii_lowercase(),
+        )
+    };
+    let pending_registry: HashSet<_> = newer_snap
+        .registry
+        .values()
+        .filter(|entry| has_unrestored_owner(&entry.owners, newer_restored_keys))
+        .map(registry_identity)
+        .collect();
+    if snapshot
+        .registry
+        .values()
+        .filter(|entry| has_selected_owner(&entry.owners, selected_keys))
+        .any(|entry| pending_registry.contains(&registry_identity(entry)))
+    {
+        return Err(TweakError::Journal(format!(
+            "Restore newer dependent options first: {} (Registry).",
+            newer_filename
+        )));
+    }
 
     // 2. Check service overlaps
     check_collection_overlaps(
@@ -3304,7 +3319,8 @@ mod power_rollback_tests {
         );
 
         let selected: HashSet<&str> = ["opt_old"].into_iter().collect();
-        let newer_restored: HashSet<&str> = HashSet::new();
+        let newer_restored: HashSet<&str> = ["already_restored"].into_iter().collect();
+        let all_restored: HashSet<&str> = ["already_restored", "opt_new"].into_iter().collect();
 
         for (newer_map_key, newer_path) in [
             (
@@ -3330,6 +3346,19 @@ mod power_rollback_tests {
                 options: vec!["opt_new".to_string()],
                 ..Default::default()
             };
+            let canonical_path = r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection";
+            newer.registry.insert(
+                canonical_registry_id(canonical_path, "AllowTelemetry"),
+                RegistrySnapshotEntry {
+                    path: canonical_path.to_string(),
+                    name: "AllowTelemetry".to_string(),
+                    key_existed: true,
+                    exists: true,
+                    kind: Some("DWord".to_string()),
+                    value: Some(serde_json::json!(0)),
+                    owners: vec!["already_restored".to_string()],
+                },
+            );
             newer.registry.insert(
                 newer_map_key.to_string(),
                 RegistrySnapshotEntry {
@@ -3361,6 +3390,14 @@ mod power_rollback_tests {
                 msg.contains("Restore newer dependent options first"),
                 "Unexpected overlap error message: {msg}"
             );
+            check_newer_snapshot_overlaps(
+                &older,
+                &newer,
+                &selected,
+                &all_restored,
+                "snapshot_20260102_000001.json",
+            )
+            .expect("all newer owners were restored");
         }
     }
 
