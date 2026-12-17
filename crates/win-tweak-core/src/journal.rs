@@ -322,26 +322,33 @@ fn check_newer_snapshot_overlaps(
         |entry| format!("BCD {}", entry.name),
     )?;
 
-    // 4. Check DNS overlaps
-    check_collection_overlaps(
-        snapshot.dns.values(),
-        selected_keys,
-        newer_restored_keys,
-        newer_filename,
-        |entry| &entry.owners,
-        |entry| {
-            newer_snap.dns.values().find(|newer| {
-                newer
+    // Compare all records for a pending adapter; an already restored alias
+    // cannot hide a second record. Prefer verified adapter identity to a name.
+    for entry in snapshot
+        .dns
+        .values()
+        .filter(|entry| has_selected_owner(&entry.owners, selected_keys))
+    {
+        let guid = Uuid::parse_str(entry.interface_guid.trim()).ok();
+        let overlaps = newer_snap.dns.values().any(|newer| {
+            let newer_guid = Uuid::parse_str(newer.interface_guid.trim()).ok();
+            let same_adapter = match (guid, newer_guid) {
+                (Some(guid), Some(newer_guid)) => guid == newer_guid,
+                _ => newer
                     .interface_alias
-                    .eq_ignore_ascii_case(&entry.interface_alias)
-                    || (!entry.interface_guid.is_empty()
-                        && newer
-                            .interface_guid
-                            .eq_ignore_ascii_case(&entry.interface_guid))
-            })
-        },
-        |entry| format!("DNS {}", entry.interface_alias),
-    )?;
+                    .eq_ignore_ascii_case(&entry.interface_alias),
+            };
+            same_adapter
+                && ((newer.owners.is_empty() && newer_snap.status != "Restored")
+                    || has_unrestored_owner(&newer.owners, newer_restored_keys))
+        });
+        if overlaps {
+            return Err(TweakError::Journal(format!(
+                "Restore newer dependent options first: {} (DNS {}).",
+                newer_filename, entry.interface_alias
+            )));
+        }
+    }
 
     // 5. Check AppX overlaps
     check_collection_overlaps(
@@ -3393,6 +3400,42 @@ mod power_rollback_tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("DNS restore error for USB-Dock"));
         assert!(errors[0].contains("unknown or non-existent network adapter GUID"));
+    }
+
+    #[test]
+    fn test_dns_overlap_uses_adapter_identity_and_all_pending_records() {
+        let a = "11111111-1111-1111-1111-111111111111";
+        let b = "22222222-2222-2222-2222-222222222222";
+        let entry = |alias: &str, guid: &str, owner: Option<&str>| {
+            crate::models::DnsSnapshotEntry {
+                interface_alias: alias.to_string(),
+                interface_guid: guid.to_string(),
+                address_family: "IPv4".to_string(),
+                automatic: true,
+                server_addresses: Vec::new(),
+                owners: owner.into_iter().map(str::to_owned).collect(),
+            }
+        };
+        let mut older = Snapshot::default();
+        older.dns.insert("older".to_string(), entry("Wi-Fi", a, Some("older")));
+        let mut newer = Snapshot::default();
+        let selected = HashSet::from(["older"]);
+        let restored = HashSet::from(["restored"]);
+        let check = |snapshot| {
+            check_newer_snapshot_overlaps(&older, snapshot, &selected, &restored, "newer.json")
+        };
+        newer.dns.insert("reused_name".to_string(), entry("Wi-Fi", b, Some("pending")));
+        assert!(check(&newer).is_ok());
+
+        newer.dns.insert("done".to_string(), entry("Renamed", a, Some("restored")));
+        assert!(check(&newer).is_ok());
+        newer.dns.insert(
+            "same_adapter".to_string(),
+            entry("Renamed again", &format!("{{{a}}}"), Some("pending")),
+        );
+        assert!(check(&newer).is_err());
+        newer.dns.get_mut("same_adapter").unwrap().owners.clear();
+        assert!(check(&newer).is_err());
     }
 
     #[test]
