@@ -155,3 +155,67 @@ jobs:
           Assert-Smoke ($r.Code -eq 2) '--plan rejects mutating action (exit 2)' $r.Out
 
           exit 0
+
+  perf-benchmarks:
+    name: perf-benchmarks
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.89
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure Windows SDK rc.exe is on PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue)) {
+            $rc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe' -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if (-not $rc) {
+              throw 'Windows SDK rc.exe not found under C:\Program Files (x86)\Windows Kits\10\bin'
+            }
+            $sdkDir = Split-Path -Parent $rc.FullName
+            Write-Host "Adding Windows SDK bin directory to PATH: $sdkDir"
+            Add-Content -Path $env:GITHUB_PATH -Value $sdkDir
+          }
+
+      - name: Build release binary
+        run: cargo build --release --locked -p win-tweak-tool
+
+      - name: Run Windows release performance benchmarks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\run-perf-benchmarks.ps1 `
+            -OutputJson perf-results.json `
+            -OutputSummary perf-summary.md
+
+      - name: Compare against baseline (non-blocking warnings)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/compare-perf-baseline.py `
+            --current perf-results.json `
+            --baseline benchmarks/perf-baseline.json `
+            --summary-out perf-comparison.md
+
+      - name: Upload benchmark results artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-benchmarks-windows
+          path: |
+            perf-results.json
+            perf-summary.md
+            perf-comparison.md
+          retention-days: 30
+          if-no-files-found: warn
+
