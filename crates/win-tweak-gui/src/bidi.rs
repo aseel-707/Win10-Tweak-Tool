@@ -455,11 +455,17 @@ fn shape_arabic_core(text: &str, reshaper: &ArabicReshaper) -> String {
 }
 
 fn shape_arabic_cached_pair(text: &str) -> Option<(Arc<str>, Arc<str>)> {
+    shape_arabic_cached_pair_with(get_cache(), text)
+}
+
+fn shape_arabic_cached_pair_with(
+    cache: &RwLock<BoundedCache<Arc<str>>>,
+    text: &str,
+) -> Option<(Arc<str>, Arc<str>)> {
     if text.is_empty() || text.is_ascii() {
         return None;
     }
 
-    let cache = get_cache();
     let cached = {
         let guard = cache.read().unwrap_or_else(|p| p.into_inner());
         guard
@@ -543,6 +549,14 @@ fn shape_arabic_wrapped_cached_pair(
     text: &str,
     max_chars_per_line: usize,
 ) -> Option<(Arc<str>, Arc<str>)> {
+    shape_arabic_wrapped_cached_pair_with(get_wrapped_cache(), text, max_chars_per_line)
+}
+
+fn shape_arabic_wrapped_cached_pair_with(
+    cache: &RwLock<BoundedCache<WrappedCacheKey>>,
+    text: &str,
+    max_chars_per_line: usize,
+) -> Option<(Arc<str>, Arc<str>)> {
     if text.is_empty() || text.is_ascii() {
         return None;
     }
@@ -553,7 +567,6 @@ fn shape_arabic_wrapped_cached_pair(
 
     // Check WRAPPED_SHAPE_CACHE before running reshape detection so hot cache hits
     // skip scanning the string in `need_reshape`.
-    let cache = get_wrapped_cache();
     let cached = {
         let guard = cache.read().unwrap_or_else(|p| p.into_inner());
         guard
@@ -1065,20 +1078,26 @@ mod tests {
     #[test]
     fn test_bidi_cache_returns_shared_handles_and_evicts_incrementally() {
         let ar = "اختبار مشاركة الذاكرة في التخزين المؤقت";
-        let h1 = shape_arabic_shared(ar);
-        let h2 = shape_arabic_shared(ar);
+        let shape_cache = RwLock::new(BoundedCache::new(3));
+        let (_, h1) = shape_arabic_cached_pair_with(&shape_cache, ar).unwrap();
+        let (_, h2) = shape_arabic_cached_pair_with(&shape_cache, ar).unwrap();
         assert!(
             Arc::ptr_eq(&h1, &h2),
             "Repeated SHAPE_CACHE hits must share the same Arc<str> allocation"
         );
 
         let wrapped_ar = "نص عربي طويل لاختبار مشاركة الذاكرة المؤقتة عند الالتفاف المتكرر.";
-        let w1 = shape_arabic_wrapped_shared(wrapped_ar, 32);
-        let w2 = shape_arabic_wrapped_shared(wrapped_ar, 32);
+        let wrap_cache = RwLock::new(BoundedCache::new(3));
+        let (_, w1) = shape_arabic_wrapped_cached_pair_with(&wrap_cache, wrapped_ar, 32).unwrap();
+        let (_, w2) = shape_arabic_wrapped_cached_pair_with(&wrap_cache, wrapped_ar, 32).unwrap();
         assert!(
             Arc::ptr_eq(&w1, &w2),
             "Repeated WRAPPED_SHAPE_CACHE hits must share the same Arc<str> allocation"
         );
+
+        let (_, wider) = shape_arabic_wrapped_cached_pair_with(&wrap_cache, wrapped_ar, 60).unwrap();
+        assert_eq!(wrap_cache.read().unwrap().len(), 2);
+        assert!(!Arc::ptr_eq(&w1, &wider));
 
         // Verify BoundedCache evicts one oldest entry instead of wiping all entries
         let mut cache = BoundedCache::new(3);
