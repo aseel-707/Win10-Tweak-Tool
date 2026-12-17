@@ -358,6 +358,14 @@ pub struct TcpGlobalSettings {
     pub congestionprovider: String,
 }
 
+#[derive(Default)]
+pub(crate) struct TcpGlobalFields {
+    pub(crate) autotuninglevel: Option<String>,
+    pub(crate) ecncapability: Option<String>,
+    pub(crate) rss: Option<String>,
+    pub(crate) congestionprovider: Option<String>,
+}
+
 fn is_valid_autotuning_token(v: &str) -> bool {
     matches!(
         v,
@@ -548,12 +556,12 @@ fn parse_ps_cim_tcp_json(
     }
 }
 
-fn query_tcp_global_settings_with<FG, FS, FP>(
+fn query_tcp_global_fields_with<FG, FS, FP>(
     is_english_ui: bool,
     run_netsh_global: FG,
     run_netsh_supplemental: FS,
     run_ps_cim: FP,
-) -> Result<TcpGlobalSettings>
+) -> TcpGlobalFields
 where
     FG: FnOnce() -> Option<String> + Send,
     FS: FnOnce() -> Option<String> + Send,
@@ -599,46 +607,88 @@ where
         }
     }
 
-    match (autotuninglevel, ecncapability, rss, congestionprovider) {
-        (Some(autotuninglevel), Some(ecncapability), Some(rss), Some(congestionprovider)) => {
-            Ok(TcpGlobalSettings {
-                autotuninglevel,
-                ecncapability,
-                rss,
-                congestionprovider,
-            })
-        }
-        (at, ecn, r, cp) => {
-            let mut missing = Vec::with_capacity(4);
-            if at.is_none() {
-                missing.push("autotuninglevel");
+    TcpGlobalFields {
+        autotuninglevel,
+        ecncapability,
+        rss,
+        congestionprovider,
+    }
+}
+
+impl TcpGlobalFields {
+    fn into_verified_baseline(self) -> Result<TcpGlobalSettings> {
+        match (
+            self.autotuninglevel,
+            self.ecncapability,
+            self.rss,
+            self.congestionprovider,
+        ) {
+            (Some(autotuninglevel), Some(ecncapability), Some(rss), Some(congestionprovider)) => {
+                Ok(TcpGlobalSettings {
+                    autotuninglevel,
+                    ecncapability,
+                    rss,
+                    congestionprovider,
+                })
             }
-            if ecn.is_none() {
-                missing.push("ecncapability");
+            (at, ecn, r, cp) => {
+                let mut missing = Vec::with_capacity(4);
+                if at.is_none() {
+                    missing.push("autotuninglevel");
+                }
+                if ecn.is_none() {
+                    missing.push("ecncapability");
+                }
+                if r.is_none() {
+                    missing.push("rss");
+                }
+                if cp.is_none() {
+                    missing.push("congestionprovider");
+                }
+                Err(TweakError::Network(format!(
+                    "Failed to query verified Windows TCP global settings baseline (missing or unparseable fields: {})",
+                    missing.join(", ")
+                )))
             }
-            if r.is_none() {
-                missing.push("rss");
-            }
-            if cp.is_none() {
-                missing.push("congestionprovider");
-            }
-            Err(TweakError::Network(format!(
-                "Failed to query verified Windows TCP global settings baseline (missing or unparseable fields: {})",
-                missing.join(", ")
-            )))
         }
     }
+}
+
+#[cfg(test)]
+fn query_tcp_global_settings_with<FG, FS, FP>(
+    is_english_ui: bool,
+    run_netsh_global: FG,
+    run_netsh_supplemental: FS,
+    run_ps_cim: FP,
+) -> Result<TcpGlobalSettings>
+where
+    FG: FnOnce() -> Option<String> + Send,
+    FS: FnOnce() -> Option<String> + Send,
+    FP: FnOnce() -> Option<Vec<u8>>,
+{
+    query_tcp_global_fields_with(
+        is_english_ui,
+        run_netsh_global,
+        run_netsh_supplemental,
+        run_ps_cim,
+    )
+    .into_verified_baseline()
 }
 
 /// Queries live Windows TCP global and supplemental congestion settings via parallel netsh on English UIs,
 /// or directly via PowerShell CIM on non-English OS UIs. Returns an error if any required field
 /// cannot be queried or parsed rather than substituting guessed defaults.
 pub fn query_tcp_global_settings() -> Result<TcpGlobalSettings> {
+    query_tcp_global_fields().into_verified_baseline()
+}
+
+/// Collects only observed fields for read-only per-tweak verification.
+pub(crate) fn query_tcp_global_fields() -> TcpGlobalFields {
     let netsh_path = crate::get_system32_exe("netsh.exe").ok();
     let netsh_global = netsh_path.clone();
     let netsh_supp = netsh_path;
 
-    query_tcp_global_settings_with(
+    query_tcp_global_fields_with(
         is_english_ui_language(),
         move || {
             let netsh = netsh_global?;
@@ -1378,6 +1428,18 @@ mod dns_baseline_tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].alias, "Ethernet");
         assert_eq!(filtered[0].guid, ipv4_guid);
+    }
+
+    #[test]
+    fn test_partial_tcp_observation_is_not_a_rollback_baseline() {
+        let fields = query_tcp_global_fields_with(
+            false,
+            || None,
+            || None,
+            || Some(br#"{"Rss":"Enabled"}"#.to_vec()),
+        );
+        assert_eq!(fields.rss.as_deref(), Some("enabled"));
+        assert!(fields.into_verified_baseline().is_err());
     }
 
     #[test]

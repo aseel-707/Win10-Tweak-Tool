@@ -12,7 +12,7 @@ use crate::models::{
     TweakScope, WriteBlockCause,
 };
 use crate::network::{
-    query_active_adapter_dns, query_tcp_global_settings, TcpGlobalSettings, DNS_PROVIDERS,
+    query_active_adapter_dns, query_tcp_global_fields, TcpGlobalFields, DNS_PROVIDERS,
 };
 use crate::power::{
     get_active_power_scheme, get_power_setting_value, CPMAXCORES, CPMINCORES, HETEROPOLICY,
@@ -169,10 +169,61 @@ fn build_state_from_entries(
     }
 }
 
+fn build_tcp_probe_state(
+    key: &str,
+    mut entries: Vec<TweakProbeEntry>,
+    tcp: &TcpGlobalFields,
+) -> TweakLiveState {
+    let fields = [
+        (
+            "autotuninglevel",
+            tcp.autotuninglevel.as_deref(),
+            "normal",
+            matches!(key, "network" | "tcp_latency"),
+        ),
+        ("rss", tcp.rss.as_deref(), "enabled", true),
+        (
+            "congestionprovider",
+            tcp.congestionprovider.as_deref(),
+            "cubic",
+            key == "network",
+        ),
+    ];
+    let mut missing = Vec::new();
+    for (target, current, expected, required) in fields {
+        if !required {
+            continue;
+        }
+        if current.is_none() {
+            missing.push(target);
+        }
+        entries.push(TweakProbeEntry {
+            scope: "TCP".to_string(),
+            target: target.to_string(),
+            current: current.map(str::to_owned),
+            expected: expected.to_string(),
+            matched: current.is_some_and(|value| {
+                value.eq_ignore_ascii_case(expected)
+                    || (target == "congestionprovider" && value.eq_ignore_ascii_case("default"))
+            }),
+        });
+    }
+    if missing.is_empty() {
+        return build_state_from_entries(key, entries, true, None);
+    }
+    let detail = format!(
+        "Failed to verify required Windows TCP settings (missing or unparseable fields: {})",
+        missing.join(", ")
+    );
+    let mut state = build_state_from_entries(key, entries, true, Some(detail));
+    state.status = TweakLiveStatus::Error;
+    state
+}
+
 type AdapterDnsList = Vec<(String, Vec<String>)>;
 
 struct ProbeCache {
-    tcp: Option<std::result::Result<TcpGlobalSettings, String>>,
+    tcp: Option<TcpGlobalFields>,
     power_scheme: Option<std::result::Result<String, String>>,
     adapter_dns: Option<std::result::Result<AdapterDnsList, String>>,
     bcd_dynamic_tick: Option<std::result::Result<Option<String>, TweakError>>,
@@ -188,11 +239,8 @@ impl ProbeCache {
         }
     }
 
-    fn tcp(&mut self) -> std::result::Result<&TcpGlobalSettings, &str> {
-        self.tcp
-            .get_or_insert_with(|| query_tcp_global_settings().map_err(|e| e.to_string()))
-            .as_ref()
-            .map_err(String::as_str)
+    fn tcp(&mut self) -> &TcpGlobalFields {
+        self.tcp.get_or_insert_with(query_tcp_global_fields)
     }
 
     fn power_scheme(&mut self) -> std::result::Result<&str, &str> {
@@ -541,7 +589,7 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
         "timerres" => probe_bcd_timerres(cache),
         k if k.starts_with("dns_") => probe_dns_provider(k, cache),
         "network" | "tcp_latency" | "gaming_nic" => {
-            let mut entries = match probe_registry_via_dry_run(def) {
+            let entries = match probe_registry_via_dry_run(def) {
                 Ok(e) => e,
                 Err(err) => {
                     return TweakLiveState {
@@ -557,49 +605,7 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
                     };
                 }
             };
-            let tcp = match cache.tcp() {
-                Ok(tcp) => tcp.clone(),
-                Err(err) => {
-                    return TweakLiveState {
-                        key: def.key.to_string(),
-                        status: TweakLiveStatus::Error,
-                        scope: TweakScope::System,
-                        total_checks: entries.len(),
-                        matched_checks: entries.iter().filter(|e| e.matched).count(),
-                        mismatched_checks: entries.iter().filter(|e| !e.matched).count(),
-                        block_cause: None,
-                        detail: Some(err.to_string()),
-                        entries,
-                    };
-                }
-            };
-            if def.key == "network" || def.key == "tcp_latency" {
-                entries.push(TweakProbeEntry {
-                    scope: "TCP".to_string(),
-                    target: "autotuninglevel".to_string(),
-                    current: Some(tcp.autotuninglevel.clone()),
-                    expected: "normal".to_string(),
-                    matched: tcp.autotuninglevel.eq_ignore_ascii_case("normal"),
-                });
-            }
-            entries.push(TweakProbeEntry {
-                scope: "TCP".to_string(),
-                target: "rss".to_string(),
-                current: Some(tcp.rss.clone()),
-                expected: "enabled".to_string(),
-                matched: tcp.rss.eq_ignore_ascii_case("enabled"),
-            });
-            if def.key == "network" {
-                entries.push(TweakProbeEntry {
-                    scope: "TCP".to_string(),
-                    target: "congestionprovider".to_string(),
-                    current: Some(tcp.congestionprovider.clone()),
-                    expected: "cubic".to_string(),
-                    matched: tcp.congestionprovider.eq_ignore_ascii_case("cubic")
-                        || tcp.congestionprovider.eq_ignore_ascii_case("default"),
-                });
-            }
-            build_state_from_entries(def.key, entries, true, None)
+            build_tcp_probe_state(def.key, entries, cache.tcp())
         }
         "storage_latency" => {
             let mut entries = match probe_registry_via_dry_run(def) {
@@ -834,6 +840,41 @@ mod tests {
             ),
             WriteBlockCause::RevertedByOs
         );
+    }
+
+    #[test]
+    fn test_live_tcp_probe_requires_only_fields_used_by_the_tweak() {
+        let mut tcp = TcpGlobalFields {
+            rss: Some("enabled".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_tcp_probe_state("gaming_nic", vec![], &tcp).status,
+            TweakLiveStatus::Active
+        );
+        assert_eq!(
+            build_tcp_probe_state("tcp_latency", vec![], &tcp).status,
+            TweakLiveStatus::Error
+        );
+        tcp.autotuninglevel = Some("normal".to_string());
+        assert_eq!(
+            build_tcp_probe_state("tcp_latency", vec![], &tcp).status,
+            TweakLiveStatus::Active
+        );
+        assert_eq!(
+            build_tcp_probe_state("network", vec![], &tcp).status,
+            TweakLiveStatus::Error
+        );
+        tcp.congestionprovider = Some("default".to_string());
+        assert_eq!(
+            build_tcp_probe_state("network", vec![], &tcp).status,
+            TweakLiveStatus::Active
+        );
+        tcp.rss = None;
+        let state = build_tcp_probe_state("network", vec![], &tcp);
+        assert_eq!(state.status, TweakLiveStatus::Error);
+        assert_eq!(state.entries.iter().filter(|e| e.matched).count(), 2);
+        assert!(state.detail.unwrap().contains("rss"));
     }
 
     #[test]
