@@ -657,12 +657,31 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
 
     // Export report action
     if let Some(format_str) = &args.export_report {
-        let reports_dir = win_tweak_core::Journal::default_dir().join("reports");
-        let format_lower = format_str.to_ascii_lowercase();
-        let path_res = if format_lower == "html" {
-            win_tweak_core::export_html_benchmark_report(&reports_dir, true)
-        } else {
-            win_tweak_core::export_system_report(&reports_dir, true)
+        let format_lower = format_str.trim().to_ascii_lowercase();
+        let path_res = match format_lower.as_str() {
+            "html" => {
+                let reports_dir = win_tweak_core::Journal::default_dir().join("reports");
+                win_tweak_core::export_html_benchmark_report(&reports_dir, true)
+            }
+            "txt" => {
+                let reports_dir = win_tweak_core::Journal::default_dir().join("reports");
+                win_tweak_core::export_system_report(&reports_dir, true)
+            }
+            _ => {
+                let msg = format!(
+                    "Unsupported report format '{}'. Supported formats: txt, html.",
+                    format_str.trim()
+                );
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "Success": false, "Message": msg })
+                    );
+                } else {
+                    eprintln!("Error: {}", msg);
+                }
+                return 2;
+            }
         };
 
         match path_res {
@@ -1267,6 +1286,23 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             return 2;
         }
 
+        let catalog_keys: Vec<&str> = catalog_slice().iter().map(|t| t.key).collect();
+        if let Err(e) = win_tweak_core::presets::validate_keys(&selected_keys, &catalog_keys, true)
+        {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "Success": false,
+                        "Message": e.to_string()
+                    })
+                );
+            } else {
+                eprintln!("Export error: {}", e);
+            }
+            return 2;
+        }
+
         match win_tweak_core::presets::export_profile(export_path, &selected_keys) {
             Ok(()) => {
                 if args.json {
@@ -1376,7 +1412,15 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
     let journal = match Journal::new(None) {
         Ok(j) => j,
         Err(e) => {
-            eprintln!("Failed to initialize transaction journal: {}", e);
+            let msg = format!("Failed to initialize transaction journal: {}", e);
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "Success": false, "Message": msg })
+                );
+            } else {
+                eprintln!("{}", msg);
+            }
             return 1;
         }
     };
