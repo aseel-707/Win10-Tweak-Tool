@@ -27,7 +27,9 @@ use win_tweak_core::operations::{
 };
 use win_tweak_core::plan::{get_catalog_readiness, get_tweak_plan};
 use win_tweak_core::power::restore_power_setting;
-use win_tweak_core::registry::{reg_remove_key_if_empty, reg_remove_value, reg_set_raw};
+use win_tweak_core::registry::{
+    reg_get_raw, reg_remove_key_if_empty, reg_remove_value, reg_set_raw,
+};
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -242,8 +244,27 @@ fn test_invoke_tweak_batch_empty_unknown_unsupported_and_dry_run() {
 
 #[test]
 fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback() {
+    struct RegValueGuard {
+        path: &'static str,
+        name: String,
+    }
+
+    impl Drop for RegValueGuard {
+        fn drop(&mut self) {
+            let _ = reg_remove_value(self.path, &self.name);
+        }
+    }
+
     let tmp = tempdir().unwrap();
     let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let test_reg_path = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let test_reg_val = format!("WinTweakTest_Cov_MidBatch_{}", std::process::id());
+    let _reg_guard = RegValueGuard {
+        path: test_reg_path,
+        name: test_reg_val.clone(),
+    };
+    reg_set_raw(test_reg_path, &test_reg_val, &json!("original"), "String").unwrap();
+
     let keys = vec![
         "safe".to_string(),
         "cleanup".to_string(), // reversible == false
@@ -251,15 +272,13 @@ fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback
         "copilot".to_string(),
     ];
 
-    let batch = invoke_tweak_batch_with_applier(&keys, true, &journal, |def, _j| {
-        if def.key == "telemetry" {
-            Err(TweakError::Registry(
-                "Access denied writing HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection"
-                    .to_string(),
-            ))
-        } else {
-            Ok(())
-        }
+    let batch = invoke_tweak_batch_with_applier(&keys, true, &journal, |def, j| match def.key {
+        "safe" => j.set_reg(test_reg_path, &test_reg_val, &json!("modified"), "String"),
+        "telemetry" => Err(TweakError::Registry(
+            "Access denied writing HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection"
+                .to_string(),
+        )),
+        _ => Ok(()),
     })
     .expect("Mid-batch failure should return BatchResult instead of Err");
 
@@ -331,6 +350,10 @@ fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback
         .revert(&rollback_keys)
         .expect("Scoped rollback of applied reversible keys must succeed");
     assert_eq!(reverted, 1);
+    assert_eq!(
+        reg_get_raw(test_reg_path, &test_reg_val).unwrap(),
+        Some(("String".to_string(), json!("original")))
+    );
 
     let snap_after: win_tweak_core::models::Snapshot =
         serde_json::from_str(&fs::read_to_string(snap_path).unwrap()).unwrap();
@@ -428,7 +451,7 @@ fn test_journal_mutations_without_active_snapshot_rejected() {
     assert!(matches!(move_err, TweakError::Journal(_)));
 
     let svc_err = journal
-        .save_service_original_state("LanmanServer")
+        .save_service_original_state("DiagTrack")
         .unwrap_err();
     assert!(matches!(svc_err, TweakError::Journal(_)));
 
@@ -510,17 +533,18 @@ fn test_journal_save_service_original_state_nonexistent_service() {
 
     let snap_path = journal.start_snapshot(&["svc_test".to_string()]).unwrap();
     journal.set_current_key(Some("svc_test".to_string()));
-    journal.save_service_original_state(fake_svc).unwrap();
+    let err = journal.save_service_original_state(fake_svc).unwrap_err();
+    assert!(
+        matches!(err, TweakError::Safety(_)),
+        "Non-allowlisted service must be rejected with TweakError::Safety, got: {err:?}"
+    );
     journal.complete_snapshot("Completed", &[]).unwrap();
 
     let snap = Journal::read_json_snapshot(&snap_path).unwrap();
-    let entry = snap
-        .find_service_entry(fake_svc)
-        .expect("Non-existent service entry must be recorded");
-    assert_eq!(entry.start_mode, "Unknown");
-    assert_eq!(entry.status, "NotFound");
-    assert!(!entry.has_delayed_auto_start);
-    assert_eq!(entry.owners, vec!["svc_test"]);
+    assert!(
+        snap.find_service_entry(fake_svc).is_none(),
+        "Rejected non-allowlisted service must not be recorded in snapshot"
+    );
 }
 
 // =========================================================================
