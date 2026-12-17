@@ -192,8 +192,11 @@ jobs:
             Add-Content -Path $env:GITHUB_PATH -Value $sdkDir
           }
 
-      - name: Build release binary
-        run: cargo build --release --locked -p win-tweak-tool
+      - name: Build GUI release binary
+        run: cargo build --profile release-gui --locked -p win-tweak-tool
+
+      - name: Verify recovery in a GUI release process
+        run: cargo run --profile release-gui --locked -p win-tweak-gui --features worker-panic-smoke --example worker_panic_smoke
 
       - name: Run read-only CLI smoke checks
         shell: pwsh
@@ -201,7 +204,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
 
-          $exe = Join-Path $PWD 'target\release\win-tweak-tool.exe'
+          $exe = Join-Path $PWD 'target\release-gui\win-tweak-tool.exe'
           if (-not (Test-Path $exe)) {
             throw "Release binary not found: $exe"
           }
