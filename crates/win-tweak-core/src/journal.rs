@@ -1090,14 +1090,9 @@ impl Journal {
     }
 
     pub fn save_service_original_state(&self, name: &str) -> Result<()> {
+        crate::services::validate_service_write_target(name)?;
         if self.should_skip_capture() {
             return Ok(());
-        }
-        if !crate::is_valid_service_name(name) {
-            return Err(TweakError::Safety(format!(
-                "Invalid Windows service name: {:?}",
-                name
-            )));
         }
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
@@ -1169,6 +1164,13 @@ impl Journal {
     }
 
     pub fn set_service_startup(&self, name: &str, startup_type: u32) -> Result<()> {
+        crate::services::validate_service_write_target(name)?;
+        if !matches!(startup_type, 2..=4) {
+            return Err(TweakError::Safety(format!(
+                "Invalid service startup type {} for '{}' (expected 2=Auto, 3=Manual, or 4=Disabled)",
+                startup_type, name
+            )));
+        }
         if self.is_dry_run() {
             return Ok(());
         }
@@ -2009,6 +2011,20 @@ impl Journal {
             .map(|_| ())
     }
 
+    fn is_empty_failed_v3_snapshot(snapshot: &Snapshot) -> bool {
+        snapshot.version == 3
+            && snapshot.status == "CompletedWithErrors"
+            && snapshot.registry.is_empty()
+            && snapshot.services.is_empty()
+            && snapshot.dns.is_empty()
+            && snapshot.doh.is_empty()
+            && snapshot.file_moves.is_empty()
+            && snapshot.bcd.is_empty()
+            && snapshot.appx.is_empty()
+            && snapshot.power.is_none()
+            && snapshot.tcp.is_none()
+    }
+
     fn check_newer_snapshot_overlap(
         snapshot: &Snapshot,
         newer_snap: &Snapshot,
@@ -2016,23 +2032,12 @@ impl Journal {
         keys: &[String],
         selected_keys: &HashSet<&str>,
     ) -> Result<()> {
-        // An empty failed batch has no baseline to undo. It must not block
-        // a full restore of the preceding transaction. Likewise, a newer snapshot
-        // whose only unrestored entries are irreversible provisioned AppX packages
-        // must not block full rollback of older reversible snapshots.
+        // An empty failed v3 snapshot has no baseline to undo. It must not block
+        // a restore of a preceding transaction, even if older versions left keys in options.
+        // Likewise, a newer snapshot whose only unrestored entries are irreversible
+        // provisioned AppX packages must not block full rollback of older reversible snapshots.
         if newer_snap.status == "Restored"
-            || (newer_snap.version == 3
-                && newer_snap.status == "CompletedWithErrors"
-                && newer_snap.options.is_empty()
-                && newer_snap.registry.is_empty()
-                && newer_snap.services.is_empty()
-                && newer_snap.dns.is_empty()
-                && newer_snap.doh.is_empty()
-                && newer_snap.file_moves.is_empty()
-                && newer_snap.bcd.is_empty()
-                && newer_snap.appx.is_empty()
-                && newer_snap.power.is_none()
-                && newer_snap.tcp.is_none())
+            || Self::is_empty_failed_v3_snapshot(newer_snap)
             || (keys.is_empty() && has_only_irreversible_provisioned_pending(newer_snap))
         {
             return Ok(());
@@ -2695,6 +2700,9 @@ impl Journal {
                         snapshot: Box::new(snap),
                     });
                 }
+                continue;
+            }
+            if Self::is_empty_failed_v3_snapshot(&snap) {
                 continue;
             }
             if keys.is_empty() && has_only_irreversible_provisioned_pending(&snap) {

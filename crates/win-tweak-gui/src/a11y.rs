@@ -64,7 +64,13 @@ pub(crate) fn landmark_region<R>(
 
     let before_rect = ui.min_rect();
     let result = ctx.with_accessibility_parent(id, || add_contents(ui));
-    let bounds = ui.min_rect().union(before_rect);
+    let raw_bounds = ui.min_rect().union(before_rect);
+    let clipped = raw_bounds.intersect(ui.clip_rect());
+    let bounds = if clipped.is_positive() {
+        clipped
+    } else {
+        raw_bounds
+    };
 
     ctx.accesskit_node_builder(id, |builder| {
         builder.set_bounds(to_accesskit_rect(bounds));
@@ -208,4 +214,71 @@ pub(crate) fn accessible_status_region(
     });
 
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_landmark_region_clamps_overflowing_content_to_clip_rect() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1080.0, 760.0),
+            )),
+            ..Default::default()
+        };
+
+        let out = ctx.run(raw, |ctx| {
+            egui::SidePanel::right("test_nav_panel")
+                .resizable(true)
+                .default_width(235.0)
+                .width_range(180.0..=360.0)
+                .show(ctx, |ui| {
+                    landmark_region(ui, "test_nav", Role::Navigation, "Navigation", |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.label("Tab 1");
+                            });
+                    });
+                });
+
+            egui::CentralPanel::default().show(ctx, |ui| {
+                landmark_region(ui, "test_main", Role::Main, "Main", |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add(egui::Label::new("W".repeat(120)).extend());
+                    });
+                });
+            });
+        });
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update must be present");
+        let nav_bounds = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Navigation)
+            .and_then(|(_, n)| n.bounds())
+            .expect("Navigation landmark must expose bounds");
+        let main_bounds = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Main)
+            .and_then(|(_, n)| n.bounds())
+            .expect("Main landmark must expose bounds");
+
+        assert!(
+            nav_bounds.x0 >= main_bounds.x1 - 4.0,
+            "Navigation ({:?}) must stay to the right of clamped Main ({:?})",
+            nav_bounds,
+            main_bounds
+        );
+    }
 }
