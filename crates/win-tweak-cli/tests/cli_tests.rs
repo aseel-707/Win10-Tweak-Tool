@@ -535,3 +535,80 @@ fn test_cli_resolve_snapshot_path_prefers_journal_dir_for_relative_name() {
     );
     assert_eq!(resolved, snap_file);
 }
+
+#[test]
+fn test_cli_export_profile_unknown_key_returns_code_2_without_writing_file() {
+    use std::process::Command;
+
+    let tmp = tempdir().unwrap();
+    let export_path = tmp.path().join("unknown_key_profile.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+        .args([
+            "not_a_real_tweak_key",
+            "--export-profile",
+            export_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "--export-profile with unknown key must return code 2"
+    );
+    assert!(
+        !export_path.exists(),
+        "--export-profile with unknown key must not create the file"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["Success"], false);
+    assert!(report["Message"].as_str().is_some_and(|m| !m.is_empty()));
+}
+
+#[test]
+fn test_cli_export_profile_conflicting_dns_keys_returns_code_2_without_writing_file() {
+    use std::process::Command;
+
+    let tmp = tempdir().unwrap();
+    let export_path = tmp.path().join("conflicting_dns_profile.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+        .args([
+            "dns_cf",
+            "dns_gg",
+            "--export-profile",
+            export_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "--export-profile with conflicting DNS keys must return code 2"
+    );
+    assert!(
+        !export_path.exists(),
+        "--export-profile with conflicting keys must not create the file"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["Success"], false);
+    assert!(report["Message"].as_str().is_some_and(|m| !m.is_empty()));
+}
+
+#[test]
+fn test_cli_export_report_invalid_format_returns_code_2() {
+    use std::process::Command;
+
+    let out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+        .args(["--export-report", "invalid_format", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "--export-report with invalid format must return code 2"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["Success"], false);
+    assert!(report["Message"].as_str().is_some_and(|m| !m.is_empty()));
+}
