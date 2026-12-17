@@ -3,6 +3,7 @@
 
 pub mod a11y;
 pub mod bidi;
+pub mod icons;
 mod review_modal;
 pub mod theme;
 pub mod widgets;
@@ -12,9 +13,10 @@ pub use theme::{AppTheme, ThemePalette};
 use bidi::{shape_arabic, shape_arabic_wrapped, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
+use icons::{inline_icon, vector_close_button, VectorIcon};
 use review_modal::{
-    render_active_modal, render_pending_restart_banner, ActiveModal, ModalAction,
-    PlanReviewModalState, RestoreConfirmModalState,
+    render_active_modal, render_pending_restart_banner, ActionConfirmModalState, ActiveModal,
+    ModalAction, PendingConfirmAction, PlanReviewModalState, RepairTaskKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -22,11 +24,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use sysinfo::System;
 use widgets::{
-    localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
-    localized_checkbox_with_description, localized_colored_label, localized_heading,
-    localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box,
+    localized_button, localized_button_styled, localized_button_with_icon_styled,
+    localized_checkbox, localized_checkbox_enabled, localized_checkbox_with_description,
+    localized_colored_label, localized_heading, localized_label, localized_label_styled,
+    localized_label_with_icon_styled, localized_labeled_combo_box,
     localized_labeled_text_edit_singleline, localized_selectable_label, localized_strong,
-    localized_tab, localized_text_edit_singleline, localized_wrapped_label, set_root_language,
+    localized_tab_with_icon, localized_text_edit_singleline, localized_wrapped_label,
+    set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
 use win_tweak_core::get_hardware_profile;
@@ -53,8 +57,9 @@ use win_tweak_core::{
     probe_all_tweaks, query_timer_resolution, restore_daemon_boosted_processes,
     run_daemon_single_cycle, set_startup_program_state, trim_all_background_working_sets,
     AntiCheatComplianceReport, ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState,
-    DpcLatencyReport, HardwareProfile, LiveStateReport, PresetRecommendation, SnapshotSummary,
-    StartupProgram, TimerResolutionInfo, TweakLiveState, TweakLiveStatus, WriteBlockCause,
+    DpcLatencyReport, HardwareProfile, LatencyRating, LiveStateReport, PresetRecommendation,
+    SnapshotSummary, StartupProgram, TimerResolutionInfo, TweakLiveState, TweakLiveStatus,
+    WriteBlockCause,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
@@ -85,6 +90,11 @@ impl RiskFilter {
 }
 
 impl AppLang {
+    /// Returns true when the active language uses right-to-left layout.
+    pub fn is_rtl(self) -> bool {
+        self == AppLang::Arabic
+    }
+
     /// Returns the BCP-47 language tag for AccessKit root node metadata.
     pub fn bcp47_code(self) -> &'static str {
         match self {
@@ -261,30 +271,47 @@ impl ActiveTab {
 
     pub fn title(&self, lang: AppLang) -> &'static str {
         match (self, lang) {
-            (ActiveTab::Security, AppLang::Arabic) => "🛡️ الأمان والخصوصية",
-            (ActiveTab::Security, AppLang::English) => "🛡️ Security & Privacy",
-            (ActiveTab::Gaming, AppLang::Arabic) => "🎮 الألعاب والأداء",
-            (ActiveTab::Gaming, AppLang::English) => "🎮 Gaming & Boost",
-            (ActiveTab::CpuTune, AppLang::Arabic) => "⚡ توجيه المعالج",
-            (ActiveTab::CpuTune, AppLang::English) => "⚡ CPU Tuning",
-            (ActiveTab::Cleanup, AppLang::Arabic) => "🧹 تنظيف النظام",
-            (ActiveTab::Cleanup, AppLang::English) => "🧹 Disk & Cache",
-            (ActiveTab::Network, AppLang::Arabic) => "🌐 الشبكة والـ DNS",
-            (ActiveTab::Network, AppLang::English) => "🌐 Network & DNS",
-            (ActiveTab::Win11Ui, AppLang::Arabic) => "🎨 واجهة ويندوز 11",
-            (ActiveTab::Win11Ui, AppLang::English) => "🎨 Windows 11 UI",
-            (ActiveTab::Debloat, AppLang::Arabic) => "🗑️ إزالة المخلفات",
-            (ActiveTab::Debloat, AppLang::English) => "🗑️ Deep Debloat",
-            (ActiveTab::Apps, AppLang::Arabic) => "📦 إدارة التطبيقات",
-            (ActiveTab::Apps, AppLang::English) => "📦 App Manager",
-            (ActiveTab::Startup, AppLang::Arabic) => "🚀 بدء التشغيل والخدمات",
-            (ActiveTab::Startup, AppLang::English) => "🚀 Startup & Services",
-            (ActiveTab::Repair, AppLang::Arabic) => "🔧 الصيانة والإصلاح",
-            (ActiveTab::Repair, AppLang::English) => "🔧 System Repair",
-            (ActiveTab::Hardening, AppLang::Arabic) => "🔒 التصليد الأمني (ASR)",
-            (ActiveTab::Hardening, AppLang::English) => "🔒 Hardening & ASR",
-            (ActiveTab::Restore, AppLang::Arabic) => "💾 اللقطات والاسترجاع",
-            (ActiveTab::Restore, AppLang::English) => "💾 Snapshots & Rollback",
+            (ActiveTab::Security, AppLang::Arabic) => "الأمان والخصوصية",
+            (ActiveTab::Security, AppLang::English) => "Security & Privacy",
+            (ActiveTab::Gaming, AppLang::Arabic) => "الألعاب والأداء",
+            (ActiveTab::Gaming, AppLang::English) => "Gaming & Boost",
+            (ActiveTab::CpuTune, AppLang::Arabic) => "توجيه المعالج",
+            (ActiveTab::CpuTune, AppLang::English) => "CPU Tuning",
+            (ActiveTab::Cleanup, AppLang::Arabic) => "تنظيف النظام",
+            (ActiveTab::Cleanup, AppLang::English) => "Disk & Cache",
+            (ActiveTab::Network, AppLang::Arabic) => "الشبكة والـ DNS",
+            (ActiveTab::Network, AppLang::English) => "Network & DNS",
+            (ActiveTab::Win11Ui, AppLang::Arabic) => "واجهة ويندوز 11",
+            (ActiveTab::Win11Ui, AppLang::English) => "Windows 11 UI",
+            (ActiveTab::Debloat, AppLang::Arabic) => "إزالة المخلفات",
+            (ActiveTab::Debloat, AppLang::English) => "Deep Debloat",
+            (ActiveTab::Apps, AppLang::Arabic) => "إدارة التطبيقات",
+            (ActiveTab::Apps, AppLang::English) => "App Manager",
+            (ActiveTab::Startup, AppLang::Arabic) => "بدء التشغيل والخدمات",
+            (ActiveTab::Startup, AppLang::English) => "Startup & Services",
+            (ActiveTab::Repair, AppLang::Arabic) => "الصيانة والإصلاح",
+            (ActiveTab::Repair, AppLang::English) => "System Repair",
+            (ActiveTab::Hardening, AppLang::Arabic) => "التصليد الأمني (ASR)",
+            (ActiveTab::Hardening, AppLang::English) => "Hardening & ASR",
+            (ActiveTab::Restore, AppLang::Arabic) => "اللقطات والاسترجاع",
+            (ActiveTab::Restore, AppLang::English) => "Snapshots & Rollback",
+        }
+    }
+
+    pub fn icon(&self) -> VectorIcon {
+        match self {
+            ActiveTab::Security => VectorIcon::Shield,
+            ActiveTab::Gaming => VectorIcon::Gamepad,
+            ActiveTab::CpuTune => VectorIcon::Bolt,
+            ActiveTab::Cleanup => VectorIcon::Broom,
+            ActiveTab::Network => VectorIcon::Globe,
+            ActiveTab::Win11Ui => VectorIcon::Palette,
+            ActiveTab::Debloat => VectorIcon::Trash,
+            ActiveTab::Apps => VectorIcon::Package,
+            ActiveTab::Startup => VectorIcon::Rocket,
+            ActiveTab::Repair => VectorIcon::Wrench,
+            ActiveTab::Hardening => VectorIcon::Lock,
+            ActiveTab::Restore => VectorIcon::Disk,
         }
     }
 }
@@ -698,6 +725,45 @@ fn disabled_reason_caption(
     });
 }
 
+fn render_inline_loading_row(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    lang: AppLang,
+    ar: &str,
+    en: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.spinner();
+        let msg = tr_text(lang, ar, en);
+        localized_label_styled(ui, &msg, true, |rt| rt.color(palette.info_fg));
+    });
+}
+
+fn localize_latency_rating(lang: AppLang, rating: &LatencyRating) -> &'static str {
+    match (lang, rating) {
+        (AppLang::Arabic, LatencyRating::Optimal) => "مثالي",
+        (AppLang::English, LatencyRating::Optimal) => "Optimal",
+        (AppLang::Arabic, LatencyRating::Good) => "جيد",
+        (AppLang::English, LatencyRating::Good) => "Good",
+        (AppLang::Arabic, LatencyRating::Acceptable) => "مقبول",
+        (AppLang::English, LatencyRating::Acceptable) => "Acceptable",
+        (AppLang::Arabic, LatencyRating::HighLatency) => "تأخير مرتفع",
+        (AppLang::English, LatencyRating::HighLatency) => "High Latency",
+        (AppLang::Arabic, LatencyRating::SevereStutter) => "تقطع شديد",
+        (AppLang::English, LatencyRating::SevereStutter) => "Severe Stutter",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveBackgroundTask {
+    DpcTest,
+    DnsBenchmark,
+    AppsAction,
+    RepairAction,
+    StartupToggle,
+    SnapshotRestore,
+}
+
 fn is_hklm_startup(prog: &StartupProgram) -> bool {
     prog.reg_path.to_ascii_uppercase().starts_with("HKLM:")
         || prog.location.to_ascii_uppercase().contains("HKLM")
@@ -790,6 +856,7 @@ pub struct TweakToolApp {
     daemon_stopping: bool,
     process_memory_mb: (f64, f64),
     is_busy: bool,
+    active_bg_task: Option<ActiveBackgroundTask>,
     winget_available: Option<bool>,
     winget_probing: bool,
     startup_programs: Option<Vec<StartupProgram>>,
@@ -1045,6 +1112,7 @@ impl Default for TweakToolApp {
             daemon_stopping: false,
             process_memory_mb,
             is_busy: false,
+            active_bg_task: None,
             winget_available: None,
             winget_probing: false,
             startup_programs: None,
@@ -1450,6 +1518,7 @@ impl TweakToolApp {
                 }
                 WorkerMessage::RestoreComplete { result, timer } => {
                     self.is_busy = false;
+                    self.active_bg_task = None;
                     self.daemon_stopping = false;
                     self.timer_info = Some(timer);
                     self.snapshot_checked_keys.clear();
@@ -1486,6 +1555,7 @@ impl TweakToolApp {
                 }
                 WorkerMessage::DpcMeasured(report) => {
                     self.is_busy = false;
+                    self.active_bg_task = None;
                     let score = report.responsiveness_score;
                     self.dpc_report = Some(report);
                     self.set_status(
@@ -1496,6 +1566,7 @@ impl TweakToolApp {
                 }
                 WorkerMessage::DnsBenchmarked(results) => {
                     self.is_busy = false;
+                    self.active_bg_task = None;
                     let fastest_status = results.first().map(|fastest| match fastest.ping_ms {
                         Some(ms) => (
                             format!("أسرع مزود DNS هو: {} ({:.1} ms)", fastest.name, ms),
@@ -1606,6 +1677,7 @@ impl TweakToolApp {
                 }
                 WorkerMessage::ActionStatus { ar, en, is_error } => {
                     self.is_busy = false;
+                    self.active_bg_task = None;
                     self.set_status(ar, en, is_error);
                 }
                 WorkerMessage::DaemonStopped { timer } => {
@@ -1669,6 +1741,7 @@ impl TweakToolApp {
                     outcome,
                 } => {
                     self.is_busy = false;
+                    self.active_bg_task = None;
                     self.startup_loading = false;
                     match outcome {
                         StartupToggleOutcome::Updated(progs) => {
@@ -1885,6 +1958,7 @@ impl TweakToolApp {
                     timer,
                 } => {
                     self.is_busy = false;
+                    self.active_bg_task = None;
                     self.daemon_stopping = false;
                     self.timer_info = Some(timer);
                     match result {
@@ -2059,6 +2133,7 @@ impl TweakToolApp {
             return;
         }
         self.is_busy = true;
+        self.active_bg_task = Some(ActiveBackgroundTask::StartupToggle);
         self.startup_loading = true;
         let name = target.name.clone();
         if enable {
@@ -2094,6 +2169,7 @@ impl TweakToolApp {
             .is_err()
         {
             self.is_busy = false;
+            self.active_bg_task = None;
             self.startup_loading = false;
             self.set_status(
                 "تعذّر بدء عملية تغيير حالة برنامج بدء التشغيل في الخلفية.",
@@ -2144,6 +2220,7 @@ impl TweakToolApp {
             return;
         }
         self.is_busy = true;
+        self.active_bg_task = Some(ActiveBackgroundTask::DpcTest);
         self.set_status(
             "جارٍ قياس استجابة النظام وتأخير النواة (DPC)...",
             "Measuring system responsiveness and DPC latency...",
@@ -2161,6 +2238,7 @@ impl TweakToolApp {
             .is_err()
         {
             self.is_busy = false;
+            self.active_bg_task = None;
         }
     }
 
@@ -2169,6 +2247,7 @@ impl TweakToolApp {
             return;
         }
         self.is_busy = true;
+        self.active_bg_task = Some(ActiveBackgroundTask::DnsBenchmark);
         self.set_status(
             "جارٍ اختبار سرعة استجابة سيرفرات DNS...",
             "Benchmarking DNS provider latencies...",
@@ -2186,6 +2265,7 @@ impl TweakToolApp {
             .is_err()
         {
             self.is_busy = false;
+            self.active_bg_task = None;
         }
     }
 
@@ -2283,6 +2363,7 @@ impl TweakToolApp {
     fn start_background_action(
         &mut self,
         ctx: &egui::Context,
+        task_kind: ActiveBackgroundTask,
         busy_ar: &str,
         busy_en: &str,
         work: impl FnOnce() -> (String, String, bool) + Send + 'static,
@@ -2291,6 +2372,7 @@ impl TweakToolApp {
             return;
         }
         self.is_busy = true;
+        self.active_bg_task = Some(task_kind);
         self.set_status(busy_ar, busy_en, false);
         let tx = self.worker_tx.clone();
         let ctx_clone = ctx.clone();
@@ -2304,6 +2386,109 @@ impl TweakToolApp {
             .is_err()
         {
             self.is_busy = false;
+            self.active_bg_task = None;
+        }
+    }
+
+    fn start_upgrade_all_apps(&mut self, ctx: &egui::Context) {
+        if !self.is_admin || !self.winget_available.unwrap_or(false) {
+            return;
+        }
+        self.start_background_action(
+            ctx,
+            ActiveBackgroundTask::AppsAction,
+            "جارٍ ترقية جميع البرامج المثبتة عبر WinGet...",
+            "Upgrading all installed applications via WinGet...",
+            || match upgrade_all_winget_apps() {
+                Ok(msg) => ("تمت ترقية البرامج المثبتة بنجاح.".to_string(), msg, false),
+                Err(e) => (
+                    format!("فشل ترقية البرامج: {}", e),
+                    format!("Upgrade all failed: {}", e),
+                    true,
+                ),
+            },
+        );
+    }
+
+    fn start_repair_action(&mut self, ctx: &egui::Context, kind: RepairTaskKind) {
+        if !self.is_admin {
+            return;
+        }
+        match kind {
+            RepairTaskKind::MicrosoftStore => self.start_background_action(
+                ctx,
+                ActiveBackgroundTask::RepairAction,
+                "جارٍ إصلاح متجر مايكروسوفت...",
+                "Repairing Microsoft Store...",
+                || match repair_microsoft_store() {
+                    Ok(msg) => ("تم إصلاح متجر مايكروسوفت بنجاح.".to_string(), msg, false),
+                    Err(e) => (
+                        format!("فشل إصلاح المتجر: {}", e),
+                        format!("Store repair failed: {}", e),
+                        true,
+                    ),
+                },
+            ),
+            RepairTaskKind::WindowsUpdate => self.start_background_action(
+                ctx,
+                ActiveBackgroundTask::RepairAction,
+                "جارٍ إصلاح تحديثات ويندوز...",
+                "Repairing Windows Update...",
+                || match repair_windows_update() {
+                    Ok(msg) => ("تم إصلاح تحديثات ويندوز بنجاح.".to_string(), msg, false),
+                    Err(e) => (
+                        format!("فشل إصلاح تحديثات ويندوز: {}", e),
+                        format!("WU repair failed: {}", e),
+                        true,
+                    ),
+                },
+            ),
+            RepairTaskKind::AudioAndNetwork => self.start_background_action(
+                ctx,
+                ActiveBackgroundTask::RepairAction,
+                "جارٍ إصلاح الصوت والشبكة...",
+                "Repairing Audio & Network stack...",
+                || match repair_audio_and_network() {
+                    Ok(msg) => ("تم إصلاح مكدس الصوت والشبكة بنجاح.".to_string(), msg, false),
+                    Err(e) => (
+                        format!("فشل إصلاح الصوت والشبكة: {}", e),
+                        format!("Audio/Net repair failed: {}", e),
+                        true,
+                    ),
+                },
+            ),
+            RepairTaskKind::PrintSpooler => self.start_background_action(
+                ctx,
+                ActiveBackgroundTask::RepairAction,
+                "جارٍ إصلاح قائمة انتظار الطباعة...",
+                "Repairing Print Spooler...",
+                || match repair_spooler() {
+                    Ok(msg) => (
+                        "تم إصلاح قائمة انتظار الطباعة بنجاح.".to_string(),
+                        msg,
+                        false,
+                    ),
+                    Err(e) => (
+                        format!("فشل إصلاح الطباعة: {}", e),
+                        format!("Spooler repair failed: {}", e),
+                        true,
+                    ),
+                },
+            ),
+            RepairTaskKind::SystemFiles => self.start_background_action(
+                ctx,
+                ActiveBackgroundTask::RepairAction,
+                "جارٍ فحص وإصلاح ملفات النظام (SFC & DISM)...",
+                "Running SFC & DISM system file repair...",
+                || match repair_system_files() {
+                    Ok(msg) => ("تم فحص وإصلاح ملفات النظام بنجاح.".to_string(), msg, false),
+                    Err(e) => (
+                        format!("فشل فحص ملفات النظام: {}", e),
+                        format!("SFC/DISM failed: {}", e),
+                        true,
+                    ),
+                },
+            ),
         }
     }
 
@@ -2530,11 +2715,17 @@ impl TweakToolApp {
         }
     }
 
-    fn open_restore_confirm(&mut self) {
-        self.active_modal = Some(ActiveModal::RestoreConfirm(RestoreConfirmModalState {
+    fn open_action_confirm(&mut self, action: PendingConfirmAction) {
+        self.active_modal = Some(ActiveModal::ActionConfirm(ActionConfirmModalState {
+            action,
             last_snapshot: self.last_snapshot.clone(),
             daemon_running: self.daemon.is_running(),
+            winget_available: self.winget_available.unwrap_or(false),
         }));
+    }
+
+    fn open_restore_confirm(&mut self) {
+        self.open_action_confirm(PendingConfirmAction::RestoreAllDefaults);
     }
 
     fn start_profile_export(&mut self, ctx: &egui::Context) {
@@ -2955,6 +3146,7 @@ impl TweakToolApp {
             return;
         }
         self.is_busy = true;
+        self.active_bg_task = Some(ActiveBackgroundTask::SnapshotRestore);
         let daemon_handle = if self.daemon.is_running() {
             self.daemon_stopping = true;
             self.daemon.begin_stop()
@@ -3008,6 +3200,7 @@ impl TweakToolApp {
             .is_err()
         {
             self.is_busy = false;
+            self.active_bg_task = None;
             self.daemon_stopping = false;
         }
     }
@@ -3017,6 +3210,7 @@ impl TweakToolApp {
             return;
         }
         self.is_busy = true;
+        self.active_bg_task = Some(ActiveBackgroundTask::SnapshotRestore);
         let daemon_handle = if self.daemon.is_running() {
             self.daemon_stopping = true;
             self.daemon.begin_stop()
@@ -3051,6 +3245,7 @@ impl TweakToolApp {
             .is_err()
         {
             self.is_busy = false;
+            self.active_bg_task = None;
             self.daemon_stopping = false;
         }
     }
@@ -3096,9 +3291,10 @@ impl TweakToolApp {
                 banner_name,
                 |ui| {
                     ui.add_space(6.0);
+                    let is_rtl = self.lang == AppLang::Arabic;
                     let header_title = self.tr_fmt(
-                        "🚀 أداة تحسين ويندوز 10 و 11 (نسخة Rust الأصلية)",
-                        "🚀 Windows 10 & 11 Tweak Tool (Native Rust Edition)",
+                        "أداة تحسين ويندوز 10 و 11 (نسخة Rust الأصلية)",
+                        "Windows 10 & 11 Tweak Tool (Native Rust Edition)",
                     );
                     let render_header_controls = |ui: &mut egui::Ui, this: &mut Self| {
                         // Language Toggle
@@ -3153,17 +3349,41 @@ impl TweakToolApp {
 
                         // Admin / Privilege Indicator
                         let palette = this.palette();
+                        let ctrl_rtl = this.lang == AppLang::Arabic;
                         if this.is_admin {
-                            let badge = this.tr_fmt("🛡️ كامل الصلاحيات (مسؤول)", "🛡️ Administrator");
-                            localized_colored_label(ui, palette.success_fg, &badge);
+                            let badge = this.tr_fmt("كامل الصلاحيات (مسؤول)", "Administrator");
+                            localized_label_with_icon_styled(
+                                ui,
+                                VectorIcon::Shield,
+                                ctrl_rtl,
+                                14.0,
+                                palette.success_fg,
+                                &badge,
+                                false,
+                                |rt| rt.color(palette.success_fg),
+                            );
                         } else {
-                            let badge = this.tr_fmt("⚠️ قراءة فقط", "⚠️ Read Only");
-                            localized_colored_label(ui, palette.danger_fg, &badge);
+                            let badge = this.tr_fmt("قراءة فقط", "Read Only");
+                            localized_label_with_icon_styled(
+                                ui,
+                                VectorIcon::Warning,
+                                ctrl_rtl,
+                                14.0,
+                                palette.danger_fg,
+                                &badge,
+                                false,
+                                |rt| rt.color(palette.danger_fg),
+                            );
 
-                            let elevate_btn = this.tr_fmt("🛡️ الترقية لمسؤول", "🛡️ Run as Admin");
-                            if localized_button_styled(ui, &elevate_btn, true, |rt| {
-                                rt.color(palette.warning_fg)
-                            })
+                            let elevate_btn = this.tr_fmt("الترقية لمسؤول", "Run as Admin");
+                            if localized_button_with_icon_styled(
+                                ui,
+                                VectorIcon::Shield,
+                                ctrl_rtl,
+                                &elevate_btn,
+                                true,
+                                |rt| rt.color(palette.warning_fg),
+                            )
                             .clicked()
                             {
                                 this.relaunch_as_admin();
@@ -3171,8 +3391,18 @@ impl TweakToolApp {
                         }
                     };
 
+                    let header_palette = self.palette();
                     if ui.available_width() < 920.0 {
-                        localized_heading(ui, &header_title);
+                        localized_label_with_icon_styled(
+                            ui,
+                            VectorIcon::Rocket,
+                            is_rtl,
+                            18.0,
+                            header_palette.info_fg,
+                            &header_title,
+                            false,
+                            |rt| rt.heading(),
+                        );
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             render_header_controls(ui, self);
@@ -3182,7 +3412,16 @@ impl TweakToolApp {
                             ui,
                             "top_header_row",
                             |ui| {
-                                localized_heading(ui, &header_title);
+                                localized_label_with_icon_styled(
+                                    ui,
+                                    VectorIcon::Rocket,
+                                    is_rtl,
+                                    18.0,
+                                    header_palette.info_fg,
+                                    &header_title,
+                                    false,
+                                    |rt| rt.heading(),
+                                );
                             },
                             |ui| {
                                 render_header_controls(ui, self);
@@ -3208,32 +3447,36 @@ impl TweakToolApp {
                     let ram_str = self.tr_lazy(
                         || {
                             format!(
-                                "🧠 الذاكرة: {:.1} / {:.1} جيجابايت ({:.0}%)",
+                                "الذاكرة: {:.1} / {:.1} جيجابايت ({:.0}%)",
                                 used_ram_gb, total_ram_gb, ram_percent
                             )
                         },
                         || {
                             format!(
-                                "🧠 RAM: {:.1} / {:.1} GB ({:.0}%)",
+                                "RAM: {:.1} / {:.1} GB ({:.0}%)",
                                 used_ram_gb, total_ram_gb, ram_percent
                             )
                         },
                     );
                     let cpu_str = self.tr_lazy(
-                        || format!("⚡ المعالج: {:.1}%", cpu_usage),
-                        || format!("⚡ CPU: {:.1}%", cpu_usage),
+                        || format!("المعالج: {:.1}%", cpu_usage),
+                        || format!("CPU: {:.1}%", cpu_usage),
                     );
                     let count = self.selected_keys.len();
                     let count_str = self.tr_lazy(
-                        || format!("📦 المحدد: {} خيار", count),
-                        || format!("📦 Selected: {} tweaks", count),
+                        || format!("المحدد: {} خيار", count),
+                        || format!("Selected: {} tweaks", count),
                     );
 
+                    let telemetry_palette = self.palette();
                     let render_telemetry = |ui: &mut egui::Ui| {
+                        inline_icon(ui, VectorIcon::Cpu, 13.0, telemetry_palette.info_fg);
                         localized_label(ui, &ram_str);
                         ui.label(" | ");
+                        inline_icon(ui, VectorIcon::Bolt, 13.0, telemetry_palette.warning_fg);
                         localized_label(ui, &cpu_str);
                         ui.label(" | ");
+                        inline_icon(ui, VectorIcon::Package, 13.0, telemetry_palette.success_fg);
                         localized_label(ui, &count_str);
                     };
 
@@ -3319,10 +3562,19 @@ impl TweakToolApp {
                     let palette = self.palette();
                     ui.horizontal_wrapped(|ui| {
                         let hw_label = self.tr_lazy(
-                            || format!("🖥️ العتاد: {}", self.cpu_banner),
-                            || format!("🖥️ CPU: {}", self.cpu_banner),
+                            || format!("العتاد: {}", self.cpu_banner),
+                            || format!("CPU: {}", self.cpu_banner),
                         );
-                        localized_colored_label(ui, palette.info_fg, &hw_label);
+                        localized_label_with_icon_styled(
+                            ui,
+                            VectorIcon::Cpu,
+                            is_rtl,
+                            13.0,
+                            palette.info_fg,
+                            &hw_label,
+                            false,
+                            |rt| rt.color(palette.info_fg),
+                        );
 
                         ui.label(" | ");
 
@@ -3330,21 +3582,26 @@ impl TweakToolApp {
                         let rec_btn_text = self.tr_lazy(
                             || {
                                 format!(
-                                    "⚡ التجهيز الموصى به: {} (تطبيق سريع)",
+                                    "التجهيز الموصى به: {} (تطبيق سريع)",
                                     self.recommendation.name_ar
                                 )
                             },
                             || {
                                 format!(
-                                    "⚡ Recommended Preset: {} (Auto-Select)",
+                                    "Recommended Preset: {} (Auto-Select)",
                                     self.recommendation.name_en
                                 )
                             },
                         );
 
-                        if localized_button_styled(ui, &rec_btn_text, true, |rt| {
-                            rt.color(palette.success_fg).strong()
-                        })
+                        if localized_button_with_icon_styled(
+                            ui,
+                            VectorIcon::Bolt,
+                            is_rtl,
+                            &rec_btn_text,
+                            true,
+                            |rt| rt.color(palette.success_fg).strong(),
+                        )
                         .clicked()
                         {
                             let presets = presets_map();
@@ -3377,17 +3634,24 @@ impl TweakToolApp {
                 toolbar_name,
                 |ui| {
                     ui.add_space(6.0);
+                    let is_rtl = self.lang == AppLang::Arabic;
                     ui.horizontal_wrapped(|ui| {
                         // Apply Button
                         let sel_len = self.selected_keys.len();
                         let apply_label = self.tr_lazy(
-                            || format!("🚀 تطبيق التعديلات المختارة ({})", sel_len),
-                            || format!("🚀 Apply Selected ({})", sel_len),
+                            || format!("تطبيق التعديلات المختارة ({})", sel_len),
+                            || format!("Apply Selected ({})", sel_len),
                         );
                         let can_apply =
                             self.is_admin && !self.selected_keys.is_empty() && !self.is_busy;
-                        let apply_btn =
-                            localized_button_styled(ui, &apply_label, can_apply, |rt| rt);
+                        let apply_btn = localized_button_with_icon_styled(
+                            ui,
+                            VectorIcon::Rocket,
+                            is_rtl,
+                            &apply_label,
+                            can_apply,
+                            |rt| rt,
+                        );
                         if apply_btn.clicked() {
                             self.open_plan_review(ctx, true);
                         }
@@ -3396,12 +3660,17 @@ impl TweakToolApp {
                         let palette = self.palette();
                         if !self.is_admin {
                             let elevate_label = self.tr_fmt(
-                                "🛡️ تشغيل كمسؤول لتطبيق التعديلات",
-                                "🛡️ Run as Admin to Apply",
+                                "تشغيل كمسؤول لتطبيق التعديلات",
+                                "Run as Admin to Apply",
                             );
-                            if localized_button_styled(ui, &elevate_label, true, |rt| {
-                                rt.color(palette.warning_fg)
-                            })
+                            if localized_button_with_icon_styled(
+                                ui,
+                                VectorIcon::Shield,
+                                is_rtl,
+                                &elevate_label,
+                                true,
+                                |rt| rt.color(palette.warning_fg),
+                            )
                             .clicked()
                             {
                                 self.relaunch_as_admin();
@@ -3409,18 +3678,29 @@ impl TweakToolApp {
                         }
 
                         // Plan Preview Button
-                        let plan_label = self.tr_fmt("📋 معاينة الخطة", "📋 Preview Plan");
-                        if localized_button(ui, &plan_label).clicked() {
+                        let plan_label = self.tr_fmt("معاينة الخطة", "Preview Plan");
+                        if localized_button_with_icon_styled(
+                            ui,
+                            VectorIcon::Clipboard,
+                            is_rtl,
+                            &plan_label,
+                            true,
+                            |rt| rt,
+                        )
+                        .clicked()
+                        {
                             self.open_plan_review(ctx, false);
                         }
 
                         // Rollback / Restore Button
                         let rollback_label = self.tr_fmt(
-                            "⏮️ استرجاع الإعدادات (Rollback)",
-                            "⏮️ Restore Defaults (Rollback)",
+                            "استرجاع الإعدادات (Rollback)",
+                            "Restore Defaults (Rollback)",
                         );
-                        let restore_btn = localized_button_styled(
+                        let restore_btn = localized_button_with_icon_styled(
                             ui,
+                            VectorIcon::Rollback,
+                            is_rtl,
                             &rollback_label,
                             self.is_admin && !self.is_busy,
                             |rt| rt,
@@ -3430,10 +3710,16 @@ impl TweakToolApp {
                         }
 
                         // Quick Flush RAM
-                        let flush_label =
-                            self.tr_fmt("🧹 تفريغ الرام (Flush RAM)", "🧹 Flush RAM");
-                        if localized_button_styled(ui, &flush_label, !self.is_busy, |rt| rt)
-                            .clicked()
+                        let flush_label = self.tr_fmt("تفريغ الرام (Flush RAM)", "Flush RAM");
+                        if localized_button_with_icon_styled(
+                            ui,
+                            VectorIcon::Broom,
+                            is_rtl,
+                            &flush_label,
+                            !self.is_busy,
+                            |rt| rt,
+                        )
+                        .clicked()
                         {
                             let trimmed = trim_all_background_working_sets();
                             let (ws, _priv_b) = get_current_process_memory_mb();
@@ -3451,26 +3737,46 @@ impl TweakToolApp {
                         }
 
                         // Quick Disk Health
-                        let disk_label =
-                            self.tr_fmt("💾 صحة القرص (Disk Health)", "💾 Disk Health");
-                        if localized_button_styled(ui, &disk_label, !self.is_busy, |rt| rt)
-                            .clicked()
+                        let disk_label = self.tr_fmt("صحة القرص (Disk Health)", "Disk Health");
+                        if localized_button_with_icon_styled(
+                            ui,
+                            VectorIcon::Disk,
+                            is_rtl,
+                            &disk_label,
+                            !self.is_busy,
+                            |rt| rt,
+                        )
+                        .clicked()
                         {
                             self.start_disk_health_check(ctx);
                         }
 
                         // Quick HTML Report
-                        let html_label = self.tr_fmt("📊 تقرير HTML", "📊 HTML Report");
-                        if localized_button_styled(ui, &html_label, !self.is_busy, |rt| rt)
-                            .clicked()
+                        let html_label = self.tr_fmt("تقرير HTML", "HTML Report");
+                        if localized_button_with_icon_styled(
+                            ui,
+                            VectorIcon::Chart,
+                            is_rtl,
+                            &html_label,
+                            !self.is_busy,
+                            |rt| rt,
+                        )
+                        .clicked()
                         {
                             self.start_report_export(ctx, true);
                         }
 
                         // Quick Text Report
-                        let txt_label = self.tr_fmt("📄 تقرير نصي", "📄 Text Report");
-                        if localized_button_styled(ui, &txt_label, !self.is_busy, |rt| rt)
-                            .clicked()
+                        let txt_label = self.tr_fmt("تقرير نصي", "Text Report");
+                        if localized_button_with_icon_styled(
+                            ui,
+                            VectorIcon::Document,
+                            is_rtl,
+                            &txt_label,
+                            !self.is_busy,
+                            |rt| rt,
+                        )
+                        .clicked()
                         {
                             self.start_report_export(ctx, false);
                         }
@@ -3495,7 +3801,7 @@ impl TweakToolApp {
                         let shaped_status =
                             shape_arabic_wrapped(&self.status_message, status_max_chars);
                         let view_btn_label =
-                            self.tr_fmt("📋 عرض نتائج الدفعة", "📋 View Batch Results");
+                            self.tr_fmt("عرض نتائج الدفعة", "View Batch Results");
                         ui.horizontal_wrapped(|ui| {
                             a11y::accessible_status_region(
                                 ui,
@@ -3507,9 +3813,14 @@ impl TweakToolApp {
                                 self.is_busy,
                                 color,
                             );
-                            if localized_button_styled(ui, &view_btn_label, true, |rt| {
-                                rt.color(egui::Color32::from_rgb(255, 179, 173))
-                            })
+                            if localized_button_with_icon_styled(
+                                ui,
+                                VectorIcon::Clipboard,
+                                is_rtl,
+                                &view_btn_label,
+                                true,
+                                |rt| rt.color(egui::Color32::from_rgb(255, 179, 173)),
+                            )
                             .clicked()
                             {
                                 self.show_batch_results_modal = true;
@@ -3607,7 +3918,13 @@ impl TweakToolApp {
                                                 LocalizedText::plain(raw_title)
                                             };
 
-                                            let resp = localized_tab(ui, is_active, &label_text);
+                                            let resp = localized_tab_with_icon(
+                                                ui,
+                                                is_active,
+                                                tab.icon(),
+                                                self.lang == AppLang::Arabic,
+                                                &label_text,
+                                            );
                                             tab_ids[idx] = resp.id;
                                             tab_rects[idx] = resp.rect;
                                             ui.ctx().data_mut(|d| {
@@ -3695,8 +4012,10 @@ impl TweakToolApp {
                 // Top Toolbar: Search Bar + Select All / Deselect All
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
+                    let palette = self.palette();
                     let search_label = self.tr_fmt("البحث:", "Search:");
-                    let search_hint = self.tr_fmt("🔍 ابحث في التعديلات...", "🔍 Search tweaks...");
+                    let search_hint = self.tr_fmt("ابحث في التعديلات...", "Search tweaks...");
+                    inline_icon(ui, VectorIcon::Search, 14.0, palette.text_muted);
                     localized_labeled_text_edit_singleline(
                         ui,
                         &mut self.search_query,
@@ -3705,14 +4024,15 @@ impl TweakToolApp {
                         220.0,
                     );
 
-                    if !self.search_query.is_empty() {
-                        let clear_btn = LocalizedText::new(
-                            "✖",
+                    if !self.search_query.is_empty()
+                        && vector_close_button(
+                            ui,
                             raw_text(self.lang, "مسح البحث", "Clear search"),
-                        );
-                        if localized_icon_button(ui, &clear_btn).clicked() {
-                            self.search_query.clear();
-                        }
+                            palette.text_muted,
+                        )
+                        .clicked()
+                    {
+                        self.search_query.clear();
                     }
 
                     if self.active_tab != ActiveTab::Restore && self.search_query.is_empty() {
@@ -3809,9 +4129,29 @@ impl TweakToolApp {
                 self.active_modal = None;
                 self.apply_selected_keys(ctx, keys, create_restore_point);
             }
-            ModalAction::ConfirmRestore => {
+            ModalAction::ConfirmAction(pending) => {
                 self.active_modal = None;
-                self.restore_defaults(ctx);
+                match pending {
+                    PendingConfirmAction::RestoreAllDefaults => {
+                        self.restore_defaults(ctx);
+                    }
+                    PendingConfirmAction::RestoreSnapshotSelected {
+                        path,
+                        filename,
+                        keys,
+                    } => {
+                        self.start_snapshot_restore(ctx, path, filename, keys);
+                    }
+                    PendingConfirmAction::RestoreSnapshotFull { path, filename } => {
+                        self.start_snapshot_restore(ctx, path, filename, Vec::new());
+                    }
+                    PendingConfirmAction::UpgradeAllApps => {
+                        self.start_upgrade_all_apps(ctx);
+                    }
+                    PendingConfirmAction::Repair(kind) => {
+                        self.start_repair_action(ctx, kind);
+                    }
+                }
             }
         }
         // Floating Batch Execution Results Modal
@@ -3953,11 +4293,11 @@ impl TweakToolApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let close_text =
-                                        LocalizedText::new("✕", raw_text(lang, "إغلاق", "Close"));
-                                    if localized_button_styled(ui, &close_text, true, |rt| {
-                                        rt.color(egui::Color32::from_rgb(187, 202, 191))
-                                    })
+                                    if vector_close_button(
+                                        ui,
+                                        raw_text(lang, "إغلاق النافذة", "Close modal"),
+                                        egui::Color32::from_rgb(187, 202, 191),
+                                    )
                                     .clicked()
                                     {
                                         close_clicked = true;
@@ -4215,14 +4555,25 @@ impl TweakToolApp {
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            let copy_label = if recently_copied {
-                                tr_text(lang, "✓ تم النسخ إلى الحافظة", "✓ Copied to Clipboard")
+                            let (copy_icon, copy_label) = if recently_copied {
+                                (
+                                    VectorIcon::Check,
+                                    tr_text(lang, "تم النسخ إلى الحافظة", "Copied to Clipboard"),
+                                )
                             } else {
-                                tr_text(lang, "📋 نسخ تقرير التشخيص", "📋 Copy Diagnostic Report")
+                                (
+                                    VectorIcon::Clipboard,
+                                    tr_text(lang, "نسخ تقرير التشخيص", "Copy Diagnostic Report"),
+                                )
                             };
-                            if localized_button_styled(ui, &copy_label, true, |rt| {
-                                rt.color(egui::Color32::from_rgb(226, 226, 230))
-                            })
+                            if localized_button_with_icon_styled(
+                                ui,
+                                copy_icon,
+                                lang == AppLang::Arabic,
+                                &copy_label,
+                                true,
+                                |rt| rt.color(egui::Color32::from_rgb(226, 226, 230)),
+                            )
                             .clicked()
                             {
                                 copy_clicked = true;
@@ -4330,11 +4681,13 @@ impl TweakToolApp {
                                     localized_heading(ui, &title);
                                 },
                                 |ui| {
-                                    let close_icon = LocalizedText::new(
-                                        "✖",
+                                    if vector_close_button(
+                                        ui,
                                         raw_text(lang, "إغلاق النافذة", "Close modal"),
-                                    );
-                                    if localized_icon_button(ui, &close_icon).clicked() {
+                                        palette.text_muted,
+                                    )
+                                    .clicked()
+                                    {
                                         close_requested = true;
                                     }
                                 },
@@ -4482,11 +4835,11 @@ impl TweakToolApp {
                                     search_w,
                                 );
                                 if !state.filter_query.is_empty() {
-                                    let clear_lbl = LocalizedText::new(
-                                        "✖",
-                                        raw_text(lang, "مسح التصفية", "Clear filter"),
-                                    );
-                                    if localized_icon_button(ui, &clear_lbl).clicked() {
+                                    let clear_label =
+                                        raw_text(lang, "مسح التصفية", "Clear filter");
+                                    if vector_close_button(ui, clear_label, palette.text_muted)
+                                        .clicked()
+                                    {
                                         state.filter_query.clear();
                                     }
                                 }
@@ -4857,14 +5210,26 @@ impl TweakToolApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let refresh_lbl = if self.live_state_probing {
-                            self.tr_fmt("⏳ جارٍ التحديث...", "⏳ Scanning...")
+                        let (refresh_icon, refresh_lbl) = if self.live_state_probing {
+                            (
+                                VectorIcon::Clock,
+                                self.tr_fmt("جارٍ التحديث...", "Scanning..."),
+                            )
                         } else {
-                            self.tr_fmt("🔄 تحديث الحالة", "🔄 Refresh State")
+                            (
+                                VectorIcon::Refresh,
+                                self.tr_fmt("تحديث الحالة", "Refresh State"),
+                            )
                         };
-                        if localized_button_styled(ui, &refresh_lbl, can_refresh, |rt| {
-                            rt.color(egui::Color32::from_rgb(56, 189, 248))
-                        })
+                        let refresh_color = egui::Color32::from_rgb(56, 189, 248);
+                        if localized_button_with_icon_styled(
+                            ui,
+                            refresh_icon,
+                            self.lang.is_rtl(),
+                            &refresh_lbl,
+                            can_refresh,
+                            |rt| rt.color(refresh_color),
+                        )
                         .clicked()
                         {
                             refresh_clicked = true;
@@ -4944,10 +5309,19 @@ impl TweakToolApp {
             panel_card_frame(ui, &palette).show(ui, |ui| {
                 let title = tr_text(
                     lang,
-                    "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
-                    "🛡️ Anti-Cheat Compliance Audit",
+                    "فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
+                    "Anti-Cheat Compliance Audit",
                 );
-                localized_strong(ui, &title);
+                localized_label_with_icon_styled(
+                    ui,
+                    VectorIcon::Shield,
+                    lang.is_rtl(),
+                    15.0,
+                    palette.info_fg,
+                    &title,
+                    false,
+                    |rt| rt.strong(),
+                );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -4968,8 +5342,8 @@ impl TweakToolApp {
             let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
             let title = tr_text(
                 lang,
-                "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
-                "🛡️ Anti-Cheat Compliance Audit",
+                "فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
+                "Anti-Cheat Compliance Audit",
             );
             let score_color = if report.is_fully_compliant {
                 palette.success_fg
@@ -4991,10 +5365,19 @@ impl TweakToolApp {
                 || format!("النتيجة: {}/100", score),
                 || format!("Score: {}/100", score),
             );
-            let btn_text = tr_text(lang, "🔄 فحص التوافق الآن", "🔄 Run Audit");
+            let btn_text = tr_text(lang, "فحص التوافق الآن", "Run Audit");
 
             if ui.available_width() < 640.0 {
-                localized_strong(ui, &title);
+                localized_label_with_icon_styled(
+                    ui,
+                    VectorIcon::Shield,
+                    lang.is_rtl(),
+                    15.0,
+                    palette.info_fg,
+                    &title,
+                    false,
+                    |rt| rt.strong(),
+                );
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     localized_label_styled(ui, &score_label, false, |rt| {
@@ -5003,9 +5386,14 @@ impl TweakToolApp {
                     localized_label_styled(ui, &status_badge, false, |rt| {
                         rt.color(score_color).strong()
                     });
-                    if localized_button_styled(ui, &btn_text, can_audit, |rt| {
-                        rt.color(palette.info_fg)
-                    })
+                    if localized_button_with_icon_styled(
+                        ui,
+                        VectorIcon::Refresh,
+                        lang.is_rtl(),
+                        &btn_text,
+                        can_audit,
+                        |rt| rt.color(palette.info_fg),
+                    )
                     .clicked()
                     {
                         refresh_clicked = true;
@@ -5016,7 +5404,16 @@ impl TweakToolApp {
                     ui,
                     "anticheat_header_row",
                     |ui| {
-                        localized_strong(ui, &title);
+                        localized_label_with_icon_styled(
+                            ui,
+                            VectorIcon::Shield,
+                            lang.is_rtl(),
+                            15.0,
+                            palette.info_fg,
+                            &title,
+                            false,
+                            |rt| rt.strong(),
+                        );
                     },
                     |ui| {
                         localized_label_styled(ui, &score_label, false, |rt| {
@@ -5025,9 +5422,14 @@ impl TweakToolApp {
                         localized_label_styled(ui, &status_badge, false, |rt| {
                             rt.color(score_color).strong()
                         });
-                        if localized_button_styled(ui, &btn_text, can_audit, |rt| {
-                            rt.color(palette.info_fg)
-                        })
+                        if localized_button_with_icon_styled(
+                            ui,
+                            VectorIcon::Refresh,
+                            lang.is_rtl(),
+                            &btn_text,
+                            can_audit,
+                            |rt| rt.color(palette.info_fg),
+                        )
                         .clicked()
                         {
                             refresh_clicked = true;
@@ -5048,20 +5450,27 @@ impl TweakToolApp {
                         lang,
                         || {
                             format!(
-                                "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
+                                "دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
                                 t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
                             )
                         },
                         || {
                             format!(
-                                "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
+                                "Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
                                 t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
                             )
                         },
                     );
-                    localized_label_styled(ui, &timer_str, false, |rt| {
-                        rt.small().color(timer_color)
-                    });
+                    localized_label_with_icon_styled(
+                        ui,
+                        VectorIcon::Clock,
+                        lang.is_rtl(),
+                        12.0,
+                        timer_color,
+                        &timer_str,
+                        false,
+                        |rt| rt.small().color(timer_color),
+                    );
                     ui.label(" | ");
                 }
 
@@ -5196,22 +5605,25 @@ impl TweakToolApp {
         panel_card_frame(ui, &palette).show(ui, |ui| {
             let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
             let title = self.tr_fmt(
-                "⚡ محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
-                "⚡ Auto-Boost Background Optimizer",
+                "محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
+                "Auto-Boost Background Optimizer",
             );
-            let (btn_label, btn_color) = if is_stopping {
+            let (btn_icon, btn_label, btn_color) = if is_stopping {
                 (
-                    self.tr_fmt("⏳ جارٍ الإيقاف...", "⏳ Stopping..."),
+                    VectorIcon::Clock,
+                    self.tr_fmt("جارٍ الإيقاف...", "Stopping..."),
                     palette.warning_fg,
                 )
             } else if is_running {
                 (
-                    self.tr_fmt("⏹ إيقاف واستعادة الحالة", "⏹ Stop & Restore"),
+                    VectorIcon::Stop,
+                    self.tr_fmt("إيقاف واستعادة الحالة", "Stop & Restore"),
                     palette.danger_fg,
                 )
             } else {
                 (
-                    self.tr_fmt("▶ تشغيل المحسّن التلقائي", "▶ Start Auto-Boost"),
+                    VectorIcon::Play,
+                    self.tr_fmt("تشغيل المحسّن التلقائي", "Start Auto-Boost"),
                     palette.success_fg,
                 )
             };
@@ -5228,15 +5640,29 @@ impl TweakToolApp {
             };
 
             if ui.available_width() < 640.0 {
-                localized_strong(ui, &title);
+                localized_label_with_icon_styled(
+                    ui,
+                    VectorIcon::Bolt,
+                    self.lang.is_rtl(),
+                    15.0,
+                    palette.info_fg,
+                    &title,
+                    false,
+                    |rt| rt.strong(),
+                );
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     localized_label_styled(ui, &state_badge, false, |rt| {
                         rt.color(state_color).monospace().strong()
                     });
-                    if localized_button_styled(ui, &btn_label, !is_stopping, |rt| {
-                        rt.color(btn_color).strong()
-                    })
+                    if localized_button_with_icon_styled(
+                        ui,
+                        btn_icon,
+                        self.lang.is_rtl(),
+                        &btn_label,
+                        !is_stopping,
+                        |rt| rt.color(btn_color).strong(),
+                    )
                     .clicked()
                     {
                         toggle_clicked = true;
@@ -5247,15 +5673,29 @@ impl TweakToolApp {
                     ui,
                     "auto_boost_header_row",
                     |ui| {
-                        localized_strong(ui, &title);
+                        localized_label_with_icon_styled(
+                            ui,
+                            VectorIcon::Bolt,
+                            self.lang.is_rtl(),
+                            15.0,
+                            palette.info_fg,
+                            &title,
+                            false,
+                            |rt| rt.strong(),
+                        );
                     },
                     |ui| {
                         localized_label_styled(ui, &state_badge, false, |rt| {
                             rt.color(state_color).monospace().strong()
                         });
-                        if localized_button_styled(ui, &btn_label, !is_stopping, |rt| {
-                            rt.color(btn_color).strong()
-                        })
+                        if localized_button_with_icon_styled(
+                            ui,
+                            btn_icon,
+                            self.lang.is_rtl(),
+                            &btn_label,
+                            !is_stopping,
+                            |rt| rt.color(btn_color).strong(),
+                        )
                         .clicked()
                         {
                             toggle_clicked = true;
@@ -5267,50 +5707,84 @@ impl TweakToolApp {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 let ram_text = self.tr_lazy(
-                    || format!("🧠 الذاكرة: {:.1} MB WS | {:.1} MB Private", ws_mb, priv_mb),
+                    || format!("الذاكرة: {:.1} MB WS | {:.1} MB Private", ws_mb, priv_mb),
                     || {
                         format!(
-                            "🧠 RAM Footprint: {:.1} MB WS | {:.1} MB Private",
+                            "RAM Footprint: {:.1} MB WS | {:.1} MB Private",
                             ws_mb, priv_mb
                         )
                     },
                 );
-                localized_label_styled(ui, &ram_text, false, |rt| rt.small());
+                localized_label_with_icon_styled(
+                    ui,
+                    VectorIcon::Cpu,
+                    self.lang.is_rtl(),
+                    12.0,
+                    palette.text_muted,
+                    &ram_text,
+                    false,
+                    |rt| rt.small(),
+                );
                 ui.label(" | ");
 
                 let games_text = self.tr_lazy(
-                    || format!("🎮 ألعاب مراقبة: {}", monitored_count),
-                    || format!("🎮 Monitored: {} titles", monitored_count),
+                    || format!("ألعاب مراقبة: {}", monitored_count),
+                    || format!("Monitored: {} titles", monitored_count),
                 );
-                localized_label_styled(ui, &games_text, false, |rt| rt.small());
+                localized_label_with_icon_styled(
+                    ui,
+                    VectorIcon::Gamepad,
+                    self.lang.is_rtl(),
+                    12.0,
+                    palette.text_muted,
+                    &games_text,
+                    false,
+                    |rt| rt.small(),
+                );
                 ui.label(" | ");
 
                 let timer_res_ms = self.daemon.config.timer_resolution_ms;
                 let (timer_text, timer_color) = if snap.timer_locked {
                     (
                         self.tr_lazy(
-                            || format!("⏱️ المؤقت: {:.2}ms (مثبت)", timer_res_ms),
-                            || format!("⏱️ Timer: {:.2}ms (LOCKED)", timer_res_ms),
+                            || format!("المؤقت: {:.2}ms (مثبت)", timer_res_ms),
+                            || format!("Timer: {:.2}ms (LOCKED)", timer_res_ms),
                         ),
                         palette.success_fg,
                     )
                 } else {
                     (
-                        self.tr_fmt("⏱️ المؤقت: افتراضي", "⏱️ Timer: Default"),
+                        self.tr_fmt("المؤقت: افتراضي", "Timer: Default"),
                         palette.text_muted,
                     )
                 };
-                localized_label_styled(ui, &timer_text, false, |rt| rt.small().color(timer_color));
+                localized_label_with_icon_styled(
+                    ui,
+                    VectorIcon::Clock,
+                    self.lang.is_rtl(),
+                    12.0,
+                    timer_color,
+                    &timer_text,
+                    false,
+                    |rt| rt.small().color(timer_color),
+                );
                 ui.label(" | ");
 
                 let cycles = snap.cycles_completed;
                 let cycles_text = self.tr_lazy(
-                    || format!("🔄 الدورات: {}", cycles),
-                    || format!("🔄 Cycles: {}", cycles),
+                    || format!("الدورات: {}", cycles),
+                    || format!("Cycles: {}", cycles),
                 );
-                localized_label_styled(ui, &cycles_text, false, |rt| {
-                    rt.small().color(palette.text_muted)
-                });
+                localized_label_with_icon_styled(
+                    ui,
+                    VectorIcon::Refresh,
+                    self.lang.is_rtl(),
+                    12.0,
+                    palette.text_muted,
+                    &cycles_text,
+                    false,
+                    |rt| rt.small().color(palette.text_muted),
+                );
             });
 
             ui.add_space(4.0);
@@ -5336,10 +5810,17 @@ impl TweakToolApp {
                 ui.add_space(4.0);
                 let active_list = snap.active_games.join(", ");
                 ui.horizontal_wrapped(|ui| {
-                    let prefix = self.tr_fmt("🚀 ألعاب معززة حالياً:", "🚀 Active Boosted Games:");
-                    localized_label_styled(ui, &prefix, false, |rt| {
-                        rt.small().strong().color(palette.success_fg)
-                    });
+                    let prefix = self.tr_fmt("ألعاب معززة حالياً:", "Active Boosted Games:");
+                    localized_label_with_icon_styled(
+                        ui,
+                        VectorIcon::Rocket,
+                        self.lang.is_rtl(),
+                        12.0,
+                        palette.success_fg,
+                        &prefix,
+                        false,
+                        |rt| rt.small().strong().color(palette.success_fg),
+                    );
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(active_list)
@@ -5389,6 +5870,8 @@ impl TweakToolApp {
     fn render_dpc_widget(&mut self, ui: &mut egui::Ui) {
         let mut run_clicked = false;
         let can_run = !self.is_busy;
+        let dpc_running =
+            self.is_busy && self.active_bg_task == Some(ActiveBackgroundTask::DpcTest);
         let lang = self.lang;
         let palette = self.palette();
 
@@ -5396,16 +5879,32 @@ impl TweakToolApp {
             let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
             let title = tr_text(
                 lang,
-                "⚡ فحص استجابة النظام وتأخير النواة (DPC Latency Monitor)",
-                "⚡ System Responsiveness & DPC Latency Monitor",
+                "فحص استجابة النظام وتأخير النواة (DPC Latency Monitor)",
+                "System Responsiveness & DPC Latency Monitor",
             );
-            let btn_text = tr_text(lang, "⚡ بدء القياس الآن", "⚡ Run Test Now");
+            let btn_text = tr_text(lang, "بدء القياس الآن", "Run Test Now");
 
             if ui.available_width() < 600.0 {
-                localized_strong(ui, &title);
+                localized_label_with_icon_styled(
+                    ui,
+                    VectorIcon::Bolt,
+                    lang.is_rtl(),
+                    15.0,
+                    palette.info_fg,
+                    &title,
+                    false,
+                    |rt| rt.strong(),
+                );
                 ui.add_space(4.0);
-                if localized_button_styled(ui, &btn_text, can_run, |rt| rt.color(palette.info_fg))
-                    .clicked()
+                if localized_button_with_icon_styled(
+                    ui,
+                    VectorIcon::Bolt,
+                    lang.is_rtl(),
+                    &btn_text,
+                    can_run,
+                    |rt| rt.color(palette.info_fg),
+                )
+                .clicked()
                 {
                     run_clicked = true;
                 }
@@ -5414,17 +5913,42 @@ impl TweakToolApp {
                     ui,
                     "dpc_latency_header_row",
                     |ui| {
-                        localized_strong(ui, &title);
+                        localized_label_with_icon_styled(
+                            ui,
+                            VectorIcon::Bolt,
+                            lang.is_rtl(),
+                            15.0,
+                            palette.info_fg,
+                            &title,
+                            false,
+                            |rt| rt.strong(),
+                        );
                     },
                     |ui| {
-                        if localized_button_styled(ui, &btn_text, can_run, |rt| {
-                            rt.color(palette.info_fg)
-                        })
+                        if localized_button_with_icon_styled(
+                            ui,
+                            VectorIcon::Bolt,
+                            lang.is_rtl(),
+                            &btn_text,
+                            can_run,
+                            |rt| rt.color(palette.info_fg),
+                        )
                         .clicked()
                         {
                             run_clicked = true;
                         }
                     },
+                );
+            }
+
+            if dpc_running {
+                ui.add_space(6.0);
+                render_inline_loading_row(
+                    ui,
+                    &palette,
+                    lang,
+                    "جارٍ قياس استجابة النظام وتأخير النواة...",
+                    "Measuring system responsiveness and DPC latency...",
                 );
             }
 
@@ -5439,18 +5963,19 @@ impl TweakToolApp {
                         palette.danger_fg
                     };
 
+                    let rating_label = localize_latency_rating(lang, &report.rating);
                     let score_text = tr_text_lazy(
                         lang,
                         || {
                             format!(
-                                "التقييم: {}/100 ({:?})",
-                                report.responsiveness_score, report.rating
+                                "التقييم: {}/100 ({})",
+                                report.responsiveness_score, rating_label
                             )
                         },
                         || {
                             format!(
-                                "Score: {}/100 ({:?})",
-                                report.responsiveness_score, report.rating
+                                "Score: {}/100 ({})",
+                                report.responsiveness_score, rating_label
                             )
                         },
                     );
@@ -5458,13 +5983,21 @@ impl TweakToolApp {
 
                     ui.label(" | ");
 
-                    let max_text = format!("Max Spike: {:.1} µs", report.max_latency_us);
-                    ui.label(max_text);
+                    let max_text = tr_text_lazy(
+                        lang,
+                        || format!("أقصى ارتفاع: {:.1} µs", report.max_latency_us),
+                        || format!("Max Spike: {:.1} µs", report.max_latency_us),
+                    );
+                    localized_label(ui, &max_text);
 
                     ui.label(" | ");
 
-                    let avg_text = format!("Avg: {:.1} µs", report.avg_latency_us);
-                    ui.label(avg_text);
+                    let avg_text = tr_text_lazy(
+                        lang,
+                        || format!("المتوسط: {:.1} µs", report.avg_latency_us),
+                        || format!("Avg: {:.1} µs", report.avg_latency_us),
+                    );
+                    localized_label(ui, &avg_text);
                 });
 
                 let msg = tr_text_wrapped(
@@ -5486,22 +6019,40 @@ impl TweakToolApp {
     fn render_dns_bench_widget(&mut self, ui: &mut egui::Ui) {
         let mut bench_clicked = false;
         let can_bench = !self.is_busy;
+        let dns_running =
+            self.is_busy && self.active_bg_task == Some(ActiveBackgroundTask::DnsBenchmark);
         let lang = self.lang;
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
             let title = tr_text(
                 lang,
-                "🌐 اختبار سرعة استجابة سيرفرات DNS (DNS Latency Benchmark)",
-                "🌐 DNS Latency & Ping Benchmark",
+                "اختبار سرعة استجابة سيرفرات DNS (DNS Latency Benchmark)",
+                "DNS Latency & Ping Benchmark",
             );
-            let btn_text = tr_text(lang, "🌐 فحص واختيار الأسرع", "🌐 Benchmark All DNS");
+            let btn_text = tr_text(lang, "فحص واختيار الأسرع", "Benchmark All DNS");
 
             if ui.available_width() < 620.0 {
-                localized_strong(ui, &title);
+                localized_label_with_icon_styled(
+                    ui,
+                    VectorIcon::Globe,
+                    lang.is_rtl(),
+                    15.0,
+                    palette.info_fg,
+                    &title,
+                    false,
+                    |rt| rt.strong(),
+                );
                 ui.add_space(4.0);
-                if localized_button_styled(ui, &btn_text, can_bench, |rt| rt.color(palette.info_fg))
-                    .clicked()
+                if localized_button_with_icon_styled(
+                    ui,
+                    VectorIcon::Globe,
+                    lang.is_rtl(),
+                    &btn_text,
+                    can_bench,
+                    |rt| rt.color(palette.info_fg),
+                )
+                .clicked()
                 {
                     bench_clicked = true;
                 }
@@ -5510,12 +6061,26 @@ impl TweakToolApp {
                     ui,
                     "dns_bench_header_row",
                     |ui| {
-                        localized_strong(ui, &title);
+                        localized_label_with_icon_styled(
+                            ui,
+                            VectorIcon::Globe,
+                            lang.is_rtl(),
+                            15.0,
+                            palette.info_fg,
+                            &title,
+                            false,
+                            |rt| rt.strong(),
+                        );
                     },
                     |ui| {
-                        if localized_button_styled(ui, &btn_text, can_bench, |rt| {
-                            rt.color(palette.info_fg)
-                        })
+                        if localized_button_with_icon_styled(
+                            ui,
+                            VectorIcon::Globe,
+                            lang.is_rtl(),
+                            &btn_text,
+                            can_bench,
+                            |rt| rt.color(palette.info_fg),
+                        )
                         .clicked()
                         {
                             bench_clicked = true;
@@ -5524,15 +6089,22 @@ impl TweakToolApp {
                 );
             }
 
+            if dns_running {
+                ui.add_space(6.0);
+                render_inline_loading_row(
+                    ui,
+                    &palette,
+                    lang,
+                    "جارٍ اختبار سرعة استجابة سيرفرات DNS...",
+                    "Benchmarking DNS servers...",
+                );
+            }
+
             if let Some(bench) = &self.dns_benchmarks {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     for (i, r) in bench.iter().enumerate() {
                         let is_fastest = i == 0 && r.reachable;
-                        let ping_str = match r.ping_ms {
-                            Some(ms) => format!("{:.1} ms", ms),
-                            None => "Offline".to_string(),
-                        };
                         let badge_color = if is_fastest {
                             palette.success_fg
                         } else if r.reachable {
@@ -5541,8 +6113,19 @@ impl TweakToolApp {
                             palette.danger_fg
                         };
 
-                        let label = format!("{}: {}", r.name, ping_str);
-                        ui.colored_label(badge_color, label);
+                        let entry_label = match r.ping_ms {
+                            Some(ms) => tr_text_lazy(
+                                lang,
+                                || format!("{}: {:.1} ms", r.name, ms),
+                                || format!("{}: {:.1} ms", r.name, ms),
+                            ),
+                            None => tr_text_lazy(
+                                lang,
+                                || format!("{}: غير متصل", r.name),
+                                || format!("{}: Offline", r.name),
+                            ),
+                        };
+                        localized_colored_label(ui, badge_color, &entry_label);
                         ui.label("  ");
                     }
                 });
@@ -5992,8 +6575,8 @@ impl TweakToolApp {
         let max_chars = ((ui.available_width() - 24.0) / 8.5).max(24.0) as usize;
         let heading = tr_text(
             lang,
-            "💾 نظام اللقطات والاسترجاع الآمن (Snapshots & Rollback)",
-            "💾 Safe Snapshots & System Rollback",
+            "نظام اللقطات والاسترجاع الآمن (Snapshots & Rollback)",
+            "Safe Snapshots & System Rollback",
         );
         let subtitle = tr_text_wrapped(
             lang,
@@ -6002,14 +6585,28 @@ impl TweakToolApp {
             max_chars,
         );
 
-        localized_heading(ui, &heading);
+        localized_label_with_icon_styled(
+            ui,
+            VectorIcon::Disk,
+            lang.is_rtl(),
+            17.0,
+            palette.info_fg,
+            &heading,
+            false,
+            |rt| rt.heading().strong(),
+        );
         localized_label_styled(ui, &subtitle, true, |rt| rt.color(palette.text_muted));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            let refresh_btn = tr_text(lang, "🔄 تحديث", "🔄 Refresh");
-            if localized_button_styled(ui, &refresh_btn, can_refresh, |rt| {
-                rt.color(palette.info_fg)
-            })
+            let refresh_btn = tr_text(lang, "تحديث", "Refresh");
+            if localized_button_with_icon_styled(
+                ui,
+                VectorIcon::Refresh,
+                lang.is_rtl(),
+                &refresh_btn,
+                can_refresh,
+                |rt| rt.color(palette.info_fg),
+            )
             .clicked()
             {
                 refresh_clicked = true;
@@ -6017,12 +6614,17 @@ impl TweakToolApp {
 
             let rp_btn_text = tr_text(
                 lang,
-                "🛡️ إنشاء نقطة استعادة ويندوز",
-                "🛡️ Create System Restore Point",
+                "إنشاء نقطة استعادة ويندوز",
+                "Create System Restore Point",
             );
-            if localized_button_styled(ui, &rp_btn_text, can_mutate, |rt| {
-                rt.color(palette.success_fg)
-            })
+            if localized_button_with_icon_styled(
+                ui,
+                VectorIcon::Shield,
+                lang.is_rtl(),
+                &rp_btn_text,
+                can_mutate,
+                |rt| rt.color(palette.success_fg),
+            )
             .clicked()
             {
                 rp_clicked = true;
@@ -6461,11 +7063,18 @@ impl TweakToolApp {
 
                         let restore_all_text = tr_text(
                             lang,
-                            "⏮️ استرجاع جميع التعديلات المحفوظة الآن",
-                            "⏮️ Restore All Recorded Settings Now",
+                            "استرجاع جميع التعديلات المحفوظة الآن",
+                            "Restore All Recorded Settings Now",
                         );
-                        if localized_button_styled(ui, &restore_all_text, can_mutate, |rt| rt)
-                            .clicked()
+                        if localized_button_with_icon_styled(
+                            ui,
+                            VectorIcon::Rollback,
+                            lang.is_rtl(),
+                            &restore_all_text,
+                            can_mutate,
+                            |rt| rt,
+                        )
+                        .clicked()
                         {
                             *restore_all_clicked = true;
                         }
@@ -6483,11 +7092,18 @@ impl TweakToolApp {
                     ui.add_space(12.0);
                     let restore_all_text = tr_text(
                         lang,
-                        "⏮️ استرجاع جميع التعديلات المحفوظة الآن",
-                        "⏮️ Restore All Recorded Settings Now",
+                        "استرجاع جميع التعديلات المحفوظة الآن",
+                        "Restore All Recorded Settings Now",
                     );
-                    if localized_button_styled(ui, &restore_all_text, can_mutate, |rt| rt)
-                        .clicked()
+                    if localized_button_with_icon_styled(
+                        ui,
+                        VectorIcon::Rollback,
+                        lang.is_rtl(),
+                        &restore_all_text,
+                        can_mutate,
+                        |rt| rt,
+                    )
+                    .clicked()
                     {
                         *restore_all_clicked = true;
                     }
@@ -6542,7 +7158,16 @@ impl TweakToolApp {
         if refresh_clicked {
             self.start_snapshots_load(ui.ctx(), true);
         } else if let Some((path, filename, keys)) = restore_snapshot_action {
-            self.start_snapshot_restore(ui.ctx(), path, filename, keys);
+            let action = if keys.is_empty() {
+                PendingConfirmAction::RestoreSnapshotFull { path, filename }
+            } else {
+                PendingConfirmAction::RestoreSnapshotSelected {
+                    path,
+                    filename,
+                    keys,
+                }
+            };
+            self.open_action_confirm(action);
         } else if restore_all_clicked {
             self.open_restore_confirm();
         } else if rp_clicked {
@@ -6560,6 +7185,8 @@ impl TweakToolApp {
         let is_admin = self.is_admin;
         let is_busy = self.is_busy;
         let startup_loading = self.startup_loading;
+        let startup_toggling =
+            is_busy && self.active_bg_task == Some(ActiveBackgroundTask::StartupToggle);
         let is_loaded = self.startup_programs.is_some();
         let mut selected_idx = self.startup_selected_idx;
         let mut reload = false;
@@ -6574,10 +7201,19 @@ impl TweakToolApp {
             panel_card_frame(ui, &palette).show(ui, |ui| {
                 let title = tr_text(
                     lang,
-                    "🚀 إدارة برامج بدء التشغيل (Startup Programs)",
-                    "🚀 Startup Programs & Auto-Run Management",
+                    "إدارة برامج بدء التشغيل (Startup Programs)",
+                    "Startup Programs & Auto-Run Management",
                 );
-                localized_label_styled(ui, &title, false, |rt| rt.strong().size(16.0));
+                localized_label_with_icon_styled(
+                    ui,
+                    VectorIcon::Rocket,
+                    lang.is_rtl(),
+                    16.0,
+                    palette.info_fg,
+                    &title,
+                    false,
+                    |rt| rt.strong().size(16.0),
+                );
                 ui.add_space(4.0);
 
                 let summary = tr_text_lazy(
@@ -6600,9 +7236,11 @@ impl TweakToolApp {
 
                 let mut show_hklm_admin_notice = false;
                 ui.horizontal_wrapped(|ui| {
-                    let refresh_btn = tr_text(lang, "🔄 تحديث القائمة", "🔄 Refresh List");
-                    if localized_button_styled(
+                    let refresh_btn = tr_text(lang, "تحديث القائمة", "Refresh List");
+                    if localized_button_with_icon_styled(
                         ui,
+                        VectorIcon::Refresh,
+                        lang.is_rtl(),
                         &refresh_btn,
                         !is_busy && !startup_loading,
                         |rt| rt.color(palette.info_fg),
@@ -6621,22 +7259,28 @@ impl TweakToolApp {
                                 show_hklm_admin_notice = true;
                             }
                             if selected.enabled {
-                                let disable_btn =
-                                    tr_text(lang, "🛑 تعطيل المحدد", "🛑 Disable Selected");
-                                let resp =
-                                    localized_button_styled(ui, &disable_btn, can_toggle, |rt| {
-                                        rt.color(palette.danger_fg)
-                                    });
+                                let disable_btn = tr_text(lang, "تعطيل المحدد", "Disable Selected");
+                                let resp = localized_button_with_icon_styled(
+                                    ui,
+                                    VectorIcon::Stop,
+                                    lang.is_rtl(),
+                                    &disable_btn,
+                                    can_toggle,
+                                    |rt| rt.color(palette.danger_fg),
+                                );
                                 if resp.clicked() {
                                     toggle_target = Some((selected.clone(), false));
                                 }
                             } else {
-                                let enable_btn =
-                                    tr_text(lang, "✅ تفعيل المحدد", "✅ Enable Selected");
-                                let resp =
-                                    localized_button_styled(ui, &enable_btn, can_toggle, |rt| {
-                                        rt.color(palette.success_fg)
-                                    });
+                                let enable_btn = tr_text(lang, "تفعيل المحدد", "Enable Selected");
+                                let resp = localized_button_with_icon_styled(
+                                    ui,
+                                    VectorIcon::Check,
+                                    lang.is_rtl(),
+                                    &enable_btn,
+                                    can_toggle,
+                                    |rt| rt.color(palette.success_fg),
+                                );
                                 if resp.clicked() {
                                     toggle_target = Some((selected.clone(), true));
                                 }
@@ -6656,15 +7300,32 @@ impl TweakToolApp {
                     );
                 }
 
+                if is_loaded && (startup_loading || startup_toggling) {
+                    ui.add_space(6.0);
+                    let (ar_msg, en_msg) = if startup_toggling {
+                        (
+                            "جارٍ تحديث حالة برنامج بدء التشغيل...",
+                            "Updating startup program state...",
+                        )
+                    } else {
+                        (
+                            "جارٍ تحديث قائمة برامج بدء التشغيل...",
+                            "Refreshing startup programs...",
+                        )
+                    };
+                    render_inline_loading_row(ui, &palette, lang, ar_msg, en_msg);
+                }
+
                 ui.add_space(8.0);
 
                 if !is_loaded && startup_loading {
-                    let loading_text = tr_text(
+                    render_inline_loading_row(
+                        ui,
+                        &palette,
                         lang,
                         "جارٍ تحميل برامج بدء التشغيل...",
                         "Loading startup programs...",
                     );
-                    localized_label(ui, &loading_text);
                 } else if progs.is_empty() {
                     let empty_text = tr_text(
                         lang,
@@ -6731,6 +7392,8 @@ impl TweakToolApp {
         }
         let winget_ok = self.winget_available.unwrap_or(false);
         let can_admin_action = self.is_admin && !self.is_busy;
+        let apps_running =
+            self.is_busy && self.active_bg_task == Some(ActiveBackgroundTask::AppsAction);
 
         enum AppAction {
             InstallVcRedist,
@@ -6743,10 +7406,19 @@ impl TweakToolApp {
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
             let title = self.tr_fmt(
-                "📦 إدارة وتثبيت حزم التطبيقات والمكتبات البرمجية",
-                "📦 Application & Runtime Management",
+                "إدارة وتثبيت حزم التطبيقات والمكتبات البرمجية",
+                "Application & Runtime Management",
             );
-            localized_label_styled(ui, &title, false, |rt| rt.strong().size(16.0));
+            localized_label_with_icon_styled(
+                ui,
+                VectorIcon::Package,
+                self.lang.is_rtl(),
+                16.0,
+                palette.info_fg,
+                &title,
+                false,
+                |rt| rt.strong().size(16.0),
+            );
             ui.add_space(4.0);
 
             let (winget_status, winget_color) = match self.winget_available {
@@ -6772,33 +7444,100 @@ impl TweakToolApp {
                     palette.text_muted,
                 ),
             };
-            localized_label_styled(ui, &winget_status, false, |rt| {
-                rt.small().color(winget_color)
-            });
+            if self.winget_available.is_none() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    localized_label_styled(ui, &winget_status, false, |rt| {
+                        rt.small().color(winget_color)
+                    });
+                });
+            } else {
+                localized_label_styled(ui, &winget_status, false, |rt| {
+                    rt.small().color(winget_color)
+                });
+            }
+
+            if !self.is_admin {
+                ui.add_space(4.0);
+                disabled_reason_caption(
+                    ui,
+                    &palette,
+                    self.lang,
+                    "تثبيت أو ترقية الحزم يتطلب تشغيل الأداة كمسؤول.",
+                    "Installing or upgrading packages requires Administrator privileges.",
+                );
+            }
+            if self.winget_available == Some(false) {
+                ui.add_space(4.0);
+                disabled_reason_caption(
+                    ui,
+                    &palette,
+                    self.lang,
+                    "إجراءات WinGet معطلة لأن WinGet غير متوفر في المسار الافتراضي.",
+                    "WinGet actions are disabled because WinGet was not found in PATH.",
+                );
+            }
+            if apps_running {
+                ui.add_space(6.0);
+                render_inline_loading_row(
+                    ui,
+                    &palette,
+                    self.lang,
+                    "جارٍ تنفيذ عملية حزم التطبيقات في الخلفية...",
+                    "Running application package operation in background...",
+                );
+            }
             ui.add_space(8.0);
 
             // Section 1: Runtimes
             let runtimes_header = self.tr_fmt(
-                "🧱 حزم التشغيل الأساسية (Essential Runtimes):",
-                "🧱 Essential Runtimes:",
+                "حزم التشغيل الأساسية (Essential Runtimes):",
+                "Essential Runtimes:",
             );
-            localized_label_styled(ui, &runtimes_header, false, |rt| rt.heading().size(14.0));
+            localized_label_with_icon_styled(
+                ui,
+                VectorIcon::Package,
+                self.lang.is_rtl(),
+                14.0,
+                palette.info_fg,
+                &runtimes_header,
+                false,
+                |rt| rt.heading().size(14.0),
+            );
             ui.add_space(4.0);
 
             ui.horizontal_wrapped(|ui| {
                 let vcredist_btn = self.tr_fmt(
-                    "📦 تثبيت حزم Visual C++ All-in-One",
-                    "📦 Install Visual C++ All-in-One",
+                    "تثبيت حزم Visual C++ All-in-One",
+                    "Install Visual C++ All-in-One",
                 );
-                if localized_button_styled(ui, &vcredist_btn, can_admin_action, |rt| rt).clicked() {
+                if localized_button_with_icon_styled(
+                    ui,
+                    VectorIcon::Package,
+                    self.lang.is_rtl(),
+                    &vcredist_btn,
+                    can_admin_action,
+                    |rt| rt,
+                )
+                .clicked()
+                {
                     pending_action = Some(AppAction::InstallVcRedist);
                 }
 
                 let directx_btn = self.tr_fmt(
-                    "🎮 تثبيت حزم DirectX End-User Runtime",
-                    "🎮 Install DirectX End-User Runtimes",
+                    "تثبيت حزم DirectX End-User Runtime",
+                    "Install DirectX End-User Runtimes",
                 );
-                if localized_button_styled(ui, &directx_btn, can_admin_action, |rt| rt).clicked() {
+                if localized_button_with_icon_styled(
+                    ui,
+                    VectorIcon::Gamepad,
+                    self.lang.is_rtl(),
+                    &directx_btn,
+                    can_admin_action,
+                    |rt| rt,
+                )
+                .clicked()
+                {
                     pending_action = Some(AppAction::InstallDirectX);
                 }
             });
@@ -6807,10 +7546,19 @@ impl TweakToolApp {
 
             // Section 2: Popular WinGet Apps Checklist
             let apps_header = self.tr_fmt(
-                "📥 حزم وتطبيقات ويندوز الشائعة (WinGet):",
-                "📥 Popular Applications (WinGet):",
+                "حزم وتطبيقات ويندوز الشائعة (WinGet):",
+                "Popular Applications (WinGet):",
             );
-            localized_label_styled(ui, &apps_header, false, |rt| rt.heading().size(14.0));
+            localized_label_with_icon_styled(
+                ui,
+                VectorIcon::Download,
+                self.lang.is_rtl(),
+                14.0,
+                palette.info_fg,
+                &apps_header,
+                false,
+                |rt| rt.heading().size(14.0),
+            );
             ui.add_space(4.0);
 
             let available_apps = [
@@ -6875,21 +7623,32 @@ impl TweakToolApp {
             ui.horizontal_wrapped(|ui| {
                 let sel_count = self.apps_selected.len();
                 let install_sel_text = self.tr_lazy(
-                    || format!("📥 تثبيت التطبيقات المحددة ({})", sel_count),
-                    || format!("📥 Install Selected ({})", sel_count),
+                    || format!("تثبيت التطبيقات المحددة ({})", sel_count),
+                    || format!("Install Selected ({})", sel_count),
                 );
                 let can_install = can_admin_action && winget_ok && !self.apps_selected.is_empty();
-                if localized_button_styled(ui, &install_sel_text, can_install, |rt| rt).clicked() {
+                if localized_button_with_icon_styled(
+                    ui,
+                    VectorIcon::Download,
+                    self.lang.is_rtl(),
+                    &install_sel_text,
+                    can_install,
+                    |rt| rt,
+                )
+                .clicked()
+                {
                     let ids: Vec<String> = self.apps_selected.iter().cloned().collect();
                     pending_action = Some(AppAction::InstallSelected(ids));
                 }
 
                 let upgrade_all_text = self.tr_fmt(
-                    "🔄 ترقية جميع البرامج المثبتة (Upgrade All)",
-                    "🔄 Upgrade All Installed Apps",
+                    "ترقية جميع البرامج المثبتة (Upgrade All)",
+                    "Upgrade All Installed Apps",
                 );
-                if localized_button_styled(
+                if localized_button_with_icon_styled(
                     ui,
+                    VectorIcon::Refresh,
+                    self.lang.is_rtl(),
                     &upgrade_all_text,
                     can_admin_action && winget_ok,
                     |rt| rt,
@@ -6907,6 +7666,7 @@ impl TweakToolApp {
                 AppAction::InstallVcRedist => {
                     self.start_background_action(
                         ui.ctx(),
+                        ActiveBackgroundTask::AppsAction,
                         "جارٍ تثبيت حزم Visual C++ All-in-One...",
                         "Installing Visual C++ All-in-One runtimes...",
                         || match install_visual_cpp_all_in_one() {
@@ -6922,6 +7682,7 @@ impl TweakToolApp {
                 AppAction::InstallDirectX => {
                     self.start_background_action(
                         ui.ctx(),
+                        ActiveBackgroundTask::AppsAction,
                         "جارٍ تثبيت حزم DirectX End-User Runtime...",
                         "Installing DirectX End-User runtimes...",
                         || match install_directx_runtimes() {
@@ -6937,6 +7698,7 @@ impl TweakToolApp {
                 AppAction::InstallSelected(ids) => {
                     self.start_background_action(
                         ui.ctx(),
+                        ActiveBackgroundTask::AppsAction,
                         "جارٍ تثبيت التطبيقات المختارة عبر WinGet...",
                         "Installing selected applications via WinGet...",
                         move || match install_selected_winget_apps(&ids) {
@@ -6952,19 +7714,7 @@ impl TweakToolApp {
                     );
                 }
                 AppAction::UpgradeAll => {
-                    self.start_background_action(
-                        ui.ctx(),
-                        "جارٍ ترقية جميع البرامج المثبتة عبر WinGet...",
-                        "Upgrading all installed applications via WinGet...",
-                        || match upgrade_all_winget_apps() {
-                            Ok(msg) => ("تمت ترقية البرامج المثبتة بنجاح.".to_string(), msg, false),
-                            Err(e) => (
-                                format!("فشل ترقية البرامج: {}", e),
-                                format!("Upgrade all failed: {}", e),
-                                true,
-                            ),
-                        },
-                    );
+                    self.open_action_confirm(PendingConfirmAction::UpgradeAllApps);
                 }
             }
         }
@@ -6972,160 +7722,126 @@ impl TweakToolApp {
 
     fn render_repair_tab(&mut self, ui: &mut egui::Ui) {
         let can_repair = self.is_admin && !self.is_busy;
-        let mut clicked_action: Option<u8> = None;
+        let repair_running =
+            self.is_busy && self.active_bg_task == Some(ActiveBackgroundTask::RepairAction);
+        let mut clicked_action: Option<RepairTaskKind> = None;
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-                let title = self.tr_fmt(
-                    "🔧 أدوات الصيانة وإصلاح مشاكل النظام (System Repair)",
-                    "🔧 System Repair & Maintenance Tools",
+            let title = self.tr_fmt(
+                "أدوات الصيانة وإصلاح مشاكل النظام (System Repair)",
+                "System Repair & Maintenance Tools",
+            );
+            localized_label_with_icon_styled(
+                ui,
+                VectorIcon::Wrench,
+                self.lang.is_rtl(),
+                16.0,
+                palette.info_fg,
+                &title,
+                false,
+                |rt| rt.strong().size(16.0),
+            );
+            ui.add_space(4.0);
+
+            let outer_max_chars = ((ui.available_width() - 16.0) / 8.5).max(30.0) as usize;
+            let desc = self.tr_wrapped(
+                "أدوات إصلاح سريعة وشاملة للمكونات الحيوية في ويندوز مع التحقق الدقيق واستعادة الخدمات عند أي تعثر.",
+                "Quick and safe repair operations for vital Windows subsystems with service state preservation.",
+                outer_max_chars,
+            );
+            localized_label_styled(ui, &desc, true, |rt| rt.color(palette.text_muted));
+
+            if !self.is_admin {
+                ui.add_space(6.0);
+                disabled_reason_caption(
+                    ui,
+                    &palette,
+                    self.lang,
+                    "أدوات إصلاح النظام تتطلب تشغيل الأداة كمسؤول.",
+                    "System repair tools require Administrator privileges.",
                 );
-                localized_label_styled(ui, &title, false, |rt| rt.strong().size(16.0));
-                ui.add_space(4.0);
-
-                let outer_max_chars = ((ui.available_width() - 16.0) / 8.5).max(30.0) as usize;
-                let desc = self.tr_wrapped(
-                    "أدوات إصلاح سريعة وشاملة للمكونات الحيوية في ويندوز مع التحقق الدقيق واستعادة الخدمات عند أي تعثر.",
-                    "Quick and safe repair operations for vital Windows subsystems with service state preservation.",
-                    outer_max_chars,
+            }
+            if repair_running {
+                ui.add_space(6.0);
+                render_inline_loading_row(
+                    ui,
+                    &palette,
+                    self.lang,
+                    "جارٍ تنفيذ أداة إصلاح النظام في الخلفية...",
+                    "Running system repair tool in background...",
                 );
-                localized_label_styled(ui, &desc, true, |rt| rt.color(palette.text_muted));
-                ui.add_space(10.0);
+            }
+            ui.add_space(10.0);
 
-                let repair_actions = [
-                    (
-                        "🛒 إصلاح متجر مايكروسوفت",
-                        "🛒 Repair Microsoft Store",
-                        "إعادة تسجيل حزم متجر التطبيقات وإعادة ضبط الكاش (wsreset)",
-                        "Re-registers AppX manifests and resets Store cache (wsreset)",
-                        1u8,
-                    ),
-                    (
-                        "🔄 إصلاح تحديثات ويندوز",
-                        "🔄 Repair Windows Update",
-                        "إيقاف الخدمات بأمان، تفريغ مجلد SoftwareDistribution، واستعادة الخدمات",
-                        "Safely stops WU services, cleans SoftwareDistribution cache, and restores services",
-                        2u8,
-                    ),
-                    (
-                        "🌐 إصلاح الصوت والشبكة",
-                        "🌐 Repair Audio & Network",
-                        "إعادة تشغيل محرك الصوت وإعادة ضبط Winsock ومكدس بروتوكول TCP/IP",
-                        "Restarts Audiosrv/EndpointBuilder and resets Winsock & TCP/IP stack",
-                        3u8,
-                    ),
-                    (
-                        "🖨️ إصلاح قائمة انتظار الطباعة",
-                        "🖨️ Repair Print Spooler",
-                        "إيقاف خدمة Spooler، مسح الملفات العالقة في الطابعة، واستعادة الخدمة",
-                        "Stops spooler service, purges stuck PRINTERS queue, and restores service",
-                        4u8,
-                    ),
-                    (
-                        "🛡️ فحص وإصلاح ملفات النظام",
-                        "🛡️ Repair System Files (SFC & DISM)",
-                        "تشغيل فحص SFC وفحص صحة صورة النظام DISM عبر مسارات موثوقة",
-                        "Runs SFC scan and DISM health restore using trusted system binaries",
-                        5u8,
-                    ),
-                ];
+            let repair_actions = [
+                (
+                    "إصلاح متجر مايكروسوفت",
+                    "Repair Microsoft Store",
+                    "إعادة تسجيل حزم متجر التطبيقات وإعادة ضبط الكاش (wsreset)",
+                    "Re-registers AppX manifests and resets Store cache (wsreset)",
+                    RepairTaskKind::MicrosoftStore,
+                ),
+                (
+                    "إصلاح تحديثات ويندوز",
+                    "Repair Windows Update",
+                    "إيقاف الخدمات بأمان، تفريغ مجلد SoftwareDistribution، واستعادة الخدمات",
+                    "Safely stops WU services, cleans SoftwareDistribution cache, and restores services",
+                    RepairTaskKind::WindowsUpdate,
+                ),
+                (
+                    "إصلاح الصوت والشبكة",
+                    "Repair Audio & Network",
+                    "إعادة تشغيل محرك الصوت وإعادة ضبط Winsock ومكدس بروتوكول TCP/IP",
+                    "Restarts Audiosrv/EndpointBuilder and resets Winsock & TCP/IP stack",
+                    RepairTaskKind::AudioAndNetwork,
+                ),
+                (
+                    "إصلاح قائمة انتظار الطباعة",
+                    "Repair Print Spooler",
+                    "إيقاف خدمة Spooler، مسح الملفات العالقة في الطابعة، واستعادة الخدمة",
+                    "Stops spooler service, purges stuck PRINTERS queue, and restores service",
+                    RepairTaskKind::PrintSpooler,
+                ),
+                (
+                    "فحص وإصلاح ملفات النظام",
+                    "Repair System Files (SFC & DISM)",
+                    "تشغيل فحص SFC وفحص صحة صورة النظام DISM عبر مسارات موثوقة",
+                    "Runs SFC scan and DISM health restore using trusted system binaries",
+                    RepairTaskKind::SystemFiles,
+                ),
+            ];
 
-                for (btn_ar, btn_en, desc_ar, desc_en, action_id) in repair_actions {
-                    sub_card_frame(&palette).show(ui, |ui| {
-                        let btn_label = self.tr_fmt(btn_ar, btn_en);
-                        if localized_button_styled(ui, &btn_label, can_repair, |rt| {
-                            rt.color(palette.info_fg)
-                        })
-                        .clicked()
-                        {
-                            clicked_action = Some(action_id);
-                        }
-                        ui.add_space(2.0);
-                        let inner_max_chars =
-                            ((ui.available_width() - 12.0) / 8.5).max(28.0) as usize;
-                        let desc_text = self.tr_wrapped(desc_ar, desc_en, inner_max_chars);
-                        localized_label_styled(ui, &desc_text, true, |rt| {
-                            rt.small().color(palette.text_muted)
-                        });
+            for (btn_ar, btn_en, desc_ar, desc_en, kind) in repair_actions {
+                sub_card_frame(&palette).show(ui, |ui| {
+                    let btn_label = self.tr_fmt(btn_ar, btn_en);
+                    if localized_button_with_icon_styled(
+                        ui,
+                        kind.icon(),
+                        self.lang.is_rtl(),
+                        &btn_label,
+                        can_repair,
+                        |rt| rt.color(palette.info_fg),
+                    )
+                    .clicked()
+                    {
+                        clicked_action = Some(kind);
+                    }
+                    ui.add_space(2.0);
+                    let inner_max_chars =
+                        ((ui.available_width() - 12.0) / 8.5).max(28.0) as usize;
+                    let desc_text = self.tr_wrapped(desc_ar, desc_en, inner_max_chars);
+                    localized_label_styled(ui, &desc_text, true, |rt| {
+                        rt.small().color(palette.text_muted)
                     });
-                    ui.add_space(4.0);
-                }
-            });
+                });
+                ui.add_space(4.0);
+            }
+        });
         ui.add_space(10.0);
 
-        if let Some(action_id) = clicked_action {
-            match action_id {
-                1 => self.start_background_action(
-                    ui.ctx(),
-                    "جارٍ إصلاح متجر مايكروسوفت...",
-                    "Repairing Microsoft Store...",
-                    || match repair_microsoft_store() {
-                        Ok(msg) => ("تم إصلاح متجر مايكروسوفت بنجاح.".to_string(), msg, false),
-                        Err(e) => (
-                            format!("فشل إصلاح المتجر: {}", e),
-                            format!("Store repair failed: {}", e),
-                            true,
-                        ),
-                    },
-                ),
-                2 => self.start_background_action(
-                    ui.ctx(),
-                    "جارٍ إصلاح تحديثات ويندوز...",
-                    "Repairing Windows Update...",
-                    || match repair_windows_update() {
-                        Ok(msg) => ("تم إصلاح تحديثات ويندوز بنجاح.".to_string(), msg, false),
-                        Err(e) => (
-                            format!("فشل إصلاح تحديثات ويندوز: {}", e),
-                            format!("WU repair failed: {}", e),
-                            true,
-                        ),
-                    },
-                ),
-                3 => self.start_background_action(
-                    ui.ctx(),
-                    "جارٍ إصلاح الصوت والشبكة...",
-                    "Repairing Audio & Network stack...",
-                    || match repair_audio_and_network() {
-                        Ok(msg) => ("تم إصلاح مكدس الصوت والشبكة بنجاح.".to_string(), msg, false),
-                        Err(e) => (
-                            format!("فشل إصلاح الصوت والشبكة: {}", e),
-                            format!("Audio/Net repair failed: {}", e),
-                            true,
-                        ),
-                    },
-                ),
-                4 => self.start_background_action(
-                    ui.ctx(),
-                    "جارٍ إصلاح قائمة انتظار الطباعة...",
-                    "Repairing Print Spooler...",
-                    || match repair_spooler() {
-                        Ok(msg) => (
-                            "تم إصلاح قائمة انتظار الطباعة بنجاح.".to_string(),
-                            msg,
-                            false,
-                        ),
-                        Err(e) => (
-                            format!("فشل إصلاح الطباعة: {}", e),
-                            format!("Spooler repair failed: {}", e),
-                            true,
-                        ),
-                    },
-                ),
-                5 => self.start_background_action(
-                    ui.ctx(),
-                    "جارٍ فحص وإصلاح ملفات النظام (SFC & DISM)...",
-                    "Running SFC & DISM system file repair...",
-                    || match repair_system_files() {
-                        Ok(msg) => ("تم فحص وإصلاح ملفات النظام بنجاح.".to_string(), msg, false),
-                        Err(e) => (
-                            format!("فشل فحص ملفات النظام: {}", e),
-                            format!("SFC/DISM failed: {}", e),
-                            true,
-                        ),
-                    },
-                ),
-                _ => {}
-            }
+        if let Some(kind) = clicked_action {
+            self.open_action_confirm(PendingConfirmAction::Repair(kind));
         }
     }
 }
@@ -10029,10 +10745,10 @@ mod tests {
         .is_some());
         assert!(find_text_center(&out_en.shapes, "Undo Changes (1)").is_some());
         assert!(find_text_center(&out_en.shapes, "Retry Remaining (2)").is_some());
-        assert!(find_text_center(&out_en.shapes, "📋 View Batch Results").is_some());
+        assert!(find_text_center(&out_en.shapes, "View Batch Results").is_some());
 
         // Click Copy Diagnostic Report and verify clipboard text
-        let copy_pos = find_text_center(&out_en.shapes, "📋 Copy Diagnostic Report")
+        let copy_pos = find_text_center(&out_en.shapes, "Copy Diagnostic Report")
             .expect("Copy Diagnostic Report button must be rendered");
         let copy_out = click_at(&ctx, &mut app, size, copy_pos);
         assert!(copy_out
@@ -10363,5 +11079,377 @@ mod tests {
         assert!(!app.is_busy);
         assert!(!app.status_is_error);
         assert!(app.status_message.contains("cancelled"));
+    }
+
+    #[test]
+    fn test_action_confirm_modal_gates_snapshots_apps_and_repair_and_dismisses_cleanly() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_admin = true;
+        app.winget_available = Some(true);
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let size = egui::vec2(1280.0, 820.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // 1. Snapshots tab: Restore Selected Tweaks & Restore Full Snapshot open ActionConfirm
+        let snap_path = std::path::PathBuf::from("C:\\Backup\\snapshot_test_01.json");
+        app.snapshots = Some(vec![SnapshotSummary {
+            path: snap_path.clone(),
+            filename: "snapshot_test_01.json".to_string(),
+            version: Some(3),
+            created_at: Some("2026-12-17T00:00:00Z".to_string()),
+            status: "Active".to_string(),
+            options: vec!["telemetry".to_string()],
+            pending_keys: vec!["telemetry".to_string()],
+            restored_keys: Vec::new(),
+            error: None,
+        }]);
+        app.selected_snapshot_path = Some(snap_path.clone());
+        app.snapshot_checked_keys.insert("telemetry".to_string());
+        app.active_tab = ActiveTab::Restore;
+
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let sel_pos = find_text_center(&out.shapes, "Restore Selected Tweaks (1)")
+            .expect("Restore Selected Tweaks button must render");
+        let _ = click_at(&ctx, &mut app, size, sel_pos);
+        assert!(
+            !app.is_busy,
+            "Clicking Restore Selected must not start worker before confirm"
+        );
+        assert!(matches!(
+            app.active_modal,
+            Some(ActiveModal::ActionConfirm(ref st))
+                if matches!(st.action, PendingConfirmAction::RestoreSnapshotSelected { .. })
+        ));
+
+        // Escape dismisses modal without starting work
+        let esc_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc_input, |ctx| app.render_ui(ctx));
+        assert!(app.active_modal.is_none());
+        assert!(!app.is_busy);
+
+        // Restore Full Snapshot opens ActionConfirm
+        let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let full_pos = find_text_center(&out.shapes, "Restore Full Snapshot")
+            .expect("Restore Full Snapshot button must render");
+        let _ = click_at(&ctx, &mut app, size, full_pos);
+        assert!(!app.is_busy);
+        assert!(matches!(
+            app.active_modal,
+            Some(ActiveModal::ActionConfirm(ref st))
+                if matches!(st.action, PendingConfirmAction::RestoreSnapshotFull { .. })
+        ));
+        app.active_modal = None;
+
+        // 2. Apps tab: Upgrade All Installed Apps opens ActionConfirm
+        app.active_tab = ActiveTab::Apps;
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let upgrade_pos = find_text_center(&out.shapes, "Upgrade All Installed Apps")
+            .expect("Upgrade All Installed Apps button must render");
+        let _ = click_at(&ctx, &mut app, size, upgrade_pos);
+        assert!(!app.is_busy);
+        assert!(matches!(
+            app.active_modal,
+            Some(ActiveModal::ActionConfirm(ref st))
+                if st.action == PendingConfirmAction::UpgradeAllApps
+        ));
+        app.active_modal = None;
+
+        // 3. Repair tab: all 5 repair tools open ActionConfirm
+        app.active_tab = ActiveTab::Repair;
+        let repair_cases = [
+            ("Repair Microsoft Store", RepairTaskKind::MicrosoftStore),
+            ("Repair Windows Update", RepairTaskKind::WindowsUpdate),
+            ("Repair Audio & Network", RepairTaskKind::AudioAndNetwork),
+            ("Repair Print Spooler", RepairTaskKind::PrintSpooler),
+            (
+                "Repair System Files (SFC & DISM)",
+                RepairTaskKind::SystemFiles,
+            ),
+        ];
+        for (label, expected_kind) in repair_cases {
+            let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+            let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+            let pos = find_text_center(&out.shapes, label)
+                .unwrap_or_else(|| panic!("Repair button '{}' must render", label));
+            let _ = click_at(&ctx, &mut app, size, pos);
+            assert!(!app.is_busy);
+            assert!(matches!(
+                app.active_modal,
+                Some(ActiveModal::ActionConfirm(ref st))
+                    if st.action == PendingConfirmAction::Repair(expected_kind)
+            ));
+
+            // Render modal in Arabic and verify Role::Dialog + clean AccessKit names
+            app.set_lang(AppLang::Arabic);
+            let ar_out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+            let update = ar_out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit update expected for ActionConfirm modal");
+            let has_dialog = update
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == egui::accesskit::Role::Dialog);
+            assert!(has_dialog, "ActionConfirm modal must expose Role::Dialog");
+            for (_, node) in &update.nodes {
+                if let Some(name) = node.name() {
+                    assert!(!contains_presentation_forms(name));
+                    assert!(!name.contains('✖') && !name.contains('✕'));
+                }
+            }
+
+            // Dismiss via Cancel and restore English for next repair button
+            app.set_lang(AppLang::English);
+            let en_out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+            let cancel_pos = find_text_center(&en_out.shapes, "Cancel")
+                .expect("Cancel button must render in ActionConfirm modal");
+            let _ = click_at(&ctx, &mut app, size, cancel_pos);
+            assert!(app.active_modal.is_none());
+            assert!(!app.is_busy);
+        }
+    }
+
+    #[test]
+    fn test_in_card_loading_states_for_startup_apps_repair_dpc_and_dns() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.is_admin = true;
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1280.0, 820.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // 1. Startup initial loading & toggle loading
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Startup;
+        app.startup_programs = None;
+        app.startup_loading = true;
+        let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out.shapes, "Loading startup programs...").is_some());
+
+        app.startup_programs = Some(Vec::new());
+        app.startup_loading = false;
+        app.is_busy = true;
+        app.active_bg_task = Some(ActiveBackgroundTask::StartupToggle);
+        let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out.shapes, "Updating startup program state...").is_some());
+
+        // 2. Apps WinGet probe + AppsAction loading
+        app.active_tab = ActiveTab::Apps;
+        app.winget_available = None;
+        app.winget_probing = true;
+        app.active_bg_task = Some(ActiveBackgroundTask::AppsAction);
+        let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        assert!(
+            find_text_center(&out.shapes, "WinGet Status: Checking in background...").is_some()
+        );
+        assert!(find_text_center(
+            &out.shapes,
+            "Running application package operation in background..."
+        )
+        .is_some());
+
+        // 3. Repair loading
+        app.active_tab = ActiveTab::Repair;
+        app.active_bg_task = Some(ActiveBackgroundTask::RepairAction);
+        let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        assert!(
+            find_text_center(&out.shapes, "Running system repair tool in background...").is_some()
+        );
+
+        // 4. DPC loading on Gaming tab
+        app.active_tab = ActiveTab::Gaming;
+        app.active_bg_task = Some(ActiveBackgroundTask::DpcTest);
+        let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(
+            &out.shapes,
+            "Measuring system responsiveness and DPC latency..."
+        )
+        .is_some());
+
+        // 5. DNS loading on Network tab
+        app.active_tab = ActiveTab::Network;
+        app.active_bg_task = Some(ActiveBackgroundTask::DnsBenchmark);
+        let out = ctx.run(input, |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out.shapes, "Benchmarking DNS servers...").is_some());
+    }
+
+    #[test]
+    fn test_inline_disabled_notices_in_apps_and_repair_tabs() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.is_admin = false;
+        app.winget_available = Some(false);
+
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1280.0, 820.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // English Apps tab notices
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Apps;
+        let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(
+            &out.shapes,
+            "Installing or upgrading packages requires Administrator privileges."
+        )
+        .is_some());
+        assert!(find_text_center(
+            &out.shapes,
+            "WinGet actions are disabled because WinGet was not found in PATH."
+        )
+        .is_some());
+
+        // English Repair tab notice
+        app.active_tab = ActiveTab::Repair;
+        let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(
+            &out.shapes,
+            "System repair tools require Administrator privileges."
+        )
+        .is_some());
+
+        // Arabic Repair tab notice
+        app.set_lang(AppLang::Arabic);
+        let out_ar = ctx.run(input, |ctx| app.render_ui(ctx));
+        let expected_ar = bidi::shape_arabic("أدوات إصلاح النظام تتطلب تشغيل الأداة كمسؤول.");
+        assert!(find_text_center(&out_ar.shapes, &expected_ar).is_some());
+    }
+
+    #[test]
+    fn test_dpc_and_dns_results_are_localized_in_arabic_and_english() {
+        assert_eq!(
+            localize_latency_rating(AppLang::Arabic, &LatencyRating::Optimal),
+            "مثالي"
+        );
+        assert_eq!(
+            localize_latency_rating(AppLang::Arabic, &LatencyRating::Good),
+            "جيد"
+        );
+        assert_eq!(
+            localize_latency_rating(AppLang::Arabic, &LatencyRating::Acceptable),
+            "مقبول"
+        );
+        assert_eq!(
+            localize_latency_rating(AppLang::Arabic, &LatencyRating::HighLatency),
+            "تأخير مرتفع"
+        );
+        assert_eq!(
+            localize_latency_rating(AppLang::English, &LatencyRating::HighLatency),
+            "High Latency"
+        );
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.dpc_report = Some(DpcLatencyReport {
+            responsiveness_score: 52,
+            rating: LatencyRating::HighLatency,
+            max_latency_us: 1450.5,
+            avg_latency_us: 312.4,
+            elapsed_ms: 1000,
+            samples_count: 100,
+            message_en: "Elevated DPC latency detected.".to_string(),
+            message_ar: "تم رصد تأخير مرتفع في النواة.".to_string(),
+        });
+        app.dns_benchmarks = Some(vec![
+            DnsBenchmarkResult {
+                id: "cloudflare".to_string(),
+                name: "Cloudflare".to_string(),
+                primary_ip: "1.1.1.1".to_string(),
+                ping_ms: Some(12.3),
+                reachable: true,
+                supports_doh: true,
+            },
+            DnsBenchmarkResult {
+                id: "quad9".to_string(),
+                name: "Quad9".to_string(),
+                primary_ip: "9.9.9.9".to_string(),
+                ping_ms: None,
+                reachable: false,
+                supports_doh: true,
+            },
+        ]);
+
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1280.0, 820.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // Arabic DPC + DNS rendering (no raw Debug format or hardcoded English)
+        app.set_lang(AppLang::Arabic);
+        app.active_tab = ActiveTab::Gaming;
+        let dpc_ar = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&dpc_ar.shapes, "HighLatency").is_none());
+        assert!(find_text_center(&dpc_ar.shapes, "Max Spike").is_none());
+        assert!(find_text_center(&dpc_ar.shapes, "Avg:").is_none());
+        let expected_max_ar = bidi::shape_arabic("أقصى ارتفاع: 1450.5 µs");
+        assert!(find_text_center(&dpc_ar.shapes, &expected_max_ar).is_some());
+
+        app.active_tab = ActiveTab::Network;
+        let dns_ar = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&dns_ar.shapes, "Offline").is_none());
+        let expected_offline_ar = bidi::shape_arabic("Quad9: غير متصل");
+        assert!(find_text_center(&dns_ar.shapes, &expected_offline_ar).is_some());
+
+        // English DPC + DNS rendering
+        app.set_lang(AppLang::English);
+        let dns_en = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&dns_en.shapes, "Quad9: Offline").is_some());
+
+        app.active_tab = ActiveTab::Gaming;
+        let dpc_en = ctx.run(input, |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&dpc_en.shapes, "Score: 52/100 (High Latency)").is_some());
+        assert!(find_text_center(&dpc_en.shapes, "Max Spike: 1450.5 µs").is_some());
+        assert!(find_text_center(&dpc_en.shapes, "Avg: 312.4 µs").is_some());
+    }
+
+    #[test]
+    fn test_active_tab_titles_and_close_buttons_have_no_raw_emojis() {
+        let is_raw_emoji = |c: char| -> bool {
+            matches!(
+                c as u32,
+                0x1F300..=0x1FAFF | 0x2600..=0x27BF | 0x23E9..=0x23FA | 0x231A..=0x231B
+            )
+        };
+
+        for tab in ActiveTab::ALL {
+            let _ = tab.icon();
+            for lang in [AppLang::Arabic, AppLang::English] {
+                let title = tab.title(lang);
+                assert!(
+                    !title.chars().any(is_raw_emoji),
+                    "Tab {:?} ({:?}) title still contains raw emoji: {:?}",
+                    tab,
+                    lang,
+                    title
+                );
+            }
+        }
     }
 }
