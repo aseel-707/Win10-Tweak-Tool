@@ -570,148 +570,166 @@ fn render_plan_review_window(
                         - pad_y * 2.0
                         - 24.0)
                         .clamp(72.0, 380.0);
+                    let compact_outer_body_h =
+                        (modal_max_height - header_reserved - footer_reserved - 28.0).max(96.0);
 
                     // ---- Modal Body ----
-                    egui::Frame::none()
-                        .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
-                        .show(ui, |ui| {
-                            if state.loading {
-                                ui.add_space(if is_compact_modal { 12.0 } else { 24.0 });
-                                ui.vertical_centered(|ui| {
-                                    ui.spinner();
-                                    ui.add_space(8.0);
-                                    let max_chars =
-                                        ((modal_width - pad_x * 2.0 - 24.0) / 8.5).max(24.0)
-                                            as usize;
-                                    let loading_msg = tr_text_wrapped(
-                                        lang,
-                                        "جارٍ تحليل خطة التنفيذ وفحص فروقات السجل (Dry-Run)...",
-                                        "Analyzing execution plan and computing dry-run registry diffs...",
-                                        max_chars,
-                                    );
-                                    localized_label_styled(ui, &loading_msg, true, |rt| {
-                                        rt.color(palette.accent_secondary)
-                                    });
-                                });
-                                ui.add_space(if is_compact_modal { 12.0 } else { 24.0 });
-                            } else if let Some(plan) = state.plan.as_ref() {
-                                render_plan_warning_banner(ui, plan, lang, palette);
-                                ui.add_space(if is_compact_modal { 6.0 } else { 10.0 });
-
-                                // Segmented Tab Switcher
-                                let advisory_count = plan
-                                    .items
-                                    .iter()
-                                    .filter(|i| {
-                                        !i.supported
-                                            || !i.reversible
-                                            || i.sensitive
-                                            || i.requires_restart
-                                            || !i.advisories.is_empty()
-                                            || !i.reasons.is_empty()
-                                    })
-                                    .count();
-                                let diff_changes_count = state
-                                    .diff
-                                    .as_ref()
-                                    .and_then(|r| r.as_ref().ok())
-                                    .map(|d| d.changes_count)
-                                    .unwrap_or(0);
-
-                                let tablist_name = raw_text(
-                                    lang,
-                                    "تبويبات مراجعة الخطة",
-                                    "Plan Review Sections",
-                                );
-                                a11y::landmark_region(
-                                    ui,
-                                    "a11y_plan_review_tabs",
-                                    Role::TabList,
-                                    tablist_name,
-                                    |ui| {
-                                        sub_card_frame(palette).show(ui, |ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                let adv_tab_label = tr_text_lazy(
-                                                    lang,
-                                                    || {
-                                                        format!(
-                                                            "⚠️ التنبيهات والتأثير ({})",
-                                                            advisory_count
-                                                        )
-                                                    },
-                                                    || {
-                                                        format!(
-                                                            "⚠️ Advisories & Impact ({})",
-                                                            advisory_count
-                                                        )
-                                                    },
-                                                );
-                                                if localized_tab(
-                                                    ui,
-                                                    state.active_tab == ReviewModalTab::Advisories,
-                                                    &adv_tab_label,
-                                                )
-                                                .clicked()
-                                                {
-                                                    state.active_tab = ReviewModalTab::Advisories;
-                                                }
-
-                                                let diff_tab_label = tr_text_lazy(
-                                                    lang,
-                                                    || {
-                                                        format!(
-                                                            "🧾 فروقات السجل والنظام ({} تغيير)",
-                                                            diff_changes_count
-                                                        )
-                                                    },
-                                                    || {
-                                                        format!(
-                                                            "🧾 Registry & System Diffs ({} changes)",
-                                                            diff_changes_count
-                                                        )
-                                                    },
-                                                );
-                                                if localized_tab(
-                                                    ui,
-                                                    state.active_tab == ReviewModalTab::Diffs,
-                                                    &diff_tab_label,
-                                                )
-                                                .clicked()
-                                                {
-                                                    state.active_tab = ReviewModalTab::Diffs;
-                                                }
-                                            });
+                    let mut render_modal_body = |ui: &mut egui::Ui| {
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
+                            .show(ui, |ui| {
+                                if state.loading {
+                                    ui.add_space(if is_compact_modal { 12.0 } else { 24.0 });
+                                    ui.vertical_centered(|ui| {
+                                        ui.spinner();
+                                        ui.add_space(8.0);
+                                        let max_chars =
+                                            ((modal_width - pad_x * 2.0 - 24.0) / 8.5).max(24.0)
+                                                as usize;
+                                        let loading_msg = tr_text_wrapped(
+                                            lang,
+                                            "جارٍ تحليل خطة التنفيذ وفحص فروقات السجل (Dry-Run)...",
+                                            "Analyzing execution plan and computing dry-run registry diffs...",
+                                            max_chars,
+                                        );
+                                        localized_label_styled(ui, &loading_msg, true, |rt| {
+                                            rt.color(palette.accent_secondary)
                                         });
-                                    },
-                                );
+                                    });
+                                    ui.add_space(if is_compact_modal { 12.0 } else { 24.0 });
+                                } else if let Some(plan) = state.plan.as_ref() {
+                                    render_plan_warning_banner(ui, plan, lang, palette);
+                                    ui.add_space(if is_compact_modal { 6.0 } else { 10.0 });
 
-                                ui.add_space(if is_compact_modal { 6.0 } else { 10.0 });
+                                    // Segmented Tab Switcher
+                                    let advisory_count = plan
+                                        .items
+                                        .iter()
+                                        .filter(|i| {
+                                            !i.supported
+                                                || !i.reversible
+                                                || i.sensitive
+                                                || i.requires_restart
+                                                || !i.advisories.is_empty()
+                                                || !i.reasons.is_empty()
+                                        })
+                                        .count();
+                                    let diff_changes_count = state
+                                        .diff
+                                        .as_ref()
+                                        .and_then(|r| r.as_ref().ok())
+                                        .map(|d| d.changes_count)
+                                        .unwrap_or(0);
 
-                                match state.active_tab {
-                                    ReviewModalTab::Advisories => {
-                                        render_advisories_tab(
-                                            ui,
-                                            plan,
-                                            lang,
-                                            palette,
-                                            body_scroll_budget,
-                                        );
-                                    }
-                                    ReviewModalTab::Diffs => {
-                                        render_diffs_tab(
-                                            ui,
-                                            state.diff.as_ref(),
-                                            &mut state.show_changed_only,
-                                            &mut state.diff_search,
-                                            &mut state.ops_expanded,
-                                            lang,
-                                            palette,
-                                            body_scroll_budget,
-                                        );
+                                    let tablist_name = raw_text(
+                                        lang,
+                                        "تبويبات مراجعة الخطة",
+                                        "Plan Review Sections",
+                                    );
+                                    a11y::landmark_region(
+                                        ui,
+                                        "a11y_plan_review_tabs",
+                                        Role::TabList,
+                                        tablist_name,
+                                        |ui| {
+                                            sub_card_frame(palette).show(ui, |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let adv_tab_label = tr_text_lazy(
+                                                        lang,
+                                                        || {
+                                                            format!(
+                                                                "⚠️ التنبيهات والتأثير ({})",
+                                                                advisory_count
+                                                            )
+                                                        },
+                                                        || {
+                                                            format!(
+                                                                "⚠️ Advisories & Impact ({})",
+                                                                advisory_count
+                                                            )
+                                                        },
+                                                    );
+                                                    if localized_tab(
+                                                        ui,
+                                                        state.active_tab
+                                                            == ReviewModalTab::Advisories,
+                                                        &adv_tab_label,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        state.active_tab =
+                                                            ReviewModalTab::Advisories;
+                                                    }
+
+                                                    let diff_tab_label = tr_text_lazy(
+                                                        lang,
+                                                        || {
+                                                            format!(
+                                                                "🧾 فروقات السجل والنظام ({} تغيير)",
+                                                                diff_changes_count
+                                                            )
+                                                        },
+                                                        || {
+                                                            format!(
+                                                                "🧾 Registry & System Diffs ({} changes)",
+                                                                diff_changes_count
+                                                            )
+                                                        },
+                                                    );
+                                                    if localized_tab(
+                                                        ui,
+                                                        state.active_tab == ReviewModalTab::Diffs,
+                                                        &diff_tab_label,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        state.active_tab = ReviewModalTab::Diffs;
+                                                    }
+                                                });
+                                            });
+                                        },
+                                    );
+
+                                    ui.add_space(if is_compact_modal { 6.0 } else { 10.0 });
+
+                                    match state.active_tab {
+                                        ReviewModalTab::Advisories => {
+                                            render_advisories_tab(
+                                                ui,
+                                                plan,
+                                                lang,
+                                                palette,
+                                                body_scroll_budget,
+                                            );
+                                        }
+                                        ReviewModalTab::Diffs => {
+                                            render_diffs_tab(
+                                                ui,
+                                                state.diff.as_ref(),
+                                                &mut state.show_changed_only,
+                                                &mut state.diff_search,
+                                                &mut state.ops_expanded,
+                                                lang,
+                                                palette,
+                                                body_scroll_budget,
+                                            );
+                                        }
                                     }
                                 }
-                            }
-                        });
+                            });
+                    };
+
+                    if is_compact_modal {
+                        egui::ScrollArea::vertical()
+                            .id_salt("plan_review_compact_body_scroll")
+                            .max_height(compact_outer_body_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                render_modal_body(ui);
+                            });
+                    } else {
+                        render_modal_body(ui);
+                    }
 
                     ui.separator();
 
@@ -1370,9 +1388,9 @@ fn render_restore_confirm_window(
                     ui.separator();
 
                     // Scrollable Body so footer actions always stay inside viewport bounds
-                    let header_footer_reserved = if is_admin { 112.0 } else { 140.0 };
+                    let header_footer_reserved = if is_admin { 128.0 } else { 156.0 };
                     let body_max_h =
-                        (modal_max_height - header_footer_reserved - pad_y * 2.0).max(80.0);
+                        (modal_max_height - header_footer_reserved - pad_y * 2.0).max(60.0);
                     egui::Frame::none()
                         .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                         .show(ui, |ui| {

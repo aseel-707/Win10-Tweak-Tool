@@ -4303,8 +4303,8 @@ impl TweakToolApp {
                 ui.separator();
 
                 // 3-column per-tweak table (dynamic height + horizontal scroll on narrow viewports)
-                let chrome_reserved = if is_compact_modal { 176.0 } else { 192.0 };
-                let table_max_h = (modal_max_height - chrome_reserved).clamp(72.0, 320.0);
+                let chrome_reserved = if is_compact_modal { 210.0 } else { 196.0 };
+                let table_max_h = (modal_max_height - chrome_reserved).clamp(56.0, 320.0);
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(30, 32, 35))
                     .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
@@ -4843,13 +4843,13 @@ impl TweakToolApp {
 
                             // Scrollable diff rows + Non-Registry Operations
                             let reserved_h = if is_compact_modal {
-                                if retired_count > 0 { 225.0 } else { 195.0 }
+                                if retired_count > 0 { 248.0 } else { 218.0 }
                             } else if retired_count > 0 {
                                 260.0
                             } else {
                                 230.0
                             };
-                            let scroll_max_h = (modal_h - reserved_h).max(72.0);
+                            let scroll_max_h = (modal_h - reserved_h).max(56.0);
                             let query_lower = state.filter_query.trim().to_ascii_lowercase();
                             egui::ScrollArea::vertical()
                                 .id_salt("profile_diff_scroll")
@@ -11180,12 +11180,18 @@ mod tests {
                     app.show_batch_results_modal = true;
                     let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
                     let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
-                    let close_pos = find_text_center(&out.shapes, &close_needle)
-                        .expect("BatchResultsModal Close footer button must be rendered");
+                    let copy_needle = if lang == AppLang::Arabic {
+                        shape_arabic("📋 نسخ تقرير التشخيص")
+                    } else {
+                        "📋 Copy Diagnostic Report".to_string()
+                    };
+                    let copy_pos = find_text_center(&out.shapes, &copy_needle).expect(
+                        "BatchResultsModal Copy Diagnostic Report footer button must be rendered",
+                    );
                     assert!(
-                        screen_rect.contains(close_pos),
-                        "BatchResultsModal Close button {:?} outside {:?} at {}x{}@{}% ({:?}, {:?})",
-                        close_pos,
+                        screen_rect.contains(copy_pos),
+                        "BatchResultsModal Copy button {:?} outside {:?} at {}x{}@{}% ({:?}, {:?})",
+                        copy_pos,
                         screen_rect,
                         phys_w,
                         phys_h,
