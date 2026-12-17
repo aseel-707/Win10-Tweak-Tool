@@ -1095,7 +1095,8 @@ mod tests {
             "Repeated WRAPPED_SHAPE_CACHE hits must share the same Arc<str> allocation"
         );
 
-        let (_, wider) = shape_arabic_wrapped_cached_pair_with(&wrap_cache, wrapped_ar, 60).unwrap();
+        let (_, wider) =
+            shape_arabic_wrapped_cached_pair_with(&wrap_cache, wrapped_ar, 60).unwrap();
         assert_eq!(wrap_cache.read().unwrap().len(), 2);
         assert!(!Arc::ptr_eq(&w1, &wider));
 
