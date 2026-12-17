@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use ar_reshaper::ArabicReshaper;
 use eframe::egui;
-use unicode_bidi::{BidiInfo, Level};
+use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 
 const MAX_SHAPE_CACHE_ENTRIES: usize = 2048;
 const MAX_WRAPPED_CACHE_ENTRIES: usize = 1024;
@@ -880,6 +880,67 @@ pub fn shape_arabic_wrapped_for_fonts(
     shaped
 }
 
+/// Normalizes Arabic and Latin text for case-insensitive, diacritic-insensitive search matching.
+///
+/// - Trims leading and trailing whitespace
+/// - Strips Arabic diacritics (tashkeel / Quranic marks) and tatweel (U+0640)
+/// - Folds Alef variants (`آ`, `أ`, `إ`, `ٱ`) to plain Alef (`ا`)
+/// - Folds Ta Marbuta (`ة`) to Ha (`ه`)
+/// - Folds Alif Maqsura (`ى`) to Ya (`ي`)
+/// - Lowercases Latin and other Unicode characters
+pub fn normalize_search_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        match ch {
+            // Arabic diacritics (tashkeel), superscript alef, Quranic marks, and tatweel
+            '\u{0610}'..='\u{061A}'
+            | '\u{0640}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}' => continue,
+            // Fold Alef variants to plain Alef
+            '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0671}' => out.push('\u{0627}'),
+            // Fold Ta Marbuta to Ha
+            '\u{0629}' => out.push('\u{0647}'),
+            // Fold Alif Maqsura to Ya
+            '\u{0649}' => out.push('\u{064A}'),
+            // Fast path for ASCII letters
+            'A'..='Z' => out.push(ch.to_ascii_lowercase()),
+            other if other.is_ascii() => out.push(other),
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when the first strong directional character (UAX #9 P2/P3) is RTL.
+///
+/// Skips neutral and weak characters such as spaces, digits, punctuation, and emoji
+/// (e.g. `"🔍 ابحث..."` returns `true`, `"🔍 Search..."` returns `false`).
+pub fn starts_with_rtl(text: &str) -> bool {
+    for ch in text.chars() {
+        match bidi_class(ch) {
+            BidiClass::R | BidiClass::AL | BidiClass::RLE | BidiClass::RLO | BidiClass::RLI => {
+                return true;
+            }
+            BidiClass::L | BidiClass::LRE | BidiClass::LRO | BidiClass::LRI => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1278,5 +1339,45 @@ mod tests {
             len,
             MAX_FONT_WRAPPED_CACHE_ENTRIES
         );
+    }
+
+    #[test]
+    fn test_normalize_search_text_arabic_and_latin() {
+        // Diacritics (shadda, fathatan, damma) and tatweel stripped
+        assert_eq!(normalize_search_text("يسرّع"), "يسرع");
+        assert_eq!(normalize_search_text("تلقائياً"), "تلقائيا");
+        assert_eq!(normalize_search_text("حالياً"), "حاليا");
+        assert_eq!(normalize_search_text("المساعدة عن بُعد"), "المساعده عن بعد");
+        assert_eq!(normalize_search_text("المسرّعة بالعتاد"), "المسرعه بالعتاد");
+        assert_eq!(normalize_search_text("تـسـريـع"), "تسريع");
+
+        // Alef variants folded to plain Alef
+        assert_eq!(normalize_search_text("الألعاب"), "الالعاب");
+        assert_eq!(
+            normalize_search_text("إعدادات آمنة ٱلنظام"),
+            "اعدادات امنه النظام"
+        );
+
+        // Ta Marbuta -> Ha, Alif Maqsura -> Ya
+        assert_eq!(
+            normalize_search_text("الخصوصية"),
+            normalize_search_text("الخصوصيه")
+        );
+        assert_eq!(normalize_search_text("أعلى مستوى"), "اعلي مستوي");
+
+        // Latin lowercasing and whitespace trimming
+        assert_eq!(normalize_search_text("  Game Mode DNS  "), "game mode dns");
+        assert_eq!(normalize_search_text("   "), "");
+    }
+
+    #[test]
+    fn test_starts_with_rtl_detection() {
+        assert!(starts_with_rtl("يسرع"));
+        assert!(starts_with_rtl("🔍 ابحث في التعديلات..."));
+        assert!(starts_with_rtl("  123 الألعاب"));
+        assert!(!starts_with_rtl("🔍 Search tweaks..."));
+        assert!(!starts_with_rtl("Game Mode الألعاب"));
+        assert!(!starts_with_rtl(""));
+        assert!(!starts_with_rtl("12345"));
     }
 }

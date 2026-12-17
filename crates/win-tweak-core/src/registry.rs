@@ -190,8 +190,49 @@ fn has_any_subkey(hkey: HKEY) -> Result<bool> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryHive {
+    Hkcu,
+    Hklm,
+}
+
+impl RegistryHive {
+    /// Returns the uppercase canonical PowerShell-style hive prefix (`"HKCU:\\"` or `"HKLM:\\"`).
+    #[inline]
+    pub const fn canonical_prefix(self) -> &'static str {
+        match self {
+            Self::Hkcu => "HKCU:\\",
+            Self::Hklm => "HKLM:\\",
+        }
+    }
+
+    /// Returns the lowercase canonical PowerShell-style hive prefix (`"hkcu:\\"` or `"hklm:\\"`).
+    #[inline]
+    pub const fn canonical_prefix_lower(self) -> &'static str {
+        match self {
+            Self::Hkcu => "hkcu:\\",
+            Self::Hklm => "hklm:\\",
+        }
+    }
+
+    /// Returns the Win32 root `HKEY` handle for this hive.
+    #[inline]
+    pub const fn hkey(self) -> HKEY {
+        match self {
+            Self::Hkcu => HKEY_CURRENT_USER,
+            Self::Hklm => HKEY_LOCAL_MACHINE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedRegistryPath<'a> {
+    pub hive: RegistryHive,
+    pub subpath: Cow<'a, str>,
+}
+
 #[inline]
-fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     if s.len() >= prefix.len()
         && s.is_char_boundary(prefix.len())
         && s[..prefix.len()].eq_ignore_ascii_case(prefix)
@@ -202,6 +243,70 @@ fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
+/// Strips PowerShell registry provider prefixes (`Microsoft.PowerShell.Core\Registry::` or
+/// `Registry::`) case-insensitively from a backslash-normalized registry path.
+#[inline]
+pub(crate) fn strip_registry_provider_prefix(clean: &str) -> &str {
+    strip_ascii_prefix_ci(clean, "microsoft.powershell.core\\registry::")
+        .or_else(|| strip_ascii_prefix_ci(clean, "registry::"))
+        .unwrap_or(clean)
+}
+
+#[inline]
+fn split_supported_hive(rest: &str) -> Option<(RegistryHive, &str)> {
+    if let Some(s) = strip_ascii_prefix_ci(rest, "hkcu:\\")
+        .or_else(|| strip_ascii_prefix_ci(rest, "hkcu\\"))
+        .or_else(|| strip_ascii_prefix_ci(rest, "hkey_current_user\\"))
+    {
+        Some((RegistryHive::Hkcu, s))
+    } else if let Some(s) = strip_ascii_prefix_ci(rest, "hklm:\\")
+        .or_else(|| strip_ascii_prefix_ci(rest, "hklm\\"))
+        .or_else(|| strip_ascii_prefix_ci(rest, "hkey_local_machine\\"))
+    {
+        Some((RegistryHive::Hklm, s))
+    } else if rest.eq_ignore_ascii_case("hkcu:")
+        || rest.eq_ignore_ascii_case("hkcu")
+        || rest.eq_ignore_ascii_case("hkey_current_user")
+    {
+        Some((RegistryHive::Hkcu, ""))
+    } else if rest.eq_ignore_ascii_case("hklm:")
+        || rest.eq_ignore_ascii_case("hklm")
+        || rest.eq_ignore_ascii_case("hkey_local_machine")
+    {
+        Some((RegistryHive::Hklm, ""))
+    } else {
+        None
+    }
+}
+
+/// Shared registry path normalization helper.
+///
+/// Converts `/` to `\`, strips `Microsoft.PowerShell.Core\Registry::` and `Registry::` prefixes,
+/// maps supported `HKCU` and `HKLM` aliases (including bare hive roots) to their canonical
+/// `RegistryHive`, and trims leading and trailing backslashes from the subpath.
+///
+/// Returns `None` for unrecognized or unsupported hives.
+pub fn normalize_registry_path(path: &str) -> Option<NormalizedRegistryPath<'_>> {
+    if path.contains('/') {
+        let clean = path.replace('/', "\\");
+        let rest = strip_registry_provider_prefix(&clean);
+        let (hive, sub_slice) = split_supported_hive(rest)?;
+        let trimmed = sub_slice.trim_matches('\\');
+        Some(NormalizedRegistryPath {
+            hive,
+            subpath: Cow::Owned(trimmed.to_string()),
+        })
+    } else {
+        let rest = strip_registry_provider_prefix(path);
+        let (hive, sub_slice) = split_supported_hive(rest)?;
+        let trimmed = sub_slice.trim_matches('\\');
+        Some(NormalizedRegistryPath {
+            hive,
+            subpath: Cow::Borrowed(trimmed),
+        })
+    }
+}
+
 pub fn parse_registry_path(path: &str) -> Result<(HKEY, String)> {
     if path.contains('\0') {
         return Err(TweakError::Safety(
@@ -209,45 +314,14 @@ pub fn parse_registry_path(path: &str) -> Result<(HKEY, String)> {
         ));
     }
 
-    let clean: Cow<'_, str> = if path.contains('/') {
-        Cow::Owned(path.replace('/', "\\"))
-    } else {
-        Cow::Borrowed(path)
-    };
-
-    let rest: &str = strip_ascii_prefix_ci(&clean, "microsoft.powershell.core\\registry::")
-        .or_else(|| strip_ascii_prefix_ci(&clean, "registry::"))
-        .unwrap_or(&clean);
-
-    let (root, sub_slice) = if let Some(s) = strip_ascii_prefix_ci(rest, "hkcu:\\")
-        .or_else(|| strip_ascii_prefix_ci(rest, "hkcu\\"))
-        .or_else(|| strip_ascii_prefix_ci(rest, "hkey_current_user\\"))
-    {
-        (HKEY_CURRENT_USER, s)
-    } else if let Some(s) = strip_ascii_prefix_ci(rest, "hklm:\\")
-        .or_else(|| strip_ascii_prefix_ci(rest, "hklm\\"))
-        .or_else(|| strip_ascii_prefix_ci(rest, "hkey_local_machine\\"))
-    {
-        (HKEY_LOCAL_MACHINE, s)
-    } else if rest.eq_ignore_ascii_case("hkcu:")
-        || rest.eq_ignore_ascii_case("hkcu")
-        || rest.eq_ignore_ascii_case("hkey_current_user")
-    {
-        (HKEY_CURRENT_USER, "")
-    } else if rest.eq_ignore_ascii_case("hklm:")
-        || rest.eq_ignore_ascii_case("hklm")
-        || rest.eq_ignore_ascii_case("hkey_local_machine")
-    {
-        (HKEY_LOCAL_MACHINE, "")
-    } else {
-        return Err(TweakError::Registry(format!(
+    let normalized = normalize_registry_path(path).ok_or_else(|| {
+        TweakError::Registry(format!(
             "Not an allowed or recognized registry path: {}",
             path
-        )));
-    };
+        ))
+    })?;
 
-    let sub = sub_slice.trim_start_matches('\\').to_string();
-    Ok((root, sub))
+    Ok((normalized.hive.hkey(), normalized.subpath.into_owned()))
 }
 
 pub fn reg_key_exists(path: &str) -> bool {
@@ -963,6 +1037,78 @@ mod tests {
             parse_registry_path("HKCU:\\Software\\Bad\0Key"),
             Err(TweakError::Safety(_))
         ));
+    }
+
+    #[test]
+    fn test_normalize_registry_path_aliases_bare_roots_and_trailing_slashes() {
+        for path in [
+            r"HKLM:\Software\Test",
+            r"HKLM\Software\Test",
+            r"HKEY_LOCAL_MACHINE\Software\Test",
+            r"HKLM:/Software/Test/",
+            r"Registry::HKEY_LOCAL_MACHINE\Software\Test\",
+            r"Microsoft.PowerShell.Core\Registry::HKEY_LOCAL_MACHINE\Software\Test",
+            r"Microsoft.PowerShell.Core/Registry::HKLM:/Software/Test///",
+        ] {
+            let norm = normalize_registry_path(path).expect(path);
+            assert_eq!(norm.hive, RegistryHive::Hklm);
+            assert_eq!(norm.subpath.as_ref(), r"Software\Test");
+            let (root, sub) = parse_registry_path(path).unwrap();
+            assert_eq!(root, HKEY_LOCAL_MACHINE);
+            assert_eq!(sub, r"Software\Test");
+        }
+
+        for path in [
+            r"HKCU:\Software\Test",
+            r"HKCU\Software\Test",
+            r"HKEY_CURRENT_USER\Software\Test",
+            r"HKCU:/Software/Test/",
+            r"Registry::HKEY_CURRENT_USER\Software\Test\",
+            r"Microsoft.PowerShell.Core\Registry::HKEY_CURRENT_USER\Software\Test",
+        ] {
+            let norm = normalize_registry_path(path).expect(path);
+            assert_eq!(norm.hive, RegistryHive::Hkcu);
+            assert_eq!(norm.subpath.as_ref(), r"Software\Test");
+            let (root, sub) = parse_registry_path(path).unwrap();
+            assert_eq!(root, HKEY_CURRENT_USER);
+            assert_eq!(sub, r"Software\Test");
+        }
+
+        for root_path in [
+            "HKCU",
+            "HKCU:",
+            r"HKCU:\",
+            r"HKCU\",
+            "HKEY_CURRENT_USER",
+            r"HKEY_CURRENT_USER\",
+        ] {
+            let norm = normalize_registry_path(root_path).expect(root_path);
+            assert_eq!(norm.hive, RegistryHive::Hkcu);
+            assert_eq!(norm.subpath.as_ref(), "");
+        }
+
+        for root_path in [
+            "HKLM",
+            "HKLM:",
+            r"HKLM:\",
+            r"HKLM\",
+            "HKEY_LOCAL_MACHINE",
+            r"HKEY_LOCAL_MACHINE\",
+        ] {
+            let norm = normalize_registry_path(root_path).expect(root_path);
+            assert_eq!(norm.hive, RegistryHive::Hklm);
+            assert_eq!(norm.subpath.as_ref(), "");
+        }
+
+        for unsupported in [
+            r"HKCR:\.exe",
+            r"HKU\.DEFAULT",
+            r"HKCC\System",
+            r"HKLM::\Software\Test",
+            "",
+        ] {
+            assert!(normalize_registry_path(unsupported).is_none());
+        }
     }
 
     #[test]
