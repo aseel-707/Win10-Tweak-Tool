@@ -12372,7 +12372,9 @@ mod tests {
     }
 
     fn settle_idle_app_for_repaint_test(app: &mut TweakToolApp) {
-        // Ensure no startup probes or spinners are active so we test repaint gating deterministically.
+        wait_for_worker_idle(app, std::time::Duration::from_secs(15));
+        assert!(!app.anticheat_probing && !app.live_state_probing);
+        // Install stable UI fixtures only after real startup workers have completed.
         app.is_busy = false;
         app.anticheat_probing = false;
         app.anticheat_report = Some(AntiCheatComplianceReport {
@@ -12444,7 +12446,13 @@ mod tests {
         let stale_ts = std::time::Instant::now() - std::time::Duration::from_secs(10);
         app.last_telemetry_refresh = stale_ts;
         app.timer_info = None;
-        let out_min = ctx.run(viewport_raw_input(11.0, Some(true), Some(false)), |ctx| {
+        let _ = ctx.run(viewport_raw_input(11.0, Some(true), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        assert_eq!(app.last_telemetry_refresh, stale_ts);
+        // egui can carry one immediate repaint from the previous pass.
+        // Check the first steady minimized pass for newly scheduled timers.
+        let out_min = ctx.run(viewport_raw_input(11.1, Some(true), Some(false)), |ctx| {
             app.render_ui(ctx);
         });
         let delay_min = out_min
@@ -12480,7 +12488,11 @@ mod tests {
         // 4. Unfocused & visible: pauses periodic 3s timer
         let stale_unfocused = std::time::Instant::now() - std::time::Duration::from_secs(10);
         app.last_telemetry_refresh = stale_unfocused;
-        let out_unfocused = ctx.run(viewport_raw_input(13.0, Some(false), Some(false)), |ctx| {
+        let _ = ctx.run(viewport_raw_input(13.0, Some(false), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        assert_eq!(app.last_telemetry_refresh, stale_unfocused);
+        let out_unfocused = ctx.run(viewport_raw_input(13.1, Some(false), Some(false)), |ctx| {
             app.render_ui(ctx);
         });
         let delay_unfocused = out_unfocused
