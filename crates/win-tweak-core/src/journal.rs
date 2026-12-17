@@ -441,6 +441,35 @@ impl JournalLock {
     }
 }
 
+/// Drop guard that aborts an active journal snapshot transaction unless
+/// disarmed after `Journal::complete_snapshot` succeeds.
+#[must_use]
+pub struct SnapshotAbortGuard<'a> {
+    journal: &'a Journal,
+    armed: bool,
+}
+
+impl<'a> SnapshotAbortGuard<'a> {
+    pub fn new(journal: &'a Journal) -> Self {
+        Self {
+            journal,
+            armed: true,
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SnapshotAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.journal.abort_snapshot();
+        }
+    }
+}
+
 pub struct Journal {
     snapshot_dir: PathBuf,
     active_snapshot: Mutex<Option<ActiveSnapshot>>,
@@ -778,6 +807,31 @@ impl Journal {
             remove_res?;
         }
         Ok(())
+    }
+
+    pub fn abort_snapshot(&self) {
+        if self.is_dry_run() {
+            self.set_current_key(None);
+            return;
+        }
+        let mut active = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(finished) = active.take() {
+            drop(finished.wal_file);
+            *self.current_key.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            self.baseline_pending
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.applied_tcp_params
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            self.active_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+        }
     }
 
     fn should_skip_capture(&self) -> bool {

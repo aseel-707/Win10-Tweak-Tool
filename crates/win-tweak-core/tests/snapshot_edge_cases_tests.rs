@@ -550,3 +550,122 @@ fn malformed_registry_baselines_are_rejected_before_restore() {
         assert!(Journal::validate_snapshot_for_restore(&snapshot, &[]).is_err());
     }
 }
+
+#[test]
+fn failed_apply_completion_aborts_transaction_and_preserves_wal_for_restore() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::PathBuf;
+    use win_tweak_core::journal::JournalLock;
+    use win_tweak_core::operations::invoke_tweak_batch_with_applier;
+
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let startup_dir = tmp.path().join("Startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+
+    let src = startup_dir.join("ApplyDemo.lnk");
+    let dst = startup_dir.join("ApplyDemo.lnk.disabled");
+    fs::write(&src, b"apply demo payload").unwrap();
+
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+
+    let mut snap_path: Option<PathBuf> = None;
+    let mut reader_lock: Option<fs::File> = None;
+    let res = invoke_tweak_batch_with_applier(&["startup".into()], false, &journal, |_, j| {
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
+        fs::rename(&src, &dst).unwrap();
+        let path = j.active_snapshot_path().expect("active snapshot path");
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        snap_path = Some(path);
+        reader_lock = Some(reader);
+        Ok(())
+    });
+
+    assert!(
+        res.is_err(),
+        "apply must propagate complete_snapshot error when snapshot file is locked"
+    );
+    assert!(
+        !journal.is_active(),
+        "journal must not remain active after failed apply completion"
+    );
+    assert!(
+        JournalLock::acquire(&snap_dir).is_ok(),
+        ".journal.lock must be free after failed apply completion"
+    );
+
+    let snap_path = snap_path.expect("snapshot path recorded");
+    let wal_path = PathBuf::from(format!("{}.wal", snap_path.display()));
+    assert!(
+        wal_path.exists(),
+        "WAL sidecar must remain on disk so rollback can replay baselines"
+    );
+    assert!(!src.exists() && dst.exists());
+
+    drop(reader_lock);
+
+    let replayed = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(replayed.status, "InProgress");
+    assert_eq!(replayed.file_moves.len(), 1);
+
+    journal
+        .restore_snapshot_with_startup_dir(&snap_path, &[], &startup_dir)
+        .unwrap();
+    assert!(src.exists() && !dst.exists());
+    assert_eq!(fs::read(&src).unwrap(), b"apply demo payload");
+    assert!(!wal_path.exists());
+    assert_eq!(
+        Journal::read_json_snapshot(&snap_path).unwrap().status,
+        "Restored"
+    );
+}
+
+#[test]
+fn abort_snapshot_guard_releases_lock_and_preserves_wal_for_restore() {
+    use std::path::PathBuf;
+    use win_tweak_core::journal::{JournalLock, SnapshotAbortGuard};
+
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let startup_dir = tmp.path().join("Startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+
+    let src = startup_dir.join("GuardDemo.lnk");
+    let dst = startup_dir.join("GuardDemo.lnk.disabled");
+    fs::write(&src, b"guard demo payload").unwrap();
+
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let snap_path = {
+        let path = journal.start_snapshot(&["startup".into()]).unwrap();
+        let _guard = SnapshotAbortGuard::new(&journal);
+        journal.set_current_key(Some("startup".into()));
+        journal
+            .record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())
+            .unwrap();
+        fs::rename(&src, &dst).unwrap();
+        path
+    };
+
+    assert!(
+        !journal.is_active(),
+        "dropping armed SnapshotAbortGuard must clear active snapshot"
+    );
+    assert!(
+        JournalLock::acquire(&snap_dir).is_ok(),
+        "dropping armed SnapshotAbortGuard must release .journal.lock"
+    );
+
+    let wal_path = PathBuf::from(format!("{}.wal", snap_path.display()));
+    assert!(wal_path.exists(), "WAL sidecar must remain on disk");
+
+    journal
+        .restore_snapshot_with_startup_dir(&snap_path, &[], &startup_dir)
+        .unwrap();
+    assert!(src.exists() && !dst.exists());
+    assert_eq!(fs::read(&src).unwrap(), b"guard demo payload");
+    assert!(!wal_path.exists());
+}
