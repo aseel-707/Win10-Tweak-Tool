@@ -14,9 +14,7 @@ pub use theme::{AppTheme, CardVisualState, ThemePalette};
 use bidi::{shape_arabic, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
-use modal_shell::{
-    modal_backdrop_color, ModalFocusController, ModalKind, ModalShell, ModalShellConfig, ModalSize,
-};
+use modal_shell::{ModalFocusController, ModalKind, ModalShell, ModalShellConfig};
 use review_modal::{
     render_active_modal, render_pending_restart_banner, ActiveModal, ModalAction,
     PlanReviewModalState, RestoreConfirmModalState, ReviewModalTab,
@@ -32,9 +30,10 @@ use widgets::{
     localized_heading_styled, localized_icon_button, localized_label, localized_label_styled,
     localized_labeled_combo_box, localized_labeled_text_edit_singleline, localized_primary_button,
     localized_secondary_button, localized_selectable_label, localized_strong, localized_tab,
-    localized_warning_button, localized_wrapped_label_styled, set_root_language, MIN_TARGET_SIZE,
+    localized_warning_button, localized_wrapped_heading_styled, localized_wrapped_label_styled,
+    set_root_language, MIN_TARGET_SIZE,
 };
-use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
+use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier, TweakDefinition};
 use win_tweak_core::get_hardware_profile;
 use win_tweak_core::is_elevated;
 use win_tweak_core::journal::Journal;
@@ -945,6 +944,20 @@ fn render_status_pill(ui: &mut egui::Ui, text: &LocalizedText, accent: egui::Col
         });
 }
 
+/// Default initial logical window size (preserved for standard 100% desktop launches).
+pub const DEFAULT_WINDOW_INNER_SIZE: [f32; 2] = [1040.0, 720.0];
+/// Minimum logical window size allowing comfortable fit at 150%–200% Windows DPI scaling.
+pub const MIN_WINDOW_INNER_SIZE: [f32; 2] = [480.0, 320.0];
+/// Logical viewport width threshold below which compact chrome mode activates.
+pub const COMPACT_WIDTH_THRESHOLD: f32 = 760.0;
+/// Logical viewport height threshold below which compact chrome mode activates.
+pub const COMPACT_HEIGHT_THRESHOLD: f32 = 540.0;
+
+/// Returns `true` when the logical viewport should use compact chrome layout.
+pub fn is_compact_viewport(screen_size: egui::Vec2) -> bool {
+    screen_size.x < COMPACT_WIDTH_THRESHOLD || screen_size.y < COMPACT_HEIGHT_THRESHOLD
+}
+
 pub struct TweakToolApp {
     journal: Arc<Journal>,
     is_admin: bool,
@@ -1005,6 +1018,10 @@ pub struct TweakToolApp {
     profile_diff_modal: Option<ProfileDiffModalState>,
     modal_focus: ModalFocusController,
     background_workers_disabled: bool,
+    sidebar_open: bool,
+    last_compact_mode: Option<bool>,
+    compact_tools_open: bool,
+    compact_more_actions_open: bool,
     worker_tx: mpsc::Sender<WorkerMessage>,
     worker_rx: mpsc::Receiver<WorkerMessage>,
     lang_pref_writer: Option<LangPrefWriter>,
@@ -1367,6 +1384,10 @@ impl TweakToolApp {
             profile_diff_modal: None,
             modal_focus: ModalFocusController::default(),
             background_workers_disabled: !spawn_init_workers,
+            sidebar_open: true,
+            last_compact_mode: None,
+            compact_tools_open: false,
+            compact_more_actions_open: false,
             worker_tx,
             worker_rx,
             lang_pref_writer: None,
@@ -1557,6 +1578,21 @@ impl TweakToolApp {
     /// Sets whether a background worker operation is currently marked busy.
     pub fn set_is_busy(&mut self, busy: bool) {
         self.is_busy = busy;
+    }
+
+    /// Sets the active visual theme.
+    pub fn set_theme(&mut self, theme: AppTheme) {
+        self.theme = theme;
+    }
+
+    /// Returns whether the category navigation sidebar is currently expanded.
+    pub fn is_sidebar_open(&self) -> bool {
+        self.sidebar_open
+    }
+
+    /// Expands or collapses the category navigation sidebar.
+    pub fn set_sidebar_open(&mut self, open: bool) {
+        self.sidebar_open = open;
     }
 
     /// Sets the live state filter chip selection.
@@ -3886,6 +3922,16 @@ impl TweakToolApp {
         self.modal_focus
             .sync_before_frame(ctx, self.active_modal_kind());
         let any_modal_open = self.has_active_modal();
+        let screen_size = ctx.screen_rect().size();
+        let is_compact = is_compact_viewport(screen_size);
+        if self.last_compact_mode != Some(is_compact) {
+            self.last_compact_mode = Some(is_compact);
+            self.sidebar_open = !is_compact;
+            if is_compact {
+                self.compact_tools_open = false;
+                self.compact_more_actions_open = false;
+            }
+        }
 
         // ---------------- TOP PANEL: Header, Controls & Telemetry ----------------
         egui::TopBottomPanel::top("top_header").show(ctx, |ui| {
@@ -3903,11 +3949,47 @@ impl TweakToolApp {
                 Role::Banner,
                 banner_name,
                 |ui| {
-                    ui.add_space(6.0);
-                    let header_title = self.tr_fmt(
-                        "🚀 أداة تحسين ويندوز 10 و 11 (نسخة Rust الأصلية)",
-                        "🚀 Windows 10 & 11 Tweak Tool (Native Rust Edition)",
-                    );
+                    ui.add_space(if is_compact { 4.0 } else { 6.0 });
+                    let header_title = if is_compact {
+                        self.tr_fmt("🚀 أداة تحسين ويندوز", "🚀 Win10/11 Tweak Tool")
+                    } else {
+                        self.tr_fmt(
+                            "🚀 أداة تحسين ويندوز 10 و 11 (نسخة Rust الأصلية)",
+                            "🚀 Windows 10 & 11 Tweak Tool (Native Rust Edition)",
+                        )
+                    };
+
+                    let render_sidebar_toggle =
+                        |ui: &mut egui::Ui, lang: AppLang, sidebar_open: bool| -> bool {
+                            let toggle_label = if sidebar_open {
+                                LocalizedText::new(
+                                    if lang == AppLang::Arabic {
+                                        shape_arabic("☰ الفئات")
+                                    } else {
+                                        "☰ Categories".to_string()
+                                    },
+                                    raw_text(lang, "إخفاء قائمة الفئات", "Hide categories"),
+                                )
+                            } else {
+                                LocalizedText::new(
+                                    if lang == AppLang::Arabic {
+                                        shape_arabic("☰ الفئات")
+                                    } else {
+                                        "☰ Categories".to_string()
+                                    },
+                                    raw_text(lang, "إظهار قائمة الفئات", "Show categories"),
+                                )
+                            };
+                            let resp = localized_button(ui, &toggle_label);
+                            ui.ctx().accesskit_node_builder(resp.id, |builder| {
+                                builder.set_expanded(sidebar_open);
+                            });
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(egui::Id::new("sidebar_toggle_btn_id"), resp.id);
+                            });
+                            resp.clicked()
+                        };
+
                     let render_header_controls = |ui: &mut egui::Ui, this: &mut Self| {
                         // Language Toggle
                         let lang_btn_label = if this.lang == AppLang::Arabic {
@@ -3965,10 +4047,14 @@ impl TweakToolApp {
                             },
                         );
 
-                        // Admin / Privilege Indicator
+                        // Admin / Privilege Indicator (always visible without hover)
                         let palette = this.palette();
                         if this.is_admin {
-                            let badge = this.tr_fmt("🛡️ كامل الصلاحيات (مسؤول)", "🛡️ Administrator");
+                            let badge = if is_compact {
+                                this.tr_fmt("🛡️ مسؤول", "🛡️ Admin")
+                            } else {
+                                this.tr_fmt("🛡️ كامل الصلاحيات (مسؤول)", "🛡️ Administrator")
+                            };
                             localized_colored_label(ui, palette.success_fg, &badge);
                         } else {
                             let badge = this.tr_fmt("⚠️ قراءة فقط", "⚠️ Read Only");
@@ -3983,11 +4069,40 @@ impl TweakToolApp {
                                 this.start_relaunch_as_admin(ui.ctx());
                             }
                         }
+
+                        if is_compact {
+                            let drawer_label = if this.compact_tools_open {
+                                this.tr_fmt("📊 الأدوات ▾", "📊 Tools ▾")
+                            } else {
+                                this.tr_fmt("📊 الأدوات ▸", "📊 Tools ▸")
+                            };
+                            let resp = localized_button(ui, &drawer_label);
+                            ui.ctx().accesskit_node_builder(resp.id, |builder| {
+                                builder.set_expanded(this.compact_tools_open);
+                            });
+                            if resp.clicked() {
+                                this.compact_tools_open = !this.compact_tools_open;
+                            }
+                        }
                     };
 
                     let rtl = self.lang.is_rtl();
-                    if ui.available_width() < 920.0 {
-                        localized_heading_level(ui, &header_title, 1);
+                    let sidebar_lang = self.lang;
+                    let sidebar_open = self.sidebar_open;
+                    let mut sidebar_toggled = false;
+                    if is_compact {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                            sidebar_toggled |=
+                                render_sidebar_toggle(ui, sidebar_lang, sidebar_open);
+                            localized_heading_styled(ui, &header_title, 1, |rt| rt.strong());
+                            render_header_controls(ui, self);
+                        });
+                    } else if ui.available_width() < 1160.0 {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                            sidebar_toggled |=
+                                render_sidebar_toggle(ui, sidebar_lang, sidebar_open);
+                            localized_heading_level(ui, &header_title, 1);
+                        });
                         ui.add_space(4.0);
                         layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             render_header_controls(ui, self);
@@ -3998,6 +4113,8 @@ impl TweakToolApp {
                             "top_header_row",
                             rtl,
                             |ui| {
+                                sidebar_toggled |=
+                                    render_sidebar_toggle(ui, sidebar_lang, sidebar_open);
                                 localized_heading_level(ui, &header_title, 1);
                             },
                             |ui| {
@@ -4005,202 +4122,236 @@ impl TweakToolApp {
                             },
                         );
                     }
+                    if sidebar_toggled {
+                        self.sidebar_open = !self.sidebar_open;
+                    }
 
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
+                    let show_secondary_header = !is_compact || self.compact_tools_open;
+                    if show_secondary_header {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
 
-                    // Telemetry & Quick Presets Bar
-                    let total_ram_gb =
-                        self.telemetry.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
-                    let used_ram_gb =
-                        self.telemetry.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
-                    let ram_percent = if total_ram_gb > 0.0 {
-                        (used_ram_gb / total_ram_gb) * 100.0
-                    } else {
-                        0.0
-                    };
-                    let cpu_usage = self.telemetry.cpu_usage();
+                        // Telemetry & Quick Presets Bar
+                        let total_ram_gb =
+                            self.telemetry.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                        let used_ram_gb =
+                            self.telemetry.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                        let ram_percent = if total_ram_gb > 0.0 {
+                            (used_ram_gb / total_ram_gb) * 100.0
+                        } else {
+                            0.0
+                        };
+                        let cpu_usage = self.telemetry.cpu_usage();
 
-                    let ram_str = self.tr_lazy(
-                        || {
-                            format!(
-                                "🧠 الذاكرة: {:.1} / {:.1} جيجابايت ({:.0}%)",
-                                used_ram_gb, total_ram_gb, ram_percent
-                            )
-                        },
-                        || {
-                            format!(
-                                "🧠 RAM: {:.1} / {:.1} GB ({:.0}%)",
-                                used_ram_gb, total_ram_gb, ram_percent
-                            )
-                        },
-                    );
-                    let cpu_str = self.tr_lazy(
-                        || format!("⚡ المعالج: {:.1}%", cpu_usage),
-                        || format!("⚡ CPU: {:.1}%", cpu_usage),
-                    );
-                    let count = self.selected_keys.len();
-                    let count_str = self.tr_lazy(
-                        || format!("📦 المحدد: {} خيار", count),
-                        || format!("📦 Selected: {} tweaks", count),
-                    );
+                        let ram_str = self.tr_lazy(
+                            || {
+                                format!(
+                                    "🧠 الذاكرة: {:.1} / {:.1} جيجابايت ({:.0}%)",
+                                    used_ram_gb, total_ram_gb, ram_percent
+                                )
+                            },
+                            || {
+                                format!(
+                                    "🧠 RAM: {:.1} / {:.1} GB ({:.0}%)",
+                                    used_ram_gb, total_ram_gb, ram_percent
+                                )
+                            },
+                        );
+                        let cpu_str = self.tr_lazy(
+                            || format!("⚡ المعالج: {:.1}%", cpu_usage),
+                            || format!("⚡ CPU: {:.1}%", cpu_usage),
+                        );
+                        let count = self.selected_keys.len();
+                        let count_str = self.tr_lazy(
+                            || format!("📦 المحدد: {} خيار", count),
+                            || format!("📦 Selected: {} tweaks", count),
+                        );
 
-                    let render_telemetry = |ui: &mut egui::Ui| {
-                        localized_label(ui, &ram_str);
-                        ui.label(" | ");
-                        localized_label(ui, &cpu_str);
-                        ui.label(" | ");
-                        localized_label(ui, &count_str);
-                    };
+                        let render_telemetry = |ui: &mut egui::Ui| {
+                            localized_label(ui, &ram_str);
+                            ui.add(egui::Label::new(" | ").extend());
+                            localized_label(ui, &cpu_str);
+                            ui.add(egui::Label::new(" | ").extend());
+                            localized_label(ui, &count_str);
+                        };
 
-                    let palette = self.palette();
-                    let render_profile_buttons = |ui: &mut egui::Ui, this: &mut Self| {
-                        let import_label = this.tr_fmt("استيراد ملف", "Import Profile");
-                        let export_label = this.tr_fmt("تصدير ملف", "Export Profile");
-                        let diff_label = this.tr_fmt("فحص الفروق", "Diff Profile");
-                        let can_open = !this.is_busy;
-                        let can_export = !this.selected_keys.is_empty() && !this.is_busy;
+                        let palette = self.palette();
+                        let render_profile_buttons = |ui: &mut egui::Ui, this: &mut Self| {
+                            let import_label = this.tr_fmt("استيراد ملف", "Import Profile");
+                            let export_label = this.tr_fmt("تصدير ملف", "Export Profile");
+                            let diff_label = this.tr_fmt("فحص الفروق", "Diff Profile");
+                            let can_open = !this.is_busy;
+                            let can_export = !this.selected_keys.is_empty() && !this.is_busy;
 
-                        if localized_button_styled(ui, &import_label, can_open, |rt| rt).clicked() {
-                            this.start_profile_open_and_diff(ui.ctx());
+                            if localized_button_styled(ui, &import_label, can_open, |rt| rt)
+                                .clicked()
+                            {
+                                this.start_profile_open_and_diff(ui.ctx());
+                            }
+                            if localized_button_styled(ui, &export_label, can_export, |rt| rt)
+                                .clicked()
+                            {
+                                this.start_profile_export(ui.ctx());
+                            }
+                            if localized_button_styled(ui, &diff_label, can_open, |rt| {
+                                rt.color(palette.info_fg)
+                            })
+                            .clicked()
+                            {
+                                this.start_profile_open_and_diff(ui.ctx());
+                            }
+                        };
+
+                        let render_presets = |ui: &mut egui::Ui, this: &mut Self| {
+                            let presets = presets_map();
+                            for name in [
+                                "Safe",
+                                "Balanced",
+                                "Gaming",
+                                "Performance",
+                                "Privacy",
+                                "Max",
+                            ] {
+                                if let Some(p) = presets.get(name) {
+                                    let label = this.tr_fmt(&p.name_ar, &p.name_en);
+                                    let preset_count = p.keys.len();
+                                    let tooltip_ar =
+                                        format!("{} ({} خيار)", p.description_ar, preset_count);
+                                    let tooltip_en =
+                                        format!("{} ({} tweaks)", p.description_en, preset_count);
+                                    let tooltip_logical =
+                                        raw_text(this.lang, &tooltip_ar, &tooltip_en).to_owned();
+                                    let resp = localized_button(ui, &label);
+                                    ui.ctx().accesskit_node_builder(resp.id, |builder| {
+                                        builder.set_description(tooltip_logical.clone());
+                                    });
+                                    if resp.clicked() {
+                                        this.close_plan_preview();
+                                        this.selected_keys = p.keys.iter().cloned().collect();
+                                        this.set_status(
+                                            format!("تم اختيار تجهيز: {}", p.name_ar),
+                                            format!("Selected preset: {}", p.name_en),
+                                            false,
+                                        );
+                                    }
+                                    if resp.has_focus() && !resp.hovered() {
+                                        egui::show_tooltip_for(
+                                            ui.ctx(),
+                                            ui.layer_id(),
+                                            resp.id.with("kbd_tooltip"),
+                                            &resp.rect,
+                                            |ui| {
+                                                localized_wrapped_label_styled(
+                                                    ui,
+                                                    &tooltip_logical,
+                                                    |rt| rt,
+                                                );
+                                            },
+                                        );
+                                    }
+                                    resp.on_hover_ui(|ui| {
+                                        localized_wrapped_label_styled(
+                                            ui,
+                                            &tooltip_logical,
+                                            |rt| rt,
+                                        );
+                                    });
+                                }
+                            }
+                            ui.separator();
+                            render_profile_buttons(ui, this);
+                        };
+
+                        let rtl = self.lang.is_rtl();
+                        if ui.available_width() < 1180.0 {
+                            layout::horizontal_wrapped_dir(ui, rtl, render_telemetry);
+                            ui.add_space(2.0);
+                            layout::horizontal_wrapped_dir(ui, rtl, |ui| render_presets(ui, self));
+                        } else {
+                            layout::split_header_row(
+                                ui,
+                                "telemetry_presets_row",
+                                rtl,
+                                render_telemetry,
+                                |ui| {
+                                    render_presets(ui, self);
+                                },
+                            );
                         }
-                        if localized_button_styled(ui, &export_label, can_export, |rt| rt).clicked()
-                        {
-                            this.start_profile_export(ui.ctx());
-                        }
-                        if localized_button_styled(ui, &diff_label, can_open, |rt| {
-                            rt.color(palette.info_fg)
-                        })
-                        .clicked()
-                        {
-                            this.start_profile_open_and_diff(ui.ctx());
-                        }
-                    };
 
-                    let render_presets = |ui: &mut egui::Ui, this: &mut Self| {
-                        let presets = presets_map();
-                        for name in [
-                            "Safe",
-                            "Balanced",
-                            "Gaming",
-                            "Performance",
-                            "Privacy",
-                            "Max",
-                        ] {
-                            if let Some(p) = presets.get(name) {
-                                let label = this.tr_fmt(&p.name_ar, &p.name_en);
-                                let preset_count = p.keys.len();
-                                let tooltip_ar =
-                                    format!("{} ({} خيار)", p.description_ar, preset_count);
-                                let tooltip_en =
-                                    format!("{} ({} tweaks)", p.description_en, preset_count);
-                                let tooltip_logical =
-                                    raw_text(this.lang, &tooltip_ar, &tooltip_en).to_owned();
-                                let resp = localized_button(ui, &label);
-                                ui.ctx().accesskit_node_builder(resp.id, |builder| {
-                                    builder.set_description(tooltip_logical.clone());
-                                });
-                                if resp.clicked() {
-                                    this.close_plan_preview();
-                                    this.selected_keys = p.keys.iter().cloned().collect();
-                                    this.set_status(
-                                        format!("تم اختيار تجهيز: {}", p.name_ar),
-                                        format!("Selected preset: {}", p.name_en),
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Hardware Architecture & Auto-Tuning Banner
+                        let palette = self.palette();
+                        layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
+                            let hw_label = self.tr_lazy(
+                                || format!("🖥️ العتاد: {}", self.cpu_banner),
+                                || format!("🖥️ CPU: {}", self.cpu_banner),
+                            );
+                            localized_colored_label(ui, palette.info_fg, &hw_label);
+
+                            ui.add(egui::Label::new(" | ").extend());
+
+                            // One-click Auto-Tune Preset Recommendation
+                            let rec_btn_text = self.tr_lazy(
+                                || {
+                                    format!(
+                                        "⚡ التجهيز الموصى به: {} (تطبيق سريع)",
+                                        self.recommendation.name_ar
+                                    )
+                                },
+                                || {
+                                    format!(
+                                        "⚡ Recommended Preset: {} (Auto-Select)",
+                                        self.recommendation.name_en
+                                    )
+                                },
+                            );
+
+                            if localized_button_styled(ui, &rec_btn_text, true, |rt| {
+                                rt.color(palette.success_fg).strong()
+                            })
+                            .clicked()
+                            {
+                                let presets = presets_map();
+                                if let Some(p) = presets.get(&self.recommendation.preset_id) {
+                                    self.selected_keys = p.keys.iter().cloned().collect();
+                                    self.set_status(
+                                        format!("تم اختيار التجهيز الموصى به: {}", p.name_ar),
+                                        format!("Selected recommended preset: {}", p.name_en),
                                         false,
                                     );
                                 }
-                                if resp.has_focus() && !resp.hovered() {
-                                    egui::show_tooltip_for(
-                                        ui.ctx(),
-                                        ui.layer_id(),
-                                        resp.id.with("kbd_tooltip"),
-                                        &resp.rect,
-                                        |ui| {
-                                            localized_wrapped_label_styled(
-                                                ui,
-                                                &tooltip_logical,
-                                                |rt| rt,
-                                            );
-                                        },
-                                    );
-                                }
-                                resp.on_hover_ui(|ui| {
-                                    localized_wrapped_label_styled(ui, &tooltip_logical, |rt| rt);
-                                });
                             }
-                        }
-                        ui.separator();
-                        render_profile_buttons(ui, this);
-                    };
-
-                    let rtl = self.lang.is_rtl();
-                    if ui.available_width() < 1180.0 {
-                        layout::horizontal_wrapped_dir(ui, rtl, render_telemetry);
-                        ui.add_space(2.0);
-                        layout::horizontal_wrapped_dir(ui, rtl, |ui| render_presets(ui, self));
-                    } else {
-                        layout::split_header_row(
-                            ui,
-                            "telemetry_presets_row",
-                            rtl,
-                            render_telemetry,
-                            |ui| {
-                                render_presets(ui, self);
-                            },
-                        );
+                        });
                     }
-
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    // Hardware Architecture & Auto-Tuning Banner
-                    let palette = self.palette();
-                    layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
-                        let hw_label = self.tr_lazy(
-                            || format!("🖥️ العتاد: {}", self.cpu_banner),
-                            || format!("🖥️ CPU: {}", self.cpu_banner),
-                        );
-                        localized_colored_label(ui, palette.info_fg, &hw_label);
-
-                        ui.label(" | ");
-
-                        // One-click Auto-Tune Preset Recommendation
-                        let rec_btn_text = self.tr_lazy(
-                            || {
-                                format!(
-                                    "⚡ التجهيز الموصى به: {} (تطبيق سريع)",
-                                    self.recommendation.name_ar
-                                )
-                            },
-                            || {
-                                format!(
-                                    "⚡ Recommended Preset: {} (Auto-Select)",
-                                    self.recommendation.name_en
-                                )
-                            },
-                        );
-
-                        if localized_button_styled(ui, &rec_btn_text, true, |rt| {
-                            rt.color(palette.success_fg).strong()
-                        })
-                        .clicked()
-                        {
-                            let presets = presets_map();
-                            if let Some(p) = presets.get(&self.recommendation.preset_id) {
-                                self.selected_keys = p.keys.iter().cloned().collect();
-                                self.set_status(
-                                    format!("تم اختيار التجهيز الموصى به: {}", p.name_ar),
-                                    format!("Selected recommended preset: {}", p.name_en),
-                                    false,
-                                );
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
+                    ui.add_space(if is_compact { 4.0 } else { 6.0 });
                 },
             );
+
+            // Preserve AccessKit Navigation + TabList landmarks when sidebar is collapsed
+            if !self.sidebar_open {
+                let nav_name = raw_text(self.lang, "التنقل بين الفئات", "Category Navigation");
+                let tablist_name = raw_text(self.lang, "قائمة فئات التعديلات", "Tweak Categories");
+                a11y::landmark_region(
+                    ui,
+                    "a11y_landmark_navigation",
+                    Role::Navigation,
+                    nav_name,
+                    |ui| {
+                        a11y::landmark_region(
+                            ui,
+                            "a11y_landmark_tablist",
+                            Role::TabList,
+                            tablist_name,
+                            |_ui| {},
+                        );
+                    },
+                );
+            }
         });
 
         // ---------------- BOTTOM PANEL: Action Bar & Live Status ----------------
@@ -4219,16 +4370,78 @@ impl TweakToolApp {
                 Role::Toolbar,
                 toolbar_name,
                 |ui| {
-                    ui.add_space(6.0);
+                    ui.add_space(if is_compact { 4.0 } else { 6.0 });
                     let rtl = self.lang.is_rtl();
+                    let render_secondary_actions = |ui: &mut egui::Ui, this: &mut Self| {
+                        // Quick Flush RAM
+                        let flush_label = this.tr_fmt("🧹 تفريغ الرام (Flush RAM)", "🧹 Flush RAM");
+                        if localized_secondary_button(
+                            ui,
+                            &flush_label,
+                            !this.is_busy,
+                            &this.palette(),
+                        )
+                        .clicked()
+                        {
+                            this.start_flush_ram(ctx);
+                        }
+
+                        // Quick Disk Health
+                        let disk_label =
+                            this.tr_fmt("💾 صحة القرص (Disk Health)", "💾 Disk Health");
+                        if localized_secondary_button(
+                            ui,
+                            &disk_label,
+                            !this.is_busy,
+                            &this.palette(),
+                        )
+                        .clicked()
+                        {
+                            this.start_disk_health_check(ctx);
+                        }
+
+                        // Quick HTML Report
+                        let html_label = this.tr_fmt("📊 تقرير HTML", "📊 HTML Report");
+                        if localized_secondary_button(
+                            ui,
+                            &html_label,
+                            !this.is_busy,
+                            &this.palette(),
+                        )
+                        .clicked()
+                        {
+                            this.start_report_export(ctx, true);
+                        }
+
+                        // Quick Text Report
+                        let txt_label = this.tr_fmt("📄 تقرير نصي", "📄 Text Report");
+                        if localized_secondary_button(
+                            ui,
+                            &txt_label,
+                            !this.is_busy,
+                            &this.palette(),
+                        )
+                        .clicked()
+                        {
+                            this.start_report_export(ctx, false);
+                        }
+                    };
+
                     layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         let palette = self.palette();
                         // Apply Button (Primary Fluent Accent)
                         let sel_len = self.selected_keys.len();
-                        let apply_label = self.tr_lazy(
-                            || format!("🚀 تطبيق التعديلات المختارة ({})", sel_len),
-                            || format!("🚀 Apply Selected ({})", sel_len),
-                        );
+                        let apply_label = if is_compact {
+                            self.tr_lazy(
+                                || format!("🚀 تطبيق ({})", sel_len),
+                                || format!("🚀 Apply ({})", sel_len),
+                            )
+                        } else {
+                            self.tr_lazy(
+                                || format!("🚀 تطبيق التعديلات المختارة ({})", sel_len),
+                                || format!("🚀 Apply Selected ({})", sel_len),
+                            )
+                        };
                         let can_apply = self.is_admin
                             && !self.selected_keys.is_empty()
                             && !self.is_busy
@@ -4241,10 +4454,14 @@ impl TweakToolApp {
 
                         // If not admin, show prominent Run as Admin warning button right next to Apply
                         if !self.is_admin {
-                            let elevate_label = self.tr_fmt(
-                                "🛡️ تشغيل كمسؤول لتطبيق التعديلات",
-                                "🛡️ Run as Admin to Apply",
-                            );
+                            let elevate_label = if is_compact {
+                                self.tr_fmt("🛡️ كمسؤول", "🛡️ Run as Admin")
+                            } else {
+                                self.tr_fmt(
+                                    "🛡️ تشغيل كمسؤول لتطبيق التعديلات",
+                                    "🛡️ Run as Admin to Apply",
+                                )
+                            };
                             if localized_warning_button(ui, &elevate_label, !self.is_busy, &palette)
                                 .clicked()
                             {
@@ -4258,11 +4475,15 @@ impl TweakToolApp {
                             self.open_plan_review(ctx, false);
                         }
 
-                        // Rollback / Restore Button (Warning Accent)
-                        let rollback_label = self.tr_fmt(
-                            "⏮️ استرجاع الإعدادات (Rollback)",
-                            "⏮️ Restore Defaults (Rollback)",
-                        );
+                        // Rollback / Restore Button
+                        let rollback_label = if is_compact {
+                            self.tr_fmt("⏮️ استرجاع", "⏮️ Restore")
+                        } else {
+                            self.tr_fmt(
+                                "⏮️ استرجاع الإعدادات (Rollback)",
+                                "⏮️ Restore Defaults (Rollback)",
+                            )
+                        };
                         let restore_btn = localized_warning_button(
                             ui,
                             &rollback_label,
@@ -4273,41 +4494,32 @@ impl TweakToolApp {
                             self.open_restore_confirm();
                         }
 
-                        // Quick Flush RAM (Secondary Utility)
-                        let flush_label = self.tr_fmt("🧹 تفريغ الرام (Flush RAM)", "🧹 Flush RAM");
-                        if localized_secondary_button(ui, &flush_label, !self.is_busy, &palette)
-                            .clicked()
-                        {
-                            self.start_flush_ram(ctx);
-                        }
-
-                        // Quick Disk Health (Secondary Utility)
-                        let disk_label =
-                            self.tr_fmt("💾 صحة القرص (Disk Health)", "💾 Disk Health");
-                        if localized_secondary_button(ui, &disk_label, !self.is_busy, &palette)
-                            .clicked()
-                        {
-                            self.start_disk_health_check(ctx);
-                        }
-
-                        // Quick HTML Report (Secondary Utility)
-                        let html_label = self.tr_fmt("📊 تقرير HTML", "📊 HTML Report");
-                        if localized_secondary_button(ui, &html_label, !self.is_busy, &palette)
-                            .clicked()
-                        {
-                            self.start_report_export(ctx, true);
-                        }
-
-                        // Quick Text Report (Secondary Utility)
-                        let txt_label = self.tr_fmt("📄 تقرير نصي", "📄 Text Report");
-                        if localized_secondary_button(ui, &txt_label, !self.is_busy, &palette)
-                            .clicked()
-                        {
-                            self.start_report_export(ctx, false);
+                        if is_compact {
+                            let more_label = if self.compact_more_actions_open {
+                                self.tr_fmt("⋯ المزيد ▾", "⋯ More ▾")
+                            } else {
+                                self.tr_fmt("⋯ المزيد ▸", "⋯ More ▸")
+                            };
+                            let resp = localized_button(ui, &more_label);
+                            ui.ctx().accesskit_node_builder(resp.id, |builder| {
+                                builder.set_expanded(self.compact_more_actions_open);
+                            });
+                            if resp.clicked() {
+                                self.compact_more_actions_open = !self.compact_more_actions_open;
+                            }
+                        } else {
+                            render_secondary_actions(ui, self);
                         }
                     });
 
-                    ui.add_space(4.0);
+                    if is_compact && self.compact_more_actions_open {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            render_secondary_actions(ui, self);
+                        });
+                    }
+
+                    ui.add_space(if is_compact { 2.0 } else { 4.0 });
 
                     // Dedicated full-width Status Message Strip — shaped ONCE here from raw unshaped `status_message`
                     let palette = self.palette();
@@ -4320,23 +4532,20 @@ impl TweakToolApp {
                         .last_batch_result
                         .as_ref()
                         .is_some_and(|res| !res.success);
+                    a11y::accessible_status_region(
+                        ui,
+                        "a11y_status_region",
+                        &mut self.status_a11y,
+                        &self.status_message,
+                        self.status_is_error,
+                        self.is_busy,
+                        color,
+                    );
                     if has_batch_errors {
-                        let status_max_w = (ui.available_width() - 180.0).max(160.0);
+                        ui.add_space(2.0);
                         let view_btn_label =
                             self.tr_fmt("📋 عرض نتائج الدفعة", "📋 View Batch Results");
                         layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
-                            ui.scope(|ui| {
-                                ui.set_max_width(status_max_w);
-                                a11y::accessible_status_region(
-                                    ui,
-                                    "a11y_status_region",
-                                    &mut self.status_a11y,
-                                    &self.status_message,
-                                    self.status_is_error,
-                                    self.is_busy,
-                                    color,
-                                );
-                            });
                             if localized_button_styled(ui, &view_btn_label, true, |rt| {
                                 rt.color(egui::Color32::from_rgb(255, 179, 173))
                             })
@@ -4345,169 +4554,176 @@ impl TweakToolApp {
                                 self.show_batch_results_modal = true;
                             }
                         });
-                    } else {
-                        a11y::accessible_status_region(
-                            ui,
-                            "a11y_status_region",
-                            &mut self.status_a11y,
-                            &self.status_message,
-                            self.status_is_error,
-                            self.is_busy,
-                            color,
-                        );
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(if is_compact { 4.0 } else { 6.0 });
                 },
             );
         });
 
         // ---------------- CATEGORY SIDEBAR: 12 Category Tabs (Right in Arabic, Left in English) ----------------
-        layout::side_panel("tabs_panel", self.lang.is_rtl())
-            .resizable(true)
-            .default_width(235.0)
-            .width_range(180.0..=360.0)
-            .show(ctx, |ui| {
-                if any_modal_open {
-                    ui.disable();
-                }
-                let nav_name = raw_text(self.lang, "التنقل بين الفئات", "Category Navigation");
-                let tablist_name = raw_text(self.lang, "قائمة فئات التعديلات", "Tweak Categories");
-                a11y::landmark_region(
-                    ui,
-                    "a11y_landmark_navigation",
-                    Role::Navigation,
-                    nav_name,
-                    |ui| {
-                        a11y::landmark_region(
-                            ui,
-                            "a11y_landmark_tablist",
-                            Role::TabList,
-                            tablist_name,
-                            |ui| {
-                                ui.add_space(8.0);
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        if self.sidebar_open {
+            let (sidebar_default_w, sidebar_range) = if is_compact {
+                let max_w = (screen_size.x * 0.55).max(160.0);
+                let def_w = (screen_size.x * 0.42).clamp(150.0, 210.0).min(max_w);
+                (def_w, 140.0..=max_w)
+            } else {
+                (235.0, 180.0..=360.0)
+            };
+            layout::side_panel("tabs_panel", self.lang.is_rtl())
+                .resizable(true)
+                .default_width(sidebar_default_w)
+                .width_range(sidebar_range)
+                .show(ctx, |ui| {
+                    if any_modal_open {
+                        ui.disable();
+                    }
+                    let nav_name = raw_text(self.lang, "التنقل بين الفئات", "Category Navigation");
+                    let tablist_name =
+                        raw_text(self.lang, "قائمة فئات التعديلات", "Tweak Categories");
+                    a11y::landmark_region(
+                        ui,
+                        "a11y_landmark_navigation",
+                        Role::Navigation,
+                        nav_name,
+                        |ui| {
+                            a11y::landmark_region(
+                                ui,
+                                "a11y_landmark_tablist",
+                                Role::TabList,
+                                tablist_name,
+                                |ui| {
+                                    ui.add_space(8.0);
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
-                                egui::ScrollArea::vertical()
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        let mut tab_ids = [egui::Id::NULL; ActiveTab::ALL.len()];
-                                        let mut tab_rects =
-                                            [egui::Rect::NOTHING; ActiveTab::ALL.len()];
-                                        let mut focused_tab_idx: Option<usize> = None;
+                                    egui::ScrollArea::vertical()
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            let mut tab_ids =
+                                                [egui::Id::NULL; ActiveTab::ALL.len()];
+                                            let mut tab_rects =
+                                                [egui::Rect::NOTHING; ActiveTab::ALL.len()];
+                                            let mut focused_tab_idx: Option<usize> = None;
 
-                                        let palette = self.palette();
-                                        let rtl = self.lang == AppLang::Arabic;
+                                            for (idx, tab) in
+                                                ActiveTab::ALL.iter().copied().enumerate()
+                                            {
+                                                let is_active = self.active_tab == tab;
+                                                let raw_title = tab.title(self.lang);
 
-                                        for (idx, tab) in ActiveTab::ALL.iter().copied().enumerate()
-                                        {
-                                            let is_active = self.active_tab == tab;
-                                            let raw_title = tab.title(self.lang);
+                                                // Show selected count badge for category
+                                                let tab_keys = tab.keys();
+                                                let selected_in_tab = tab_keys
+                                                    .iter()
+                                                    .filter(|k| self.selected_keys.contains(**k))
+                                                    .count();
 
-                                            // Show selected count badge for category
-                                            let tab_keys = tab.keys();
-                                            let selected_in_tab = tab_keys
-                                                .iter()
-                                                .filter(|k| self.selected_keys.contains(**k))
-                                                .count();
-
-                                            let label_text = if rtl {
-                                                if !tab_keys.is_empty() && selected_in_tab > 0 {
-                                                    LocalizedText::shaped(format!(
+                                                let label_text = if self.lang == AppLang::Arabic {
+                                                    if !tab_keys.is_empty() && selected_in_tab > 0 {
+                                                        LocalizedText::shaped(format!(
+                                                            "{} ({})",
+                                                            raw_title, selected_in_tab
+                                                        ))
+                                                    } else {
+                                                        LocalizedText::shaped(raw_title)
+                                                    }
+                                                } else if !tab_keys.is_empty()
+                                                    && selected_in_tab > 0
+                                                {
+                                                    LocalizedText::plain(format!(
                                                         "{} ({})",
                                                         raw_title, selected_in_tab
                                                     ))
                                                 } else {
-                                                    LocalizedText::shaped(raw_title)
-                                                }
-                                            } else if !tab_keys.is_empty() && selected_in_tab > 0 {
-                                                LocalizedText::plain(format!(
-                                                    "{} ({})",
-                                                    raw_title, selected_in_tab
-                                                ))
-                                            } else {
-                                                LocalizedText::plain(raw_title)
-                                            };
+                                                    LocalizedText::plain(raw_title)
+                                                };
 
-                                            let resp = localized_tab(
-                                                ui,
-                                                is_active,
-                                                rtl,
-                                                &palette,
-                                                &label_text,
-                                            );
-                                            tab_ids[idx] = resp.id;
-                                            tab_rects[idx] = resp.rect;
-                                            ui.ctx().data_mut(|d| {
-                                                d.insert_temp(
-                                                    egui::Id::new(("sidebar_tab_id", idx)),
-                                                    resp.id,
+                                                let resp = localized_tab(
+                                                    ui,
+                                                    is_active,
+                                                    self.lang.is_rtl(),
+                                                    &self.palette(),
+                                                    &label_text,
                                                 );
-                                            });
-
-                                            if resp.has_focus() {
-                                                focused_tab_idx = Some(idx);
-                                                ui.memory_mut(|mem| {
-                                                    mem.set_focus_lock_filter(
+                                                tab_ids[idx] = resp.id;
+                                                tab_rects[idx] = resp.rect;
+                                                ui.ctx().data_mut(|d| {
+                                                    d.insert_temp(
+                                                        egui::Id::new(("sidebar_tab_id", idx)),
                                                         resp.id,
-                                                        egui::EventFilter {
-                                                            vertical_arrows: true,
-                                                            ..Default::default()
-                                                        },
                                                     );
                                                 });
+
+                                                if resp.has_focus() {
+                                                    focused_tab_idx = Some(idx);
+                                                    ui.memory_mut(|mem| {
+                                                        mem.set_focus_lock_filter(
+                                                            resp.id,
+                                                            egui::EventFilter {
+                                                                vertical_arrows: true,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                    });
+                                                }
+
+                                                if resp.clicked() {
+                                                    let entering_restore = tab
+                                                        == ActiveTab::Restore
+                                                        && self.active_tab != ActiveTab::Restore;
+                                                    self.active_tab = tab;
+                                                    self.search_query.clear();
+                                                    if entering_restore {
+                                                        self.refresh_snapshots_on_restore_entry(
+                                                            ctx,
+                                                        );
+                                                    }
+                                                }
+                                                ui.add_space(2.0);
                                             }
 
-                                            if resp.clicked() {
-                                                let entering_restore = tab == ActiveTab::Restore
-                                                    && self.active_tab != ActiveTab::Restore;
-                                                self.active_tab = tab;
-                                                self.search_query.clear();
-                                                if entering_restore {
-                                                    self.refresh_snapshots_on_restore_entry(ctx);
-                                                }
-                                            }
-                                            ui.add_space(2.0);
-                                        }
-
-                                        if let Some(focused_idx) = focused_tab_idx {
-                                            let nav_key = ui.input_mut(|input| {
-                                                [
-                                                    egui::Key::ArrowUp,
-                                                    egui::Key::ArrowDown,
-                                                    egui::Key::Home,
-                                                    egui::Key::End,
-                                                ]
-                                                .into_iter()
-                                                .find(|&key| {
-                                                    input.consume_key(egui::Modifiers::NONE, key)
-                                                })
-                                            });
-
-                                            if let Some(next_idx) = nav_key.and_then(|key| {
-                                                ActiveTab::navigate_index(focused_idx, key)
-                                            }) {
-                                                let next_tab = ActiveTab::ALL[next_idx];
-                                                let entering_restore = next_tab
-                                                    == ActiveTab::Restore
-                                                    && self.active_tab != ActiveTab::Restore;
-                                                self.active_tab = next_tab;
-                                                self.search_query.clear();
-                                                if entering_restore {
-                                                    self.refresh_snapshots_on_restore_entry(ctx);
-                                                }
-                                                ui.memory_mut(|mem| {
-                                                    mem.request_focus(tab_ids[next_idx]);
+                                            if let Some(focused_idx) = focused_tab_idx {
+                                                let nav_key = ui.input_mut(|input| {
+                                                    [
+                                                        egui::Key::ArrowUp,
+                                                        egui::Key::ArrowDown,
+                                                        egui::Key::Home,
+                                                        egui::Key::End,
+                                                    ]
+                                                    .into_iter()
+                                                    .find(|&key| {
+                                                        input
+                                                            .consume_key(egui::Modifiers::NONE, key)
+                                                    })
                                                 });
-                                                ui.scroll_to_rect(tab_rects[next_idx], None);
-                                                ui.ctx().request_repaint();
+
+                                                if let Some(next_idx) = nav_key.and_then(|key| {
+                                                    ActiveTab::navigate_index(focused_idx, key)
+                                                }) {
+                                                    let next_tab = ActiveTab::ALL[next_idx];
+                                                    let entering_restore = next_tab
+                                                        == ActiveTab::Restore
+                                                        && self.active_tab != ActiveTab::Restore;
+                                                    self.active_tab = next_tab;
+                                                    self.search_query.clear();
+                                                    if entering_restore {
+                                                        self.refresh_snapshots_on_restore_entry(
+                                                            ctx,
+                                                        );
+                                                    }
+                                                    ui.memory_mut(|mem| {
+                                                        mem.request_focus(tab_ids[next_idx]);
+                                                    });
+                                                    ui.scroll_to_rect(tab_rects[next_idx], None);
+                                                    ui.ctx().request_repaint();
+                                                }
                                             }
-                                        }
-                                    });
-                            },
-                        );
-                    },
-                );
-            });
+                                        });
+                                },
+                            );
+                        },
+                    );
+                });
+        }
 
         // ---------------- CENTRAL PANEL: Search & Tweak Cards ----------------
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -4516,99 +4732,135 @@ impl TweakToolApp {
             }
             let main_name = raw_text(self.lang, "المحتوى الرئيسي والتعديلات", "Main Tweak Content");
             a11y::landmark_region(ui, "a11y_landmark_main", Role::Main, main_name, |ui| {
-                render_pending_restart_banner(
-                    ui,
-                    self.lang,
-                    self.theme,
-                    &mut self.pending_restart_keys,
-                );
-                // Top Toolbar: Search Bar + Select All / Deselect All
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    let search_label = self.tr_fmt("البحث:", "Search:");
-                    let search_hint = self.tr_fmt("🔍 ابحث في التعديلات...", "🔍 Search tweaks...");
-                    localized_labeled_text_edit_singleline(
+                let render_central_controls = |ui: &mut egui::Ui, this: &mut Self| {
+                    render_pending_restart_banner(
                         ui,
-                        &mut self.search_query,
-                        &search_label,
-                        &search_hint,
-                        220.0,
+                        this.lang,
+                        this.theme,
+                        &mut this.pending_restart_keys,
                     );
-
-                    if !self.search_query.is_empty() {
-                        let clear_btn = LocalizedText::new(
-                            "✖",
-                            raw_text(self.lang, "مسح البحث", "Clear search"),
-                        );
-                        if localized_icon_button(ui, &clear_btn).clicked() {
-                            self.search_query.clear();
-                        }
-                    }
-
-                    if self.active_tab != ActiveTab::Restore && self.search_query.is_empty() {
-                        let tab_keys = self.active_tab.keys();
-
-                        let sel_all_text = self.tr_fmt("تحديد الكل", "Select All");
-                        if localized_button(ui, &sel_all_text).clicked() {
-                            self.select_all_in_tab(self.active_tab);
-                        }
-
-                        let desel_all_text = self.tr_fmt("إلغاء التحديد", "Deselect All");
-                        if localized_button(ui, &desel_all_text).clicked() {
-                            for k in tab_keys {
-                                self.selected_keys.remove(*k);
-                            }
-                        }
-
-                        let selected_in_tab = tab_keys
-                            .iter()
-                            .filter(|k| self.selected_keys.contains(**k))
-                            .count();
-                        let tab_len = tab_keys.len();
-                        let stats_badge = self.tr_lazy(
-                            || format!("({} من {} خيار)", selected_in_tab, tab_len),
-                            || format!("({} of {} tweaks)", selected_in_tab, tab_len),
-                        );
-                        localized_colored_label(ui, self.palette().text_muted, &stats_badge);
-                    }
-                });
-
-                // Dedicated Risk-tier filter bar (All / Safe / Caution / Advanced)
-                if self.active_tab != ActiveTab::Restore || !self.search_query.is_empty() {
-                    ui.add_space(4.0);
+                    // Top Toolbar: Search Bar + Select All / Deselect All
+                    ui.add_space(if is_compact { 2.0 } else { 6.0 });
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let filter_lbl = self.tr_fmt("مستوى الخطورة:", "Risk Filter:");
-                        localized_colored_label(ui, self.palette().text_muted, &filter_lbl);
-                        for (variant, ar, en) in [
-                            (RiskFilter::All, "الكل", "All"),
-                            (RiskFilter::Safe, "آمن", "Safe"),
-                            (RiskFilter::Caution, "حذر", "Caution"),
-                            (RiskFilter::Advanced, "متقدم", "Advanced"),
-                        ] {
-                            let chip_label = self.tr_fmt(ar, en);
-                            if localized_selectable_label(
-                                ui,
-                                self.risk_filter == variant,
-                                &chip_label,
-                            )
-                            .clicked()
-                            {
-                                self.risk_filter = variant;
+                        let search_label = this.tr_fmt("البحث:", "Search:");
+                        let search_hint =
+                            this.tr_fmt("🔍 ابحث في التعديلات...", "🔍 Search tweaks...");
+                        let search_w = if is_compact {
+                            (ui.available_width() - 96.0).clamp(110.0, 200.0)
+                        } else {
+                            220.0
+                        };
+                        localized_labeled_text_edit_singleline(
+                            ui,
+                            &mut this.search_query,
+                            &search_label,
+                            &search_hint,
+                            search_w,
+                        );
+
+                        if !this.search_query.is_empty() {
+                            let clear_btn = LocalizedText::new(
+                                "✖",
+                                raw_text(this.lang, "مسح البحث", "Clear search"),
+                            );
+                            if localized_icon_button(ui, &clear_btn).clicked() {
+                                this.search_query.clear();
                             }
+                        }
+
+                        if this.active_tab != ActiveTab::Restore && this.search_query.is_empty() {
+                            let tab_keys = this.active_tab.keys();
+
+                            let sel_all_text = this.tr_fmt("تحديد الكل", "Select All");
+                            if localized_button(ui, &sel_all_text).clicked() {
+                                this.select_all_in_tab(this.active_tab);
+                            }
+
+                            let desel_all_text = this.tr_fmt("إلغاء التحديد", "Deselect All");
+                            if localized_button(ui, &desel_all_text).clicked() {
+                                for k in tab_keys {
+                                    this.selected_keys.remove(*k);
+                                }
+                            }
+
+                            let selected_in_tab = tab_keys
+                                .iter()
+                                .filter(|k| this.selected_keys.contains(**k))
+                                .count();
+                            let tab_len = tab_keys.len();
+                            let stats_badge = this.tr_lazy(
+                                || format!("({} من {} خيار)", selected_in_tab, tab_len),
+                                || format!("({} of {} tweaks)", selected_in_tab, tab_len),
+                            );
+                            localized_colored_label(ui, this.palette().text_muted, &stats_badge);
+                        } else if !this.search_query.trim().is_empty() {
+                            let match_count = this.search_matches().len();
+                            let total_count = catalog_slice().len();
+                            let match_badge = this.tr_lazy(
+                                || format!("({} مطابقة من {})", match_count, total_count),
+                                || {
+                                    if match_count == 1 {
+                                        format!("(1 match of {})", total_count)
+                                    } else {
+                                        format!("({} matches of {})", match_count, total_count)
+                                    }
+                                },
+                            );
+                            localized_colored_label(ui, this.palette().text_muted, &match_badge);
                         }
                     });
+
+                    // Dedicated Risk-tier filter bar (All / Safe / Caution / Advanced)
+                    if this.active_tab != ActiveTab::Restore || !this.search_query.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let filter_lbl = this.tr_fmt("مستوى الخطورة:", "Risk Filter:");
+                            localized_colored_label(ui, this.palette().text_muted, &filter_lbl);
+                            for (variant, ar, en) in [
+                                (RiskFilter::All, "الكل", "All"),
+                                (RiskFilter::Safe, "آمن", "Safe"),
+                                (RiskFilter::Caution, "حذر", "Caution"),
+                                (RiskFilter::Advanced, "متقدم", "Advanced"),
+                            ] {
+                                let chip_label = this.tr_fmt(ar, en);
+                                if localized_selectable_label(
+                                    ui,
+                                    this.risk_filter == variant,
+                                    &chip_label,
+                                )
+                                .clicked()
+                                {
+                                    this.risk_filter = variant;
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(if is_compact { 4.0 } else { 6.0 });
+                    if this.active_tab != ActiveTab::Restore || !this.search_query.trim().is_empty()
+                    {
+                        this.render_live_state_toolbar(ui);
+                    }
+                    ui.separator();
+                    ui.add_space(if is_compact { 4.0 } else { 6.0 });
+                };
+
+                if !is_compact {
+                    render_central_controls(ui, self);
                 }
 
-                ui.add_space(6.0);
-                if self.active_tab != ActiveTab::Restore {
-                    self.render_live_state_toolbar(ui);
-                }
-                ui.separator();
-                ui.add_space(6.0);
-
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let scroll_out = egui::ScrollArea::vertical().show(ui, |ui| {
+                    if is_compact {
+                        render_central_controls(ui, self);
+                    }
                     self.render_content(ui);
+                });
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new("tweak_list_scroll_rect"),
+                        scroll_out.inner_rect,
+                    );
                 });
             });
         });
@@ -4754,9 +5006,9 @@ impl TweakToolApp {
         };
 
         let lang = self.lang;
-        let theme = self.theme;
         let palette = self.palette();
         let screen_rect = ctx.screen_rect();
+
         let applied_count = res.applied_count();
         let failed_count = res.failed_count();
         let skipped_count = res.skipped_count();
@@ -4774,7 +5026,17 @@ impl TweakToolApp {
             && !self.daemon_stopping
             && self.is_admin;
 
-        let modal_width = (screen_rect.width() - 32.0).clamp(480.0, 760.0);
+        let modal_bounds = review_modal::viewport_modal_bounds(
+            screen_rect.size(),
+            egui::vec2(24.0, 24.0),
+            egui::vec2(760.0, 640.0),
+        );
+        let modal_width = modal_bounds.x;
+        let modal_max_height = modal_bounds.y;
+        let rtl = lang.is_rtl();
+        let is_compact_modal = modal_width < 680.0 || modal_max_height < 480.0;
+        let pad_x = if is_compact_modal { 10.0 } else { 16.0 };
+        let pad_y = if is_compact_modal { 8.0 } else { 12.0 };
         let modal_frame = egui::Frame::window(&ctx.style())
             .fill(palette.modal_surface)
             .stroke(egui::Stroke::new(1.0, palette.modal_border))
@@ -4790,8 +5052,6 @@ impl TweakToolApp {
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
 
         let dialog_name = raw_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
-        let title = tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
-        let rtl = lang.is_rtl();
 
         let shell_resp = ModalShell::show(
             ctx,
@@ -4805,31 +5065,34 @@ impl TweakToolApp {
                 header_id_salt: "batch_results_modal_header",
                 dialog_name: dialog_name.to_owned(),
                 close_label: ModalShellConfig::default_close_label(lang),
-                backdrop_color: modal_backdrop_color(theme),
+                backdrop_color: palette.modal_backdrop,
                 window_frame: Some(modal_frame),
                 header_frame: Some(
                     egui::Frame::none()
                         .fill(palette.modal_header_fill)
-                        .inner_margin(egui::Margin::symmetric(16.0, 12.0)),
+                        .inner_margin(egui::Margin::symmetric(pad_x, pad_y)),
                 ),
-                size: ModalSize::Constrained {
-                    min_width: modal_width,
-                    max_width: modal_width,
-                    max_height: None,
-                },
+                viewport_bounds: modal_bounds,
             },
             |ui| {
+                let title = tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
                 localized_heading_styled(ui, &title, 2, |rt| {
                     rt.strong()
                         .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
+                        .size(if is_compact_modal { 14.5 } else { 16.0 })
                         .color(palette.text_primary)
                 });
             },
             |ui| {
+                ui.separator();
+
                 // Summary bar
                 egui::Frame::none()
                     .fill(palette.modal_surface)
-                    .inner_margin(egui::Margin::symmetric(16.0, 10.0))
+                    .inner_margin(egui::Margin::symmetric(
+                        pad_x,
+                        if is_compact_modal { 6.0 } else { 10.0 },
+                    ))
                     .show(ui, |ui| {
                         layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             let applied_lbl = tr_text_lazy(
@@ -4850,40 +5113,76 @@ impl TweakToolApp {
                             localized_label_styled(ui, &applied_lbl, false, |rt| {
                                 rt.strong().color(palette.success_fg)
                             });
-                            ui.colored_label(palette.text_muted, "·");
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("·").color(palette.text_muted),
+                                )
+                                .extend(),
+                            );
                             localized_label_styled(ui, &failed_lbl, false, |rt| {
                                 rt.strong().color(palette.danger_fg)
                             });
-                            ui.colored_label(palette.text_muted, "·");
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("·").color(palette.text_muted),
+                                )
+                                .extend(),
+                            );
                             localized_label_styled(ui, &skipped_lbl, false, |rt| {
                                 rt.strong().color(palette.warning_fg)
                             });
 
+                            if !is_compact_modal && modal_width >= 700.0 {
+                                if let Some(snap_path) = &res.snapshot_path {
+                                    let filename = snap_path
+                                        .file_name()
+                                        .and_then(|f| f.to_str())
+                                        .unwrap_or("snapshot.json");
+                                    let snap_lbl = tr_text_lazy(
+                                        lang,
+                                        || format!("تم حفظ اللقطة: {}", filename),
+                                        || format!("Snapshot saved: {}", filename),
+                                    );
+                                    layout::trailing_controls_row(ui, rtl, |ui| {
+                                        localized_label_styled(ui, &snap_lbl, false, |rt| {
+                                            rt.small().color(palette.text_muted)
+                                        });
+                                    });
+                                }
+                            }
+                        });
+                        if is_compact_modal || modal_width < 700.0 {
                             if let Some(snap_path) = &res.snapshot_path {
                                 let filename = snap_path
                                     .file_name()
                                     .and_then(|f| f.to_str())
                                     .unwrap_or("snapshot.json");
-                                let snap_lbl = tr_text_lazy(
+                                let snap_max_chars =
+                                    ((modal_width - pad_x * 2.0 - 16.0) / 9.5).max(20.0) as usize;
+                                let snap_lbl = tr_text_wrapped(
                                     lang,
-                                    || format!("تم حفظ اللقطة: {}", filename),
-                                    || format!("Snapshot saved: {}", filename),
+                                    &format!("تم حفظ اللقطة: {}", filename),
+                                    &format!("Snapshot saved: {}", filename),
+                                    snap_max_chars,
                                 );
-                                layout::trailing_controls_row(ui, rtl, |ui| {
-                                    localized_label_styled(ui, &snap_lbl, false, |rt| {
-                                        rt.small().color(palette.text_muted)
-                                    });
+                                localized_label_styled(ui, &snap_lbl, true, |rt| {
+                                    rt.small().color(palette.text_muted)
                                 });
                             }
-                        });
+                        }
                     });
 
                 ui.separator();
 
-                // 3-column per-tweak table
+                // 3-column per-tweak table (dynamic height + horizontal scroll on narrow viewports)
+                let footer_reserved = if is_compact_modal { 84.0 } else { 58.0 };
+                let chrome_reserved = if is_compact_modal { 224.0 } else { 196.0 };
+                let table_max_h = (ui.available_height() - footer_reserved - pad_y * 2.0 - 28.0)
+                    .min(modal_max_height - chrome_reserved)
+                    .clamp(56.0, 320.0);
                 egui::Frame::none()
                     .fill(palette.modal_surface)
-                    .inner_margin(egui::Margin::same(16.0))
+                    .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                     .show(ui, |ui| {
                         egui::Frame::none()
                             .fill(palette.inner_card_fill)
@@ -4891,301 +5190,401 @@ impl TweakToolApp {
                             .rounding(egui::Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                             .show(ui, |ui| {
-                                let detail_col_width = (modal_width - 360.0).max(180.0);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("batch_results_table_scroll")
-                                    .max_height(300.0)
-                                    .show(ui, |ui| {
-                                        let table_name = raw_text(
-                                            lang,
-                                            "نتائج تنفيذ الدفعة",
-                                            "Batch Execution Results",
-                                        );
-                                        let row_count = res.results.len() + 1;
-                                        a11y::table_container(
-                                            ui,
-                                            "a11y_batch_results_table",
-                                            table_name,
-                                            row_count,
-                                            3,
-                                            |ui| {
-                                                egui::Grid::new("batch_results_table_grid")
-                                                    .num_columns(3)
-                                                    .spacing([14.0, 10.0])
-                                                    .striped(true)
-                                                    .min_col_width(90.0)
-                                                    .show(ui, |ui| {
-                                                        // Header row
-                                                        let col_tweak =
-                                                            tr_text(lang, "التعديل", "Tweak");
-                                                        let col_status =
-                                                            tr_text(lang, "الحالة", "Status");
-                                                        let col_details =
-                                                            tr_text(lang, "التفاصيل", "Details");
-                                                        a11y::table_row(
-                                                            ui,
-                                                            ("a11y_batch_row", 0usize),
-                                                            0,
-                                                            |ui| {
-                                                                a11y::table_column_header(
-                                                                    ui,
-                                                                    ("a11y_batch_hdr", 0usize),
-                                                                    0,
-                                                                    col_tweak.logical(),
-                                                                    |ui| {
-                                                                        localized_label_styled(
-                                                                            ui,
-                                                                            &col_tweak,
-                                                                            false,
-                                                                            |rt| {
-                                                                                rt.strong().color(
-                                                                                    palette
-                                                                                        .text_muted,
-                                                                                )
-                                                                            },
-                                                                        )
-                                                                    },
-                                                                );
-                                                                a11y::table_column_header(
-                                                                    ui,
-                                                                    ("a11y_batch_hdr", 1usize),
-                                                                    1,
-                                                                    col_status.logical(),
-                                                                    |ui| {
-                                                                        localized_label_styled(
-                                                                            ui,
-                                                                            &col_status,
-                                                                            false,
-                                                                            |rt| {
-                                                                                rt.strong().color(
-                                                                                    palette
-                                                                                        .text_muted,
-                                                                                )
-                                                                            },
-                                                                        )
-                                                                    },
-                                                                );
-                                                                a11y::table_column_header(
-                                                                    ui,
-                                                                    ("a11y_batch_hdr", 2usize),
-                                                                    2,
-                                                                    col_details.logical(),
-                                                                    |ui| {
-                                                                        localized_label_styled(
-                                                                            ui,
-                                                                            &col_details,
-                                                                            false,
-                                                                            |rt| {
-                                                                                rt.strong().color(
-                                                                                    palette
-                                                                                        .text_muted,
-                                                                                )
-                                                                            },
-                                                                        )
-                                                                    },
-                                                                );
-                                                                ui.end_row();
-                                                            },
-                                                        );
+                                let inner_table_w = (modal_width - pad_x * 2.0 - 40.0).max(240.0);
+                                let tweak_col_width = 180.0_f32;
+                                let detail_col_width =
+                                    (inner_table_w - tweak_col_width - 130.0).max(180.0);
+                                if is_compact_modal {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("batch_results_table_scroll")
+                                        .max_height(table_max_h)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            for item in &res.results {
+                                                let tweak_logical = find_tweak(&item.key)
+                                                    .map(|def| {
+                                                        raw_text(lang, def.name_ar, def.name_en)
+                                                    })
+                                                    .unwrap_or(item.key.as_str());
+                                                let badge_text = match item.status {
+                                                    BatchItemStatus::Applied => {
+                                                        tr_text(lang, "تم التطبيق", "Applied")
+                                                    }
+                                                    BatchItemStatus::Failed => {
+                                                        tr_text(lang, "فشل", "Failed")
+                                                    }
+                                                    BatchItemStatus::Skipped => {
+                                                        tr_text(lang, "تم التخطي", "Skipped")
+                                                    }
+                                                };
+                                                let (fg, bg, border) =
+                                                    Self::batch_status_badge_style(
+                                                        palette,
+                                                        item.status,
+                                                    );
+                                                let (detail_logical, detail_color) = match item
+                                                    .status
+                                                {
+                                                    BatchItemStatus::Applied => (
+                                                        raw_text(
+                                                            lang,
+                                                            "تم التطبيق بنجاح",
+                                                            "Applied successfully",
+                                                        ),
+                                                        palette.text_muted,
+                                                    ),
+                                                    BatchItemStatus::Failed => {
+                                                        (item.message.as_str(), palette.danger_fg)
+                                                    }
+                                                    BatchItemStatus::Skipped => (
+                                                        raw_text(
+                                                            lang,
+                                                            "تم التخطي بعد فشل سابق",
+                                                            &item.message,
+                                                        ),
+                                                        palette.text_muted,
+                                                    ),
+                                                };
 
-                                                        // Data rows
-                                                        for (idx, item) in
-                                                            res.results.iter().enumerate()
-                                                        {
-                                                            let row_index = idx + 1;
+                                                localized_wrapped_label_styled(
+                                                    ui,
+                                                    tweak_logical,
+                                                    |rt| rt.strong().color(palette.text_primary),
+                                                );
+                                                egui::Frame::none()
+                                                    .fill(bg)
+                                                    .stroke(egui::Stroke::new(1.0, border))
+                                                    .rounding(egui::Rounding::same(4.0))
+                                                    .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                                                    .show(ui, |ui| {
+                                                        localized_label_styled(
+                                                            ui,
+                                                            &badge_text,
+                                                            false,
+                                                            |rt| rt.small().color(fg),
+                                                        );
+                                                    });
+                                                localized_wrapped_label_styled(
+                                                    ui,
+                                                    detail_logical,
+                                                    |rt| rt.small().color(detail_color),
+                                                );
+                                                ui.separator();
+                                            }
+                                        });
+                                } else {
+                                    egui::ScrollArea::both()
+                                        .id_salt("batch_results_table_scroll")
+                                        .max_height(table_max_h)
+                                        .show(ui, |ui| {
+                                            let table_name = raw_text(
+                                                lang,
+                                                "نتائج تنفيذ الدفعة",
+                                                "Batch Execution Results",
+                                            );
+                                            let row_count = res.results.len() + 1;
+                                            a11y::table_container(
+                                                ui,
+                                                "a11y_batch_results_table",
+                                                table_name,
+                                                row_count,
+                                                3,
+                                                |ui| {
+                                                    egui::Grid::new("batch_results_table_grid")
+                                                        .num_columns(3)
+                                                        .spacing([14.0, 10.0])
+                                                        .striped(true)
+                                                        .min_col_width(90.0)
+                                                        .show(ui, |ui| {
+                                                            // Header row
+                                                            let col_tweak =
+                                                                tr_text(lang, "التعديل", "Tweak");
+                                                            let col_status =
+                                                                tr_text(lang, "الحالة", "Status");
+                                                            let col_details = tr_text(
+                                                                lang,
+                                                                "التفاصيل",
+                                                                "Details",
+                                                            );
                                                             a11y::table_row(
                                                                 ui,
-                                                                ("a11y_batch_row", row_index),
-                                                                row_index,
+                                                                ("a11y_batch_row", 0usize),
+                                                                0,
                                                                 |ui| {
-                                                                    let tweak_name =
-                                                                        find_tweak(&item.key)
-                                                                            .map(|def| {
-                                                                                tr_text(
-                                                                                    lang,
-                                                                                    def.name_ar,
-                                                                                    def.name_en,
-                                                                                )
-                                                                            })
-                                                                            .unwrap_or_else(|| {
-                                                                                LocalizedText::plain(
-                                                                                    item.key
-                                                                                        .clone(),
-                                                                                )
-                                                                            });
-                                                                    a11y::table_cell(
+                                                                    a11y::table_column_header(
                                                                         ui,
-                                                                        (
-                                                                            "a11y_batch_cell",
-                                                                            row_index,
-                                                                            0usize,
-                                                                        ),
-                                                                        row_index,
+                                                                        ("a11y_batch_hdr", 0usize),
                                                                         0,
-                                                                        tweak_name.logical(),
+                                                                        col_tweak.logical(),
                                                                         |ui| {
                                                                             localized_label_styled(
                                                                                 ui,
-                                                                                &tweak_name,
+                                                                                &col_tweak,
                                                                                 false,
                                                                                 |rt| {
                                                                                     rt.strong()
                                                                                         .color(
                                                                                             palette
-                                                                                                .text_primary,
+                                                                                                .text_muted,
                                                                                         )
                                                                                 },
                                                                             )
                                                                         },
                                                                     );
-
-                                                                    // Status badge pill
-                                                                    let badge_text =
-                                                                        match item.status {
-                                                                            BatchItemStatus::Applied => {
-                                                                                tr_text(
-                                                                                    lang,
-                                                                                    "تم التطبيق",
-                                                                                    "Applied",
-                                                                                )
-                                                                            }
-                                                                            BatchItemStatus::Failed => {
-                                                                                tr_text(
-                                                                                    lang,
-                                                                                    "فشل",
-                                                                                    "Failed",
-                                                                                )
-                                                                            }
-                                                                            BatchItemStatus::Skipped => {
-                                                                                tr_text(
-                                                                                    lang,
-                                                                                    "تم التخطي",
-                                                                                    "Skipped",
-                                                                                )
-                                                                            }
-                                                                        };
-                                                                    let (fg, bg, border) =
-                                                                        Self::batch_status_badge_style(
-                                                                            palette,
-                                                                            item.status,
-                                                                        );
-
-                                                                    a11y::table_cell(
+                                                                    a11y::table_column_header(
                                                                         ui,
-                                                                        (
-                                                                            "a11y_batch_cell",
-                                                                            row_index,
-                                                                            1usize,
-                                                                        ),
-                                                                        row_index,
+                                                                        ("a11y_batch_hdr", 1usize),
                                                                         1,
-                                                                        badge_text.logical(),
+                                                                        col_status.logical(),
                                                                         |ui| {
-                                                                            egui::Frame::none()
-                                                                                .fill(bg)
-                                                                                .stroke(
-                                                                                    egui::Stroke::new(
-                                                                                        1.0, border,
-                                                                                    ),
-                                                                                )
-                                                                                .rounding(
-                                                                                    egui::Rounding::same(
-                                                                                        4.0,
-                                                                                    ),
-                                                                                )
-                                                                                .inner_margin(
-                                                                                    egui::Margin::symmetric(
-                                                                                        8.0, 2.0,
-                                                                                    ),
-                                                                                )
-                                                                                .show(ui, |ui| {
-                                                                                    localized_label_styled(
+                                                                            localized_label_styled(
+                                                                                ui,
+                                                                                &col_status,
+                                                                                false,
+                                                                                |rt| {
+                                                                                    rt.strong()
+                                                                                        .color(
+                                                                                            palette
+                                                                                                .text_muted,
+                                                                                        )
+                                                                                },
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                    a11y::table_column_header(
+                                                                        ui,
+                                                                        ("a11y_batch_hdr", 2usize),
+                                                                        2,
+                                                                        col_details.logical(),
+                                                                        |ui| {
+                                                                            localized_label_styled(
+                                                                                ui,
+                                                                                &col_details,
+                                                                                false,
+                                                                                |rt| {
+                                                                                    rt.strong()
+                                                                                        .color(
+                                                                                            palette
+                                                                                                .text_muted,
+                                                                                        )
+                                                                                },
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                    ui.end_row();
+                                                                },
+                                                            );
+
+                                                            // Data rows
+                                                            for (idx, item) in
+                                                                res.results.iter().enumerate()
+                                                            {
+                                                                let row_index = idx + 1;
+                                                                a11y::table_row(
+                                                                    ui,
+                                                                    ("a11y_batch_row", row_index),
+                                                                    row_index,
+                                                                    |ui| {
+                                                                        let tweak_logical =
+                                                                            find_tweak(&item.key)
+                                                                                .map(|def| {
+                                                                                    raw_text(
+                                                                                        lang,
+                                                                                        def.name_ar,
+                                                                                        def.name_en,
+                                                                                    )
+                                                                                })
+                                                                                .unwrap_or(
+                                                                                    item.key
+                                                                                        .as_str(),
+                                                                                );
+                                                                        a11y::table_cell(
+                                                                            ui,
+                                                                            (
+                                                                                "a11y_batch_cell",
+                                                                                row_index,
+                                                                                0usize,
+                                                                            ),
+                                                                            row_index,
+                                                                            0,
+                                                                            tweak_logical,
+                                                                            |ui| {
+                                                                                ui.scope(|ui| {
+                                                                                    ui.set_max_width(
+                                                                                        tweak_col_width,
+                                                                                    );
+                                                                                    localized_wrapped_label_styled(
                                                                                         ui,
-                                                                                        &badge_text,
-                                                                                        false,
+                                                                                        tweak_logical,
                                                                                         |rt| {
-                                                                                            rt.small()
+                                                                                            rt.strong()
                                                                                                 .color(
-                                                                                                    fg,
+                                                                                                    palette
+                                                                                                        .text_primary,
                                                                                                 )
                                                                                         },
                                                                                     );
                                                                                 })
                                                                                 .response
-                                                                        },
-                                                                    );
+                                                                            },
+                                                                        );
 
-                                                                    // Details column
-                                                                    let (
-                                                                        detail_logical,
-                                                                        detail_color,
-                                                                    ) = match item.status {
-                                                                        BatchItemStatus::Applied => {
-                                                                            (
-                                                                                raw_text(
-                                                                                    lang,
-                                                                                    "تم التطبيق بنجاح",
-                                                                                    "Applied successfully",
-                                                                                ),
-                                                                                palette.text_muted,
-                                                                            )
-                                                                        }
-                                                                        BatchItemStatus::Failed => {
-                                                                            (
-                                                                                item.message
-                                                                                    .as_str(),
-                                                                                palette.danger_fg,
-                                                                            )
-                                                                        }
-                                                                        BatchItemStatus::Skipped => {
-                                                                            (
-                                                                                raw_text(
-                                                                                    lang,
-                                                                                    "تم التخطي بعد فشل سابق",
-                                                                                    &item.message,
-                                                                                ),
-                                                                                palette.text_muted,
-                                                                            )
-                                                                        }
-                                                                    };
+                                                                        // Status badge pill
+                                                                        let badge_text =
+                                                                            match item.status {
+                                                                                BatchItemStatus::Applied => {
+                                                                                    tr_text(
+                                                                                        lang,
+                                                                                        "تم التطبيق",
+                                                                                        "Applied",
+                                                                                    )
+                                                                                }
+                                                                                BatchItemStatus::Failed => {
+                                                                                    tr_text(
+                                                                                        lang,
+                                                                                        "فشل",
+                                                                                        "Failed",
+                                                                                    )
+                                                                                }
+                                                                                BatchItemStatus::Skipped => {
+                                                                                    tr_text(
+                                                                                        lang,
+                                                                                        "تم التخطي",
+                                                                                        "Skipped",
+                                                                                    )
+                                                                                }
+                                                                            };
+                                                                        let (fg, bg, border) =
+                                                                            Self::batch_status_badge_style(
+                                                                                palette,
+                                                                                item.status,
+                                                                            );
 
-                                                                    a11y::table_cell(
-                                                                        ui,
-                                                                        (
-                                                                            "a11y_batch_cell",
+                                                                        a11y::table_cell(
+                                                                            ui,
+                                                                            (
+                                                                                "a11y_batch_cell",
+                                                                                row_index,
+                                                                                1usize,
+                                                                            ),
                                                                             row_index,
-                                                                            2usize,
-                                                                        ),
-                                                                        row_index,
-                                                                        2,
-                                                                        detail_logical,
-                                                                        |ui| {
-                                                                            ui.scope(|ui| {
-                                                                                ui.set_max_width(
-                                                                                    detail_col_width,
-                                                                                );
-                                                                                localized_wrapped_label_styled(
-                                                                                    ui,
-                                                                                    detail_logical,
-                                                                                    |rt| {
-                                                                                        rt.color(
-                                                                                            detail_color,
-                                                                                        )
-                                                                                    },
-                                                                                );
-                                                                            })
-                                                                            .response
-                                                                        },
-                                                                    );
+                                                                            1,
+                                                                            badge_text.logical(),
+                                                                            |ui| {
+                                                                                egui::Frame::none()
+                                                                                    .fill(bg)
+                                                                                    .stroke(
+                                                                                        egui::Stroke::new(
+                                                                                            1.0,
+                                                                                            border,
+                                                                                        ),
+                                                                                    )
+                                                                                    .rounding(
+                                                                                        egui::Rounding::same(
+                                                                                            4.0,
+                                                                                        ),
+                                                                                    )
+                                                                                    .inner_margin(
+                                                                                        egui::Margin::symmetric(
+                                                                                            8.0,
+                                                                                            2.0,
+                                                                                        ),
+                                                                                    )
+                                                                                    .show(
+                                                                                        ui,
+                                                                                        |ui| {
+                                                                                            localized_label_styled(
+                                                                                                ui,
+                                                                                                &badge_text,
+                                                                                                false,
+                                                                                                |rt| {
+                                                                                                    rt.small()
+                                                                                                        .color(
+                                                                                                            fg,
+                                                                                                        )
+                                                                                                },
+                                                                                            );
+                                                                                        },
+                                                                                    )
+                                                                                    .response
+                                                                            },
+                                                                        );
 
-                                                                    ui.end_row();
-                                                                },
-                                                            );
-                                                        }
-                                                    });
-                                            },
-                                        );
-                                    });
+                                                                        // Details column
+                                                                        let (
+                                                                            detail_logical,
+                                                                            detail_color,
+                                                                        ) = match item.status {
+                                                                            BatchItemStatus::Applied => {
+                                                                                (
+                                                                                    raw_text(
+                                                                                        lang,
+                                                                                        "تم التطبيق بنجاح",
+                                                                                        "Applied successfully",
+                                                                                    ),
+                                                                                    palette
+                                                                                        .text_muted,
+                                                                                )
+                                                                            }
+                                                                            BatchItemStatus::Failed => {
+                                                                                (
+                                                                                    item.message
+                                                                                        .as_str(),
+                                                                                    palette
+                                                                                        .danger_fg,
+                                                                                )
+                                                                            }
+                                                                            BatchItemStatus::Skipped => {
+                                                                                (
+                                                                                    raw_text(
+                                                                                        lang,
+                                                                                        "تم التخطي بعد فشل سابق",
+                                                                                        &item.message,
+                                                                                    ),
+                                                                                    palette
+                                                                                        .text_muted,
+                                                                                )
+                                                                            }
+                                                                        };
+
+                                                                        a11y::table_cell(
+                                                                            ui,
+                                                                            (
+                                                                                "a11y_batch_cell",
+                                                                                row_index,
+                                                                                2usize,
+                                                                            ),
+                                                                            row_index,
+                                                                            2,
+                                                                            detail_logical,
+                                                                            |ui| {
+                                                                                ui.scope(|ui| {
+                                                                                    ui.set_max_width(
+                                                                                        detail_col_width,
+                                                                                    );
+                                                                                    localized_wrapped_label_styled(
+                                                                                        ui,
+                                                                                        detail_logical,
+                                                                                        |rt| {
+                                                                                            rt.color(
+                                                                                                detail_color,
+                                                                                            )
+                                                                                        },
+                                                                                    );
+                                                                                })
+                                                                                .response
+                                                                            },
+                                                                        );
+
+                                                                        ui.end_row();
+                                                                    },
+                                                                );
+                                                            }
+                                                        });
+                                                },
+                                            );
+                                        });
+                                }
                             });
                     });
 
@@ -5194,43 +5593,35 @@ impl TweakToolApp {
                 // Footer action bar
                 egui::Frame::none()
                     .fill(palette.modal_header_fill)
-                    .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+                    .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                     .show(ui, |ui| {
-                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
-                            let copy_label = if recently_copied {
-                                tr_text(lang, "✓ تم النسخ إلى الحافظة", "✓ Copied to Clipboard")
-                            } else {
-                                tr_text(lang, "📋 نسخ تقرير التشخيص", "📋 Copy Diagnostic Report")
-                            };
-                            if localized_button_styled(ui, &copy_label, true, |rt| {
-                                rt.color(palette.text_primary)
-                            })
-                            .clicked()
-                            {
-                                copy_clicked = true;
-                            }
+                        let copy_label = if recently_copied {
+                            tr_text(lang, "✓ تم النسخ إلى الحافظة", "✓ Copied to Clipboard")
+                        } else {
+                            tr_text(lang, "📋 نسخ تقرير التشخيص", "📋 Copy Diagnostic Report")
+                        };
+                        let retry_count = remaining_keys.len();
+                        let retry_label = tr_text_lazy(
+                            lang,
+                            || format!("إعادة محاولة المتبقي ({})", retry_count),
+                            || format!("Retry Remaining ({})", retry_count),
+                        );
+                        let rollback_count = rollback_keys.len();
+                        let rollback_label = tr_text_lazy(
+                            lang,
+                            || format!("التراجع عن التغييرات ({})", rollback_count),
+                            || format!("Undo Changes ({})", rollback_count),
+                        );
 
-                            layout::trailing_controls_row(ui, rtl, |ui| {
-                                let retry_count = remaining_keys.len();
-                                let retry_label = tr_text_lazy(
-                                    lang,
-                                    || format!("إعادة محاولة المتبقي ({})", retry_count),
-                                    || format!("Retry Remaining ({})", retry_count),
-                                );
-                                if localized_button_styled(ui, &retry_label, can_retry, |rt| {
-                                    rt.strong().color(palette.success_fg)
+                        if is_compact_modal {
+                            layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                                if localized_button_styled(ui, &copy_label, true, |rt| {
+                                    rt.color(palette.text_primary)
                                 })
                                 .clicked()
                                 {
-                                    retry_clicked = true;
+                                    copy_clicked = true;
                                 }
-
-                                let rollback_count = rollback_keys.len();
-                                let rollback_label = tr_text_lazy(
-                                    lang,
-                                    || format!("التراجع عن التغييرات ({})", rollback_count),
-                                    || format!("Undo Changes ({})", rollback_count),
-                                );
                                 if localized_button_styled(
                                     ui,
                                     &rollback_label,
@@ -5241,8 +5632,46 @@ impl TweakToolApp {
                                 {
                                     rollback_clicked = true;
                                 }
+                                if localized_button_styled(ui, &retry_label, can_retry, |rt| {
+                                    rt.strong().color(palette.success_fg)
+                                })
+                                .clicked()
+                                {
+                                    retry_clicked = true;
+                                }
                             });
-                        });
+                        } else {
+                            layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                                if localized_button_styled(ui, &copy_label, true, |rt| {
+                                    rt.color(palette.text_primary)
+                                })
+                                .clicked()
+                                {
+                                    copy_clicked = true;
+                                }
+
+                                layout::trailing_controls_row(ui, rtl, |ui| {
+                                    if localized_button_styled(ui, &retry_label, can_retry, |rt| {
+                                        rt.strong().color(palette.success_fg)
+                                    })
+                                    .clicked()
+                                    {
+                                        retry_clicked = true;
+                                    }
+
+                                    if localized_button_styled(
+                                        ui,
+                                        &rollback_label,
+                                        can_rollback,
+                                        |rt| rt.color(palette.danger_fg),
+                                    )
+                                    .clicked()
+                                    {
+                                        rollback_clicked = true;
+                                    }
+                                });
+                            });
+                        }
                     });
             },
         );
@@ -5267,21 +5696,23 @@ impl TweakToolApp {
         if self.profile_diff_modal.is_none() {
             return;
         }
-
         let lang = self.lang;
-        let theme = self.theme;
         let palette = self.palette();
         let screen = ctx.screen_rect();
-        let modal_w = (screen.width() - 32.0).clamp(360.0, 920.0);
-        let modal_h = (screen.height() - 48.0).clamp(320.0, 680.0);
+        let modal_bounds = review_modal::viewport_modal_bounds(
+            screen.size(),
+            egui::vec2(24.0, 24.0),
+            egui::vec2(920.0, 680.0),
+        );
+        let modal_w = modal_bounds.x;
+        let modal_h = modal_bounds.y;
+        let is_compact_modal = modal_w < 700.0 || modal_h < 520.0;
 
         let mut close_requested = false;
         let mut load_requested = false;
 
         if let Some(state) = self.profile_diff_modal.as_mut() {
             let dialog_name = raw_text(lang, "معاينة فروق ملف التعديلات", "Profile Diff Preview");
-            let title = tr_text(lang, "معاينة فروق ملف التعديلات", "Profile Diff Preview");
-
             let shell_resp = ModalShell::show(
                 ctx,
                 &mut self.modal_focus,
@@ -5294,7 +5725,7 @@ impl TweakToolApp {
                     header_id_salt: "profile_diff_modal_header",
                     dialog_name: dialog_name.to_owned(),
                     close_label: ModalShellConfig::default_close_label(lang),
-                    backdrop_color: modal_backdrop_color(theme),
+                    backdrop_color: palette.modal_backdrop,
                     window_frame: Some(
                         egui::Frame::window(&ctx.style())
                             .fill(palette.modal_surface)
@@ -5303,23 +5734,26 @@ impl TweakToolApp {
                     header_frame: Some(
                         egui::Frame::none()
                             .fill(palette.modal_header_fill)
-                            .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+                            .inner_margin(egui::Margin::same(8.0)),
                     ),
-                    size: ModalSize::Fixed(egui::vec2(modal_w, modal_h)),
+                    viewport_bounds: modal_bounds,
                 },
                 |ui| {
-                    localized_heading_level(ui, &title, 2);
+                    let title = raw_text(lang, "معاينة فروق ملف التعديلات", "Profile Diff Preview");
+                    ui.set_max_width((modal_w - 60.0).max(1.0));
+                    localized_wrapped_heading_styled(ui, title, 2, |rt| rt.strong());
                 },
                 |ui| {
-                    ui.add_space(4.0);
-
-                    // Profile path + SHA-256 verification badge + summary stats
-                    let report = &state.payload.report;
-                    let path_str = report
-                        .profile_path
-                        .as_deref()
-                        .unwrap_or("<in-memory profile>");
-                    ui.horizontal_wrapped(|ui| {
+                    let outer_body_h = (ui.available_height() - 68.0)
+                        .min(modal_h - 116.0)
+                        .max(72.0);
+                    let mut render_profile_diff_body = |ui: &mut egui::Ui| {
+                        // Profile path + SHA-256 verification badge + summary stats
+                        let report = &state.payload.report;
+                        let path_str = report
+                            .profile_path
+                            .as_deref()
+                            .unwrap_or("<in-memory profile>");
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(path_str)
@@ -5362,119 +5796,111 @@ impl TweakToolApp {
                             ),
                         };
                         localized_colored_label(ui, badge_color, &badge_text);
-                    });
 
-                    ui.add_space(2.0);
-                    let summary = tr_text_lazy(
-                        lang,
-                        || {
-                            format!(
-                                "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
-                                report.total_options, report.changes_count, report.unchanged_count
-                            )
-                        },
-                        || {
-                            format!(
-                                "{} options | {} registry changes | {} already match",
-                                report.total_options, report.changes_count, report.unchanged_count
-                            )
-                        },
-                    );
-                    localized_colored_label(ui, palette.text_muted, &summary);
-
-                    let retired_count = state
-                        .payload
-                        .validated_keys
-                        .iter()
-                        .filter(|k| Self::is_retired_key(k))
-                        .count();
-                    if retired_count > 0 {
-                        let notice_ar = format!(
-                            "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
-                            retired_count
-                        );
-                        let notice_en = format!(
-                            "Note: {} retired option(s) will be skipped when loading into selection.",
-                            retired_count
-                        );
-                        localized_wrapped_label_styled(
-                            ui,
-                            raw_text(lang, &notice_ar, &notice_en),
-                            |rt| rt.color(palette.warning_fg),
-                        );
-                    }
-
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    // Compact filter toolbar: Changes Only / All toggle + search input
-                    ui.horizontal_wrapped(|ui| {
-                        let changes_only_lbl = tr_text(lang, "التغييرات فقط", "Changes Only");
-                        if localized_selectable_label(ui, state.changes_only, &changes_only_lbl)
-                            .clicked()
-                        {
-                            state.changes_only = true;
-                        }
-
-                        let all_lbl = tr_text(lang, "الكل", "All");
-                        if localized_selectable_label(ui, !state.changes_only, &all_lbl).clicked() {
-                            state.changes_only = false;
-                        }
-
-                        ui.add_space(8.0);
-
-                        let filter_label = tr_text(lang, "تصفية:", "Filter:");
-                        let filter_hint = tr_text(
+                        ui.add_space(2.0);
+                        let summary = tr_text_lazy(
                             lang,
-                            "تصفية حسب المفتاح أو مسار السجل...",
-                            "Filter by key or registry path...",
+                            || {
+                                format!(
+                                    "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
+                                    report.total_options,
+                                    report.changes_count,
+                                    report.unchanged_count
+                                )
+                            },
+                            || {
+                                format!(
+                                    "{} options | {} registry changes | {} already match",
+                                    report.total_options,
+                                    report.changes_count,
+                                    report.unchanged_count
+                                )
+                            },
                         );
-                        let search_w = (modal_w - 320.0).clamp(160.0, 260.0);
-                        localized_labeled_text_edit_singleline(
-                            ui,
-                            &mut state.filter_query,
-                            &filter_label,
-                            &filter_hint,
-                            search_w,
-                        );
-                        if !state.filter_query.is_empty() {
-                            let clear_lbl = LocalizedText::new(
-                                "✖",
-                                raw_text(lang, "مسح التصفية", "Clear filter"),
+                        localized_colored_label(ui, palette.text_muted, &summary);
+
+                        let retired_count = state
+                            .payload
+                            .validated_keys
+                            .iter()
+                            .filter(|k| Self::is_retired_key(k))
+                            .count();
+                        if retired_count > 0 {
+                            let notice_ar = format!(
+                                "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
+                                retired_count
                             );
-                            if localized_icon_button(ui, &clear_lbl).clicked() {
-                                state.filter_query.clear();
-                            }
+                            let notice_en = format!(
+                                "Note: {} retired option(s) will be skipped when loading into selection.",
+                                retired_count
+                            );
+                            localized_wrapped_label_styled(
+                                ui,
+                                raw_text(lang, &notice_ar, &notice_en),
+                                |rt| rt.color(palette.warning_fg),
+                            );
                         }
-                    });
 
-                    ui.add_space(6.0);
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
 
-                    // Scrollable diff rows + Non-Registry Operations
-                    let scroll_max_h = (modal_h - 240.0).max(110.0);
-                    let query_lower = state.filter_query.trim().to_ascii_lowercase();
-                    egui::ScrollArea::vertical()
-                        .id_salt("profile_diff_scroll")
-                        .max_height(scroll_max_h)
-                        .show(ui, |ui| {
-                            let mut shown_rows = 0usize;
-                            for item in &report.items {
-                                if state.changes_only && !item.will_change {
-                                    continue;
+                        // Compact filter toolbar: Changes Only / All toggle + search input
+                        ui.horizontal_wrapped(|ui| {
+                            let changes_only_lbl = tr_text(lang, "التغييرات فقط", "Changes Only");
+                            if localized_selectable_label(ui, state.changes_only, &changes_only_lbl)
+                                .clicked()
+                            {
+                                state.changes_only = true;
+                            }
+
+                            let all_lbl = tr_text(lang, "الكل", "All");
+                            if localized_selectable_label(ui, !state.changes_only, &all_lbl)
+                                .clicked()
+                            {
+                                state.changes_only = false;
+                            }
+
+                            ui.add_space(8.0);
+
+                            let filter_label = tr_text(lang, "تصفية:", "Filter:");
+                            let filter_hint = tr_text(
+                                lang,
+                                "تصفية باسم التعديل أو المفتاح أو المسار...",
+                                "Filter by tweak name, key, or path...",
+                            );
+                            let search_w = (modal_w - 260.0).clamp(110.0, 260.0);
+                            localized_labeled_text_edit_singleline(
+                                ui,
+                                &mut state.filter_query,
+                                &filter_label,
+                                &filter_hint,
+                                search_w,
+                            );
+                            if !state.filter_query.is_empty() {
+                                let clear_lbl = LocalizedText::new(
+                                    "✖",
+                                    raw_text(lang, "مسح التصفية", "Clear filter"),
+                                );
+                                if localized_icon_button(ui, &clear_lbl).clicked() {
+                                    state.filter_query.clear();
                                 }
-                                if !query_lower.is_empty() {
-                                    let matches = item
-                                        .tweak_key
-                                        .to_ascii_lowercase()
-                                        .contains(&query_lower)
-                                        || item.path.to_ascii_lowercase().contains(&query_lower)
-                                        || item.name.to_ascii_lowercase().contains(&query_lower);
-                                    if !matches {
-                                        continue;
-                                    }
-                                }
-                                shown_rows += 1;
+                            }
+                        });
+
+                        ui.add_space(6.0);
+
+                        // Keep #68's normalized bilingual predicate in both viewport layouts.
+                        let reserved_h = if retired_count > 0 { 260.0 } else { 230.0 };
+                        let scroll_max_h = (modal_h - reserved_h).max(56.0);
+                        let filtered_items = review_modal::filter_diff_items(
+                            report,
+                            state.changes_only,
+                            &state.filter_query,
+                        );
+                        let render_rows = |ui: &mut egui::Ui| {
+                            let shown_rows = filtered_items.len();
+                            for item in &filtered_items {
                                 let cur_str = match &item.current_value {
                                     Some(v) => v.to_string(),
                                     None => "<Not Set>".to_string(),
@@ -5492,46 +5918,47 @@ impl TweakToolApp {
 
                                 sub_card_frame(&palette).show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(tag)
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(tag)
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(accent),
+                                            )
+                                            .extend(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&item.tweak_key)
+                                                    .monospace()
+                                                    .strong(),
+                                            )
+                                            .extend(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "{} -> {}",
+                                                    cur_str, item.proposed_value
+                                                ))
                                                 .monospace()
-                                                .strong()
                                                 .color(accent),
+                                            )
+                                            .extend(),
                                         );
-                                        ui.label(
-                                            egui::RichText::new(&item.tweak_key)
-                                                .monospace()
-                                                .strong(),
-                                        );
-                                        ui.label(
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
                                             egui::RichText::new(format!(
-                                                "{} -> {}",
-                                                cur_str, item.proposed_value
+                                                "{}  ·  {}",
+                                                item.path, val_name
                                             ))
                                             .monospace()
-                                            .color(accent),
-                                        );
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&item.path)
-                                                    .monospace()
-                                                    .small()
-                                                    .color(palette.text_muted),
-                                            )
-                                            .wrap(),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(val_name)
-                                                    .monospace()
-                                                    .small()
-                                                    .color(palette.info_fg),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
+                                            .small()
+                                            .color(palette.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
                                 });
                                 ui.add_space(4.0);
                             }
@@ -5571,6 +5998,24 @@ impl TweakToolApp {
                                     }
                                 });
                             }
+                        };
+
+                        if is_compact_modal {
+                            render_rows(ui);
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("profile_diff_scroll")
+                                .max_height(scroll_max_h)
+                                .show(ui, render_rows);
+                        }
+                    };
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("profile_diff_outer_body_scroll")
+                        .max_height(outer_body_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            render_profile_diff_body(ui);
                         });
 
                     ui.add_space(6.0);
@@ -5602,9 +6047,7 @@ impl TweakToolApp {
                     );
                 },
             );
-            if shell_resp.closed {
-                close_requested = true;
-            }
+            close_requested |= shell_resp.closed;
         }
 
         if load_requested {
@@ -5625,34 +6068,197 @@ impl eframe::App for TweakToolApp {
     }
 }
 
-impl TweakToolApp {
-    fn render_content(&mut self, ui: &mut egui::Ui) {
-        let catalog = catalog_slice();
+pub(crate) fn tweak_matches_normalized_query(
+    def: &TweakDefinition,
+    normalized_query: &str,
+) -> bool {
+    if normalized_query.is_empty() {
+        return true;
+    }
+    bidi::normalize_search_text(def.key).contains(normalized_query)
+        || bidi::normalize_search_text(def.name_en).contains(normalized_query)
+        || bidi::normalize_search_text(def.name_ar).contains(normalized_query)
+        || bidi::normalize_search_text(def.description_en).contains(normalized_query)
+        || bidi::normalize_search_text(def.description_ar).contains(normalized_query)
+}
 
-        // 1. Search Mode: display matching tweaks across all categories
-        if !self.search_query.trim().is_empty() {
-            let query = self.search_query.trim().to_lowercase();
-            let matches: Vec<_> = catalog
-                .iter()
-                .filter(|t| {
-                    self.risk_filter.matches(t.risk_tier)
+impl TweakToolApp {
+    /// Returns catalog tweaks matching `search_query` and `risk_filter` (before `live_state_filter`),
+    /// shared by both search rendering and the live-state toolbar counters.
+    pub(crate) fn search_matches_before_live_filter(&self) -> Vec<&'static TweakDefinition> {
+        let normalized_query = bidi::normalize_search_text(&self.search_query);
+        catalog_slice()
+            .iter()
+            .filter(|t| {
+                self.risk_filter.matches(t.risk_tier)
+                    && tweak_matches_normalized_query(t, &normalized_query)
+            })
+            .collect()
+    }
+
+    /// Returns catalog tweaks matching `search_query`, `risk_filter`, and `live_state_filter`.
+    pub(crate) fn search_matches(&self) -> Vec<&'static TweakDefinition> {
+        self.search_matches_before_live_filter()
+            .into_iter()
+            .filter(|t| {
+                self.live_state_filter
+                    .matches(self.effective_live_status(t.key))
+            })
+            .collect()
+    }
+
+    /// Resets search query, risk filter, and live-state filter back to defaults.
+    pub fn reset_all_filters(&mut self) {
+        self.search_query.clear();
+        self.risk_filter = RiskFilter::All;
+        self.live_state_filter = LiveStateFilter::All;
+    }
+
+    /// Counts tweaks matching active `risk_filter` and `live_state_filter` across tabs other than `self.active_tab`.
+    pub fn count_matching_tweaks_in_other_tabs(&self) -> usize {
+        ActiveTab::ALL
+            .iter()
+            .filter(|&&tab| tab != self.active_tab && tab != ActiveTab::Restore)
+            .flat_map(|tab| tab.keys().iter().copied())
+            .filter(|key| {
+                find_tweak(key).is_some_and(|def| {
+                    self.risk_filter.matches(def.risk_tier)
                         && self
                             .live_state_filter
-                            .matches(self.effective_live_status(t.key))
-                        && (t.key.to_lowercase().contains(&query)
-                            || t.name_en.to_lowercase().contains(&query)
-                            || t.name_ar.contains(&query)
-                            || t.description_en.to_lowercase().contains(&query)
-                            || t.description_ar.contains(&query))
+                            .matches(self.effective_live_status(def.key))
                 })
-                .collect();
+            })
+            .count()
+    }
+
+    fn active_filters_summary(&self) -> String {
+        let mut parts_ar: Vec<String> = Vec::new();
+        let mut parts_en: Vec<String> = Vec::new();
+
+        let trimmed_query = self.search_query.trim();
+        if !trimmed_query.is_empty() {
+            parts_ar.push(format!("البحث: \"{}\"", trimmed_query));
+            parts_en.push(format!("Search: \"{}\"", trimmed_query));
+        }
+
+        if self.risk_filter != RiskFilter::All {
+            let (ar, en) = match self.risk_filter {
+                RiskFilter::All => ("الكل", "All"),
+                RiskFilter::Safe => ("آمن", "Safe"),
+                RiskFilter::Caution => ("حذر", "Caution"),
+                RiskFilter::Advanced => ("متقدم", "Advanced"),
+            };
+            parts_ar.push(format!("الخطورة: {}", ar));
+            parts_en.push(format!("Risk: {}", en));
+        }
+
+        if self.live_state_filter != LiveStateFilter::All {
+            let (ar, en) = match self.live_state_filter {
+                LiveStateFilter::All => ("الكل", "All"),
+                LiveStateFilter::Active => ("مطبّق", "Active"),
+                LiveStateFilter::Inactive => ("غير مطبّق", "Inactive"),
+                LiveStateFilter::Blocked => ("محظور/خطأ", "Blocked"),
+                LiveStateFilter::ActionOnly => ("إجراء فقط", "Action Only"),
+                LiveStateFilter::Unscanned => ("غير مفحوص", "Unscanned"),
+            };
+            parts_ar.push(format!("الحالة: {}", ar));
+            parts_en.push(format!("Status: {}", en));
+        }
+
+        let ar_summary = if parts_ar.is_empty() {
+            "الفلاتر النشطة: لا يوجد".to_string()
+        } else {
+            format!("الفلاتر النشطة: {}", parts_ar.join(" • "))
+        };
+        let en_summary = if parts_en.is_empty() {
+            "Active filters: None".to_string()
+        } else {
+            format!("Active filters: {}", parts_en.join(" • "))
+        };
+
+        if self.lang == AppLang::Arabic {
+            ar_summary
+        } else {
+            en_summary
+        }
+    }
+
+    fn render_empty_filter_state(&mut self, ui: &mut egui::Ui, is_search_mode: bool) {
+        let palette = self.palette();
+        let mut reset_clicked = false;
+
+        egui::Frame::none()
+            .fill(palette.card_fill)
+            .stroke(egui::Stroke::new(1.0, palette.inactive_border))
+            .rounding(egui::Rounding::same(8.0))
+            .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width().max(240.0));
+
+                let headline = if is_search_mode {
+                    raw_text(
+                        self.lang,
+                        "لم يتم العثور على أي تعديل يطابق بحثك والفلاتر المحددة.",
+                        "No tweaks match your search and active filters.",
+                    )
+                } else {
+                    raw_text(
+                        self.lang,
+                        "لا توجد تعديلات تطابق الفلاتر المحددة في هذه الفئة.",
+                        "No tweaks match the selected filters in this category.",
+                    )
+                };
+                localized_wrapped_label_styled(ui, headline, |rt| {
+                    rt.strong().color(palette.text_primary)
+                });
+
+                ui.add_space(4.0);
+                let summary = self.active_filters_summary();
+                localized_wrapped_label_styled(ui, &summary, |rt| rt.color(palette.text_muted));
+
+                if !is_search_mode {
+                    let other_matches = self.count_matching_tweaks_in_other_tabs();
+                    let cross_tab_ar = if other_matches > 0 {
+                        format!(
+                            "يوجد {} تعديل يطابق هذه الفلاتر في التبويبات الأخرى.",
+                            other_matches
+                        )
+                    } else {
+                        "لا توجد تعديلات مطابقة في التبويبات الأخرى أيضاً.".to_string()
+                    };
+                    let cross_tab_en = if other_matches == 1 {
+                        "1 matching tweak exists in other tabs.".to_string()
+                    } else if other_matches > 1 {
+                        format!("{} matching tweaks exist in other tabs.", other_matches)
+                    } else {
+                        "No matching tweaks exist in other tabs either.".to_string()
+                    };
+                    let cross_tab_msg = raw_text(self.lang, &cross_tab_ar, &cross_tab_en);
+                    ui.add_space(4.0);
+                    localized_wrapped_label_styled(ui, cross_tab_msg, |rt| {
+                        rt.color(palette.info_fg)
+                    });
+                }
+
+                ui.add_space(8.0);
+                let reset_btn = self.tr_fmt("إعادة تعيين جميع الفلاتر", "Reset All Filters");
+                if localized_button(ui, &reset_btn).clicked() {
+                    reset_clicked = true;
+                }
+            });
+
+        if reset_clicked {
+            self.reset_all_filters();
+        }
+    }
+
+    fn render_content(&mut self, ui: &mut egui::Ui) {
+        // 1. Search Mode: display matching tweaks across all categories
+        if !self.search_query.trim().is_empty() {
+            let matches = self.search_matches();
 
             if matches.is_empty() {
-                let no_results = self.tr_fmt(
-                    "لم يتم العثور على أي تعديل يطابق بحثك أو الفلتر المحدد.",
-                    "No tweaks matching your search or selected status filter.",
-                );
-                localized_label(ui, &no_results);
+                self.render_empty_filter_state(ui, true);
                 return;
             }
 
@@ -5712,11 +6318,7 @@ impl TweakToolApp {
             }
         }
         if !target_keys.is_empty() && rendered_count == 0 {
-            let empty_msg = self.tr_fmt(
-                "لا توجد تعديلات تطابق الفلتر المحدد في هذه الفئة.",
-                "No tweaks match the selected filter in this category.",
-            );
-            localized_colored_label(ui, self.palette().text_muted, &empty_msg);
+            self.render_empty_filter_state(ui, false);
         }
     }
 
@@ -5726,17 +6328,8 @@ impl TweakToolApp {
 
         // Compute counts for the currently visible scope (search or active tab)
         let scope_keys: Vec<&'static str> = if !self.search_query.trim().is_empty() {
-            let query = self.search_query.trim().to_lowercase();
-            catalog_slice()
-                .iter()
-                .filter(|t| {
-                    self.risk_filter.matches(t.risk_tier)
-                        && (t.key.to_lowercase().contains(&query)
-                            || t.name_en.to_lowercase().contains(&query)
-                            || t.name_ar.contains(&query)
-                            || t.description_en.to_lowercase().contains(&query)
-                            || t.description_ar.contains(&query))
-                })
+            self.search_matches_before_live_filter()
+                .into_iter()
                 .map(|t| t.key)
                 .collect()
         } else {
@@ -5987,21 +6580,24 @@ impl TweakToolApp {
 
         let Some(report) = self.anticheat_report.as_ref() else {
             panel_card_frame(ui, &palette).show(ui, |ui| {
-                let title = tr_text(
+                let loading_max_chars = ((ui.available_width() - 28.0) / 9.5).max(20.0) as usize;
+                let title = tr_text_wrapped(
                     lang,
                     "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
                     "🛡️ Anti-Cheat Compliance Audit",
+                    loading_max_chars,
                 );
-                localized_strong(ui, &title);
+                localized_label_styled(ui, &title, true, |rt| rt.strong());
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    let loading = tr_text(
+                    let loading = tr_text_wrapped(
                         lang,
                         "جارٍ فحص حالة الإقلاع الآمن ومكافحة الغش في الخلفية...",
                         "Scanning SecureBoot and Anti-Cheat compliance in background...",
+                        loading_max_chars.saturating_sub(4).max(18),
                     );
-                    localized_colored_label(ui, palette.text_muted, &loading);
+                    localized_label_styled(ui, &loading, false, |rt| rt.color(palette.text_muted));
                 });
             });
             ui.add_space(8.0);
@@ -6010,6 +6606,11 @@ impl TweakToolApp {
         let timer = self.timer_info.as_ref();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
+            let title_raw = raw_text(
+                lang,
+                "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
+                "🛡️ Anti-Cheat Compliance Audit",
+            );
             let title = tr_text(
                 lang,
                 "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
@@ -6037,8 +6638,9 @@ impl TweakToolApp {
             );
             let btn_text = tr_text(lang, "🔄 فحص التوافق الآن", "🔄 Run Audit");
 
-            if ui.available_width() < 640.0 {
-                localized_strong(ui, &title);
+            let header_wrap_threshold = if lang.is_rtl() { 760.0 } else { 640.0 };
+            if ui.available_width() < header_wrap_threshold {
+                localized_wrapped_label_styled(ui, title_raw, |rt| rt.strong());
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     localized_label_styled(ui, &score_label, false, |rt| {
@@ -6082,7 +6684,7 @@ impl TweakToolApp {
             }
 
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
+            if ui.available_width() < 640.0 {
                 if let Some(t) = timer {
                     let timer_color = if t.is_high_resolution {
                         palette.success_fg
@@ -6094,37 +6696,79 @@ impl TweakToolApp {
                     } else {
                         tr_text(lang, "[قياسي]", "[Standard]")
                     };
-                    let timer_str = tr_text_lazy(
-                        lang,
-                        || {
-                            format!(
-                                "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
-                                t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
-                            )
-                        },
-                        || {
-                            format!(
-                                "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
-                                t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
-                            )
-                        },
+                    let timer_ar = format!(
+                        "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
+                        t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
                     );
-                    localized_label_styled(ui, &timer_str, false, |rt| {
-                        rt.small().color(timer_color)
-                    });
+                    let timer_en = format!(
+                        "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
+                        t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
+                    );
+                    localized_wrapped_label_styled(
+                        ui,
+                        raw_text(lang, &timer_ar, &timer_en),
+                        |rt| rt.small().color(timer_color),
+                    );
                     render_status_pill(ui, &timer_badge, timer_color);
-                    ui.label(" | ");
                 }
 
-                let engines_str = tr_text(
+                let engines_str = raw_text(
                     lang,
                     "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
                     "Targets: Vanguard • EAC • BattlEye • Ricochet",
                 );
-                localized_label_styled(ui, &engines_str, false, |rt| {
+                localized_wrapped_label_styled(ui, engines_str, |rt| {
                     rt.small().color(palette.text_muted)
                 });
-            });
+            } else {
+                layout::horizontal_wrapped_dir(ui, lang.is_rtl(), |ui| {
+                    if let Some(t) = timer {
+                        let timer_color = if t.is_high_resolution {
+                            palette.success_fg
+                        } else {
+                            palette.text_muted
+                        };
+                        let timer_str = tr_text_lazy(
+                            lang,
+                            || {
+                                format!(
+                                    "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
+                                    t.current_resolution_ms,
+                                    t.min_resolution_ms,
+                                    t.max_resolution_ms
+                                )
+                            },
+                            || {
+                                format!(
+                                    "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
+                                    t.current_resolution_ms,
+                                    t.min_resolution_ms,
+                                    t.max_resolution_ms
+                                )
+                            },
+                        );
+                        let timer_badge = if t.is_high_resolution {
+                            tr_text(lang, "[دقة عالية نشطة]", "[High-Res Active]")
+                        } else {
+                            tr_text(lang, "[قياسي]", "[Standard]")
+                        };
+                        localized_label_styled(ui, &timer_str, false, |rt| {
+                            rt.small().color(timer_color)
+                        });
+                        render_status_pill(ui, &timer_badge, timer_color);
+                        ui.add(egui::Label::new(" | ").extend());
+                    }
+
+                    let engines_str = tr_text(
+                        lang,
+                        "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
+                        "Targets: Vanguard • EAC • BattlEye • Ricochet",
+                    );
+                    localized_label_styled(ui, &engines_str, false, |rt| {
+                        rt.small().color(palette.text_muted)
+                    });
+                });
+            }
 
             ui.add_space(6.0);
             sub_card_frame(&palette).show(ui, |ui| {
@@ -6167,11 +6811,16 @@ impl TweakToolApp {
                         _ => LocalizedText::shaped(&item.name),
                     };
 
-                    if ui.available_width() < 580.0 {
+                    if ui.available_width() < 620.0 {
                         ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(
-                                badge_color,
-                                egui::RichText::new(badge_str).monospace().strong(),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(badge_str)
+                                        .monospace()
+                                        .strong()
+                                        .color(badge_color),
+                                )
+                                .extend(),
                             );
                             localized_strong(ui, &check_title);
                         });
@@ -6238,6 +6887,11 @@ impl TweakToolApp {
         let mut toggle_clicked = false;
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
+            let title_raw = raw_text(
+                self.lang,
+                "⚡ محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
+                "⚡ Auto-Boost Background Optimizer",
+            );
             let title = self.tr_fmt(
                 "⚡ محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
                 "⚡ Auto-Boost Background Optimizer",
@@ -6273,7 +6927,7 @@ impl TweakToolApp {
             let can_toggle_daemon = !is_stopping && !self.is_busy;
 
             if ui.available_width() < 640.0 {
-                localized_strong(ui, &title);
+                localized_wrapped_label_styled(ui, title_raw, |rt| rt.strong());
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     localized_label_styled(ui, &state_badge, false, |rt| {
@@ -6322,14 +6976,14 @@ impl TweakToolApp {
                     },
                 );
                 localized_label_styled(ui, &ram_text, false, |rt| rt.small());
-                ui.label(" | ");
+                ui.add(egui::Label::new(" | ").extend());
 
                 let games_text = self.tr_lazy(
                     || format!("🎮 ألعاب مراقبة: {}", monitored_count),
                     || format!("🎮 Monitored: {} titles", monitored_count),
                 );
                 localized_label_styled(ui, &games_text, false, |rt| rt.small());
-                ui.label(" | ");
+                ui.add(egui::Label::new(" | ").extend());
 
                 let timer_res_ms = self.daemon.config.timer_resolution_ms;
                 let (timer_text, timer_color) = if snap.timer_locked {
@@ -6347,7 +7001,7 @@ impl TweakToolApp {
                     )
                 };
                 localized_label_styled(ui, &timer_text, false, |rt| rt.small().color(timer_color));
-                ui.label(" | ");
+                ui.add(egui::Label::new(" | ").extend());
 
                 let cycles = snap.cycles_completed;
                 let cycles_text = self.tr_lazy(
@@ -6381,21 +7035,19 @@ impl TweakToolApp {
             if !snap.active_games.is_empty() {
                 ui.add_space(4.0);
                 let active_list = snap.active_games.join(", ");
-                ui.horizontal_wrapped(|ui| {
-                    let prefix = self.tr_fmt("🚀 ألعاب معززة حالياً:", "🚀 Active Boosted Games:");
-                    localized_label_styled(ui, &prefix, false, |rt| {
-                        rt.small().strong().color(palette.success_fg)
-                    });
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(active_list)
-                                .small()
-                                .monospace()
-                                .color(palette.success_fg),
-                        )
-                        .wrap(),
-                    );
+                let prefix = self.tr_fmt("🚀 ألعاب معززة حالياً:", "🚀 Active Boosted Games:");
+                localized_label_styled(ui, &prefix, false, |rt| {
+                    rt.small().strong().color(palette.success_fg)
                 });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(active_list)
+                            .small()
+                            .monospace()
+                            .color(palette.success_fg),
+                    )
+                    .wrap(),
+                );
             }
 
             if let (Some(ar_ev), Some(en_ev)) = (&snap.last_event_ar, &snap.last_event_en) {
@@ -6446,7 +7098,7 @@ impl TweakToolApp {
             let btn_text = tr_text(lang, "⚡ بدء القياس الآن", "⚡ Run Test Now");
 
             if ui.available_width() < 600.0 {
-                localized_strong(ui, &title);
+                localized_label_styled(ui, &title, true, |rt| rt.strong());
                 ui.add_space(4.0);
                 if localized_button_styled(ui, &btn_text, can_run, |rt| rt.color(palette.info_fg))
                     .clicked()
@@ -6501,15 +7153,15 @@ impl TweakToolApp {
                     );
                     localized_colored_label(ui, score_color, &score_text);
 
-                    ui.label(" | ");
+                    ui.add(egui::Label::new(" | ").extend());
 
                     let max_text = format!("Max Spike: {:.1} µs", report.max_latency_us);
-                    ui.label(max_text);
+                    ui.add(egui::Label::new(max_text).extend());
 
-                    ui.label(" | ");
+                    ui.add(egui::Label::new(" | ").extend());
 
                     let avg_text = format!("Avg: {:.1} µs", report.avg_latency_us);
-                    ui.label(avg_text);
+                    ui.add(egui::Label::new(avg_text).extend());
                 });
 
                 localized_wrapped_label_styled(
@@ -6533,15 +7185,17 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let title = tr_text(
+            let dns_max_chars = ((ui.available_width() - 24.0) / 10.5).max(18.0) as usize;
+            let title = tr_text_wrapped(
                 lang,
                 "🌐 اختبار سرعة استجابة سيرفرات DNS (DNS Latency Benchmark)",
                 "🌐 DNS Latency & Ping Benchmark",
+                dns_max_chars,
             );
             let btn_text = tr_text(lang, "🌐 فحص واختيار الأسرع", "🌐 Benchmark All DNS");
 
             if ui.available_width() < 620.0 {
-                localized_strong(ui, &title);
+                localized_label_styled(ui, &title, true, |rt| rt.strong());
                 ui.add_space(4.0);
                 if localized_button_styled(ui, &btn_text, can_bench, |rt| rt.color(palette.info_fg))
                     .clicked()
@@ -6601,7 +7255,7 @@ impl TweakToolApp {
                                 rt.color(badge_color)
                             }
                         });
-                        ui.label("  ");
+                        ui.add_space(6.0);
                     }
                 });
             }
@@ -6852,7 +7506,7 @@ impl TweakToolApp {
             &card_palette,
             card_state,
             |ui| {
-                let max_chars = ((ui.available_width() - 64.0) / 10.0).max(18.0) as usize;
+                let max_chars = ((ui.available_width() - 64.0) / 11.0).max(16.0) as usize;
                 let title = if lang == AppLang::Arabic {
                     LocalizedText::shaped_wrapped(def.name_ar, max_chars)
                 } else {
@@ -7213,7 +7867,7 @@ impl TweakToolApp {
         let mut newly_selected_path: Option<std::path::PathBuf> = None;
 
         // Top Header: Title, Subtitle, Refresh & Restore Point actions
-        let heading = tr_text(
+        let heading = raw_text(
             lang,
             "💾 نظام اللقطات والاسترجاع الآمن (Snapshots & Rollback)",
             "💾 Safe Snapshots & System Rollback",
@@ -7224,7 +7878,8 @@ impl TweakToolApp {
             "Inspect recorded registry & service states, or selectively roll back applied tweaks.",
         );
 
-        localized_heading_level(ui, &heading, 2);
+        localized_wrapped_heading_styled(ui, heading, 2, |rt| rt.heading());
+        ui.add_space(2.0);
         localized_wrapped_label_styled(ui, subtitle, |rt| rt.color(palette.text_muted));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -7405,11 +8060,14 @@ impl TweakToolApp {
                                                 ui.add_space(4.0);
 
                                                 ui.horizontal_wrapped(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(&ts)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&ts)
+                                                                .monospace()
+                                                                .small()
+                                                                .color(palette.text_muted),
+                                                        )
+                                                        .extend(),
                                                     );
                                                     ui.add_space(6.0);
                                                     localized_label_styled(
@@ -7443,11 +8101,14 @@ impl TweakToolApp {
                     // Detail Header
                     let rtl = lang.is_rtl();
                     layout::horizontal_wrapped_dir(ui, rtl, |ui| {
-                        ui.label(
-                            egui::RichText::new(&snap.filename)
-                                .monospace()
-                                .strong()
-                                .color(palette.info_fg),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&snap.filename)
+                                    .monospace()
+                                    .strong()
+                                    .color(palette.info_fg),
+                            )
+                            .extend(),
                         );
                         ui.add_space(6.0);
                         if snap.is_corrupt() {
@@ -7829,12 +8490,12 @@ impl TweakToolApp {
             let disabled_count = total.saturating_sub(enabled_count);
 
             panel_card_frame(ui, &palette).show(ui, |ui| {
-                let title = tr_text(
+                let title = raw_text(
                     lang,
                     "🚀 إدارة برامج بدء التشغيل (Startup Programs)",
                     "🚀 Startup Programs & Auto-Run Management",
                 );
-                localized_heading_styled(ui, &title, 2, |rt| {
+                localized_wrapped_heading_styled(ui, title, 2, |rt| {
                     rt.strong()
                         .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
                 });
@@ -7933,6 +8594,7 @@ impl TweakToolApp {
                     );
                     localized_label(ui, &empty_text);
                 } else {
+                    let startup_row_max = ((ui.available_width() - 28.0) / 10.0).max(18.0) as usize;
                     egui::ScrollArea::vertical()
                         .max_height(250.0)
                         .show(ui, |ui| {
@@ -7947,7 +8609,7 @@ impl TweakToolApp {
                                 let row_text =
                                     format!("{}  {} ({})", status_badge, prog.name, prog.location);
                                 let row_label = if lang == AppLang::Arabic {
-                                    LocalizedText::shaped(row_text)
+                                    LocalizedText::shaped_wrapped(row_text, startup_row_max)
                                 } else {
                                     LocalizedText::plain(row_text)
                                 };
@@ -8005,11 +8667,12 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let title = self.tr_fmt(
+            let title = raw_text(
+                self.lang,
                 "📦 إدارة وتثبيت حزم التطبيقات والمكتبات البرمجية",
                 "📦 Application & Runtime Management",
             );
-            localized_heading_styled(ui, &title, 2, |rt| {
+            localized_wrapped_heading_styled(ui, title, 2, |rt| {
                 rt.strong()
                     .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
             });
@@ -8044,11 +8707,12 @@ impl TweakToolApp {
             ui.add_space(8.0);
 
             // Section 1: Runtimes
-            let runtimes_header = self.tr_fmt(
+            let runtimes_header = raw_text(
+                self.lang,
                 "🧱 حزم التشغيل الأساسية (Essential Runtimes):",
                 "🧱 Essential Runtimes:",
             );
-            localized_heading_styled(ui, &runtimes_header, 3, |rt| {
+            localized_wrapped_heading_styled(ui, runtimes_header, 3, |rt| {
                 rt.strong().text_style(named_text_style(TEXT_STYLE_SECTION))
             });
             ui.add_space(4.0);
@@ -8074,11 +8738,12 @@ impl TweakToolApp {
             ui.add_space(12.0);
 
             // Section 2: Popular WinGet Apps Checklist
-            let apps_header = self.tr_fmt(
+            let apps_header = raw_text(
+                self.lang,
                 "📥 حزم وتطبيقات ويندوز الشائعة (WinGet):",
                 "📥 Popular Applications (WinGet):",
             );
-            localized_heading_styled(ui, &apps_header, 3, |rt| {
+            localized_wrapped_heading_styled(ui, apps_header, 3, |rt| {
                 rt.strong().text_style(named_text_style(TEXT_STYLE_SECTION))
             });
             ui.add_space(4.0);
@@ -8126,12 +8791,12 @@ impl TweakToolApp {
                 ),
             ];
 
+            let app_row_max_chars = ((ui.available_width() - 48.0) / 11.0).max(16.0) as usize;
             for (app_id, desc_ar, desc_en) in &available_apps {
                 let mut selected = self.apps_selected.contains(*app_id);
-                let label = self.tr_lazy(
-                    || format!("{} - {}", app_id, desc_ar),
-                    || format!("{} - {}", app_id, desc_en),
-                );
+                let ar_line = format!("{} - {}", app_id, desc_ar);
+                let en_line = format!("{} - {}", app_id, desc_en);
+                let label = tr_text_wrapped(self.lang, &ar_line, &en_line, app_row_max_chars);
                 if localized_checkbox(ui, &mut selected, &label).changed() {
                     if selected {
                         self.apps_selected.insert((*app_id).to_string());
@@ -8246,11 +8911,12 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-                let title = self.tr_fmt(
+                let title = raw_text(
+                    self.lang,
                     "🔧 أدوات الصيانة وإصلاح مشاكل النظام (System Repair)",
                     "🔧 System Repair & Maintenance Tools",
                 );
-                localized_heading_styled(ui, &title, 2, |rt| {
+                localized_wrapped_heading_styled(ui, title, 2, |rt| {
                     rt.strong().text_style(named_text_style(TEXT_STYLE_SUBTITLE))
                 });
                 ui.add_space(4.0);
@@ -8544,8 +9210,8 @@ pub fn install_steady_state_windows_fonts(ctx: &egui::Context) {
 pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1040.0, 720.0])
-            .with_min_inner_size([800.0, 520.0])
+            .with_inner_size(DEFAULT_WINDOW_INNER_SIZE)
+            .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
             .with_title("Windows 10 & 11 Tweak Tool (Rust Native)"),
         ..Default::default()
     };
@@ -9032,6 +9698,81 @@ mod tests {
         }
     }
 
+    fn raw_input_for_dpi(phys_w: f32, phys_h: f32, pixels_per_point: f32) -> egui::RawInput {
+        let logical_size = egui::vec2(phys_w / pixels_per_point, phys_h / pixels_per_point);
+        let mut raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical_size)),
+            ..Default::default()
+        };
+        raw_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(pixels_per_point);
+        raw_input
+    }
+
+    fn collect_layout_issues(
+        context_label: &str,
+        lang: AppLang,
+        shapes: &[egui::epaint::ClippedShape],
+        issues: &mut Vec<String>,
+    ) {
+        let mut texts = Vec::new();
+        for clipped in shapes {
+            collect_shape_rec(clipped.clip_rect, &clipped.shape, &mut texts);
+        }
+
+        for (clip, ts) in &texts {
+            let txt = ts.galley.text();
+            let expected_lines = txt.lines().count().max(1);
+            let actual_rows = ts.galley.rows.len();
+            if lang == AppLang::Arabic
+                && contains_presentation_forms(txt)
+                && actual_rows > expected_lines
+            {
+                issues.push(format!(
+                    "[WRAPPED_RTL] {}: rows={} > lines={} text={:?}",
+                    context_label, actual_rows, expected_lines, txt
+                ));
+            }
+
+            let bounds = ts.visual_bounding_rect();
+            if bounds.max.x > clip.max.x + 2.0 || bounds.min.x < clip.min.x - 2.0 {
+                issues.push(format!(
+                    "[CLIPPED_X] {}: text_bounds={:?} clip={:?} text={:?}",
+                    context_label, bounds, clip, txt
+                ));
+            }
+        }
+
+        for (i, &(clip_i, ts_i)) in texts.iter().enumerate() {
+            let ri = ts_i.visual_bounding_rect().shrink(1.0);
+            if ri.width() <= 0.0 || ri.height() <= 0.0 {
+                continue;
+            }
+            for &(clip_j, ts_j) in texts.iter().skip(i + 1) {
+                if clip_i != clip_j {
+                    continue;
+                }
+                let rj = ts_j.visual_bounding_rect().shrink(1.0);
+                if rj.width() <= 0.0 || rj.height() <= 0.0 {
+                    continue;
+                }
+                if ri.intersects(rj) {
+                    issues.push(format!(
+                        "[OVERLAP] {}: {:?} ({:?}) vs {:?} ({:?})",
+                        context_label,
+                        ts_i.galley.text(),
+                        ri,
+                        ts_j.galley.text(),
+                        rj
+                    ));
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_probe_gui_layout_with_segoe_ui() {
         let mut app = TweakToolApp::default();
@@ -9090,98 +9831,51 @@ mod tests {
         let ctx = egui::Context::default();
         load_windows_fonts(&ctx);
 
-        let all_tabs = [
-            ActiveTab::Security,
-            ActiveTab::Gaming,
-            ActiveTab::CpuTune,
-            ActiveTab::Cleanup,
-            ActiveTab::Network,
-            ActiveTab::Win11Ui,
-            ActiveTab::Debloat,
-            ActiveTab::Apps,
-            ActiveTab::Startup,
-            ActiveTab::Repair,
-            ActiveTab::Hardening,
-            ActiveTab::Restore,
+        let all_tabs = ActiveTab::ALL;
+        let resolutions = [
+            (1024.0_f32, 768.0_f32),
+            (1280.0, 720.0),
+            (1366.0, 768.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+        ];
+        let scales = [1.0_f32, 1.25, 1.5, 2.0];
+        let themes = [
+            AppTheme::DarkObsidian,
+            AppTheme::MidnightOled,
+            AppTheme::CyberNeon,
         ];
 
         let mut issues = Vec::new();
-        for (w, h) in [(800.0, 520.0), (1040.0, 720.0), (800.0, 2600.0)] {
-            let raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(w, h),
-                )),
-                ..Default::default()
-            };
+        for (phys_w, phys_h) in resolutions {
+            for scale in scales {
+                ctx.set_pixels_per_point(scale);
+                let raw_input = raw_input_for_dpi(phys_w, phys_h, scale);
+                let logical_w = phys_w / scale;
+                let logical_h = phys_h / scale;
 
-            for lang in [AppLang::Arabic, AppLang::English] {
-                app.lang = lang;
-                if let Some((ref ar, ref en)) = app.status_bilingual {
-                    app.status_message = match app.lang {
-                        AppLang::Arabic => ar.clone(),
-                        AppLang::English => en.clone(),
-                    };
-                }
-                for tab in all_tabs {
-                    app.active_tab = tab;
-                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
-                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                for theme in themes {
+                    app.set_theme(theme);
+                    for lang in [AppLang::Arabic, AppLang::English] {
+                        app.set_lang(lang);
+                        for tab in all_tabs {
+                            app.active_tab = tab;
+                            // Warmup frame so TopBottomPanel::bottom caches its height
+                            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                            let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
 
-                    let mut texts = Vec::new();
-                    for clipped in &out.shapes {
-                        collect_shape_rec(clipped.clip_rect, &clipped.shape, &mut texts);
-                    }
-
-                    for (clip, ts) in &texts {
-                        let txt = ts.galley.text();
-                        let expected_lines = txt.lines().count().max(1);
-                        let actual_rows = ts.galley.rows.len();
-                        if lang == AppLang::Arabic
-                            && contains_presentation_forms(txt)
-                            && actual_rows > expected_lines
-                        {
-                            issues.push(format!(
-                                "[WRAPPED_RTL] {}x{} {:?} {:?}: rows={} > lines={} text={:?}",
-                                w, h, lang, tab, actual_rows, expected_lines, txt
-                            ));
-                        }
-
-                        let bounds = ts.visual_bounding_rect();
-                        if bounds.max.x > clip.max.x + 2.0 || bounds.min.x < clip.min.x - 2.0 {
-                            issues.push(format!(
-                                "[CLIPPED_X] {}x{} {:?} {:?}: text_bounds={:?} clip={:?} text={:?}",
-                                w, h, lang, tab, bounds, clip, txt
-                            ));
-                        }
-                    }
-
-                    for (i, &(clip_i, ts_i)) in texts.iter().enumerate() {
-                        let ri = ts_i.visual_bounding_rect().shrink(1.0);
-                        if ri.width() <= 0.0 || ri.height() <= 0.0 {
-                            continue;
-                        }
-                        for &(clip_j, ts_j) in texts.iter().skip(i + 1) {
-                            if clip_i != clip_j {
-                                continue;
-                            }
-                            let rj = ts_j.visual_bounding_rect().shrink(1.0);
-                            if rj.width() <= 0.0 || rj.height() <= 0.0 {
-                                continue;
-                            }
-                            if ri.intersects(rj) {
-                                issues.push(format!(
-                                    "[OVERLAP] {}x{} {:?} {:?}: {:?} ({:?}) vs {:?} ({:?})",
-                                    w,
-                                    h,
-                                    lang,
-                                    tab,
-                                    ts_i.galley.text(),
-                                    ri,
-                                    ts_j.galley.text(),
-                                    rj
-                                ));
-                            }
+                            let label = format!(
+                                "{}x{}@{}% ({:.0}x{:.0}) {:?} {:?} {:?}",
+                                phys_w as u32,
+                                phys_h as u32,
+                                (scale * 100.0) as u32,
+                                logical_w,
+                                logical_h,
+                                theme,
+                                lang,
+                                tab
+                            );
+                            collect_layout_issues(&label, lang, &out.shapes, &mut issues);
                         }
                     }
                 }
@@ -9189,10 +9883,13 @@ mod tests {
         }
 
         if !issues.is_empty() {
-            for iss in &issues {
+            for iss in issues.iter().take(40) {
                 eprintln!("{}", iss);
             }
-            panic!("Found {} GUI layout/BiDi rendering issue(s)", issues.len());
+            panic!(
+                "Found {} GUI layout/BiDi rendering issue(s) across DPI matrix",
+                issues.len()
+            );
         }
     }
 
@@ -12879,9 +13576,11 @@ mod tests {
                 let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
 
                 if lang == AppLang::English {
-                    assert!(find_text_center(&out.shapes, "Import Profile").is_some());
-                    assert!(find_text_center(&out.shapes, "Export Profile").is_some());
-                    assert!(find_text_center(&out.shapes, "Diff Profile").is_some());
+                    if !is_compact_viewport(egui::vec2(w, h)) {
+                        assert!(find_text_center(&out.shapes, "Import Profile").is_some());
+                        assert!(find_text_center(&out.shapes, "Export Profile").is_some());
+                        assert!(find_text_center(&out.shapes, "Diff Profile").is_some());
+                    }
                     assert!(find_text_center(&out.shapes, "Profile Diff Preview").is_some());
                     assert!(find_text_center(&out.shapes, "Unsigned Legacy Profile").is_some());
                     assert!(find_text_center(&out.shapes, "Changes Only").is_some());
@@ -13319,6 +14018,703 @@ mod tests {
             repaints.load(Ordering::SeqCst) >= 1,
             "startup init threads should call request_repaint() on completion"
         );
+    }
+
+    #[test]
+    fn test_arabic_unvocalized_search_matches_catalog_and_toolbar_parity() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+
+        for (query, expected_key) in [
+            ("يسرع", "safe"),
+            ("يفعل وضع الالعاب", "gamemode"),
+            ("تلقائيا", "autoBooster"),
+            ("حاليا", "msimode"),
+            ("المساعدة عن بعد", "harden_remote"),
+            ("المسرعة بالعتاد", "hags_boost"),
+        ] {
+            app.search_query = query.to_string();
+            app.risk_filter = RiskFilter::All;
+            app.live_state_filter = LiveStateFilter::All;
+
+            let matches = app.search_matches();
+            let toolbar_matches = app.search_matches_before_live_filter();
+            assert_eq!(
+                matches.iter().map(|t| t.key).collect::<Vec<_>>(),
+                toolbar_matches.iter().map(|t| t.key).collect::<Vec<_>>(),
+                "Search results and live-state toolbar must share identical match sets for {:?}",
+                query
+            );
+            assert!(
+                matches.iter().any(|t| t.key == expected_key),
+                "Unvocalized Arabic query {:?} must match catalog key {:?}",
+                query,
+                expected_key
+            );
+        }
+
+        // English case-insensitive parity check
+        app.search_query = "GAME MODE".to_string();
+        let en_matches = app.search_matches();
+        let en_toolbar = app.search_matches_before_live_filter();
+        assert_eq!(
+            en_matches.iter().map(|t| t.key).collect::<Vec<_>>(),
+            en_toolbar.iter().map(|t| t.key).collect::<Vec<_>>()
+        );
+        assert!(en_matches.iter().any(|t| t.key == "gamemode"));
+    }
+
+    #[test]
+    fn test_diff_filters_match_normalized_arabic_and_english_tweak_names() {
+        let diff_report = win_tweak_core::ProfileDiffReport {
+            profile_path: None,
+            total_options: 2,
+            checksum_verified: None,
+            expected_checksum: None,
+            calculated_checksum: None,
+            items: vec![
+                win_tweak_core::RegistryDiffItem {
+                    tweak_key: "gamemode".to_string(),
+                    path: "HKCU:\\Software\\Microsoft\\GameBar".to_string(),
+                    name: "AutoGameModeEnabled".to_string(),
+                    kind: "DWord".to_string(),
+                    current_value: Some(serde_json::json!(0)),
+                    proposed_value: serde_json::json!(1),
+                    will_change: true,
+                },
+                win_tweak_core::RegistryDiffItem {
+                    tweak_key: "harden_remote".to_string(),
+                    path: "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Remote Assistance"
+                        .to_string(),
+                    name: "fAllowToGetHelp".to_string(),
+                    kind: "DWord".to_string(),
+                    current_value: Some(serde_json::json!(1)),
+                    proposed_value: serde_json::json!(0),
+                    will_change: true,
+                },
+            ],
+            changes_count: 2,
+            unchanged_count: 0,
+            uncovered_operations: Vec::new(),
+        };
+
+        // Unvocalized Arabic tweak title matches
+        let ar_game = review_modal::filter_diff_items(&diff_report, false, "وضع الالعاب");
+        assert_eq!(ar_game.len(), 1);
+        assert_eq!(ar_game[0].tweak_key, "gamemode");
+
+        let ar_remote = review_modal::filter_diff_items(&diff_report, false, "الوصول الاداري");
+        assert_eq!(ar_remote.len(), 1);
+        assert_eq!(ar_remote[0].tweak_key, "harden_remote");
+
+        // English tweak title matches
+        let en_game = review_modal::filter_diff_items(&diff_report, false, "enable game mode");
+        assert_eq!(en_game.len(), 1);
+        assert_eq!(en_game[0].tweak_key, "gamemode");
+
+        // Registry path and ASCII key still match
+        let by_path = review_modal::filter_diff_items(&diff_report, false, "GameBar");
+        assert_eq!(by_path.len(), 1);
+        assert_eq!(by_path[0].tweak_key, "gamemode");
+    }
+
+    #[test]
+    fn test_restore_tab_shows_live_state_toolbar_and_match_badge_during_search() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Restore;
+        app.search_query = "gamemode".to_string();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+
+        // Risk filter bar, live-state toolbar, and match count badge must all be visible
+        assert!(
+            find_text_center(&out.shapes, "Risk Filter:").is_some(),
+            "Risk filter bar must remain visible on Restore tab during search"
+        );
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.name() == Some("Live System State & Filter Toolbar")),
+            "Live-state toolbar must remain visible on Restore tab during search"
+        );
+        assert!(
+            find_text_center(&out.shapes, "match of").is_some()
+                || find_text_center(&out.shapes, "matches of").is_some(),
+            "Search match count badge must be rendered while searching"
+        );
+    }
+
+    #[test]
+    fn test_empty_search_and_category_states_reset_filters_and_report_cross_tab_matches() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Security;
+
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1280.0, 800.0);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // 1. Search empty state: reset button clears query, risk filter, and live-state filter
+        app.search_query = "zzz_nonexistent_tweak_query".to_string();
+        app.risk_filter = RiskFilter::Advanced;
+        app.live_state_filter = LiveStateFilter::Active;
+
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let reset_pos = find_text_center(&out.shapes, "Reset All Filters")
+            .expect("Search empty state must render Reset All Filters button");
+        let _ = click_at(&ctx, &mut app, size, reset_pos);
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.risk_filter, RiskFilter::All);
+        assert_eq!(app.live_state_filter, LiveStateFilter::All);
+
+        // 2. Category empty state: reports cross-tab matches and resets filters on click
+        app.active_tab = ActiveTab::Apps; // Apps has only Safe/Caution tweaks, no Advanced tweaks
+        app.risk_filter = RiskFilter::Advanced;
+        app.live_state_filter = LiveStateFilter::All;
+        assert!(
+            app.count_matching_tweaks_in_other_tabs() > 0,
+            "Other tabs must contain Advanced tweaks"
+        );
+
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        assert!(
+            find_text_center(&out.shapes, "in other tabs.").is_some(),
+            "Category empty state must report cross-tab match count"
+        );
+        let reset_pos = find_text_center(&out.shapes, "Reset All Filters")
+            .expect("Category empty state must render Reset All Filters button");
+        let _ = click_at(&ctx, &mut app, size, reset_pos);
+        assert_eq!(app.risk_filter, RiskFilter::All);
+        assert_eq!(app.live_state_filter, LiveStateFilter::All);
+    }
+
+    #[test]
+    fn test_window_size_constants_and_compact_thresholds() {
+        assert_eq!(DEFAULT_WINDOW_INNER_SIZE, [1040.0, 720.0]);
+        assert_eq!(MIN_WINDOW_INNER_SIZE, [480.0, 320.0]);
+        assert!(is_compact_viewport(egui::vec2(512.0, 384.0)));
+        assert!(is_compact_viewport(egui::vec2(640.0, 360.0)));
+        assert!(is_compact_viewport(egui::vec2(683.0, 384.0)));
+        assert!(is_compact_viewport(egui::vec2(800.0, 520.0)));
+        assert!(is_compact_viewport(egui::vec2(759.0, 720.0)));
+        assert!(!is_compact_viewport(egui::vec2(760.0, 540.0)));
+        assert!(!is_compact_viewport(egui::vec2(1040.0, 720.0)));
+    }
+
+    #[test]
+    fn test_compact_viewports_keep_chrome_in_bounds_and_tweak_list_at_least_40_percent() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.is_admin = true;
+        app.selected_keys.insert("gamemode".to_string());
+        app.selected_keys.insert("telemetry".to_string());
+
+        let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
+
+        let compact_cases = [
+            (1024.0_f32, 768.0_f32, 2.0_f32), // 512x384
+            (1280.0_f32, 720.0_f32, 2.0_f32), // 640x360
+            (1366.0_f32, 768.0_f32, 2.0_f32), // 683x384
+        ];
+        let themes = [
+            AppTheme::DarkObsidian,
+            AppTheme::MidnightOled,
+            AppTheme::CyberNeon,
+        ];
+
+        let mut issues = Vec::new();
+        for (phys_w, phys_h, scale) in compact_cases {
+            let logical_w = phys_w / scale;
+            let logical_h = phys_h / scale;
+            let screen_rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(logical_w, logical_h));
+            ctx.set_pixels_per_point(scale);
+            let raw_input = raw_input_for_dpi(phys_w, phys_h, scale);
+
+            for theme in themes {
+                app.set_theme(theme);
+                for lang in [AppLang::English, AppLang::Arabic] {
+                    app.set_lang(lang);
+                    app.active_tab = ActiveTab::Gaming;
+                    app.compact_tools_open = false;
+                    app.compact_more_actions_open = false;
+
+                    // Warmup frames so TopBottomPanel::bottom caches its height deterministically
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+
+                    assert!(
+                        !app.is_sidebar_open(),
+                        "Sidebar must auto-collapse on {}x{} ({:?}, {:?})",
+                        logical_w,
+                        logical_h,
+                        theme,
+                        lang
+                    );
+
+                    let scroll_rect = ctx
+                        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("tweak_list_scroll_rect")))
+                        .expect("tweak_list_scroll_rect must be recorded");
+                    assert!(
+                        scroll_rect.min.x >= screen_rect.min.x - 1.0
+                            && scroll_rect.max.x <= screen_rect.max.x + 1.0
+                            && scroll_rect.min.y >= screen_rect.min.y - 1.0
+                            && scroll_rect.max.y <= screen_rect.max.y + 1.0,
+                        "Tweak list scroll rect {:?} must stay within screen bounds {:?} ({:?}, {:?})",
+                        scroll_rect,
+                        screen_rect,
+                        theme,
+                        lang
+                    );
+
+                    let height_ratio = scroll_rect.height() / logical_h;
+                    assert!(
+                        height_ratio >= 0.40,
+                        "Tweak list height {:.1}px ({:.1}%) must be >= 40% of {:.0}x{:.0} ({:?}, {:?})",
+                        scroll_rect.height(),
+                        height_ratio * 100.0,
+                        logical_w,
+                        logical_h,
+                        theme,
+                        lang
+                    );
+
+                    let label = format!(
+                        "compact {:.0}x{:.0} {:?} {:?}",
+                        logical_w, logical_h, theme, lang
+                    );
+                    collect_layout_issues(&label, lang, &out.shapes, &mut issues);
+                }
+            }
+        }
+
+        assert!(
+            issues.is_empty(),
+            "Compact viewport layout issues found:\n{}",
+            issues.join("\n")
+        );
+    }
+
+    #[test]
+    fn test_compact_mode_sidebar_toggle_by_mouse_and_keyboard() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
+
+        let scale = 2.0_f32;
+        ctx.set_pixels_per_point(scale);
+        let raw_input = raw_input_for_dpi(1024.0, 768.0, scale);
+        let click_at_dpi = |app: &mut TweakToolApp, pos: egui::Pos2| {
+            let mut press = raw_input.clone();
+            press.events.push(egui::Event::PointerMoved(pos));
+            press.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(press, |ctx| app.render_ui(ctx));
+
+            let mut release = raw_input.clone();
+            release.events.push(egui::Event::PointerMoved(pos));
+            release.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            ctx.run(release, |ctx| app.render_ui(ctx))
+        };
+
+        for lang in [AppLang::English, AppLang::Arabic] {
+            app.set_lang(lang);
+            app.active_tab = ActiveTab::Security;
+            // Warmup frames so compact auto-collapse triggers and button position settles
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            assert!(
+                !app.is_sidebar_open(),
+                "Sidebar should start collapsed in compact mode ({:?})",
+                lang
+            );
+
+            // 1. Toggle open and closed by mouse click
+            let btn_needle = if lang == AppLang::Arabic {
+                shape_arabic("☰ الفئات")
+            } else {
+                "☰ Categories".to_string()
+            };
+            let btn_pos = find_text_center(&out.shapes, &btn_needle)
+                .expect("Header category toggle button must be visible");
+            let _ = click_at_dpi(&mut app, btn_pos);
+            assert!(
+                app.is_sidebar_open(),
+                "Clicking category toggle must open sidebar ({:?})",
+                lang
+            );
+
+            let out_open = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            let btn_pos_open = find_text_center(&out_open.shapes, &btn_needle)
+                .expect("Header category toggle button must remain visible when open");
+            let _ = click_at_dpi(&mut app, btn_pos_open);
+            assert!(
+                !app.is_sidebar_open(),
+                "Clicking category toggle again must close sidebar ({:?})",
+                lang
+            );
+
+            // 2. Toggle open and closed by keyboard (Enter and Space)
+            let toggle_id = ctx
+                .data(|d| d.get_temp::<egui::Id>(egui::Id::new("sidebar_toggle_btn_id")))
+                .expect("sidebar_toggle_btn_id must be recorded");
+            ctx.memory_mut(|m| m.request_focus(toggle_id));
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+
+            let mut enter_input = raw_input.clone();
+            enter_input.events.push(egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(enter_input, |ctx| app.render_ui(ctx));
+            assert!(
+                app.is_sidebar_open(),
+                "Pressing Enter on focused sidebar toggle must open sidebar ({:?})",
+                lang
+            );
+
+            ctx.memory_mut(|m| m.request_focus(toggle_id));
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            let mut space_input = raw_input.clone();
+            space_input.events.push(egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(space_input, |ctx| app.render_ui(ctx));
+            assert!(
+                !app.is_sidebar_open(),
+                "Pressing Space on focused sidebar toggle must close sidebar ({:?})",
+                lang
+            );
+        }
+    }
+
+    #[test]
+    fn test_all_four_modals_fit_within_viewport_at_high_dpi_scales() {
+        use std::path::PathBuf;
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.is_admin = true;
+        app.last_snapshot = Some("C:\\Backup\\snapshot_20261210_184210.json".to_string());
+        app.selected_keys = ["gamemode", "hags_boost", "telemetry", "harden_ransomware"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // Prepare profile diff payload once
+        let pid = std::process::id();
+        let profile_path =
+            std::env::temp_dir().join(format!("win_tweak_modal_dpi_test_{}.json", pid));
+        std::fs::write(&profile_path, r#"["telemetry", "gamemode", "autoBooster"]"#).unwrap();
+        let profile_payload = load_and_diff_profile_for_gui(&profile_path)
+            .expect("profile payload must load for modal DPI test");
+        let _ = std::fs::remove_file(&profile_path);
+
+        // Prepare batch result payload
+        let batch_result = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 1,
+            blocked_count: 0,
+            success: false,
+            results: vec![
+                BatchResultItem {
+                    key: "gamemode".to_string(),
+                    status: BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                    verified: true,
+                    block_cause: None,
+                },
+                BatchResultItem {
+                    key: "telemetry".to_string(),
+                    status: BatchItemStatus::Failed,
+                    success: false,
+                    message: "Access denied writing HKLM\\SOFTWARE\\Policies".to_string(),
+                    reversible: true,
+                    verified: false,
+                    block_cause: None,
+                },
+            ],
+            snapshot_path: Some(PathBuf::from("C:\\Backup\\snapshot_20261210_184210.json")),
+            message: "Applied 1, Failed 1, Skipped 0.".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        };
+
+        // Prepare plan preview payload
+        let ordered = app.ordered_selected_keys();
+        let catalog_keys: Vec<&str> = catalog_slice().iter().map(|t| t.key).collect();
+        let plan = get_tweak_plan(&ordered, &catalog_keys, true);
+        let diff = diff_keys(&ordered, true).map_err(|e| e.to_string());
+
+        let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
+
+        let dpi_cases = [
+            // 150% scaling
+            (1024.0_f32, 768.0_f32, 1.5_f32),
+            (1280.0_f32, 720.0_f32, 1.5_f32),
+            (1366.0_f32, 768.0_f32, 1.5_f32),
+            // 200% scaling
+            (1024.0_f32, 768.0_f32, 2.0_f32),
+            (1280.0_f32, 720.0_f32, 2.0_f32),
+            (1366.0_f32, 768.0_f32, 2.0_f32),
+        ];
+        let themes = [
+            AppTheme::DarkObsidian,
+            AppTheme::MidnightOled,
+            AppTheme::CyberNeon,
+        ];
+
+        let mut issues = Vec::new();
+        for (phys_w, phys_h, scale) in dpi_cases {
+            let logical_w = phys_w / scale;
+            let logical_h = phys_h / scale;
+            let screen_rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(logical_w, logical_h));
+            let raw_input = raw_input_for_dpi(phys_w, phys_h, scale);
+            let _ = ctx.run(raw_input.clone(), |ctx| {
+                assert!((ctx.pixels_per_point() - scale).abs() < f32::EPSILON);
+                assert_eq!(ctx.screen_rect(), screen_rect);
+                app.render_ui(ctx);
+            });
+            let assert_dialog_bounds = |id: &str| {
+                let bounds = ctx
+                    .memory(|memory| memory.area_rect(egui::Id::new(id)))
+                    .expect("the rendered dialog must register its bounds");
+                assert!(
+                    screen_rect.expand(1.0 / scale).contains_rect(bounds),
+                    "{id} escaped the viewport at {phys_w}x{phys_h} at scale {scale}: {bounds:?}"
+                );
+            };
+
+            for theme in themes {
+                app.set_theme(theme);
+                for lang in [AppLang::English, AppLang::Arabic] {
+                    app.set_lang(lang);
+                    let cancel_needle = if lang == AppLang::Arabic {
+                        shape_arabic("إلغاء")
+                    } else {
+                        "Cancel".to_string()
+                    };
+                    let close_needle = if lang == AppLang::Arabic {
+                        shape_arabic("إغلاق")
+                    } else {
+                        "Close".to_string()
+                    };
+
+                    // 1. PlanReviewModal
+                    app.show_batch_results_modal = false;
+                    app.profile_diff_modal = None;
+                    let plan_state = PlanReviewModalState::ready(
+                        1,
+                        true,
+                        ordered.clone(),
+                        plan.clone(),
+                        diff.clone(),
+                    );
+                    app.active_modal = Some(ActiveModal::PlanReview(Box::new(plan_state)));
+
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    assert_dialog_bounds("plan_review_modal_window");
+                    let cancel_pos = find_text_center(&out.shapes, &cancel_needle)
+                        .expect("PlanReviewModal Cancel footer button must be rendered");
+                    assert!(
+                        screen_rect.contains(cancel_pos),
+                        "PlanReviewModal Cancel button {:?} outside {:?} at {}x{}@{}% ({:?}, {:?})",
+                        cancel_pos,
+                        screen_rect,
+                        phys_w,
+                        phys_h,
+                        (scale * 100.0) as u32,
+                        theme,
+                        lang
+                    );
+                    collect_layout_issues(
+                        &format!(
+                            "PlanReview {}x{}@{}% {:?} {:?}",
+                            phys_w as u32,
+                            phys_h as u32,
+                            (scale * 100.0) as u32,
+                            theme,
+                            lang
+                        ),
+                        lang,
+                        &out.shapes,
+                        &mut issues,
+                    );
+
+                    // 2. RestoreConfirmModal
+                    app.active_modal =
+                        Some(ActiveModal::RestoreConfirm(RestoreConfirmModalState {
+                            last_snapshot: app.last_snapshot.clone(),
+                            daemon_running: true,
+                        }));
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    assert_dialog_bounds("restore_confirm_modal_window");
+                    let cancel_pos = find_text_center(&out.shapes, &cancel_needle)
+                        .expect("RestoreConfirmModal Cancel footer button must be rendered");
+                    assert!(
+                        screen_rect.contains(cancel_pos),
+                        "RestoreConfirmModal Cancel button {:?} outside {:?} at {}x{}@{}% ({:?}, {:?})",
+                        cancel_pos,
+                        screen_rect,
+                        phys_w,
+                        phys_h,
+                        (scale * 100.0) as u32,
+                        theme,
+                        lang
+                    );
+                    collect_layout_issues(
+                        &format!(
+                            "RestoreConfirm {}x{}@{}% {:?} {:?}",
+                            phys_w as u32,
+                            phys_h as u32,
+                            (scale * 100.0) as u32,
+                            theme,
+                            lang
+                        ),
+                        lang,
+                        &out.shapes,
+                        &mut issues,
+                    );
+
+                    // 3. BatchResultsModal
+                    app.active_modal = None;
+                    app.last_batch_result = Some(batch_result.clone());
+                    app.show_batch_results_modal = true;
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    assert_dialog_bounds("batch_execution_results_modal");
+                    let copy_needle = if lang == AppLang::Arabic {
+                        shape_arabic("📋 نسخ تقرير التشخيص")
+                    } else {
+                        "📋 Copy Diagnostic Report".to_string()
+                    };
+                    let copy_pos = find_text_center(&out.shapes, &copy_needle).expect(
+                        "BatchResultsModal Copy Diagnostic Report footer button must be rendered",
+                    );
+                    assert!(
+                        screen_rect.contains(copy_pos),
+                        "BatchResultsModal Copy button {:?} outside {:?} at {}x{}@{}% ({:?}, {:?})",
+                        copy_pos,
+                        screen_rect,
+                        phys_w,
+                        phys_h,
+                        (scale * 100.0) as u32,
+                        theme,
+                        lang
+                    );
+                    collect_layout_issues(
+                        &format!(
+                            "BatchResults {}x{}@{}% {:?} {:?}",
+                            phys_w as u32,
+                            phys_h as u32,
+                            (scale * 100.0) as u32,
+                            theme,
+                            lang
+                        ),
+                        lang,
+                        &out.shapes,
+                        &mut issues,
+                    );
+
+                    // 4. ProfileDiffModal
+                    app.show_batch_results_modal = false;
+                    app.profile_diff_modal = Some(ProfileDiffModalState {
+                        payload: profile_payload.clone(),
+                        changes_only: false,
+                        filter_query: String::new(),
+                    });
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    assert_dialog_bounds("profile_diff_preview_modal");
+                    let close_pos = find_text_center(&out.shapes, &close_needle)
+                        .expect("ProfileDiffModal Close footer button must be rendered");
+                    assert!(
+                        screen_rect.contains(close_pos),
+                        "ProfileDiffModal Close button {:?} outside {:?} at {}x{}@{}% ({:?}, {:?})",
+                        close_pos,
+                        screen_rect,
+                        phys_w,
+                        phys_h,
+                        (scale * 100.0) as u32,
+                        theme,
+                        lang
+                    );
+                    collect_layout_issues(
+                        &format!(
+                            "ProfileDiff {}x{}@{}% {:?} {:?}",
+                            phys_w as u32,
+                            phys_h as u32,
+                            (scale * 100.0) as u32,
+                            theme,
+                            lang
+                        ),
+                        lang,
+                        &out.shapes,
+                        &mut issues,
+                    );
+                }
+            }
+        }
+
+        if !issues.is_empty() {
+            for iss in issues.iter().take(40) {
+                eprintln!("{}", iss);
+            }
+            panic!(
+                "Found {} modal layout/BiDi issue(s) at 150%/200% scaling",
+                issues.len()
+            );
+        }
     }
 
     #[test]
