@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use win_tweak_core::bench_baseline::{record_metrics, BenchmarkMetric};
 use win_tweak_gui::bidi::{shape_arabic, shape_arabic_wrapped};
-use win_tweak_gui::{ActiveTab, AppLang, TweakToolApp};
+use win_tweak_gui::{install_steady_state_windows_fonts, ActiveTab, AppLang, TweakToolApp};
 
 const ALL_TABS: [(ActiveTab, &str); 12] = [
     (ActiveTab::Security, "security"),
@@ -40,6 +40,7 @@ fn headless_raw_input(time_secs: f64) -> egui::RawInput {
 fn test_headless_gui_all_12_tabs_english_and_arabic_frame_times() {
     let mut app = TweakToolApp::default();
     let ctx = egui::Context::default();
+    install_steady_state_windows_fonts(&ctx);
 
     const WARMUP_FRAMES: usize = 2;
     const MEASURED_FRAMES_PER_TAB: usize = 10;
@@ -205,6 +206,7 @@ fn test_headless_gui_idle_repaint_behavior() {
     app.set_lang(AppLang::English);
     app.set_active_tab(ActiveTab::Security);
     let ctx = egui::Context::default();
+    install_steady_state_windows_fonts(&ctx);
 
     // Wait (bounded) for initial background startup probes to finish so the UI enters steady-state idle.
     let settle_deadline = Instant::now() + Duration::from_secs(15);
