@@ -191,7 +191,7 @@ pub(crate) struct ActiveInterface {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DnsBatchTarget {
+pub struct DnsBatchTarget {
     pub index: u32,
     pub automatic: bool,
     pub servers: Vec<String>,
@@ -1111,7 +1111,9 @@ pub fn restore_dns_interface(alias: &str, automatic: bool, servers: &[String]) -
     set_ipv4_dns(adapter_guid(alias)?, automatic, servers)
 }
 
-pub(crate) fn validate_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Result<()> {
+pub(crate) fn validate_dns_entry_static(
+    entry: &crate::models::DnsSnapshotEntry,
+) -> Result<uuid::Uuid> {
     if !entry.address_family.eq_ignore_ascii_case("IPv4")
         || !crate::is_valid_powershell_safe_str(&entry.interface_alias)
     {
@@ -1130,7 +1132,6 @@ pub(crate) fn validate_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Res
             entry.interface_guid
         ))
     })?;
-    verify_existing_adapter_guid(guid)?;
     if !entry.owners.is_empty()
         && !entry
             .owners
@@ -1142,7 +1143,8 @@ pub(crate) fn validate_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Res
             entry.owners
         )));
     }
-    validate_ipv4_dns(entry.automatic, &entry.server_addresses)
+    validate_ipv4_dns(entry.automatic, &entry.server_addresses)?;
+    Ok(guid)
 }
 
 pub(crate) fn validate_doh_entry(entry: &crate::models::DohSnapshotEntry) -> Result<()> {
@@ -1173,12 +1175,9 @@ pub(crate) fn validate_doh_entry(entry: &crate::models::DohSnapshotEntry) -> Res
     Ok(())
 }
 
-pub(crate) fn resolve_dns_entry_target(
-    entry: &crate::models::DnsSnapshotEntry,
-) -> Result<DnsBatchTarget> {
-    validate_dns_entry(entry)?;
-    let guid = uuid::Uuid::parse_str(&entry.interface_guid)
-        .map_err(|e| TweakError::Network(e.to_string()))?;
+pub fn resolve_dns_entry_target(entry: &crate::models::DnsSnapshotEntry) -> Result<DnsBatchTarget> {
+    let guid = validate_dns_entry_static(entry)?;
+    verify_existing_adapter_guid(guid)?;
     let index = interface_index_from_guid(guid)?;
     Ok(DnsBatchTarget {
         index,
