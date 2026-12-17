@@ -4,6 +4,7 @@
 pub mod a11y;
 pub mod bidi;
 pub mod layout;
+mod modal_shell;
 mod review_modal;
 pub mod theme;
 pub mod widgets;
@@ -13,21 +14,23 @@ pub use theme::{AppTheme, ThemePalette};
 use bidi::{shape_arabic, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
+use modal_shell::{
+    modal_backdrop_color, ModalFocusController, ModalKind, ModalShell, ModalShellConfig, ModalSize,
+};
 use review_modal::{
     render_active_modal, render_pending_restart_banner, ActiveModal, ModalAction,
     PlanReviewModalState, RestoreConfirmModalState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use sysinfo::System;
 use widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_checkbox_with_description, localized_colored_label, localized_heading,
     localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box,
     localized_labeled_text_edit_singleline, localized_selectable_label, localized_strong,
-    localized_tab, localized_text_edit_singleline, localized_wrapped_label_styled,
-    set_root_language,
+    localized_tab, localized_wrapped_label_styled, set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier, TweakDefinition};
 use win_tweak_core::get_hardware_profile;
@@ -55,8 +58,8 @@ use win_tweak_core::{
     run_daemon_single_cycle, set_startup_program_state, trim_all_background_working_sets,
     AntiCheatComplianceReport, ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState,
     DaemonStopSignal, DpcLatencyReport, HardwareProfile, LiveStateReport, PresetRecommendation,
-    SnapshotSummary, StartupProgram, TimerResolutionInfo, TweakLiveState, TweakLiveStatus,
-    WriteBlockCause,
+    SnapshotSummary, StartupProgram, SystemTelemetrySampler, TimerResolutionInfo, TweakLiveState,
+    TweakLiveStatus, WriteBlockCause,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
@@ -390,6 +393,7 @@ fn apply_daemon_cycle_events(
 
 pub struct DaemonController {
     stop_signal: Arc<DaemonStopSignal>,
+    gaming_panel_visible: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     snapshot: Arc<Mutex<DaemonUiSnapshot>>,
     pub config: DaemonConfig,
@@ -399,6 +403,7 @@ impl Default for DaemonController {
     fn default() -> Self {
         Self {
             stop_signal: Arc::new(DaemonStopSignal::new()),
+            gaming_panel_visible: Arc::new(AtomicBool::new(false)),
             thread: None,
             snapshot: Arc::new(Mutex::new(DaemonUiSnapshot::default())),
             config: DaemonConfig::default(),
@@ -407,6 +412,14 @@ impl Default for DaemonController {
 }
 
 impl DaemonController {
+    pub fn set_gaming_panel_visible(&self, visible: bool) {
+        self.gaming_panel_visible.store(visible, Ordering::Relaxed);
+    }
+
+    pub fn is_gaming_panel_visible(&self) -> bool {
+        self.gaming_panel_visible.load(Ordering::Relaxed)
+    }
+
     pub fn is_running(&self) -> bool {
         self.thread.as_ref().is_some_and(|h| !h.is_finished())
     }
@@ -442,6 +455,7 @@ impl DaemonController {
                 Some("Auto-Boost daemon started and monitoring games...".to_string());
         }
 
+        let gaming_panel_visible = Arc::clone(&self.gaming_panel_visible);
         let snapshot = Arc::clone(&self.snapshot);
         let config = self.config.clone();
 
@@ -459,7 +473,7 @@ impl DaemonController {
                         apply_daemon_cycle_events(&mut snap, &state, events)
                     };
 
-                    if should_repaint {
+                    if should_repaint && gaming_panel_visible.load(Ordering::Relaxed) {
                         if let Some(ref c) = ctx {
                             c.request_repaint();
                         }
@@ -482,8 +496,10 @@ impl DaemonController {
                     snap.last_event_en =
                         Some("Auto-Boost stopped and process/timer state restored.".to_string());
                 }
-                if let Some(ref c) = ctx {
-                    c.request_repaint();
+                if gaming_panel_visible.load(Ordering::Relaxed) {
+                    if let Some(ref c) = ctx {
+                        c.request_repaint();
+                    }
                 }
             })
             .map_err(|e| {
@@ -591,6 +607,127 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerKind {
+    Busy,
+    AntiCheat,
+    LiveState,
+    Winget,
+    StartupLoad,
+    StartupToggle,
+    Snapshots,
+    DaemonStop,
+    PlanReview { request_id: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkerSpec {
+    name: &'static str,
+    kind: WorkerKind,
+    clears_busy: bool,
+    clears_daemon_stopping: bool,
+}
+
+impl WorkerSpec {
+    fn new(name: &'static str, kind: WorkerKind, clears_busy: bool) -> Self {
+        Self {
+            name,
+            kind,
+            clears_busy,
+            clears_daemon_stopping: matches!(kind, WorkerKind::DaemonStop),
+        }
+    }
+
+    fn busy(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: WorkerKind::Busy,
+            clears_busy: true,
+            clears_daemon_stopping: false,
+        }
+    }
+
+    fn busy_with_daemon(name: &'static str, clears_daemon_stopping: bool) -> Self {
+        Self {
+            name,
+            kind: WorkerKind::Busy,
+            clears_busy: true,
+            clears_daemon_stopping,
+        }
+    }
+}
+
+fn extract_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        if !msg.is_empty() {
+            return (*msg).to_string();
+        }
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        if !msg.is_empty() {
+            return msg.clone();
+        }
+    }
+    "unknown panic payload".to_string()
+}
+
+fn spawn_worker(
+    worker_tx: &mpsc::Sender<WorkerMessage>,
+    ctx: Option<&egui::Context>,
+    spec: WorkerSpec,
+    work: impl FnOnce(mpsc::Sender<WorkerMessage>) + Send + 'static,
+) -> bool {
+    let tx = worker_tx.clone();
+    let ctx_clone = ctx.cloned();
+    std::thread::Builder::new()
+        .name(spec.name.to_string())
+        .spawn(move || {
+            let work_tx = tx.clone();
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || work(work_tx)))
+            {
+                let details = extract_panic_payload(payload.as_ref());
+                eprintln!(
+                    "[win-tweak-gui] background worker '{}' panicked: {}",
+                    spec.name, details
+                );
+                let _ = tx.send(WorkerMessage::WorkerPanicked {
+                    kind: spec.kind,
+                    worker_name: spec.name,
+                    clears_busy: spec.clears_busy,
+                    clears_daemon_stopping: spec.clears_daemon_stopping,
+                    details,
+                });
+            }
+            if let Some(c) = ctx_clone {
+                c.request_repaint();
+            }
+        })
+        .is_ok()
+}
+
+/// Exercises the real worker in a separate release-profile process without
+/// creating a GUI or touching settings.
+#[doc(hidden)]
+#[cfg(feature = "worker-panic-smoke")]
+pub fn run_worker_panic_smoke() {
+    let (tx, rx) = mpsc::channel();
+    assert!(spawn_worker(
+        &tx,
+        None,
+        WorkerSpec::busy("release-panic-smoke"),
+        |_| panic!("release-panic-smoke-marker"),
+    ));
+    assert!(matches!(
+        rx.recv_timeout(std::time::Duration::from_secs(10)),
+        Ok(WorkerMessage::WorkerPanicked {
+            worker_name: "release-panic-smoke",
+            clears_busy: true,
+            details,
+            ..
+        }) if details == "release-panic-smoke-marker"
+    ));
+}
+
 enum WorkerMessage {
     WingetProbed(bool),
     AntiCheatAudit {
@@ -661,6 +798,13 @@ enum WorkerMessage {
         report: LiveStateReport,
         announce: bool,
         clears_busy: bool,
+    },
+    WorkerPanicked {
+        kind: WorkerKind,
+        worker_name: &'static str,
+        clears_busy: bool,
+        clears_daemon_stopping: bool,
+        details: String,
     },
     RamFlushed {
         trimmed: usize,
@@ -805,7 +949,7 @@ pub struct TweakToolApp {
     selected_keys: HashSet<String>,
     search_query: String,
     risk_filter: RiskFilter,
-    system: System,
+    telemetry: SystemTelemetrySampler,
     status_message: String,
     status_bilingual: Option<(String, String)>,
     status_is_error: bool,
@@ -815,6 +959,8 @@ pub struct TweakToolApp {
     show_batch_results_modal: bool,
     batch_report_copied_at: Option<std::time::Instant>,
     last_telemetry_refresh: std::time::Instant,
+    was_minimized: bool,
+    was_unfocused: bool,
     cpu_banner: String,
     recommendation: PresetRecommendation,
     dpc_report: Option<DpcLatencyReport>,
@@ -848,6 +994,7 @@ pub struct TweakToolApp {
     next_plan_request_id: u64,
     pending_restart_keys: Vec<String>,
     profile_diff_modal: Option<ProfileDiffModalState>,
+    modal_focus: ModalFocusController,
     worker_tx: mpsc::Sender<WorkerMessage>,
     worker_rx: mpsc::Receiver<WorkerMessage>,
     lang_pref_writer: Option<LangPrefWriter>,
@@ -1069,12 +1216,6 @@ fn format_cpu_banner(hw: &HardwareProfile) -> String {
     }
 }
 
-impl Default for TweakToolApp {
-    fn default() -> Self {
-        Self::new(None)
-    }
-}
-
 impl TweakToolApp {
     pub fn new(ctx: Option<egui::Context>) -> Self {
         Self::with_journal_and_ctx(Arc::new(Journal::default()), ctx)
@@ -1088,9 +1229,8 @@ impl TweakToolApp {
 
     fn with_journal_and_ctx(journal: Arc<Journal>, ctx: Option<egui::Context>) -> Self {
         let is_admin = is_elevated();
-        let mut sys = System::new();
-        sys.refresh_cpu_usage();
-        sys.refresh_memory();
+        let mut telemetry = SystemTelemetrySampler::new();
+        telemetry.refresh();
 
         let hardware_profile = get_hardware_profile();
         let cpu_banner = format_cpu_banner(&hardware_profile);
@@ -1106,43 +1246,37 @@ impl TweakToolApp {
         let default_en = "Ready to apply or rollback tweaks safely.".to_string();
 
         let (worker_tx, worker_rx) = mpsc::channel();
-        let init_tx = worker_tx.clone();
-        let anticheat_ctx = ctx.clone();
-        let anticheat_probing = std::thread::Builder::new()
-            .name("win-tweak-init-anticheat".to_string())
-            .spawn(move || {
+        let anticheat_probing = spawn_worker(
+            &worker_tx,
+            ctx.as_ref(),
+            WorkerSpec::new("win-tweak-init-anticheat", WorkerKind::AntiCheat, false),
+            move |tx| {
                 let report = audit_anticheat_compliance();
                 let timer = query_timer_resolution();
-                let _ = init_tx.send(WorkerMessage::AntiCheatAudit {
+                let _ = tx.send(WorkerMessage::AntiCheatAudit {
                     report,
                     timer,
                     announce: false,
                     clears_busy: false,
                 });
-                if let Some(c) = anticheat_ctx {
-                    c.request_repaint();
-                }
-            })
-            .is_ok();
+            },
+        );
 
         let live_state_generation = 0u64;
-        let live_tx = worker_tx.clone();
-        let live_ctx = ctx;
-        let live_state_probing = std::thread::Builder::new()
-            .name("win-tweak-init-live-state".to_string())
-            .spawn(move || {
+        let live_state_probing = spawn_worker(
+            &worker_tx,
+            ctx.as_ref(),
+            WorkerSpec::new("win-tweak-init-live-state", WorkerKind::LiveState, false),
+            move |tx| {
                 let report = probe_all_tweaks();
-                let _ = live_tx.send(WorkerMessage::LiveStateProbed {
+                let _ = tx.send(WorkerMessage::LiveStateProbed {
                     generation: live_state_generation,
                     report,
                     announce: false,
                     clears_busy: false,
                 });
-                if let Some(c) = live_ctx {
-                    c.request_repaint();
-                }
-            })
-            .is_ok();
+            },
+        );
 
         Self {
             journal,
@@ -1154,7 +1288,7 @@ impl TweakToolApp {
             selected_keys: default_keys,
             search_query: String::new(),
             risk_filter: RiskFilter::All,
-            system: sys,
+            telemetry,
             status_message: default_ar.clone(),
             status_bilingual: Some((default_ar.clone(), default_en)),
             status_is_error: false,
@@ -1164,6 +1298,8 @@ impl TweakToolApp {
             show_batch_results_modal: false,
             batch_report_copied_at: None,
             last_telemetry_refresh: std::time::Instant::now(),
+            was_minimized: false,
+            was_unfocused: false,
             cpu_banner,
             recommendation,
             dpc_report: None,
@@ -1197,10 +1333,17 @@ impl TweakToolApp {
             next_plan_request_id: 0,
             pending_restart_keys: Vec::new(),
             profile_diff_modal: None,
+            modal_focus: ModalFocusController::default(),
             worker_tx,
             worker_rx,
             lang_pref_writer: None,
         }
+    }
+}
+
+impl Default for TweakToolApp {
+    fn default() -> Self {
+        Self::new(None)
     }
 }
 
@@ -1324,6 +1467,61 @@ impl TweakToolApp {
         matches!(self.active_modal, Some(ActiveModal::PlanReview(_)))
     }
 
+    fn active_modal_kind(&self) -> Option<ModalKind> {
+        if self.profile_diff_modal.is_some() {
+            Some(ModalKind::ProfileDiff)
+        } else if self.show_batch_results_modal && self.last_batch_result.is_some() {
+            Some(ModalKind::BatchResults)
+        } else {
+            match self.active_modal {
+                Some(ActiveModal::PlanReview(_)) => Some(ModalKind::PlanReview),
+                Some(ActiveModal::RestoreConfirm(_)) => Some(ModalKind::RestoreConfirm),
+                None => None,
+            }
+        }
+    }
+
+    /// Returns true while any modal dialog is open.
+    pub fn has_active_modal(&self) -> bool {
+        self.active_modal_kind().is_some()
+    }
+
+    /// Opens the rollback confirmation modal.
+    pub fn open_restore_confirm_modal(&mut self) {
+        self.open_restore_confirm();
+    }
+
+    /// Populates a batch execution result and opens the BatchResults modal.
+    pub fn open_batch_results_modal(&mut self, result: BatchResult) {
+        self.last_batch_result = Some(result);
+        self.show_batch_results_modal = true;
+    }
+
+    /// Opens the ProfileDiff preview modal with the supplied report and validated keys.
+    pub fn open_profile_diff_modal(
+        &mut self,
+        report: ProfileDiffReport,
+        validated_keys: Vec<String>,
+        profile_version: u32,
+    ) {
+        self.profile_diff_modal = Some(ProfileDiffModalState {
+            payload: ProfileDiffPayload {
+                report,
+                validated_keys,
+                profile_version,
+            },
+            changes_only: false,
+            filter_query: String::new(),
+        });
+    }
+
+    /// Closes all active modal dialogs.
+    pub fn close_active_modals(&mut self) {
+        self.active_modal = None;
+        self.show_batch_results_modal = false;
+        self.profile_diff_modal = None;
+    }
+
     /// Sets whether a background worker operation is currently marked busy.
     pub fn set_is_busy(&mut self, busy: bool) {
         self.is_busy = busy;
@@ -1363,6 +1561,15 @@ impl TweakToolApp {
         (active, partial, inactive, blocked)
     }
 
+    fn spawn_worker(
+        &self,
+        ctx: Option<&egui::Context>,
+        spec: WorkerSpec,
+        work: impl FnOnce(mpsc::Sender<WorkerMessage>) + Send + 'static,
+    ) -> bool {
+        spawn_worker(&self.worker_tx, ctx, spec, work)
+    }
+
     fn start_live_state_probe(&mut self, ctx: Option<&egui::Context>, announce: bool) {
         if announce && self.is_busy {
             return;
@@ -1383,11 +1590,14 @@ impl TweakToolApp {
                 false,
             );
         }
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.cloned();
-        if std::thread::Builder::new()
-            .name("win-tweak-live-state-probe".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            ctx,
+            WorkerSpec::new(
+                "win-tweak-live-state-probe",
+                WorkerKind::LiveState,
+                announce,
+            ),
+            move |tx| {
                 let report = probe_all_tweaks();
                 let _ = tx.send(WorkerMessage::LiveStateProbed {
                     generation,
@@ -1395,12 +1605,8 @@ impl TweakToolApp {
                     announce,
                     clears_busy: announce,
                 });
-                if let Some(c) = ctx_clone {
-                    c.request_repaint();
-                }
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.live_state_probing = false;
             if announce {
                 self.is_busy = false;
@@ -2156,6 +2362,75 @@ impl TweakToolApp {
                         }
                     }
                 }
+                WorkerMessage::WorkerPanicked {
+                    kind,
+                    worker_name,
+                    clears_busy,
+                    clears_daemon_stopping,
+                    details,
+                } => {
+                    match kind {
+                        WorkerKind::Busy => {}
+                        WorkerKind::AntiCheat => {
+                            self.anticheat_probing = false;
+                        }
+                        WorkerKind::LiveState => {
+                            self.live_state_probing = false;
+                            self.pending_live_state_probe = None;
+                        }
+                        WorkerKind::Winget => {
+                            self.winget_probing = false;
+                            if self.winget_available.is_none() {
+                                self.winget_available = Some(false);
+                            }
+                        }
+                        WorkerKind::StartupLoad => {
+                            self.startup_loading = false;
+                            if self.startup_programs.is_none() {
+                                self.startup_programs = Some(Vec::new());
+                            }
+                        }
+                        WorkerKind::StartupToggle => {
+                            self.startup_loading = false;
+                        }
+                        WorkerKind::Snapshots => {
+                            self.snapshots_loading = false;
+                            self.pending_snapshots_load = None;
+                            if self.snapshots.is_none() {
+                                self.snapshots = Some(Vec::new());
+                            }
+                        }
+                        WorkerKind::DaemonStop => {
+                            self.daemon_stopping = false;
+                        }
+                        WorkerKind::PlanReview { request_id } => {
+                            if matches!(
+                                self.active_modal,
+                                Some(ActiveModal::PlanReview(ref modal))
+                                    if modal.loading && modal.request_id == request_id
+                            ) {
+                                self.active_modal = None;
+                            }
+                        }
+                    }
+                    if clears_busy {
+                        self.is_busy = false;
+                    }
+                    if clears_daemon_stopping {
+                        self.daemon_stopping = false;
+                    }
+                    self.set_status(
+                        format!(
+                            "توقفت مهمة الخلفية ({}) بشكل غير متوقع: {}",
+                            worker_name, details
+                        ),
+                        format!(
+                            "Background worker ({}) failed unexpectedly: {}",
+                            worker_name, details
+                        ),
+                        true,
+                    );
+                }
             }
         }
     }
@@ -2165,17 +2440,14 @@ impl TweakToolApp {
             return;
         }
         self.winget_probing = true;
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-winget-probe".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-winget-probe", WorkerKind::Winget, false),
+            move |tx| {
                 let ok = test_winget_available();
                 let _ = tx.send(WorkerMessage::WingetProbed(ok));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.winget_probing = false;
             self.winget_available = Some(false);
         }
@@ -2194,11 +2466,10 @@ impl TweakToolApp {
                 false,
             );
         }
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-anticheat-audit".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-anticheat-audit", WorkerKind::AntiCheat, announce),
+            move |tx| {
                 let report = audit_anticheat_compliance();
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::AntiCheatAudit {
@@ -2207,10 +2478,8 @@ impl TweakToolApp {
                     announce,
                     clears_busy: announce,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.anticheat_probing = false;
             if announce {
                 self.is_busy = false;
@@ -2231,21 +2500,18 @@ impl TweakToolApp {
                 false,
             );
         }
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-startup-load".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-startup-load", WorkerKind::StartupLoad, announce),
+            move |tx| {
                 let result = get_startup_programs().map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::StartupProgramsLoaded {
                     result,
                     announce,
                     clears_busy: announce,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.startup_loading = false;
             if announce {
                 self.is_busy = false;
@@ -2295,11 +2561,10 @@ impl TweakToolApp {
             );
         }
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-startup-toggle".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-startup-toggle", WorkerKind::StartupToggle, true),
+            move |tx| {
                 let outcome = execute_startup_program_toggle(
                     || set_startup_program_state(&target, enable, &journal),
                     get_startup_programs,
@@ -2309,10 +2574,8 @@ impl TweakToolApp {
                     enable,
                     outcome,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.startup_loading = false;
             self.set_status(
@@ -2357,11 +2620,10 @@ impl TweakToolApp {
             "Stopping Auto-Boost daemon and restoring state...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-daemon-stop".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-daemon-stop", WorkerKind::DaemonStop, false),
+            move |tx| {
                 if let Some(h) = handle {
                     let _ = h.join();
                 }
@@ -2373,10 +2635,8 @@ impl TweakToolApp {
                 }
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::DaemonStopped { timer });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.daemon_stopping = false;
         }
     }
@@ -2391,17 +2651,14 @@ impl TweakToolApp {
             "Measuring system responsiveness and DPC latency...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-dpc-bench".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-dpc-bench"),
+            move |tx| {
                 let report = measure_system_responsiveness(1000);
                 let _ = tx.send(WorkerMessage::DpcMeasured(report));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2416,17 +2673,14 @@ impl TweakToolApp {
             "Benchmarking DNS provider latencies...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-dns-bench".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-dns-bench"),
+            move |tx| {
                 let results = benchmark_dns_providers(1200);
                 let _ = tx.send(WorkerMessage::DnsBenchmarked(results));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2441,21 +2695,18 @@ impl TweakToolApp {
             "Flushing background process working sets...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-flush-ram".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-flush-ram"),
+            move |tx| {
                 let trimmed = trim_all_background_working_sets();
                 let process_memory_mb = get_current_process_memory_mb();
                 let _ = tx.send(WorkerMessage::RamFlushed {
                     trimmed,
                     process_memory_mb,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.set_status(
                 "تعذر بدء مهمة تفريغ الرام في الخلفية.",
@@ -2475,17 +2726,14 @@ impl TweakToolApp {
             "Checking physical disk health...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-disk-health".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-disk-health"),
+            move |tx| {
                 let res = test_disk_health().map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::DiskHealthChecked(res));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2500,18 +2748,15 @@ impl TweakToolApp {
             "Creating Windows System Restore Point...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-restore-point".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-restore-point"),
+            move |tx| {
                 let res = create_system_restore_point("Manual Restore Point from Win10-Tweak-Tool")
                     .map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::RestorePointCreated(res));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2536,11 +2781,10 @@ impl TweakToolApp {
         }
         let out_dir = dirs_or_desktop();
         let english = self.lang == AppLang::English;
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-report-export".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-report-export"),
+            move |tx| {
                 let result = if is_html {
                     export_html_benchmark_report(&out_dir, english)
                 } else {
@@ -2548,10 +2792,8 @@ impl TweakToolApp {
                 }
                 .map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::ReportExported { is_html, result });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2568,17 +2810,14 @@ impl TweakToolApp {
         }
         self.is_busy = true;
         self.set_status(busy_ar, busy_en, false);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-bg-action".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-bg-action"),
+            move |tx| {
                 let (ar, en, is_error) = work();
                 let _ = tx.send(WorkerMessage::ActionStatus { ar, en, is_error });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2698,15 +2937,14 @@ impl TweakToolApp {
             false,
         );
         let session = self.capture_relaunch_session(unix_timestamp_now());
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.cloned();
         let lang_pref_tx = self
             .lang_pref_writer
             .as_ref()
             .and_then(|writer| writer.tx.clone());
-        if std::thread::Builder::new()
-            .name("win-tweak-admin-relaunch".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            ctx,
+            WorkerSpec::busy("win-tweak-admin-relaunch"),
+            move |tx| {
                 if let Some(tx) = lang_pref_tx {
                     let (done_tx, done_rx) = mpsc::channel();
                     if tx.send(LangPrefCommand::Flush(done_tx)).is_ok() {
@@ -2717,19 +2955,21 @@ impl TweakToolApp {
                     .as_deref()
                     .map(|path| save_relaunch_session_to(path, &session))
                     .unwrap_or(false);
-                let succeeded = relaunch(RELAUNCH_ADMIN_ARGS);
-                if !succeeded && saved {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    relaunch(RELAUNCH_ADMIN_ARGS)
+                }));
+                if !matches!(&outcome, Ok(true)) && saved {
                     if let Some(path) = session_path.as_deref() {
                         remove_relaunch_session_at(path);
                     }
                 }
+                let succeeded = match outcome {
+                    Ok(succeeded) => succeeded,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                };
                 let _ = tx.send(WorkerMessage::AdminRelaunchComplete { succeeded });
-                if let Some(ctx) = ctx_clone {
-                    ctx.request_repaint();
-                }
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.set_status(
                 "تعذر بدء مهمة الترقية لمسؤول في الخلفية.",
@@ -2837,12 +3077,14 @@ impl TweakToolApp {
             PlanReviewModalState::loading(request_id, confirm_mode, ordered_keys.clone()),
         )));
 
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-
-        if std::thread::Builder::new()
-            .name("win-tweak-plan-preview".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new(
+                "win-tweak-plan-preview",
+                WorkerKind::PlanReview { request_id },
+                false,
+            ),
+            move |tx| {
                 let catalog = catalog_slice();
                 let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
                 let plan = get_tweak_plan(&ordered_keys, &catalog_keys, true);
@@ -2856,10 +3098,8 @@ impl TweakToolApp {
                     plan,
                     diff,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.active_modal = None;
             self.set_status(
                 "تعذر تشغيل مهمة فحص الخطة في الخلفية.",
@@ -2896,11 +3136,10 @@ impl TweakToolApp {
             false,
         );
         let initial_dir = dirs_or_desktop();
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-profile-export".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-profile-export"),
+            move |tx| {
                 let picked = rfd::FileDialog::new()
                     .add_filter("JSON Profile", &["json"])
                     .set_file_name("win-tweak-profile.json")
@@ -2908,10 +3147,8 @@ impl TweakToolApp {
                     .save_file();
                 let outcome = picked.map(|path| export_profile_to_path(&path, &keys));
                 let _ = tx.send(WorkerMessage::ProfileExported(outcome));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.set_status(
                 "تعذّر بدء عملية تصدير ملف التعديلات في الخلفية.",
@@ -2932,21 +3169,18 @@ impl TweakToolApp {
             false,
         );
         let initial_dir = dirs_or_desktop();
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-profile-diff".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-profile-diff"),
+            move |tx| {
                 let picked = rfd::FileDialog::new()
                     .add_filter("JSON Profile", &["json"])
                     .set_directory(initial_dir)
                     .pick_file();
                 let outcome = picked.map(|path| load_and_diff_profile_for_gui(&path));
                 let _ = tx.send(WorkerMessage::ProfileDiffLoaded(outcome));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.set_status(
                 "تعذّر بدء عملية استيراد وفحص ملف التعديلات في الخلفية.",
@@ -3059,12 +3293,12 @@ impl TweakToolApp {
         }
 
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
+        let stopping_daemon = old_daemon_handle.is_some();
 
-        if std::thread::Builder::new()
-            .name("win-tweak-apply-batch".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy_with_daemon("win-tweak-apply-batch", stopping_daemon),
+            move |tx| {
                 if let Some(h) = old_daemon_handle {
                     let _ = h.join();
                     let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
@@ -3095,7 +3329,6 @@ impl TweakToolApp {
                                 restore_point_notice: None,
                                 restore_daemon_on_failure,
                             });
-                            ctx_clone.request_repaint();
                             return;
                         }
                         Err(e) => {
@@ -3114,7 +3347,6 @@ impl TweakToolApp {
                                 restore_point_notice: None,
                                 restore_daemon_on_failure,
                             });
-                            ctx_clone.request_repaint();
                             return;
                         }
                     }
@@ -3130,10 +3362,8 @@ impl TweakToolApp {
                     restore_point_notice,
                     restore_daemon_on_failure,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.daemon_stopping = false;
         }
@@ -3192,11 +3422,11 @@ impl TweakToolApp {
         );
 
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-batch-rollback".to_string())
-            .spawn(move || {
+        let stopping_daemon = daemon_handle.is_some();
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy_with_daemon("win-tweak-batch-rollback", stopping_daemon),
+            move |tx| {
                 if let Some(h) = daemon_handle {
                     let _ = h.join();
                     let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
@@ -3210,10 +3440,8 @@ impl TweakToolApp {
                     .map_err(|e| e.to_string());
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::RestoreComplete { result, timer });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.daemon_stopping = false;
         }
@@ -3297,11 +3525,10 @@ impl TweakToolApp {
             );
         }
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.cloned();
-        if std::thread::Builder::new()
-            .name("win-tweak-snapshots-load".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            ctx,
+            WorkerSpec::new("win-tweak-snapshots-load", WorkerKind::Snapshots, announce),
+            move |tx| {
                 let result = journal.list_snapshots().map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::SnapshotsLoaded {
                     generation,
@@ -3309,12 +3536,8 @@ impl TweakToolApp {
                     announce,
                     clears_busy: announce,
                 });
-                if let Some(c) = ctx_clone {
-                    c.request_repaint();
-                }
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.snapshots_loading = false;
             if announce {
                 self.is_busy = false;
@@ -3359,11 +3582,11 @@ impl TweakToolApp {
         }
 
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-snapshot-restore".to_string())
-            .spawn(move || {
+        let stopping_daemon = daemon_handle.is_some();
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy_with_daemon("win-tweak-snapshot-restore", stopping_daemon),
+            move |tx| {
                 if let Some(h) = daemon_handle {
                     let _ = h.join();
                     let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
@@ -3381,10 +3604,8 @@ impl TweakToolApp {
                     result,
                     timer,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.daemon_stopping = false;
         }
@@ -3409,11 +3630,11 @@ impl TweakToolApp {
         );
 
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-restore".to_string())
-            .spawn(move || {
+        let stopping_daemon = daemon_handle.is_some();
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy_with_daemon("win-tweak-restore", stopping_daemon),
+            move |tx| {
                 if let Some(h) = daemon_handle {
                     let _ = h.join();
                     let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
@@ -3424,46 +3645,81 @@ impl TweakToolApp {
                 let result = journal.revert(&[]).map_err(|e| e.to_string());
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::RestoreComplete { result, timer });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.daemon_stopping = false;
         }
     }
 
+    fn refresh_telemetry(&mut self, force_timer: bool) {
+        self.telemetry.refresh();
+        self.process_memory_mb = get_current_process_memory_mb();
+        if force_timer
+            || self.active_tab == ActiveTab::Security
+            || self.active_tab == ActiveTab::Gaming
+        {
+            self.timer_info = Some(query_timer_resolution());
+        }
+        self.last_telemetry_refresh = std::time::Instant::now();
+    }
+
+    /// Returns `true` only when one of the 5 `ui.spinner()` call sites is actively visible.
+    fn has_visible_spinner(&self) -> bool {
+        let in_search = !self.search_query.trim().is_empty();
+        // 1. Bottom status bar busy spinner (a11y.rs)
+        self.is_busy
+            // 2. Plan Review dry-run loading modal spinner (review_modal.rs)
+            || self.is_plan_review_loading()
+            // 3. Initial live-state scan spinner (render_live_state_toolbar; hidden on Restore tab or cached refresh)
+            || (self.active_tab != ActiveTab::Restore
+                && self.live_state_probing
+                && self.live_states.is_empty())
+            // 4. Initial anti-cheat compliance audit spinner (render_anticheat_widget on Security/Gaming)
+            || (!in_search
+                && matches!(self.active_tab, ActiveTab::Security | ActiveTab::Gaming)
+                && self.anticheat_probing
+                && self.anticheat_report.is_none())
+            // 5. Initial snapshots list loading spinner (render_snapshots_view on Restore tab)
+            || (!in_search
+                && self.active_tab == ActiveTab::Restore
+                && self.snapshots_loading
+                && self.snapshots.is_none())
+    }
+
     pub fn render_ui(&mut self, ctx: &egui::Context) {
+        const TELEMETRY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+        const SPINNER_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
         self.poll_worker_results(Some(ctx));
         self.apply_theme(ctx);
         set_root_language(ctx, self.lang.bcp47_code());
-        if self.last_telemetry_refresh.elapsed() >= std::time::Duration::from_secs(3) {
-            self.system.refresh_cpu_usage();
-            self.system.refresh_memory();
-            self.process_memory_mb = get_current_process_memory_mb();
-            if self.active_tab == ActiveTab::Security || self.active_tab == ActiveTab::Gaming {
-                self.timer_info = Some(query_timer_resolution());
-            }
-            self.last_telemetry_refresh = std::time::Instant::now();
-        }
-        if self.is_busy
-            || self.anticheat_probing
-            || self.live_state_probing
-            || self.pending_live_state_probe.is_some()
-            || self.winget_probing
-            || self.startup_loading
-            || self.snapshots_loading
-            || self.pending_snapshots_load.is_some()
-            || self.daemon_stopping
-            || self.is_plan_review_loading()
+        let (is_minimized, is_focused) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
+        });
+        let just_restored_or_focused =
+            !is_minimized && (self.was_minimized || (is_focused && self.was_unfocused));
+        self.was_minimized = is_minimized;
+        self.was_unfocused = !is_focused;
+
+        if !is_minimized
+            && (just_restored_or_focused
+                || (is_focused
+                    && self.last_telemetry_refresh.elapsed() >= TELEMETRY_REFRESH_INTERVAL))
         {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_secs(3));
+            self.refresh_telemetry(just_restored_or_focused);
         }
+
+        self.modal_focus
+            .sync_before_frame(ctx, self.active_modal_kind());
+        let any_modal_open = self.has_active_modal();
 
         // ---------------- TOP PANEL: Header, Controls & Telemetry ----------------
         egui::TopBottomPanel::top("top_header").show(ctx, |ui| {
+            if any_modal_open {
+                ui.disable();
+            }
             let banner_name = raw_text(
                 self.lang,
                 "رأس التطبيق وأدوات التحكم والقياس",
@@ -3584,14 +3840,15 @@ impl TweakToolApp {
 
                     // Telemetry & Quick Presets Bar
                     let total_ram_gb =
-                        self.system.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
-                    let used_ram_gb = self.system.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                        self.telemetry.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                    let used_ram_gb =
+                        self.telemetry.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
                     let ram_percent = if total_ram_gb > 0.0 {
                         (used_ram_gb / total_ram_gb) * 100.0
                     } else {
                         0.0
                     };
-                    let cpu_usage = self.system.global_cpu_usage();
+                    let cpu_usage = self.telemetry.cpu_usage();
 
                     let ram_str = self.tr_lazy(
                         || {
@@ -3761,6 +4018,9 @@ impl TweakToolApp {
 
         // ---------------- BOTTOM PANEL: Action Bar & Live Status ----------------
         egui::TopBottomPanel::bottom("bottom_actions").show(ctx, |ui| {
+            if any_modal_open {
+                ui.disable();
+            }
             let toolbar_name = raw_text(
                 self.lang,
                 "شريط الإجراءات والحالة",
@@ -3921,6 +4181,9 @@ impl TweakToolApp {
             .default_width(235.0)
             .width_range(180.0..=360.0)
             .show(ctx, |ui| {
+                if any_modal_open {
+                    ui.disable();
+                }
                 let nav_name = raw_text(self.lang, "التنقل بين الفئات", "Category Navigation");
                 let tablist_name = raw_text(self.lang, "قائمة فئات التعديلات", "Tweak Categories");
                 a11y::landmark_region(
@@ -4053,6 +4316,9 @@ impl TweakToolApp {
 
         // ---------------- CENTRAL PANEL: Search & Tweak Cards ----------------
         egui::CentralPanel::default().show(ctx, |ui| {
+            if any_modal_open {
+                ui.disable();
+            }
             let main_name = raw_text(self.lang, "المحتوى الرئيسي والتعديلات", "Main Tweak Content");
             a11y::landmark_region(ui, "a11y_landmark_main", Role::Main, main_name, |ui| {
                 render_pending_restart_banner(
@@ -4167,41 +4433,63 @@ impl TweakToolApp {
         });
 
         // ---------------- MODAL OVERLAYS: Plan Review, Rollback Confirm & Profile Diff ----------------
-        let modal_action = if let Some(ref mut modal) = self.active_modal {
-            render_active_modal(
-                ctx,
-                modal,
-                self.lang,
-                self.theme,
-                self.is_admin,
-                self.is_busy || self.daemon_stopping,
-            )
-        } else {
-            ModalAction::None
-        };
+        // Render the top dialog once. If it closes, the dialog underneath
+        // receives input starting on the next frame.
+        match self.active_modal_kind() {
+            Some(ModalKind::ProfileDiff) => self.render_profile_diff_modal(ctx),
+            Some(ModalKind::BatchResults) => self.render_batch_results_modal(ctx),
+            Some(ModalKind::PlanReview | ModalKind::RestoreConfirm) => {
+                let modal_action = if let Some(ref mut modal) = self.active_modal {
+                    render_active_modal(
+                        ctx,
+                        modal,
+                        &mut self.modal_focus,
+                        self.lang,
+                        self.theme,
+                        self.is_admin,
+                        self.is_busy || self.daemon_stopping,
+                    )
+                } else {
+                    ModalAction::None
+                };
 
-        match modal_action {
-            ModalAction::None => {}
-            ModalAction::Close => {
-                self.active_modal = None;
+                match modal_action {
+                    ModalAction::None => {}
+                    ModalAction::Close => {
+                        self.active_modal = None;
+                    }
+                    ModalAction::ConfirmApply {
+                        keys,
+                        create_restore_point,
+                    } => {
+                        self.active_modal = None;
+                        self.apply_selected_keys(ctx, keys, create_restore_point);
+                    }
+                    ModalAction::ConfirmRestore => {
+                        self.active_modal = None;
+                        self.restore_defaults(ctx);
+                    }
+                }
             }
-            ModalAction::ConfirmApply {
-                keys,
-                create_restore_point,
-            } => {
-                self.active_modal = None;
-                self.apply_selected_keys(ctx, keys, create_restore_point);
-            }
-            ModalAction::ConfirmRestore => {
-                self.active_modal = None;
-                self.restore_defaults(ctx);
+            None => {}
+        }
+
+        self.modal_focus
+            .sync_after_frame(ctx, self.active_modal_kind());
+
+        // Update daemon visibility flag and schedule next repaint only when visible
+        let gaming_panel_visible = !is_minimized
+            && self.active_tab == ActiveTab::Gaming
+            && self.search_query.trim().is_empty();
+        self.daemon.set_gaming_panel_visible(gaming_panel_visible);
+
+        if !is_minimized {
+            if self.has_visible_spinner() {
+                ctx.request_repaint_after(SPINNER_REPAINT_INTERVAL);
+            } else if is_focused {
+                ctx.request_repaint_after(TELEMETRY_REFRESH_INTERVAL);
             }
         }
-        // Floating Batch Execution Results Modal
-        self.render_batch_results_modal(ctx);
-
-        // Floating Profile Diff Preview Modal
-        self.render_profile_diff_modal(ctx);
     }
 
     fn format_batch_diagnostic_report(res: &BatchResult, lang: AppLang) -> String {
@@ -4284,27 +4572,10 @@ impl TweakToolApp {
             return;
         };
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_batch_results_modal = false;
-            return;
-        }
-
         let lang = self.lang;
+        let theme = self.theme;
         let palette = self.palette();
         let screen_rect = ctx.screen_rect();
-
-        // Dimmed theme-aware backdrop behind the modal
-        egui::Area::new(egui::Id::new("batch_results_modal_backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen_rect.min)
-            .interactable(true)
-            .show(ctx, |ui| {
-                let (rect, _response) =
-                    ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
-                ui.painter()
-                    .rect_filled(rect, 0.0, ThemePalette::tint(palette.panel_fill, 195));
-            });
-
         let applied_count = res.applied_count();
         let failed_count = res.failed_count();
         let skipped_count = res.skipped_count();
@@ -4320,12 +4591,11 @@ impl TweakToolApp {
 
         let modal_width = (screen_rect.width() - 32.0).clamp(480.0, 760.0);
         let modal_frame = egui::Frame::window(&ctx.style())
-            .fill(palette.window_fill)
-            .stroke(egui::Stroke::new(1.0, palette.inactive_border))
+            .fill(palette.modal_surface)
+            .stroke(egui::Stroke::new(1.0, palette.modal_border))
             .rounding(egui::Rounding::same(8.0))
             .inner_margin(egui::Margin::same(0.0));
 
-        let mut close_clicked = false;
         let mut copy_clicked = false;
         let mut rollback_clicked = false;
         let mut retry_clicked = false;
@@ -4334,48 +4604,44 @@ impl TweakToolApp {
             .batch_report_copied_at
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
 
-        egui::Window::new("Batch Execution Results")
-            .id(egui::Id::new("batch_execution_results_modal"))
-            .order(egui::Order::Foreground)
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .min_width(modal_width)
-            .max_width(modal_width)
-            .frame(modal_frame)
-            .show(ctx, |ui| {
-                // Header bar
-                let rtl = lang.is_rtl();
-                egui::Frame::none()
-                    .fill(palette.panel_fill)
-                    .inner_margin(egui::Margin::symmetric(16.0, 12.0))
-                    .show(ui, |ui| {
-                        layout::horizontal_dir(ui, rtl, |ui| {
-                            let title =
-                                tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
-                            localized_label_styled(ui, &title, false, |rt| {
-                                rt.strong().size(16.0).color(palette.text_primary)
-                            });
-                            layout::trailing_controls_row(ui, rtl, |ui| {
-                                let close_text =
-                                    LocalizedText::new("✕", raw_text(lang, "إغلاق", "Close"));
-                                if localized_button_styled(ui, &close_text, true, |rt| {
-                                    rt.color(palette.text_muted)
-                                })
-                                .clicked()
-                                {
-                                    close_clicked = true;
-                                }
-                            });
-                        });
-                    });
+        let dialog_name = raw_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
+        let title = tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
+        let rtl = lang.is_rtl();
 
-                ui.separator();
-
+        let shell_resp = ModalShell::show(
+            ctx,
+            &mut self.modal_focus,
+            ModalShellConfig {
+                kind: ModalKind::BatchResults,
+                window_id: egui::Id::new("batch_execution_results_modal"),
+                window_name: "Batch Execution Results",
+                backdrop_id: egui::Id::new("batch_results_modal_backdrop"),
+                a11y_id_salt: "a11y_batch_results_dialog",
+                header_id_salt: "batch_results_modal_header",
+                dialog_name: dialog_name.to_owned(),
+                close_label: ModalShellConfig::default_close_label(lang),
+                backdrop_color: modal_backdrop_color(theme),
+                window_frame: Some(modal_frame),
+                header_frame: Some(
+                    egui::Frame::none()
+                        .fill(palette.modal_header_fill)
+                        .inner_margin(egui::Margin::symmetric(16.0, 12.0)),
+                ),
+                size: ModalSize::Constrained {
+                    min_width: modal_width,
+                    max_width: modal_width,
+                    max_height: None,
+                },
+            },
+            |ui| {
+                localized_label_styled(ui, &title, false, |rt| {
+                    rt.strong().size(16.0).color(palette.text_primary)
+                });
+            },
+            |ui| {
                 // Summary bar
                 egui::Frame::none()
-                    .fill(palette.window_fill)
+                    .fill(palette.modal_surface)
                     .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                     .show(ui, |ui| {
                         layout::horizontal_wrapped_dir(ui, rtl, |ui| {
@@ -4429,12 +4695,12 @@ impl TweakToolApp {
 
                 // 3-column per-tweak table
                 egui::Frame::none()
-                    .fill(palette.window_fill)
+                    .fill(palette.modal_surface)
                     .inner_margin(egui::Margin::same(16.0))
                     .show(ui, |ui| {
                         egui::Frame::none()
                             .fill(palette.inner_card_fill)
-                            .stroke(egui::Stroke::new(1.0, palette.inactive_border))
+                            .stroke(egui::Stroke::new(1.0, palette.modal_border))
                             .rounding(egui::Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                             .show(ui, |ui| {
@@ -4571,7 +4837,7 @@ impl TweakToolApp {
 
                 // Footer action bar
                 egui::Frame::none()
-                    .fill(palette.panel_fill)
+                    .fill(palette.modal_header_fill)
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                     .show(ui, |ui| {
                         layout::horizontal_wrapped_dir(ui, rtl, |ui| {
@@ -4622,9 +4888,10 @@ impl TweakToolApp {
                             });
                         });
                     });
-            });
+            },
+        );
 
-        if close_clicked {
+        if shell_resp.closed {
             self.show_batch_results_modal = false;
         }
         if copy_clicked {
@@ -4644,12 +4911,9 @@ impl TweakToolApp {
         if self.profile_diff_modal.is_none() {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.profile_diff_modal = None;
-            return;
-        }
 
         let lang = self.lang;
+        let theme = self.theme;
         let palette = self.palette();
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 32.0).clamp(360.0, 920.0);
@@ -4660,338 +4924,320 @@ impl TweakToolApp {
 
         if let Some(state) = self.profile_diff_modal.as_mut() {
             let dialog_name = raw_text(lang, "معاينة فروق ملف التعديلات", "Profile Diff Preview");
-            egui::Window::new("profile_diff_preview_window")
-                .id(egui::Id::new("profile_diff_preview_modal"))
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size(egui::vec2(modal_w, modal_h))
-                .show(ctx, |ui| {
-                    a11y::landmark_region(
-                        ui,
-                        "a11y_profile_diff_dialog",
-                        Role::Dialog,
-                        dialog_name,
-                        |ui| {
-                            // Header row: title + close button in active reading direction
-                            layout::split_header_row(
-                                ui,
-                                "profile_diff_modal_header",
-                                lang.is_rtl(),
-                                |ui| {
-                                    let title = tr_text(
-                                        lang,
-                                        "معاينة فروق ملف التعديلات",
-                                        "Profile Diff Preview",
-                                    );
-                                    localized_heading(ui, &title);
-                                },
-                                |ui| {
-                                    let close_icon = LocalizedText::new(
-                                        "✖",
-                                        raw_text(lang, "إغلاق النافذة", "Close modal"),
-                                    );
-                                    if localized_icon_button(ui, &close_icon).clicked() {
-                                        close_requested = true;
-                                    }
-                                },
-                            );
+            let title = tr_text(lang, "معاينة فروق ملف التعديلات", "Profile Diff Preview");
 
-                            ui.add_space(4.0);
+            let shell_resp = ModalShell::show(
+                ctx,
+                &mut self.modal_focus,
+                ModalShellConfig {
+                    kind: ModalKind::ProfileDiff,
+                    window_id: egui::Id::new("profile_diff_preview_modal"),
+                    window_name: "profile_diff_preview_window",
+                    backdrop_id: egui::Id::new("profile_diff_modal_backdrop"),
+                    a11y_id_salt: "a11y_profile_diff_dialog",
+                    header_id_salt: "profile_diff_modal_header",
+                    dialog_name: dialog_name.to_owned(),
+                    close_label: ModalShellConfig::default_close_label(lang),
+                    backdrop_color: modal_backdrop_color(theme),
+                    window_frame: Some(
+                        egui::Frame::window(&ctx.style())
+                            .fill(palette.modal_surface)
+                            .stroke(egui::Stroke::new(1.0, palette.modal_border)),
+                    ),
+                    header_frame: Some(
+                        egui::Frame::none()
+                            .fill(palette.modal_header_fill)
+                            .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+                    ),
+                    size: ModalSize::Fixed(egui::vec2(modal_w, modal_h)),
+                },
+                |ui| {
+                    localized_heading(ui, &title);
+                },
+                |ui| {
+                    ui.add_space(4.0);
 
-                            // Profile path + SHA-256 verification badge + summary stats
-                            let report = &state.payload.report;
-                            let path_str = report
-                                .profile_path
-                                .as_deref()
-                                .unwrap_or("<in-memory profile>");
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(path_str)
-                                            .monospace()
-                                            .color(palette.info_fg),
-                                    )
-                                    .wrap(),
-                                );
+                    // Profile path + SHA-256 verification badge + summary stats
+                    let report = &state.payload.report;
+                    let path_str = report
+                        .profile_path
+                        .as_deref()
+                        .unwrap_or("<in-memory profile>");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(path_str)
+                                    .monospace()
+                                    .color(palette.info_fg),
+                            )
+                            .wrap(),
+                        );
 
-                                let (badge_text, badge_color) = match report.checksum_verified {
-                                    Some(true) => (
-                                        tr_text(
-                                            lang,
-                                            "✓ تم التحقق من SHA-256",
-                                            "✓ SHA-256 Verified",
-                                        ),
-                                        palette.success_fg,
-                                    ),
-                                    None => (
-                                        tr_text_lazy(
-                                            lang,
-                                            || {
-                                                format!(
-                                                    "⚠ ملف قديم غير موقّع (v{})",
-                                                    state.payload.profile_version
-                                                )
-                                            },
-                                            || {
-                                                format!(
-                                                    "⚠ Unsigned Legacy Profile (v{})",
-                                                    state.payload.profile_version
-                                                )
-                                            },
-                                        ),
-                                        palette.warning_fg,
-                                    ),
-                                    Some(false) => (
-                                        tr_text(
-                                            lang,
-                                            "✖ فشل التحقق من SHA-256",
-                                            "✖ SHA-256 Verification Failed",
-                                        ),
-                                        palette.danger_fg,
-                                    ),
-                                };
-                                localized_colored_label(ui, badge_color, &badge_text);
-                            });
-
-                            ui.add_space(2.0);
-                            let summary = tr_text_lazy(
-                                lang,
-                                || {
-                                    format!(
-                                        "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
-                                        report.total_options,
-                                        report.changes_count,
-                                        report.unchanged_count
-                                    )
-                                },
-                                || {
-                                    format!(
-                                        "{} options | {} registry changes | {} already match",
-                                        report.total_options,
-                                        report.changes_count,
-                                        report.unchanged_count
-                                    )
-                                },
-                            );
-                            localized_colored_label(ui, palette.text_muted, &summary);
-
-                            let retired_count = state
-                                .payload
-                                .validated_keys
-                                .iter()
-                                .filter(|k| Self::is_retired_key(k))
-                                .count();
-                            if retired_count > 0 {
-                                let notice_ar = format!(
-                                    "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
-                                    retired_count
-                                );
-                                let notice_en = format!(
-                                    "Note: {} retired option(s) will be skipped when loading into selection.",
-                                    retired_count
-                                );
-                                localized_wrapped_label_styled(
-                                    ui,
-                                    raw_text(lang, &notice_ar, &notice_en),
-                                    |rt| rt.color(palette.warning_fg),
-                                );
-                            }
-
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-
-                            // Compact filter toolbar: Changes Only / All toggle + search input
-                            ui.horizontal_wrapped(|ui| {
-                                let changes_only_lbl =
-                                    tr_text(lang, "التغييرات فقط", "Changes Only");
-                                if localized_selectable_label(
-                                    ui,
-                                    state.changes_only,
-                                    &changes_only_lbl,
-                                )
-                                .clicked()
-                                {
-                                    state.changes_only = true;
-                                }
-
-                                let all_lbl = tr_text(lang, "الكل", "All");
-                                if localized_selectable_label(ui, !state.changes_only, &all_lbl)
-                                    .clicked()
-                                {
-                                    state.changes_only = false;
-                                }
-
-                                ui.add_space(8.0);
-
-                                let filter_hint = tr_text(
+                        let (badge_text, badge_color) = match report.checksum_verified {
+                            Some(true) => (
+                                tr_text(lang, "✓ تم التحقق من SHA-256", "✓ SHA-256 Verified"),
+                                palette.success_fg,
+                            ),
+                            None => (
+                                tr_text_lazy(
                                     lang,
-                                    "تصفية باسم التعديل أو المفتاح أو المسار...",
-                                    "Filter by tweak name, key, or path...",
-                                );
-                                let search_w = (modal_w - 280.0).clamp(160.0, 280.0);
-                                localized_text_edit_singleline(
-                                    ui,
-                                    &mut state.filter_query,
-                                    &filter_hint,
-                                    search_w,
-                                );
-                                if !state.filter_query.is_empty() {
-                                    let clear_lbl = LocalizedText::new(
-                                        "✖",
-                                        raw_text(lang, "مسح التصفية", "Clear filter"),
-                                    );
-                                    if localized_icon_button(ui, &clear_lbl).clicked() {
-                                        state.filter_query.clear();
-                                    }
-                                }
-                            });
+                                    || {
+                                        format!(
+                                            "⚠ ملف قديم غير موقّع (v{})",
+                                            state.payload.profile_version
+                                        )
+                                    },
+                                    || {
+                                        format!(
+                                            "⚠ Unsigned Legacy Profile (v{})",
+                                            state.payload.profile_version
+                                        )
+                                    },
+                                ),
+                                palette.warning_fg,
+                            ),
+                            Some(false) => (
+                                tr_text(
+                                    lang,
+                                    "✖ فشل التحقق من SHA-256",
+                                    "✖ SHA-256 Verification Failed",
+                                ),
+                                palette.danger_fg,
+                            ),
+                        };
+                        localized_colored_label(ui, badge_color, &badge_text);
+                    });
 
-                            ui.add_space(6.0);
-
-                            // Scrollable diff rows + Non-Registry Operations
-                            let scroll_max_h = (modal_h - 240.0).max(110.0);
-                            let filtered_items = review_modal::filter_diff_items(
-                                report,
-                                state.changes_only,
-                                &state.filter_query,
-                            );
-                            egui::ScrollArea::vertical()
-                                .id_salt("profile_diff_scroll")
-                                .max_height(scroll_max_h)
-                                .show(ui, |ui| {
-                                    let shown_rows = filtered_items.len();
-                                    for item in &filtered_items {
-                                        let cur_str = match &item.current_value {
-                                            Some(v) => v.to_string(),
-                                            None => "<Not Set>".to_string(),
-                                        };
-                                        let val_name = if item.name.is_empty() {
-                                            "(Default)"
-                                        } else {
-                                            item.name.as_str()
-                                        };
-                                        let (tag, accent) = if item.will_change {
-                                            ("[CHANGE]", palette.warning_fg)
-                                        } else {
-                                            ("[OK]", palette.success_fg)
-                                        };
-
-                                        sub_card_frame(&palette).show(ui, |ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(tag)
-                                                        .monospace()
-                                                        .strong()
-                                                        .color(accent),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(&item.tweak_key)
-                                                        .monospace()
-                                                        .strong(),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} -> {}",
-                                                        cur_str, item.proposed_value
-                                                    ))
-                                                    .monospace()
-                                                    .color(accent),
-                                                );
-                                            });
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&item.path)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(val_name)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.info_fg),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            });
-                                        });
-                                        ui.add_space(4.0);
-                                    }
-
-                                    if shown_rows == 0 {
-                                        let empty_lbl = raw_text(
-                                            lang,
-                                            "لا توجد تغييرات سجل تطابق التصفية الحالية.",
-                                            "No registry entries match the current filter.",
-                                        );
-                                        localized_wrapped_label_styled(ui, empty_lbl, |rt| {
-                                            rt.color(palette.text_muted)
-                                        });
-                                    }
-
-                                    if !report.uncovered_operations.is_empty() {
-                                        ui.add_space(6.0);
-                                        panel_card_frame(ui, &palette).show(ui, |ui| {
-                                            let ops_count = report.uncovered_operations.len();
-                                            let non_reg_title = tr_text_lazy(
-                                                lang,
-                                                || format!("عمليات غير متعلقة بالسجل ({})", ops_count),
-                                                || format!("Non-Registry Operations ({})", ops_count),
-                                            );
-                                            localized_strong(ui, &non_reg_title);
-                                            ui.add_space(4.0);
-                                            for op in &report.uncovered_operations {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!("• {}", op))
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            }
-                                        });
-                                    }
-                                });
-
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-
-                            // Footer actions: Close + Load Into Selection in active reading direction
-                            layout::split_header_row(
-                                ui,
-                                "profile_diff_modal_footer",
-                                lang.is_rtl(),
-                                |_| {},
-                                |ui| {
-                                    let close_lbl = tr_text(lang, "إغلاق", "Close");
-                                    if localized_button(ui, &close_lbl).clicked() {
-                                        close_requested = true;
-                                    }
-
-                                    let load_lbl =
-                                        tr_text(lang, "تحميل إلى التحديد", "Load Into Selection");
-                                    if localized_button_styled(ui, &load_lbl, true, |rt| {
-                                        rt.color(palette.success_fg).strong()
-                                    })
-                                    .clicked()
-                                    {
-                                        load_requested = true;
-                                    }
-                                },
-                            );
+                    ui.add_space(2.0);
+                    let summary = tr_text_lazy(
+                        lang,
+                        || {
+                            format!(
+                                "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
+                                report.total_options, report.changes_count, report.unchanged_count
+                            )
+                        },
+                        || {
+                            format!(
+                                "{} options | {} registry changes | {} already match",
+                                report.total_options, report.changes_count, report.unchanged_count
+                            )
                         },
                     );
-                });
+                    localized_colored_label(ui, palette.text_muted, &summary);
+
+                    let retired_count = state
+                        .payload
+                        .validated_keys
+                        .iter()
+                        .filter(|k| Self::is_retired_key(k))
+                        .count();
+                    if retired_count > 0 {
+                        let notice_ar = format!(
+                            "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
+                            retired_count
+                        );
+                        let notice_en = format!(
+                            "Note: {} retired option(s) will be skipped when loading into selection.",
+                            retired_count
+                        );
+                        localized_wrapped_label_styled(
+                            ui,
+                            raw_text(lang, &notice_ar, &notice_en),
+                            |rt| rt.color(palette.warning_fg),
+                        );
+                    }
+
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // Compact filter toolbar: Changes Only / All toggle + search input
+                    ui.horizontal_wrapped(|ui| {
+                        let changes_only_lbl = tr_text(lang, "التغييرات فقط", "Changes Only");
+                        if localized_selectable_label(ui, state.changes_only, &changes_only_lbl)
+                            .clicked()
+                        {
+                            state.changes_only = true;
+                        }
+
+                        let all_lbl = tr_text(lang, "الكل", "All");
+                        if localized_selectable_label(ui, !state.changes_only, &all_lbl).clicked() {
+                            state.changes_only = false;
+                        }
+
+                        ui.add_space(8.0);
+
+                        let filter_label = tr_text(lang, "تصفية:", "Filter:");
+                        let filter_hint = tr_text(
+                            lang,
+                            "تصفية باسم التعديل أو المفتاح أو المسار...",
+                            "Filter by tweak name, key, or path...",
+                        );
+                        let search_w = (modal_w - 320.0).clamp(160.0, 260.0);
+                        localized_labeled_text_edit_singleline(
+                            ui,
+                            &mut state.filter_query,
+                            &filter_label,
+                            &filter_hint,
+                            search_w,
+                        );
+                        if !state.filter_query.is_empty() {
+                            let clear_lbl = LocalizedText::new(
+                                "✖",
+                                raw_text(lang, "مسح التصفية", "Clear filter"),
+                            );
+                            if localized_icon_button(ui, &clear_lbl).clicked() {
+                                state.filter_query.clear();
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    // Scrollable diff rows + Non-Registry Operations
+                    let scroll_max_h = (modal_h - 240.0).max(110.0);
+                    let filtered_items = review_modal::filter_diff_items(
+                        report,
+                        state.changes_only,
+                        &state.filter_query,
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("profile_diff_scroll")
+                        .max_height(scroll_max_h)
+                        .show(ui, |ui| {
+                            let shown_rows = filtered_items.len();
+                            for item in &filtered_items {
+                                let cur_str = match &item.current_value {
+                                    Some(v) => v.to_string(),
+                                    None => "<Not Set>".to_string(),
+                                };
+                                let val_name = if item.name.is_empty() {
+                                    "(Default)"
+                                } else {
+                                    item.name.as_str()
+                                };
+                                let (tag, accent) = if item.will_change {
+                                    ("[CHANGE]", palette.warning_fg)
+                                } else {
+                                    ("[OK]", palette.success_fg)
+                                };
+
+                                sub_card_frame(&palette).show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(tag)
+                                                .monospace()
+                                                .strong()
+                                                .color(accent),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&item.tweak_key)
+                                                .monospace()
+                                                .strong(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} -> {}",
+                                                cur_str, item.proposed_value
+                                            ))
+                                            .monospace()
+                                            .color(accent),
+                                        );
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&item.path)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(val_name)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.info_fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
+
+                            if shown_rows == 0 {
+                                let empty_lbl = raw_text(
+                                    lang,
+                                    "لا توجد تغييرات سجل تطابق التصفية الحالية.",
+                                    "No registry entries match the current filter.",
+                                );
+                                localized_wrapped_label_styled(ui, empty_lbl, |rt| {
+                                    rt.color(palette.text_muted)
+                                });
+                            }
+
+                            if !report.uncovered_operations.is_empty() {
+                                ui.add_space(6.0);
+                                panel_card_frame(ui, &palette).show(ui, |ui| {
+                                    let ops_count = report.uncovered_operations.len();
+                                    let non_reg_title = tr_text_lazy(
+                                        lang,
+                                        || format!("عمليات غير متعلقة بالسجل ({})", ops_count),
+                                        || format!("Non-Registry Operations ({})", ops_count),
+                                    );
+                                    localized_strong(ui, &non_reg_title);
+                                    ui.add_space(4.0);
+                                    for op in &report.uncovered_operations {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("• {}", op))
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Footer actions: Close + Load Into Selection in active reading direction
+                    layout::split_header_row(
+                        ui,
+                        "profile_diff_modal_footer",
+                        lang.is_rtl(),
+                        |_| {},
+                        |ui| {
+                            let close_lbl = tr_text(lang, "إغلاق", "Close");
+                            if localized_button(ui, &close_lbl).clicked() {
+                                close_requested = true;
+                            }
+
+                            let load_lbl =
+                                tr_text(lang, "تحميل إلى التحديد", "Load Into Selection");
+                            if localized_button_styled(ui, &load_lbl, true, |rt| {
+                                rt.color(palette.success_fg).strong()
+                            })
+                            .clicked()
+                            {
+                                load_requested = true;
+                            }
+                        },
+                    );
+                },
+            );
+            if shell_resp.closed {
+                close_requested = true;
+            }
         }
 
         if load_requested {
@@ -10267,6 +10513,7 @@ mod tests {
     fn test_theme_palettes_meet_wcag_aa_contrast() {
         for theme in AppTheme::ALL {
             let p = theme.palette();
+            let visuals = p.to_visuals();
             let surfaces = [
                 ("panel_fill", p.panel_fill),
                 ("window_fill", p.window_fill),
@@ -10274,6 +10521,8 @@ mod tests {
                 ("inner_card_fill", p.inner_card_fill),
                 ("inactive_bg", p.inactive_bg),
                 ("hovered_bg", p.hovered_bg),
+                ("modal_surface", p.modal_surface),
+                ("modal_header_fill", p.modal_header_fill),
             ];
 
             // WCAG 2.2 AA 1.4.3: Normal text >= 4.5:1 across all surfaces
@@ -10302,6 +10551,7 @@ mod tests {
                     ("inactive_border", p.inactive_border),
                     ("hovered_border", p.hovered_border),
                     ("focus_stroke", p.focus_stroke),
+                    ("modal_border", p.modal_border),
                 ] {
                     let ratio = theme::contrast_ratio(stroke_color, bg);
                     assert!(
@@ -10323,6 +10573,178 @@ mod tests {
                 theme,
                 active_ratio
             );
+
+            // egui uses the selection stroke for the focused text input frame as well.
+            let input_bg = visuals.extreme_bg_color;
+            let text = visuals.widgets.inactive.fg_stroke.color;
+            let selection = visuals.selection.bg_fill;
+            assert!(
+                theme::contrast_ratio(text, selection) >= 4.5,
+                "{theme:?} selected text"
+            );
+            assert!(
+                theme::contrast_ratio(selection, input_bg) >= 3.0,
+                "{theme:?} selection highlight"
+            );
+            assert!(
+                theme::contrast_ratio(visuals.selection.stroke.color, input_bg) >= 3.0,
+                "{theme:?} focused input frame"
+            );
+            let selection_stroke_ratio =
+                theme::contrast_ratio(visuals.selection.stroke.color, visuals.selection.bg_fill);
+            assert!(
+                selection_stroke_ratio >= 3.0,
+                "{:?}: selection.stroke on selection.bg_fill contrast {:.2} < 3.0",
+                theme,
+                selection_stroke_ratio
+            );
+            let active_stroke_ratio = theme::contrast_ratio(
+                visuals.widgets.active.bg_stroke.color,
+                visuals.widgets.active.bg_fill,
+            );
+            assert!(
+                active_stroke_ratio >= 3.0,
+                "{:?}: widgets.active.bg_stroke on widgets.active.bg_fill contrast {:.2} < 3.0",
+                theme,
+                active_stroke_ratio
+            );
+
+            // WCAG 2.2 AA 1.4.3: Modal CTA confirmation buttons >= 4.5:1
+            let primary_cta_ratio = theme::contrast_ratio(p.primary_btn_fg, p.primary_btn_fill);
+            assert!(
+                primary_cta_ratio >= 4.5,
+                "{:?}: primary_btn_fg on primary_btn_fill contrast {:.2} < 4.5",
+                theme,
+                primary_cta_ratio
+            );
+            let warn_cta_ratio = theme::contrast_ratio(p.warn_btn_fg, p.warn_btn_fill);
+            assert!(
+                warn_cta_ratio >= 4.5,
+                "{:?}: warn_btn_fg on warn_btn_fill contrast {:.2} < 4.5",
+                theme,
+                warn_cta_ratio
+            );
+
+            // WCAG 2.2 AA 1.4.3: Alpha-composited badge pills on panel_fill and card_fill >= 4.5:1
+            for (surface_name, surface) in
+                [("panel_fill", p.panel_fill), ("card_fill", p.card_fill)]
+            {
+                for (fg_name, fg) in [
+                    ("danger_fg", p.danger_fg),
+                    ("success_fg", p.success_fg),
+                    ("warning_fg", p.warning_fg),
+                    ("info_fg", p.info_fg),
+                    ("text_muted", p.text_muted),
+                ] {
+                    for alpha in [36_u8, 40_u8] {
+                        let composited_bg =
+                            theme::composite_over(ThemePalette::tint(fg, alpha), surface);
+                        let ratio = theme::contrast_ratio(fg, composited_bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{:?}: {} on alpha-{} pill over {} contrast {:.2} < 4.5",
+                            theme,
+                            fg_name,
+                            alpha,
+                            surface_name,
+                            ratio
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_format_live_badge_uses_theme_palette_tokens_with_aa_contrast() {
+        let block_cause = (
+            WriteBlockCause::InsufficientPrivileges,
+            "Access denied".to_string(),
+        );
+        let mk_state = |status: TweakLiveStatus| TweakLiveState {
+            key: "telemetry".to_string(),
+            status,
+            scope: win_tweak_core::TweakScope::Hklm,
+            total_checks: 2,
+            matched_checks: 1,
+            mismatched_checks: 1,
+            block_cause: Some(WriteBlockCause::InsufficientPrivileges),
+            detail: None,
+            entries: Vec::new(),
+        };
+
+        for theme in AppTheme::ALL {
+            let p = theme.palette();
+            let cases = [
+                ("apply_block", None, Some(&block_cause), p.danger_fg),
+                ("not_scanned", None, None, p.text_muted),
+                (
+                    "active",
+                    Some(mk_state(TweakLiveStatus::Active)),
+                    None,
+                    p.success_fg,
+                ),
+                (
+                    "partial",
+                    Some(mk_state(TweakLiveStatus::Partial)),
+                    None,
+                    p.warning_fg,
+                ),
+                (
+                    "inactive",
+                    Some(mk_state(TweakLiveStatus::Inactive)),
+                    None,
+                    p.text_muted,
+                ),
+                (
+                    "action_only",
+                    Some(mk_state(TweakLiveStatus::ActionOnly)),
+                    None,
+                    p.info_fg,
+                ),
+                (
+                    "blocked",
+                    Some(mk_state(TweakLiveStatus::Blocked)),
+                    None,
+                    p.danger_fg,
+                ),
+                (
+                    "probe_error",
+                    Some(mk_state(TweakLiveStatus::Error)),
+                    None,
+                    p.danger_fg,
+                ),
+            ];
+
+            for (case_name, state, apply_block, expected_fg) in cases {
+                let (_label, fg) = TweakToolApp::format_live_badge(
+                    AppLang::English,
+                    p,
+                    state.as_ref(),
+                    apply_block,
+                    false,
+                );
+                assert_eq!(
+                    fg, expected_fg,
+                    "{:?}: format_live_badge({}) must use ThemePalette semantic token",
+                    theme, case_name
+                );
+
+                for (surface_name, surface) in
+                    [("panel_fill", p.panel_fill), ("card_fill", p.card_fill)]
+                {
+                    let composited_bg = theme::composite_over(ThemePalette::tint(fg, 36), surface);
+                    let ratio = theme::contrast_ratio(fg, composited_bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{:?}: live badge '{}' over {} contrast {:.2} < 4.5",
+                        theme,
+                        case_name,
+                        surface_name,
+                        ratio
+                    );
+                }
+            }
         }
     }
 
@@ -10342,7 +10764,7 @@ mod tests {
             );
 
             // Warning confirmation button ("Confirm & Restore") >= 4.5:1
-            let restore_ratio = theme::contrast_ratio(mp.primary_btn_text, mp.warn_border);
+            let restore_ratio = theme::contrast_ratio(mp.warn_btn_text, mp.warn_btn_fill);
             assert!(
                 restore_ratio >= 4.5,
                 "{:?}: Confirm & Restore button contrast {:.2} < 4.5",
@@ -10625,10 +11047,11 @@ mod tests {
             assert_eq!(visuals.widgets.active.bg_fill, p.active_bg);
             assert_eq!(visuals.widgets.active.fg_stroke.color, p.active_fg);
             assert_eq!(visuals.widgets.active.bg_stroke.width, 2.0_f32);
-            assert_eq!(visuals.widgets.active.bg_stroke.color, p.focus_stroke);
-            assert_eq!(visuals.selection.bg_fill, p.active_bg);
+            assert_eq!(visuals.widgets.active.bg_stroke.color, p.active_stroke);
+            assert_eq!(visuals.widgets.open.bg_stroke.color, p.focus_stroke);
+            assert_eq!(visuals.selection.bg_fill, p.selection_fill);
             assert_eq!(visuals.selection.stroke.width, 2.0_f32);
-            assert_eq!(visuals.selection.stroke.color, p.focus_stroke);
+            assert_eq!(visuals.selection.stroke.color, p.text_primary);
         }
     }
 
@@ -11657,6 +12080,304 @@ mod tests {
         assert!(app.status_message.contains("cancelled"));
     }
 
+    fn viewport_raw_input(
+        time: f64,
+        minimized: Option<bool>,
+        focused: Option<bool>,
+    ) -> egui::RawInput {
+        let mut input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        if let Some(vp) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            vp.minimized = minimized;
+            vp.focused = focused;
+        }
+        input
+    }
+
+    fn settle_idle_app_for_repaint_test(app: &mut TweakToolApp) {
+        // Ensure no startup probes or spinners are active so we test repaint gating deterministically.
+        app.is_busy = false;
+        app.anticheat_probing = false;
+        app.anticheat_report = Some(AntiCheatComplianceReport {
+            is_safe_to_play: true,
+            is_fully_compliant: true,
+            compliance_score: 100,
+            supported_anticheats: Vec::new(),
+            checks: Vec::new(),
+            summary_ar: String::new(),
+            summary_en: String::new(),
+            disclaimer_en: String::new(),
+            disclaimer_ar: String::new(),
+        });
+        app.live_state_probing = false;
+        app.live_states.insert(
+            "telemetry".to_string(),
+            TweakLiveState {
+                key: "telemetry".to_string(),
+                status: TweakLiveStatus::Active,
+                scope: win_tweak_core::TweakScope::Hklm,
+                total_checks: 1,
+                matched_checks: 1,
+                mismatched_checks: 0,
+                block_cause: None,
+                detail: None,
+                entries: Vec::new(),
+            },
+        );
+        app.snapshots_loading = false;
+        app.snapshots = Some(Vec::new());
+        app.active_modal = None;
+        app.active_tab = ActiveTab::Security;
+    }
+
+    #[test]
+    fn test_render_ui_gates_telemetry_and_repaints_by_viewport_visibility() {
+        let ctx = egui::Context::default();
+        let mut app = TweakToolApp::default();
+        settle_idle_app_for_repaint_test(&mut app);
+
+        // Warmup frames so egui layout and initial animations settle
+        for step in 0..4 {
+            let _ = ctx.run(
+                viewport_raw_input(step as f64, Some(false), Some(true)),
+                |ctx| {
+                    app.render_ui(ctx);
+                },
+            );
+        }
+
+        // 1. Focused & visible: schedules 3s periodic repaint
+        let out_focused = ctx.run(viewport_raw_input(10.0, Some(false), Some(true)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_focused = out_focused
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert!(
+            delay_focused >= std::time::Duration::from_secs(2)
+                && delay_focused <= std::time::Duration::from_secs(3),
+            "focused idle window should schedule ~3s repaint, got {:?} (causes: {:?})",
+            delay_focused,
+            ctx.repaint_causes()
+        );
+
+        // 2. Minimized: skips telemetry refresh even if >3s elapsed, schedules zero timers
+        let stale_ts = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        app.last_telemetry_refresh = stale_ts;
+        app.timer_info = None;
+        let out_min = ctx.run(viewport_raw_input(11.0, Some(true), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_min = out_min
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert_eq!(
+            delay_min,
+            std::time::Duration::MAX,
+            "minimized window must schedule zero periodic timers (causes: {:?})",
+            ctx.repaint_causes()
+        );
+        assert_eq!(
+            app.last_telemetry_refresh, stale_ts,
+            "minimized window must skip telemetry refreshes"
+        );
+        assert!(app.timer_info.is_none());
+
+        // 3. Restored (even before focus returns): immediately refreshes telemetry & timer resolution
+        let _ = ctx.run(viewport_raw_input(12.0, Some(false), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        assert!(
+            app.last_telemetry_refresh > stale_ts,
+            "restoring window must immediately refresh telemetry"
+        );
+        assert!(
+            app.timer_info.is_some(),
+            "restoring window must refresh timer resolution"
+        );
+
+        // 4. Unfocused & visible: pauses periodic 3s timer
+        let stale_unfocused = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        app.last_telemetry_refresh = stale_unfocused;
+        let out_unfocused = ctx.run(viewport_raw_input(13.0, Some(false), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_unfocused = out_unfocused
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert_eq!(
+            delay_unfocused,
+            std::time::Duration::MAX,
+            "unfocused window without spinner must pause periodic telemetry timer (causes: {:?})",
+            ctx.repaint_causes()
+        );
+        assert_eq!(app.last_telemetry_refresh, stale_unfocused);
+
+        // 5. Regaining focus: immediately refreshes telemetry and resumes 3s timer
+        app.timer_info = None;
+        let out_refocused = ctx.run(viewport_raw_input(14.0, Some(false), Some(true)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_refocused = out_refocused
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert!(app.last_telemetry_refresh > stale_unfocused);
+        assert!(app.timer_info.is_some());
+        assert!(
+            delay_refocused >= std::time::Duration::from_secs(2)
+                && delay_refocused <= std::time::Duration::from_secs(3),
+            "refocused window should resume ~3s repaint, got {:?}",
+            delay_refocused
+        );
+    }
+
+    #[test]
+    fn test_has_visible_spinner_and_repaint_gating() {
+        let ctx = egui::Context::default();
+        let mut app = TweakToolApp::default();
+        settle_idle_app_for_repaint_test(&mut app);
+
+        // Warmup frames so layout measurement and animations settle
+        for step in 0..4 {
+            let _ = ctx.run(
+                viewport_raw_input(step as f64, Some(false), Some(true)),
+                |ctx| {
+                    app.render_ui(ctx);
+                },
+            );
+        }
+
+        // Idle: no visible spinner
+        assert!(!app.has_visible_spinner());
+
+        // Non-spinner background flags must NOT trigger 50ms polling
+        app.winget_probing = true;
+        app.startup_loading = true;
+        app.daemon_stopping = true;
+        assert!(!app.has_visible_spinner());
+        let out_non_spinner = ctx.run(viewport_raw_input(10.0, Some(false), Some(true)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_non_spinner = out_non_spinner
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .unwrap()
+            .repaint_delay;
+        assert!(
+            delay_non_spinner >= std::time::Duration::from_secs(2)
+                && delay_non_spinner <= std::time::Duration::from_secs(3),
+            "winget_probing / startup_loading / daemon_stopping must not trigger 50ms polling, got {:?} (causes: {:?})",
+            delay_non_spinner,
+            ctx.repaint_causes()
+        );
+        app.winget_probing = false;
+        app.startup_loading = false;
+        app.daemon_stopping = false;
+
+        // Cached refreshes (data already present) must NOT trigger 50ms polling
+        app.live_state_probing = true; // live_states is non-empty
+        app.anticheat_probing = true; // anticheat_report is Some(...)
+        app.active_tab = ActiveTab::Restore;
+        app.snapshots_loading = true; // snapshots is Some(...)
+        assert!(!app.has_visible_spinner());
+        app.live_state_probing = false;
+        app.anticheat_probing = false;
+        app.snapshots_loading = false;
+
+        // Spinner 1: status bar busy spinner
+        app.is_busy = true;
+        assert!(app.has_visible_spinner());
+        app.is_busy = false;
+
+        // Spinner 2: Plan Review loading modal
+        app.active_modal = Some(ActiveModal::PlanReview(Box::new(
+            PlanReviewModalState::loading(1, false, vec!["telemetry".to_string()]),
+        )));
+        assert!(app.has_visible_spinner());
+        app.active_modal = None;
+
+        // Spinner 3: initial live-state scan (empty live_states, non-Restore tab)
+        app.active_tab = ActiveTab::Security;
+        app.live_states.clear();
+        app.live_state_probing = true;
+        assert!(app.has_visible_spinner());
+        app.active_tab = ActiveTab::Restore;
+        assert!(!app.has_visible_spinner());
+        app.live_state_probing = false;
+
+        // Spinner 4: initial anti-cheat audit (Security or Gaming, not searching)
+        app.anticheat_report = None;
+        app.anticheat_probing = true;
+        app.active_tab = ActiveTab::Security;
+        assert!(app.has_visible_spinner());
+        app.active_tab = ActiveTab::Gaming;
+        assert!(app.has_visible_spinner());
+        app.active_tab = ActiveTab::Network;
+        assert!(!app.has_visible_spinner());
+        app.active_tab = ActiveTab::Security;
+        app.search_query = "telemetry".to_string();
+        assert!(!app.has_visible_spinner());
+        app.search_query.clear();
+        app.anticheat_probing = false;
+
+        // Spinner 5: initial snapshots load (Restore tab, not searching)
+        app.snapshots = None;
+        app.snapshots_loading = true;
+        app.active_tab = ActiveTab::Restore;
+        assert!(app.has_visible_spinner());
+        app.search_query = "test".to_string();
+        assert!(!app.has_visible_spinner());
+        app.search_query.clear();
+        app.active_tab = ActiveTab::Gaming;
+        assert!(!app.has_visible_spinner());
+    }
+
+    #[test]
+    fn test_startup_init_threads_request_repaint_when_ctx_provided() {
+        use std::sync::atomic::AtomicUsize;
+
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        ctx.set_request_repaint_callback(move |_info| {
+            repaints_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut app = TweakToolApp::new(Some(ctx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while (app.anticheat_probing || app.live_state_probing)
+            && std::time::Instant::now() < deadline
+        {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(
+            !app.anticheat_probing && !app.live_state_probing,
+            "startup init threads should complete"
+        );
+        // egui::Context coalesces concurrent request_repaint() calls before a frame is rendered,
+        // so >= 1 confirms the startup init threads woke the GUI context.
+        assert!(
+            repaints.load(Ordering::SeqCst) >= 1,
+            "startup init threads should call request_repaint() on completion"
+        );
+    }
+
     #[test]
     fn test_arabic_unvocalized_search_matches_catalog_and_toolbar_parity() {
         let mut app = TweakToolApp::default();
@@ -11994,6 +12715,74 @@ mod tests {
     }
 
     #[test]
+    fn test_daemon_controller_gates_repaints_by_gaming_panel_visibility() {
+        use std::sync::atomic::AtomicUsize;
+
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        ctx.set_request_repaint_callback(move |_info| {
+            repaints_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut daemon = DaemonController::default();
+        daemon.config = DaemonConfig {
+            known_games: vec!["__nonexistent_test_game_12345.exe".to_string()],
+            boost_priority: false,
+            trim_working_sets: false,
+            lock_timer_resolution: false,
+            poll_interval_ms: 500,
+            ..DaemonConfig::default()
+        };
+
+        // Start with Gaming panel hidden (off Gaming tab or minimized)
+        daemon.set_gaming_panel_visible(false);
+        daemon
+            .start(Some(ctx.clone()))
+            .expect("daemon should start");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while daemon.snapshot().cycles_completed == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            daemon.snapshot().cycles_completed >= 1,
+            "daemon should still update cycles_completed while hidden"
+        );
+        daemon.stop();
+        assert_eq!(
+            repaints.load(Ordering::SeqCst),
+            0,
+            "daemon must not call request_repaint() while Gaming panel is hidden (including stop)"
+        );
+
+        // Now mark Gaming panel visible, start again, verify idle cycle stays silent, then stop repaints
+        daemon.set_gaming_panel_visible(true);
+        daemon
+            .start(Some(ctx.clone()))
+            .expect("daemon should restart");
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while daemon.snapshot().cycles_completed == 0 && std::time::Instant::now() < deadline2 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            daemon.snapshot().cycles_completed >= 1,
+            "daemon should complete at least one cycle while visible"
+        );
+        assert_eq!(
+            repaints.load(Ordering::SeqCst),
+            0,
+            "idle CycleCompleted should not request a repaint even when Gaming panel is visible"
+        );
+
+        daemon.stop();
+        assert!(
+            repaints.load(Ordering::SeqCst) >= 1,
+            "daemon should call request_repaint() on state change/stop when Gaming panel is visible"
+        );
+    }
+
+    #[test]
     fn test_apply_complete_restores_daemon_on_failed_batch_and_error() {
         use win_tweak_core::operations::BatchResultItem;
 
@@ -12133,6 +12922,317 @@ mod tests {
 
         // Clean shutdown of daemon thread
         app.daemon.stop();
+    }
+
+    #[test]
+    fn test_extract_panic_payload_preserves_details() {
+        let static_msg: Box<dyn std::any::Any + Send> = Box::new("disk probe exploded");
+        assert_eq!(
+            extract_panic_payload(static_msg.as_ref()),
+            "disk probe exploded"
+        );
+
+        let owned_msg: Box<dyn std::any::Any + Send> =
+            Box::new(String::from("registry query failed: 42"));
+        assert_eq!(
+            extract_panic_payload(owned_msg.as_ref()),
+            "registry query failed: 42"
+        );
+
+        let empty_msg: Box<dyn std::any::Any + Send> = Box::new("");
+        assert_eq!(
+            extract_panic_payload(empty_msg.as_ref()),
+            "unknown panic payload"
+        );
+
+        let non_string: Box<dyn std::any::Any + Send> = Box::new(12345_u32);
+        assert_eq!(
+            extract_panic_payload(non_string.as_ref()),
+            "unknown panic payload"
+        );
+    }
+
+    #[test]
+    fn test_worker_panic_recovery_clears_busy_and_exits_wait_for_worker_idle() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::busy_with_daemon("test-busy-worker", true),
+            |_tx| {
+                panic!("simulated busy worker crash");
+            },
+        ));
+
+        let start = std::time::Instant::now();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "wait_for_worker_idle should exit promptly after worker panic"
+        );
+        assert!(!app.is_busy);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("test-busy-worker"));
+        assert!(app.status_message.contains("simulated busy worker crash"));
+
+        // Switching to Arabic preserves the panic details in bilingual status
+        app.set_lang(AppLang::Arabic);
+        assert!(app.status_message.contains("test-busy-worker"));
+        assert!(app.status_message.contains("simulated busy worker crash"));
+    }
+
+    #[test]
+    fn test_worker_panic_recovery_clears_tab_loading_flags_and_restores_idle_repaint() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        // AntiCheat (background, clears_busy = false)
+        app.anticheat_probing = true;
+        app.is_busy = false;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-anticheat-panic", WorkerKind::AntiCheat, false),
+            |_tx| panic!("anticheat boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.anticheat_probing);
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("anticheat boom"));
+
+        // LiveState (announced, clears_busy = true, also clears queued pending refresh)
+        app.live_state_probing = true;
+        app.pending_live_state_probe = Some(false);
+        app.is_busy = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-livestate-panic", WorkerKind::LiveState, true),
+            |_tx| panic!("live state boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.live_state_probing);
+        assert!(app.pending_live_state_probe.is_none());
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("live state boom"));
+
+        // Winget (populates fallback Some(false) to prevent infinite auto-reprobe)
+        app.winget_available = None;
+        app.winget_probing = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-winget-panic", WorkerKind::Winget, false),
+            |_tx| panic!("winget boom"),
+        ));
+        let start = std::time::Instant::now();
+        while app.winget_probing && start.elapsed() < std::time::Duration::from_secs(2) {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.winget_probing);
+        assert_eq!(app.winget_available, Some(false));
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("winget boom"));
+
+        // StartupLoad (clears startup_loading & is_busy, sets empty Vec fallback)
+        app.startup_programs = None;
+        app.startup_loading = true;
+        app.is_busy = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-startup-load-panic", WorkerKind::StartupLoad, true),
+            |_tx| panic!("startup load boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.startup_loading);
+        assert!(!app.is_busy);
+        assert!(app.startup_programs.is_some());
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("startup load boom"));
+
+        // StartupToggle (clears startup_loading & is_busy)
+        app.startup_loading = true;
+        app.is_busy = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-startup-toggle-panic", WorkerKind::StartupToggle, true),
+            |_tx| panic!("startup toggle boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.startup_loading);
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("startup toggle boom"));
+
+        // Snapshots (clears snapshots_loading, pending_snapshots_load & is_busy, sets empty Vec fallback)
+        app.snapshots = None;
+        app.snapshots_loading = true;
+        app.pending_snapshots_load = Some(false);
+        app.is_busy = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-snapshots-panic", WorkerKind::Snapshots, true),
+            |_tx| panic!("snapshots boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.snapshots_loading);
+        assert!(app.pending_snapshots_load.is_none());
+        assert!(!app.is_busy);
+        assert!(app.snapshots.is_some());
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("snapshots boom"));
+
+        // DaemonStop (clears daemon_stopping)
+        app.daemon_stopping = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-daemon-stop-panic", WorkerKind::DaemonStop, false),
+            |_tx| panic!("daemon stop boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("daemon stop boom"));
+
+        // Verify render_ui settles to its ~3-second idle repaint cadence after recovery,
+        // including when a panicking worker wakes the UI via `Some(&ctx)`.
+        let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
+        let run_frame = |app: &mut TweakToolApp, frame_idx: usize| -> std::time::Duration {
+            let input = egui::RawInput {
+                time: Some(frame_idx as f64 * 0.25),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.render_ui(ctx));
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .expect("root viewport output expected")
+                .repaint_delay
+        };
+
+        // Run warmup frames so initial theme, split_header_row, ScrollArea layout, and
+        // egui's 2-frame `outstanding` repaint settling complete. Note that egui subtracts
+        // `predicted_dt` (~16.7ms at 60Hz) from `request_repaint_after(3s)`, yielding ~2.983s.
+        let mut frame_idx = 1usize;
+        let mut root_repaint = std::time::Duration::ZERO;
+        for _ in 0..8 {
+            root_repaint = run_frame(&mut app, frame_idx);
+            frame_idx += 1;
+            if root_repaint >= std::time::Duration::from_millis(2900) {
+                break;
+            }
+        }
+        assert!(
+            root_repaint >= std::time::Duration::from_millis(2900)
+                && root_repaint <= std::time::Duration::from_secs(3),
+            "Expected ~3s idle repaint cadence after tab panic recovery, got {:?} (causes: {:?})",
+            root_repaint,
+            ctx.repaint_causes()
+        );
+
+        // Also verify end-to-end recovery when a worker spawned with `Some(&ctx)` panics:
+        // while active, render_ui uses the 50ms busy cadence; after panic recovery settles,
+        // render_ui returns to the ~3s idle cadence instead of staying stuck at 50ms or 0ns.
+        let (tx_gate, rx_gate) = mpsc::channel::<()>();
+        app.is_busy = true;
+        assert!(
+            app.spawn_worker(Some(&ctx), WorkerSpec::busy("test-ctx-panic"), move |_tx| {
+                let _ = rx_gate.recv();
+                panic!("ctx worker boom");
+            },)
+        );
+        let busy_repaint = run_frame(&mut app, frame_idx);
+        frame_idx += 1;
+        assert!(
+            busy_repaint <= std::time::Duration::from_millis(50),
+            "Expected <=50ms busy repaint cadence while worker is running, got {:?}",
+            busy_repaint
+        );
+
+        let _ = tx_gate.send(());
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("ctx worker boom"));
+
+        let mut recovered_repaint = std::time::Duration::ZERO;
+        for _ in 0..8 {
+            recovered_repaint = run_frame(&mut app, frame_idx);
+            frame_idx += 1;
+            if recovered_repaint >= std::time::Duration::from_millis(2900) {
+                break;
+            }
+        }
+        assert!(
+            recovered_repaint >= std::time::Duration::from_millis(2900)
+                && recovered_repaint <= std::time::Duration::from_secs(3),
+            "Expected ~3s idle repaint cadence after ctx-linked worker panic recovery, got {:?} (causes: {:?})",
+            recovered_repaint,
+            ctx.repaint_causes()
+        );
+    }
+
+    #[test]
+    fn test_worker_panic_recovery_clears_matching_plan_review_modal() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        app.active_modal = Some(ActiveModal::PlanReview(Box::new(
+            PlanReviewModalState::loading(42, true, vec!["telemetry".to_string()]),
+        )));
+        assert!(app.is_plan_review_loading());
+
+        // Mismatched request_id panic must not clear the active loading modal
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new(
+                "test-plan-preview-stale",
+                WorkerKind::PlanReview { request_id: 99 },
+                false,
+            ),
+            |_tx| panic!("stale plan panic"),
+        ));
+        let start = std::time::Instant::now();
+        while !app.status_is_error && start.elapsed() < std::time::Duration::from_secs(2) {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.is_plan_review_loading());
+        assert!(app.is_plan_modal_open());
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("stale plan panic"));
+
+        // Matching request_id panic clears the loading modal and reports error status
+        app.set_status("جاهز", "Ready", false);
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new(
+                "test-plan-preview-match",
+                WorkerKind::PlanReview { request_id: 42 },
+                false,
+            ),
+            |_tx| panic!("plan preview boom"),
+        ));
+        let start = std::time::Instant::now();
+        while app.is_plan_review_loading() && start.elapsed() < std::time::Duration::from_secs(2) {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.is_plan_review_loading());
+        assert!(!app.is_plan_modal_open());
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("plan preview boom"));
     }
 
     #[test]

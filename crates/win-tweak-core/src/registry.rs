@@ -289,7 +289,16 @@ pub fn reg_get_raw_with_key_status(
         }
     };
 
-    let (kind_str, json_val) = reg_value_to_kind_and_value(vtype, &bytes);
+    let (kind_str, json_val) = reg_value_to_kind_and_value(vtype, &bytes).map_err(|err| {
+        let detail = match err {
+            TweakError::Registry(msg) => msg,
+            other => other.to_string(),
+        };
+        TweakError::Registry(format!(
+            "Failed to decode registry value {}\\{}: {}",
+            path, name, detail
+        ))
+    })?;
     Ok((true, Some((kind_str, json_val))))
 }
 
@@ -297,37 +306,32 @@ pub fn reg_get_raw(path: &str, name: &str) -> Result<Option<(String, Value)>> {
     Ok(reg_get_raw_with_key_status(path, name)?.1)
 }
 
-pub fn reg_value_to_kind_and_value(vtype: REG_VALUE_TYPE, bytes: &[u8]) -> (String, Value) {
-    let kind_str = match vtype {
-        REG_SZ => "String",
-        REG_EXPAND_SZ => "ExpandString",
-        REG_DWORD => "DWord",
-        REG_QWORD => "QWord",
-        REG_MULTI_SZ => "MultiString",
-        REG_BINARY => "Binary",
-        _ => "Unknown",
-    };
-
-    let json_val = match vtype {
+pub fn reg_value_to_kind_and_value(vtype: REG_VALUE_TYPE, bytes: &[u8]) -> Result<(String, Value)> {
+    let (kind_str, json_val) = match vtype {
         REG_DWORD => {
-            if bytes.len() >= 4 {
-                let raw: [u8; 4] = bytes[0..4].try_into().unwrap_or([0; 4]);
-                let num = u32::from_ne_bytes(raw);
-                Value::from(num)
-            } else {
-                Value::from(0)
-            }
+            let raw: [u8; 4] = bytes.try_into().map_err(|_| {
+                TweakError::Registry(format!(
+                    "Invalid REG_DWORD byte length: expected 4, got {}",
+                    bytes.len()
+                ))
+            })?;
+            ("DWord", Value::from(u32::from_ne_bytes(raw)))
         }
         REG_QWORD => {
-            if bytes.len() >= 8 {
-                let raw: [u8; 8] = bytes[0..8].try_into().unwrap_or([0; 8]);
-                let num = u64::from_ne_bytes(raw);
-                Value::from(num)
-            } else {
-                Value::from(0)
-            }
+            let raw: [u8; 8] = bytes.try_into().map_err(|_| {
+                TweakError::Registry(format!(
+                    "Invalid REG_QWORD byte length: expected 8, got {}",
+                    bytes.len()
+                ))
+            })?;
+            ("QWord", Value::from(u64::from_ne_bytes(raw)))
         }
         REG_SZ | REG_EXPAND_SZ => {
+            let kind_str = if vtype == REG_SZ {
+                "String"
+            } else {
+                "ExpandString"
+            };
             let u16_slice: Vec<u16> = bytes
                 .as_chunks::<2>()
                 .0
@@ -338,7 +342,7 @@ pub fn reg_value_to_kind_and_value(vtype: REG_VALUE_TYPE, bytes: &[u8]) -> (Stri
             if let Some(nul_pos) = s.find('\0') {
                 s.truncate(nul_pos);
             }
-            Value::from(s)
+            (kind_str, Value::from(s))
         }
         REG_MULTI_SZ => {
             let u16_slice: Vec<u16> = bytes
@@ -353,16 +357,21 @@ pub fn reg_value_to_kind_and_value(vtype: REG_VALUE_TYPE, bytes: &[u8]) -> (Stri
                     strings.push(String::from_utf16_lossy(part));
                 }
             }
-            Value::from(strings)
+            ("MultiString", Value::from(strings))
         }
         REG_BINARY => {
             let array: Vec<Value> = bytes.iter().copied().map(Value::from).collect();
-            Value::Array(array)
+            ("Binary", Value::Array(array))
         }
-        _ => Value::Null,
+        _ => {
+            return Err(TweakError::Registry(format!(
+                "Unsupported registry value type: {}",
+                vtype.0
+            )));
+        }
     };
 
-    (kind_str.to_string(), json_val)
+    Ok((kind_str.to_string(), json_val))
 }
 
 pub fn reg_enum_values(path: &str) -> Result<Vec<(String, String, Value)>> {
@@ -406,11 +415,12 @@ pub fn reg_enum_values(path: &str) -> Result<Vec<(String, String, Value)>> {
 
             if err == ERROR_SUCCESS {
                 let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-                let (kind, val) = reg_value_to_kind_and_value(
+                if let Ok((kind, val)) = reg_value_to_kind_and_value(
                     REG_VALUE_TYPE(raw_type),
                     &data_buf[..data_len as usize],
-                );
-                result.push((name, kind, val));
+                ) {
+                    result.push((name, kind, val));
+                }
                 index = index.saturating_add(1);
                 break;
             }
@@ -674,7 +684,22 @@ pub fn reg_set_raw(path: &str, name: &str, value: &Value, kind: &str) -> Result<
     // Defender Tamper Protection, or Windows OS policies.
     match query_raw_value(key.raw(), name) {
         Ok((read_vtype, read_bytes)) => {
-            let (read_kind, read_val) = reg_value_to_kind_and_value(read_vtype, &read_bytes);
+            let (read_kind, read_val) = match reg_value_to_kind_and_value(read_vtype, &read_bytes) {
+                Ok(decoded) => decoded,
+                Err(decode_err) => {
+                    let cause = classify_write_block(path, None, true, crate::is_elevated());
+                    return Err(TweakError::WriteBlocked {
+                        cause,
+                        target,
+                        detail: format!(
+                            "{} could not be decoded after write ({}): {}",
+                            name,
+                            cause.description_en(),
+                            decode_err
+                        ),
+                    });
+                }
+            };
             if !reg_values_equivalent(&read_kind, kind, &read_val, value) {
                 let cause = classify_write_block(path, None, true, crate::is_elevated());
                 return Err(TweakError::WriteBlocked {
@@ -836,8 +861,8 @@ pub(crate) fn encode_reg_value(
         }
         _ => {
             return Err(TweakError::Registry(format!(
-                "Unsupported registry type: {}",
-                kind
+                "Unsupported registry type '{}' for {}\\{}",
+                kind, path, name
             )))
         }
     };
@@ -971,9 +996,82 @@ mod tests {
             let (vtype, bytes) =
                 encode_reg_value("HKCU:\\Software\\Test", "Val", &input, kind).unwrap();
             assert_eq!(vtype, expected_type);
-            let (decoded_kind, decoded_val) = reg_value_to_kind_and_value(vtype, &bytes);
+            let (decoded_kind, decoded_val) = reg_value_to_kind_and_value(vtype, &bytes).unwrap();
             assert_eq!(decoded_kind, kind);
             assert_eq!(decoded_val, expected_decoded);
+        }
+    }
+
+    #[test]
+    fn test_reg_value_to_kind_and_value_rejects_unsupported_types() {
+        use windows::Win32::System::Registry::{
+            REG_DWORD_BIG_ENDIAN, REG_LINK, REG_NONE, REG_RESOURCE_LIST,
+        };
+
+        for unsupported in [
+            REG_NONE,
+            REG_LINK,
+            REG_DWORD_BIG_ENDIAN,
+            REG_RESOURCE_LIST,
+            REG_VALUE_TYPE(999),
+        ] {
+            let err = reg_value_to_kind_and_value(unsupported, &[1, 2, 3, 4]).unwrap_err();
+            assert!(
+                matches!(err, TweakError::Registry(ref msg) if msg.contains("Unsupported registry value type")),
+                "expected Registry error for {:?}, got {:?}",
+                unsupported,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn test_reg_value_to_kind_and_value_rejects_malformed_numeric_lengths() {
+        for bad_dword in [
+            &[][..],
+            &[1, 2][..],
+            &[1, 2, 3][..],
+            &[1, 2, 3, 4, 5][..],
+            &[0; 8][..],
+        ] {
+            let err = reg_value_to_kind_and_value(REG_DWORD, bad_dword).unwrap_err();
+            assert!(
+                matches!(err, TweakError::Registry(ref msg) if msg.contains("Invalid REG_DWORD byte length")),
+                "expected REG_DWORD length error for len {}, got {:?}",
+                bad_dword.len(),
+                err
+            );
+        }
+
+        for bad_qword in [
+            &[][..],
+            &[1, 2, 3, 4][..],
+            &[1, 2, 3, 4, 5, 6, 7][..],
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9][..],
+            &[0; 16][..],
+        ] {
+            let err = reg_value_to_kind_and_value(REG_QWORD, bad_qword).unwrap_err();
+            assert!(
+                matches!(err, TweakError::Registry(ref msg) if msg.contains("Invalid REG_QWORD byte length")),
+                "expected REG_QWORD length error for len {}, got {:?}",
+                bad_qword.len(),
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn test_encode_reg_value_rejects_unknown_kind_with_context() {
+        let err =
+            encode_reg_value("HKCU:\\Software\\Test", "Val", &Value::Null, "Unknown").unwrap_err();
+        match err {
+            TweakError::Registry(msg) => {
+                assert!(msg.contains("Unsupported registry type"), "msg: {msg}");
+                assert!(msg.contains("Unknown"), "msg: {msg}");
+                assert!(msg.contains("HKCU:\\Software\\Test"), "msg: {msg}");
+                assert!(msg.contains("Val"), "msg: {msg}");
+            }
+            other => panic!("expected TweakError::Registry, got {:?}", other),
         }
     }
 
