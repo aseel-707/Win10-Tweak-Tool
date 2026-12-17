@@ -239,7 +239,6 @@ pub(crate) fn stop_service_handle(handle: SC_HANDLE, name: &str) -> Result<()> {
 }
 
 /// Validates `name` and opens it with `access`. Returns (SCM, service) handles; keep both alive.
-#[cfg(test)]
 fn open_service(name: &str, access: u32) -> Result<(ScHandle, ScHandle)> {
     validate_service_name(name)?;
     let scm = ServiceManager::open_connect()?;
