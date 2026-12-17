@@ -84,6 +84,36 @@ pub fn localized_button_styled(
     response
 }
 
+fn paint_action_focus(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    fill: egui::Color32,
+    enabled: bool,
+) {
+    if enabled && response.has_focus() {
+        let black = egui::Color32::BLACK;
+        let white = egui::Color32::WHITE;
+        let inner = if crate::theme::contrast_ratio(black, fill)
+            >= crate::theme::contrast_ratio(white, fill)
+        {
+            black
+        } else {
+            white
+        };
+        let outer = if inner == black { white } else { black };
+        ui.painter().rect_stroke(
+            response.rect.shrink(1.0),
+            egui::Rounding::same(5.0),
+            egui::Stroke::new(1.0, outer),
+        );
+        ui.painter().rect_stroke(
+            response.rect.shrink(2.0),
+            egui::Rounding::same(4.0),
+            egui::Stroke::new(1.0, inner),
+        );
+    }
+}
+
 /// Renders a high-contrast primary Fluent accent button (e.g. Apply Selected).
 pub fn localized_primary_button(
     ui: &mut egui::Ui,
@@ -116,6 +146,7 @@ pub fn localized_primary_button(
     } else {
         ui.add_enabled(false, btn)
     };
+    paint_action_focus(ui, &response, fill, enabled);
     apply_logical_accessibility_and_copy(
         ui,
         &response,
@@ -159,6 +190,7 @@ pub fn localized_warning_button(
     } else {
         ui.add_enabled(false, btn)
     };
+    paint_action_focus(ui, &response, fill, enabled);
     apply_logical_accessibility_and_copy(
         ui,
         &response,
@@ -200,6 +232,7 @@ pub fn localized_secondary_button(
     } else {
         ui.add_enabled(false, btn)
     };
+    paint_action_focus(ui, &response, fill, enabled);
     apply_logical_accessibility_and_copy(
         ui,
         &response,

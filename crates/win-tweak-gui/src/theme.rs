@@ -307,6 +307,17 @@ impl ThemePalette {
         }
     }
 
+    /// Tint an opaque badge against its actual card surface.
+    pub fn card_badge_fill(&self, state: CardVisualState, fg: egui::Color32) -> egui::Color32 {
+        let surface = self.card_surface_colors(state).0;
+        let tinted = blend_srgb(surface, fg, 24);
+        if contrast_ratio(fg, tinted) >= 4.5 {
+            tinted
+        } else {
+            surface
+        }
+    }
+
     /// Elevated tweak card container frame varied by queued, active, blocked, or idle state.
     pub fn card_frame_for_state(&self, style: &egui::Style, state: CardVisualState) -> egui::Frame {
         let (fill, border_color, border_width) = self.card_surface_colors(state);

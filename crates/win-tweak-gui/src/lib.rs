@@ -2791,9 +2791,16 @@ impl TweakToolApp {
         self.last_live_scan_at.as_deref()
     }
 
+    fn can_skip_active_tweaks(&self) -> bool {
+        !self.is_busy && !self.live_state_probing
+    }
+
     /// Unchecks all currently selected tweaks whose live status is `TweakLiveStatus::Active`.
     /// Returns the number of tweaks unchecked.
     pub fn skip_already_active_tweaks(&mut self) -> usize {
+        if !self.can_skip_active_tweaks() {
+            return 0;
+        }
         let active_selected: Vec<String> = self
             .selected_keys
             .iter()
@@ -5586,7 +5593,7 @@ impl TweakToolApp {
                     if localized_secondary_button(
                         ui,
                         &skip_lbl,
-                        checked_active_cnt > 0 && !self.is_busy,
+                        checked_active_cnt > 0 && self.can_skip_active_tweaks(),
                         &palette,
                     )
                     .clicked()
@@ -6382,7 +6389,7 @@ impl TweakToolApp {
         };
 
         let queued_label = self.tr_fmt("[محدد للتطبيق]", "[Queued]");
-        let (risk_label, risk_fg, risk_bg) = self.risk_tier_badge(def.risk_tier);
+        let (risk_label, risk_fg, _) = self.risk_tier_badge(def.risk_tier);
         let restart_label = self.tr_fmt("[إعادة تشغيل]", "[Restart]");
         let unsupp_label = self.tr_fmt("[غير متاح]", "[Unsupported]");
         let rev_label = if !def.reversible {
@@ -6444,6 +6451,8 @@ impl TweakToolApp {
             CardVisualState::Idle
         };
 
+        let badge_bg = |fg| card_palette.card_badge_fill(card_state, fg);
+
         a11y::tweak_card_group(
             ui,
             ("a11y_tweak_card", def.key),
@@ -6496,7 +6505,7 @@ impl TweakToolApp {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         ui.spacing_mut().item_spacing.y = 3.0;
 
-                        let live_bg = ThemePalette::tint(live_color, Self::LIVE_BADGE_BG_ALPHA);
+                        let live_bg = badge_bg(live_color);
                         let live_frame = egui::Frame::none()
                             .fill(live_bg)
                             .rounding(egui::Rounding::same(10.0))
@@ -6560,30 +6569,30 @@ impl TweakToolApp {
                                 ui,
                                 &queued_label,
                                 palette.info_fg,
-                                ThemePalette::tint(palette.info_fg, 36),
+                                badge_bg(palette.info_fg),
                             );
                         }
 
-                        Self::render_badge_pill(ui, &risk_label, risk_fg, risk_bg);
+                        Self::render_badge_pill(ui, &risk_label, risk_fg, badge_bg(risk_fg));
 
                         if def.requires_restart {
                             Self::render_badge_pill(
                                 ui,
                                 &restart_label,
                                 palette.info_fg,
-                                ThemePalette::tint(palette.info_fg, 36),
+                                badge_bg(palette.info_fg),
                             );
                         }
 
                         let (rev_fg, rev_bg) = if !def.reversible {
                             (
                                 palette.warning_fg,
-                                ThemePalette::tint(palette.warning_fg, 36),
+                                badge_bg(palette.warning_fg),
                             )
                         } else {
                             (
                                 palette.success_fg,
-                                ThemePalette::tint(palette.success_fg, 36),
+                                badge_bg(palette.success_fg),
                             )
                         };
                         Self::render_badge_pill(ui, &rev_label, rev_fg, rev_bg);
@@ -6593,7 +6602,7 @@ impl TweakToolApp {
                                 ui,
                                 &gui_label,
                                 palette.info_fg,
-                                ThemePalette::tint(palette.info_fg, 36),
+                                badge_bg(palette.info_fg),
                             );
                         }
 
@@ -6602,7 +6611,7 @@ impl TweakToolApp {
                                 ui,
                                 &unsupp_label,
                                 palette.danger_fg,
-                                ThemePalette::tint(palette.danger_fg, 40),
+                                badge_bg(palette.danger_fg),
                             );
                         }
                     });
@@ -10601,6 +10610,10 @@ mod tests {
                 ] {
                     let ratio = theme::contrast_ratio(fg, card_bg);
                     assert!(
+                        theme::contrast_ratio(fg, p.card_badge_fill(state, fg)) >= 4.5,
+                        "{theme:?}: {fg_name} badge on {state:?} card",
+                    );
+                    assert!(
                         ratio >= 4.5,
                         "{:?}: {} on {:?} card fill contrast {:.2} < 4.5",
                         theme,
@@ -11292,6 +11305,19 @@ mod tests {
             has_queued_desc_ar,
             "Checked tweak checkbox must expose logical Arabic queued badge in AccessKit description"
         );
+
+        app.is_busy = false;
+        app.live_state_probing = true;
+        assert!(!app.can_skip_active_tweaks());
+        assert_eq!(app.skip_already_active_tweaks(), 0);
+        assert!(app.selected_keys.contains("safe"));
+        assert!(app.selected_keys.contains("telemetry"));
+
+        app.live_state_probing = false;
+        app.is_busy = true;
+        assert_eq!(app.skip_already_active_tweaks(), 0);
+        app.is_busy = false;
+        assert!(app.can_skip_active_tweaks());
 
         // One-click skip-already-active removes `safe` (Active) and keeps `telemetry` (Inactive)
         let removed = app.skip_already_active_tweaks();
