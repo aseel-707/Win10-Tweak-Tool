@@ -148,6 +148,214 @@ fn empty_failure_does_not_block_prior_full_rollback() {
     assert!(t.path().join("demo.lnk").exists());
 }
 
+fn absent_dns_entry(alias: &str, owner: &str) -> win_tweak_core::models::DnsSnapshotEntry {
+    win_tweak_core::models::DnsSnapshotEntry {
+        interface_alias: alias.to_string(),
+        interface_guid: "11111111-2222-3333-4444-555555555555".to_string(),
+        address_family: "IPv4".to_string(),
+        automatic: false,
+        server_addresses: vec!["1.1.1.1".to_string()],
+        owners: vec![owner.to_string()],
+    }
+}
+
+fn file_move_entry(
+    dir: &std::path::Path,
+    filename: &str,
+    owner: &str,
+) -> win_tweak_core::models::FileMoveSnapshotEntry {
+    win_tweak_core::models::FileMoveSnapshotEntry {
+        source: dir.join(filename).to_string_lossy().to_string(),
+        destination: dir
+            .join(format!("{filename}.disabled"))
+            .to_string_lossy()
+            .to_string(),
+        owners: vec![owner.to_string()],
+    }
+}
+
+#[test]
+fn selective_restore_of_unrelated_key_succeeds_with_disconnected_dns_adapter() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+    fs::write(t.path().join("demo.lnk.disabled"), b"sample").unwrap();
+
+    let mut snap = win_tweak_core::models::Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["dns_cf".to_string(), "startup".to_string()],
+        ..Default::default()
+    };
+    snap.dns.insert(
+        "USB-Dock".to_string(),
+        absent_dns_entry("USB-Dock", "dns_cf"),
+    );
+    snap.file_moves.insert(
+        "demo".to_string(),
+        file_move_entry(t.path(), "demo.lnk", "startup"),
+    );
+
+    let snap_path = j.snapshot_dir().join("snapshot_20261210_120000.json");
+    fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+
+    j.restore_snapshot_with_startup_dir(&snap_path, &["startup".to_string()], t.path())
+        .unwrap();
+
+    assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"sample");
+    let updated = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(updated.status, "PartiallyRestored");
+    assert_eq!(updated.restored_keys, vec!["startup".to_string()]);
+}
+
+#[test]
+fn restore_of_remaining_keys_succeeds_when_disconnected_dns_already_restored() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+    fs::write(t.path().join("demo.lnk.disabled"), b"sample").unwrap();
+
+    let mut snap = win_tweak_core::models::Snapshot {
+        status: "PartiallyRestored".to_string(),
+        options: vec!["dns_cf".to_string(), "startup".to_string()],
+        restored_keys: vec!["dns_cf".to_string()],
+        ..Default::default()
+    };
+    snap.dns.insert(
+        "USB-Dock".to_string(),
+        absent_dns_entry("USB-Dock", "dns_cf"),
+    );
+    snap.file_moves.insert(
+        "demo".to_string(),
+        file_move_entry(t.path(), "demo.lnk", "startup"),
+    );
+
+    let snap_path = j.snapshot_dir().join("snapshot_20261210_120000.json");
+    fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+
+    j.restore_snapshot_with_startup_dir(&snap_path, &[], t.path())
+        .unwrap();
+
+    assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"sample");
+    let updated = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(updated.status, "Restored");
+    assert!(updated.restored_keys.contains(&"dns_cf".to_string()));
+    assert!(updated.restored_keys.contains(&"startup".to_string()));
+}
+
+#[test]
+fn full_restore_with_disconnected_dns_adapter_persists_partially_restored() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+    fs::write(t.path().join("demo.lnk.disabled"), b"sample").unwrap();
+
+    let mut snap = win_tweak_core::models::Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["dns_cf".to_string(), "startup".to_string()],
+        ..Default::default()
+    };
+    snap.dns.insert(
+        "USB-Dock".to_string(),
+        absent_dns_entry("USB-Dock", "dns_cf"),
+    );
+    snap.file_moves.insert(
+        "demo".to_string(),
+        file_move_entry(t.path(), "demo.lnk", "startup"),
+    );
+
+    let snap_path = j.snapshot_dir().join("snapshot_20261210_120000.json");
+    fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+
+    let err = j
+        .restore_snapshot_with_startup_dir(&snap_path, &[], t.path())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("DNS restore error for USB-Dock"),
+        "Expected disconnected adapter error, got: {err}"
+    );
+
+    assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"sample");
+    let updated = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(updated.status, "PartiallyRestored");
+    assert_eq!(updated.restored_keys, vec!["startup".to_string()]);
+    assert!(!updated.restored_keys.contains(&"dns_cf".to_string()));
+}
+
+#[test]
+fn full_revert_continues_to_non_overlapping_older_snapshots_and_blocks_overlapping() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+    fs::write(t.path().join("old.lnk.disabled"), b"older").unwrap();
+    fs::write(t.path().join("new.lnk.disabled"), b"newer").unwrap();
+
+    // Oldest snapshot: unrelated startup file move (must be restored)
+    let mut oldest = win_tweak_core::models::Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["startup".to_string()],
+        ..Default::default()
+    };
+    oldest.file_moves.insert(
+        "old".to_string(),
+        file_move_entry(t.path(), "old.lnk", "startup"),
+    );
+    let oldest_path = j.snapshot_dir().join("snapshot_20261208_120000.json");
+    fs::write(&oldest_path, serde_json::to_string_pretty(&oldest).unwrap()).unwrap();
+
+    // Middle snapshot: overlapping DNS entry for the same disconnected adapter (must be blocked)
+    let mut middle = win_tweak_core::models::Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["dns_cf".to_string()],
+        ..Default::default()
+    };
+    middle.dns.insert(
+        "USB-Dock".to_string(),
+        absent_dns_entry("USB-Dock", "dns_cf"),
+    );
+    let middle_path = j.snapshot_dir().join("snapshot_20261209_120000.json");
+    fs::write(&middle_path, serde_json::to_string_pretty(&middle).unwrap()).unwrap();
+
+    // Newest snapshot: disconnected DNS adapter + unrelated startup file move
+    let mut newest = win_tweak_core::models::Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["dns_cf".to_string(), "startup".to_string()],
+        ..Default::default()
+    };
+    newest.dns.insert(
+        "USB-Dock".to_string(),
+        absent_dns_entry("USB-Dock", "dns_cf"),
+    );
+    newest.file_moves.insert(
+        "new".to_string(),
+        file_move_entry(t.path(), "new.lnk", "startup"),
+    );
+    let newest_path = j.snapshot_dir().join("snapshot_20261210_120000.json");
+    fs::write(&newest_path, serde_json::to_string_pretty(&newest).unwrap()).unwrap();
+
+    let err = j.revert_with_startup_dir(&[], t.path()).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("DNS restore error for USB-Dock"),
+        "Expected disconnected adapter error in summary, got: {msg}"
+    );
+    assert!(
+        msg.contains("Restore newer dependent options first"),
+        "Expected overlap block error for middle snapshot in summary, got: {msg}"
+    );
+
+    // Unrelated tweaks in both newest and oldest snapshots were restored
+    assert_eq!(fs::read(t.path().join("new.lnk")).unwrap(), b"newer");
+    assert_eq!(fs::read(t.path().join("old.lnk")).unwrap(), b"older");
+
+    let newest_after = Journal::read_json_snapshot(&newest_path).unwrap();
+    assert_eq!(newest_after.status, "PartiallyRestored");
+    assert_eq!(newest_after.restored_keys, vec!["startup".to_string()]);
+
+    let middle_after = Journal::read_json_snapshot(&middle_path).unwrap();
+    assert_eq!(middle_after.status, "Completed");
+    assert!(middle_after.restored_keys.is_empty());
+
+    let oldest_after = Journal::read_json_snapshot(&oldest_path).unwrap();
+    assert_eq!(oldest_after.status, "Restored");
+    assert_eq!(oldest_after.restored_keys, vec!["startup".to_string()]);
+}
+
 #[test]
 fn revert_skips_unapplied_in_progress_key_and_restores_older_snapshot() {
     let t = tempdir().unwrap();
