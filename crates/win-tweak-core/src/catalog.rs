@@ -14,43 +14,99 @@ use std::sync::OnceLock;
 /// doubled, so folder names cannot inject commands.
 const OPEN_PS_ADMIN_COMMAND: &str = r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$c = 'Set-Location -LiteralPath ''' + ((Get-Location).ProviderPath -replace '''', '''''') + ''''; Start-Process -FilePath \"$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe\" -Verb RunAs -ArgumentList '-NoExit', '-EncodedCommand', ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)))""#;
 
+fn is_missing_service_error(err: &crate::error::TweakError) -> bool {
+    let msg = err.to_string();
+    msg.contains("1060") || msg.contains("0x80070424") || msg.contains("does not exist")
+}
+
+fn is_ignorable_stop_error(err: &crate::error::TweakError) -> bool {
+    let msg = err.to_string();
+    msg.contains("1060")
+        || msg.contains("0x80070424")
+        || msg.contains("1062")
+        || msg.contains("0x80070426")
+        || msg.contains("does not exist")
+        || msg.contains("not active")
+        || msg.contains("not been started")
+}
+
 fn apply_service_startup_batch(j: &Journal, services: &[&str], startup_type: u32) -> Result<()> {
+    if j.is_dry_run() || services.is_empty() {
+        return Ok(());
+    }
+
+    use windows::Win32::System::Services::{
+        SERVICE_CHANGE_CONFIG, SERVICE_QUERY_STATUS, SERVICE_STOP,
+    };
+
+    let scm = ServiceManager::open_connect()?;
     for &s in services {
         let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", s);
-        if !j.is_dry_run() {
-            let (exists, current) =
-                crate::registry::reg_get_raw_with_key_status(&reg_path, "Start")?;
-            if !exists {
-                continue;
-            }
-            // Never loosen a service: a service that is already more restricted than the
-            // target (e.g. RemoteRegistry/RemoteAccess are Disabled (4) by default) must not
-            // be switched to Manual (3), which would allow it to be started again.
-            let current_start = current.and_then(|(_, v)| v.as_u64());
-            if current_start.is_some_and(|c| (u64::from(startup_type) + 1..=4).contains(&c)) {
-                continue;
-            }
+        let Some(reg_key) = crate::registry::OwnedRegKey::open_read(&reg_path)? else {
+            continue;
+        };
+        let current_start_val = reg_key.query_value(&reg_path, "Start")?;
+        // Never loosen a service: a service that is already more restricted than the
+        // target (e.g. RemoteRegistry/RemoteAccess are Disabled (4) by default) must not
+        // be switched to Manual (3), which would allow it to be started again.
+        let current_start = current_start_val.as_ref().and_then(|(_, v)| v.as_u64());
+        if current_start.is_some_and(|c| (u64::from(startup_type) + 1..=4).contains(&c)) {
+            continue;
         }
-        if let Err(e) = j.set_service_startup(s, startup_type) {
-            let msg = e.to_string();
-            if msg.contains("1060") || msg.contains("0x80070424") || msg.contains("does not exist")
-            {
-                continue;
-            }
-            return Err(e);
-        }
-        if !j.is_dry_run() {
-            if let Err(e) = ServiceManager::stop_service(s) {
-                let msg = e.to_string();
-                if !msg.contains("1060")
-                    && !msg.contains("0x80070424")
-                    && !msg.contains("1062")
-                    && !msg.contains("0x80070426")
-                    && !msg.contains("does not exist")
-                    && !msg.contains("not active")
-                    && !msg.contains("not been started")
-                {
+        let delayed_val = reg_key.query_value(&reg_path, "DelayedAutoStart")?;
+        drop(reg_key);
+
+        let baseline = Some(crate::journal::ServiceRegistryBaseline {
+            start: current_start_val,
+            delayed_auto_start: delayed_val,
+        });
+        match scm.open_service(
+            s,
+            SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | SERVICE_STOP,
+        ) {
+            Ok(svc_handle) => {
+                if let Err(e) = j.save_service_original_state_with_context(
+                    s,
+                    baseline,
+                    Some(&scm),
+                    Some(&svc_handle),
+                ) {
+                    if is_missing_service_error(&e) {
+                        continue;
+                    }
                     return Err(e);
+                }
+                if let Err(e) =
+                    crate::services::set_service_startup_handle(svc_handle.raw(), s, startup_type)
+                {
+                    if is_missing_service_error(&e) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                if let Err(e) = crate::services::stop_service_handle(svc_handle.raw(), s) {
+                    if !is_ignorable_stop_error(&e) {
+                        return Err(e);
+                    }
+                }
+            }
+            Err(open_err) => {
+                if is_missing_service_error(&open_err) {
+                    continue;
+                }
+                // Combined access was denied or rejected; fall back to separate operations
+                // on the same SCM handle so WriteBlocked classification and partial-permission
+                // behavior remain identical to before.
+                if let Err(e) = j.set_service_startup_with_scm(s, startup_type, &scm, baseline) {
+                    if is_missing_service_error(&e) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                if let Err(e) = scm.stop(s) {
+                    if !is_ignorable_stop_error(&e) {
+                        return Err(e);
+                    }
                 }
             }
         }
