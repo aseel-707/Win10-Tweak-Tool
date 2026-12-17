@@ -40,6 +40,8 @@ pub struct BatchResult {
     pub verified_count: usize,
     #[serde(default)]
     pub blocked_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_rollback_key: Option<String>,
 }
 
 impl BatchResult {
@@ -75,7 +77,12 @@ impl BatchResult {
     pub fn rollback_applied_keys(&self) -> Vec<String> {
         self.results
             .iter()
-            .filter(|r| r.status == BatchItemStatus::Applied && r.reversible)
+            .filter(|r| {
+                r.reversible
+                    && (r.status == BatchItemStatus::Applied
+                        || (r.status == BatchItemStatus::Failed
+                            && self.partial_rollback_key.as_ref() == Some(&r.key)))
+            })
             .map(|r| r.key.clone())
             .collect()
     }
@@ -183,9 +190,14 @@ where
                         key: key.clone(),
                         status: BatchItemStatus::Applied,
                         success: true,
-                        message: "Applied".to_string(),
+                        message: if journal.is_dry_run() {
+                            "Simulated"
+                        } else {
+                            "Applied without read-back"
+                        }
+                        .into(),
                         reversible: def.reversible,
-                        verified: true,
+                        verified: false,
                         block_cause: None,
                     });
                 } else {
@@ -196,9 +208,14 @@ where
                                 key: key.clone(),
                                 status: BatchItemStatus::Applied,
                                 success: true,
-                                message: "Applied and verified".to_string(),
+                                message: if probe.status == TweakLiveStatus::Active {
+                                    "Applied and verified"
+                                } else {
+                                    "Applied without read-back"
+                                }
+                                .into(),
                                 reversible: def.reversible,
-                                verified: true,
+                                verified: probe.status == TweakLiveStatus::Active,
                                 block_cause: None,
                             });
                         }
@@ -280,6 +297,14 @@ where
         )
         .collect();
 
+    let partial_rollback_key = results
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.status == BatchItemStatus::Failed)
+        .and_then(|(index, r)| {
+            let captured = journal.finish_batch_selection(index, &r.key);
+            (captured && r.reversible).then(|| r.key.clone())
+        });
     journal.complete_snapshot(status, &notes)?;
 
     let verified_count = results.iter().filter(|r| r.success && r.verified).count();
@@ -289,9 +314,11 @@ where
         .count();
 
     let is_success = !has_failure && results.len() == keys.len();
-    let message = if is_success {
+    let message = if is_success && journal.is_dry_run() {
+        format!("Simulated {} option(s). No changes applied.", results.len())
+    } else if is_success {
         format!(
-            "Applied and verified {} option(s). Some changes require a restart.",
+            "Applied {} option(s). Verified {verified_count}. Some changes require a restart.",
             results.len()
         )
     } else {
@@ -322,7 +349,8 @@ where
     Ok(BatchResult {
         success: is_success,
         results,
-        snapshot_path: Some(snapshot_path),
+        snapshot_path: (!journal.is_dry_run()).then_some(snapshot_path),
+        partial_rollback_key,
         message,
         title: "Apply".to_string(),
         icon: if is_success {

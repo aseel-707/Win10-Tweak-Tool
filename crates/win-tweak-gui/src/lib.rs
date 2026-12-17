@@ -2823,13 +2823,13 @@ impl TweakToolApp {
         if self.is_busy || !self.is_admin {
             return;
         }
-        let Some(rollback_keys) = self
-            .last_batch_result
-            .as_ref()
-            .map(BatchResult::rollback_applied_keys)
-        else {
+        let Some(batch) = self.last_batch_result.as_ref() else {
             return;
         };
+        let Some(snapshot) = batch.snapshot_path.clone() else {
+            return;
+        };
+        let rollback_keys = batch.rollback_applied_keys();
         if rollback_keys.is_empty() {
             return;
         }
@@ -2843,8 +2843,8 @@ impl TweakToolApp {
         let daemon_snap = Arc::clone(&self.daemon.snapshot);
         let count = rollback_keys.len();
         self.set_status(
-            format!("جارٍ التراجع عن {} خيار مطبّق في الدفعة...", count),
-            format!("Rolling back {} applied tweak(s) from batch...", count),
+            format!("جارٍ التراجع عن تغييرات {} خيار من الدفعة...", count),
+            format!("Rolling back changes to {} batch option(s)...", count),
             false,
         );
 
@@ -2861,7 +2861,10 @@ impl TweakToolApp {
                     s.active_games.clear();
                     s.timer_locked = false;
                 }
-                let result = journal.revert(&rollback_keys).map_err(|e| e.to_string());
+                let result = journal
+                    .restore_snapshot(&snapshot, &rollback_keys)
+                    .map(|()| count)
+                    .map_err(|e| e.to_string());
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::RestoreComplete { result, timer });
                 ctx_clone.request_repaint();
@@ -3901,7 +3904,10 @@ impl TweakToolApp {
         let skipped_count = res.skipped_count();
         let rollback_keys = res.rollback_applied_keys();
         let remaining_keys = res.remaining_keys();
-        let can_rollback = !rollback_keys.is_empty() && !self.is_busy && self.is_admin;
+        let can_rollback = res.snapshot_path.is_some()
+            && !rollback_keys.is_empty()
+            && !self.is_busy
+            && self.is_admin;
         let can_retry = !remaining_keys.is_empty() && !self.is_busy && self.is_admin;
 
         let modal_width = (screen_rect.width() - 32.0).clamp(480.0, 760.0);
@@ -4242,8 +4248,8 @@ impl TweakToolApp {
                                     let rollback_count = rollback_keys.len();
                                     let rollback_label = tr_text_lazy(
                                         lang,
-                                        || format!("التراجع عن المطبّق ({})", rollback_count),
-                                        || format!("Rollback Applied ({})", rollback_count),
+                                        || format!("التراجع عن التغييرات ({})", rollback_count),
+                                        || format!("Undo Changes ({})", rollback_count),
                                     );
                                     if localized_button_styled(
                                         ui,
@@ -7878,14 +7884,20 @@ mod tests {
         let _ = click_at(&ctx, &mut app, size, flush_pos);
         assert!(app.status_message.contains("Standby list was not purged"));
 
+        // The new status can reflow the bottom panel after the first click.
+        let out = ctx.run(base_input.clone(), |ctx| app.render_ui(ctx));
         let disk_pos = find_text_center(&out.shapes, "Disk Health")
             .expect("Disk Health button must be present in bottom panel");
         let _ = click_at(&ctx, &mut app, size, disk_pos);
-        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(10));
+        // Get-PhysicalDisk loads the PowerShell Storage module on a cold start.
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(30));
+        assert!(!app.is_busy, "Disk check timed out: {}", app.status_message);
         assert!(
             app.status_message.contains("Disk Health")
                 || app.status_message.contains("No physical disks")
-                || app.status_message.contains("Failed to query disk health")
+                || app.status_message.contains("Failed to query disk health"),
+            "Unexpected disk check result: {}",
+            app.status_message
         );
     }
 
@@ -9139,6 +9151,7 @@ mod tests {
         // Close modal and simulate ApplyComplete with restart-requiring tweaks
         app.active_modal = None;
         let batch = BatchResult {
+            partial_rollback_key: None,
             verified_count: 2,
             blocked_count: 0,
             success: true,
@@ -9933,6 +9946,7 @@ mod tests {
         app.is_busy = true;
 
         let failed_batch = BatchResult {
+            partial_rollback_key: None,
             verified_count: 1,
             blocked_count: 0,
             success: false,
@@ -10013,7 +10027,7 @@ mod tests {
             "Access denied writing HKLM\\SYSTEM\\DeviceGuard"
         )
         .is_some());
-        assert!(find_text_center(&out_en.shapes, "Rollback Applied (1)").is_some());
+        assert!(find_text_center(&out_en.shapes, "Undo Changes (1)").is_some());
         assert!(find_text_center(&out_en.shapes, "Retry Remaining (2)").is_some());
         assert!(find_text_center(&out_en.shapes, "📋 View Batch Results").is_some());
 
@@ -10051,6 +10065,7 @@ mod tests {
 
         // Only a non-reversible tweak succeeded before failure
         app.last_batch_result = Some(BatchResult {
+            partial_rollback_key: None,
             verified_count: 1,
             blocked_count: 0,
             success: false,

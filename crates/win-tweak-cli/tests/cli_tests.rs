@@ -364,6 +364,7 @@ fn test_format_batch_result_text_groups_applied_failed_and_skipped() {
     use win_tweak_core::operations::{BatchItemStatus, BatchResult, BatchResultItem};
 
     let res = BatchResult {
+            partial_rollback_key: None,
         verified_count: 1,
         blocked_count: 0,
         success: false,

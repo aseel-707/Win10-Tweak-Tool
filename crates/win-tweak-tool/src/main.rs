@@ -3,17 +3,17 @@ use std::process;
 
 /// Decides whether the unified executable should launch the GUI or dispatch to the CLI.
 ///
-/// - Help/version flags (`--help`, `-h`, `--version`, `-V`) always route to the CLI,
+/// - Plan previews and help/version flags (`--help`, `-h`, `--version`, `-V`) always route to the CLI,
 ///   even if `--gui`/`-g` is also provided.
 /// - Empty arguments (or only `argv[0]`) launch the GUI.
 /// - Explicit `--gui` or `-g` launches the GUI.
 /// - All other arguments route to the CLI.
 pub(crate) fn should_launch_gui(args: &[String]) -> bool {
-    let is_help_or_version = args
+    let requires_cli = args
         .iter()
-        .any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V"));
+        .any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V" | "--plan"));
 
-    !is_help_or_version && (args.len() <= 1 || args.iter().any(|a| a == "--gui" || a == "-g"))
+    !requires_cli && (args.len() <= 1 || args.iter().any(|a| a == "--gui" || a == "-g"))
 }
 
 /// Decides whether the GUI launch should attempt to restore a pre-elevation session.
@@ -87,8 +87,8 @@ mod tests {
     }
 
     #[test]
-    fn help_and_version_override_gui_flags() {
-        for flag in ["--help", "-h", "--version", "-V"] {
+    fn plan_help_and_version_override_gui_flags() {
+        for flag in ["--help", "-h", "--version", "-V", "--plan"] {
             assert!(
                 !should_launch_gui(&args(&["win-tweak-tool.exe", flag])),
                 "flag {flag} alone must route to CLI"

@@ -720,6 +720,33 @@ impl Journal {
         Ok(path)
     }
 
+    // A failed batch stops at the first error. Keep the applied prefix and
+    // only retain the failing key if it owns a captured baseline.
+    pub(crate) fn finish_batch_selection(&self, applied: usize, failed: &str) -> bool {
+        let mut active = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(state) = active.as_mut() else {
+            return false;
+        };
+        let s = &mut state.snapshot;
+        let owns = |owners: &[String]| owners.iter().any(|o| o == failed);
+        let captured = s.registry.values().any(|e| owns(&e.owners))
+            || s.services.values().any(|e| owns(&e.owners))
+            || s.dns.values().any(|e| owns(&e.owners))
+            || s.doh.values().any(|e| owns(&e.owners))
+            || s.bcd.values().any(|e| owns(&e.owners))
+            || s.file_moves.values().any(|e| owns(&e.owners))
+            || s.appx.values().any(|e| owns(&e.owners))
+            || s.tcp.as_ref().is_some_and(|e| owns(&e.owners))
+            || s.power
+                .as_ref()
+                .is_some_and(|p| owns(&p.owners) || p.settings.values().any(|e| owns(&e.owners)));
+        s.options.truncate(applied + usize::from(captured));
+        captured
+    }
+
     pub fn complete_snapshot(&self, status: &str, notes: &[String]) -> Result<()> {
         if self.is_dry_run() {
             return Ok(());
@@ -1548,6 +1575,14 @@ impl Journal {
             ));
         }
 
+        for key in keys {
+            if !snapshot.options.contains(key) || snapshot.restored_keys.contains(key) {
+                return Err(TweakError::Journal(format!(
+                    "Option is not pending in this snapshot: {key}"
+                )));
+            }
+        }
+
         if snapshot.version < 3 && !snapshot.dns.is_empty() {
             return Err(TweakError::Journal(
                 "Legacy snapshot did not record DNS automatic/static mode; DNS was preserved."
@@ -1860,7 +1895,22 @@ impl Journal {
         keys: &[String],
         selected_keys: &HashSet<&str>,
     ) -> Result<()> {
-        if newer_snap.status == "Restored" {
+        // An empty failed batch has no baseline to undo. It must not block
+        // a full restore of the preceding transaction.
+        if newer_snap.status == "Restored"
+            || (newer_snap.version == 3
+                && newer_snap.status == "CompletedWithErrors"
+                && newer_snap.options.is_empty()
+                && newer_snap.registry.is_empty()
+                && newer_snap.services.is_empty()
+                && newer_snap.dns.is_empty()
+                && newer_snap.doh.is_empty()
+                && newer_snap.file_moves.is_empty()
+                && newer_snap.bcd.is_empty()
+                && newer_snap.appx.is_empty()
+                && newer_snap.power.is_none()
+                && newer_snap.tcp.is_none())
+        {
             return Ok(());
         }
         if keys.is_empty() || newer_snap.version != 3 {
@@ -2277,26 +2327,37 @@ impl Journal {
                             continue;
                         }
 
-                        if fs::symlink_metadata(&safe_dest).is_ok() {
-                            if fs::symlink_metadata(&safe_src).is_ok() {
-                                for o in &entry.owners {
-                                    failed_keys.insert(o.clone());
-                                }
-                                errors.push(format!(
-                                    "Cannot restore startup file {} because its original path {} is already occupied.",
-                                    entry.destination, entry.source
-                                ));
-                            } else if let Err(e) =
-                                crate::startup::move_file_no_overwrite(&safe_dest, &safe_src)
-                            {
-                                for o in &entry.owners {
-                                    failed_keys.insert(o.clone());
-                                }
-                                errors.push(format!(
-                                    "File move rollback error ({} -> {}): {}",
-                                    entry.destination, entry.source, e
-                                ));
+                        // A missing backup is only harmless if the original is already present.
+                        let regular_file = |path: &Path| -> Result<bool> {
+                            match fs::symlink_metadata(path) {
+                                Ok(m) if m.is_file() => Ok(true),
+                                Ok(_) => Err(TweakError::Journal(format!(
+                                    "Expected a file: {}",
+                                    path.display()
+                                ))),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                                Err(e) => Err(e.into()),
                             }
+                        };
+                        let result = match (regular_file(&safe_dest), regular_file(&safe_src)) {
+                            (Err(e), _) | (_, Err(e)) => Err(e),
+                            (Ok(true), Ok(true)) => Err(TweakError::Journal(
+                                "original path is already occupied".into(),
+                            )),
+                            (Ok(false), Ok(false)) => Err(TweakError::Journal(
+                                "both the original and backup files are missing".into(),
+                            )),
+                            (Ok(false), Ok(true)) => Ok(()),
+                            (Ok(true), Ok(false)) => {
+                                crate::startup::move_file_no_overwrite(&safe_dest, &safe_src)
+                            }
+                        };
+                        if let Err(e) = result {
+                            failed_keys.extend(entry.owners.iter().cloned());
+                            errors.push(format!(
+                                "File move rollback error ({} -> {}): {}",
+                                entry.destination, entry.source, e
+                            ));
                         }
                     }
                 }

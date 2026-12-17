@@ -89,3 +89,48 @@ fn non_elevated_mutating_commands_fail_without_creating_backup() {
         );
     }
 }
+
+#[test]
+fn plan_rejects_competing_read_only_actions() {
+    for flag in [
+        "--list-snapshots",
+        "--check",
+        "--recommend",
+        "--hardware-diag",
+        "--startup",
+        "--disk-health",
+        "--dns-bench",
+        "--dpc",
+        "--debloat-list",
+        "--anticheat-check",
+        "--gui",
+        "--diff-profile=unused.json",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+            .args(["--safe", "--plan", "--json", flag])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{flag}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["Success"], false);
+        assert!(report["Message"].as_str().unwrap().contains("--plan"));
+    }
+}
+
+#[test]
+fn profile_comparison_rejects_retired_keys_with_a_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("case.json");
+    for key in ["msimode", "large_system_cache"] {
+        std::fs::write(&profile, serde_json::json!(["startup", key]).to_string()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+            .args(["--json", "--diff-profile"])
+            .arg(&profile)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["Success"], false);
+        assert!(report["Message"].as_str().unwrap().contains(key));
+    }
+}
