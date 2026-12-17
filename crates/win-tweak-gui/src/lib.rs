@@ -9,7 +9,7 @@ pub mod widgets;
 
 pub use theme::{AppTheme, ThemePalette};
 
-use bidi::{shape_arabic, shape_arabic_wrapped, LocalizedText};
+use bidi::{shape_arabic, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
 use review_modal::{
@@ -26,7 +26,8 @@ use widgets::{
     localized_checkbox_with_description, localized_colored_label, localized_heading,
     localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box,
     localized_labeled_text_edit_singleline, localized_selectable_label, localized_strong,
-    localized_tab, localized_text_edit_singleline, localized_wrapped_label, set_root_language,
+    localized_tab, localized_text_edit_singleline, localized_wrapped_label_styled,
+    set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
 use win_tweak_core::get_hardware_profile;
@@ -691,9 +692,7 @@ fn disabled_reason_caption(
     ar: &str,
     en: &str,
 ) {
-    let max_chars = ((ui.available_width() - 16.0) / 8.5).max(26.0) as usize;
-    let caption = tr_text_wrapped(lang, ar, en, max_chars);
-    localized_label_styled(ui, &caption, true, |rt| {
+    localized_wrapped_label_styled(ui, raw_text(lang, ar, en), |rt| {
         rt.small().color(palette.text_muted)
     });
 }
@@ -3278,10 +3277,11 @@ impl TweakToolApp {
                                     format!("{} ({} خيار)", p.description_ar, preset_count);
                                 let tooltip_en =
                                     format!("{} ({} tweaks)", p.description_en, preset_count);
-                                let tooltip = this.tr_wrapped(&tooltip_ar, &tooltip_en, 42);
+                                let tooltip_logical =
+                                    raw_text(this.lang, &tooltip_ar, &tooltip_en).to_owned();
                                 let resp = localized_button(ui, &label);
                                 ui.ctx().accesskit_node_builder(resp.id, |builder| {
-                                    builder.set_description(tooltip.logical().to_owned());
+                                    builder.set_description(tooltip_logical.clone());
                                 });
                                 if resp.clicked() {
                                     this.close_plan_preview();
@@ -3293,7 +3293,7 @@ impl TweakToolApp {
                                     );
                                 }
                                 resp.on_hover_ui(|ui| {
-                                    localized_wrapped_label(ui, &tooltip);
+                                    localized_wrapped_label_styled(ui, &tooltip_logical, |rt| rt);
                                 });
                             }
                         }
@@ -3490,23 +3490,22 @@ impl TweakToolApp {
                         .as_ref()
                         .is_some_and(|res| !res.success);
                     if has_batch_errors {
-                        let status_max_chars =
-                            ((ui.available_width() - 180.0) / 8.0).max(32.0) as usize;
-                        let shaped_status =
-                            shape_arabic_wrapped(&self.status_message, status_max_chars);
+                        let status_max_w = (ui.available_width() - 180.0).max(160.0);
                         let view_btn_label =
                             self.tr_fmt("📋 عرض نتائج الدفعة", "📋 View Batch Results");
                         ui.horizontal_wrapped(|ui| {
-                            a11y::accessible_status_region(
-                                ui,
-                                "a11y_status_region",
-                                &mut self.status_a11y,
-                                &self.status_message,
-                                shaped_status,
-                                self.status_is_error,
-                                self.is_busy,
-                                color,
-                            );
+                            ui.scope(|ui| {
+                                ui.set_max_width(status_max_w);
+                                a11y::accessible_status_region(
+                                    ui,
+                                    "a11y_status_region",
+                                    &mut self.status_a11y,
+                                    &self.status_message,
+                                    self.status_is_error,
+                                    self.is_busy,
+                                    color,
+                                );
+                            });
                             if localized_button_styled(ui, &view_btn_label, true, |rt| {
                                 rt.color(egui::Color32::from_rgb(255, 179, 173))
                             })
@@ -3516,16 +3515,11 @@ impl TweakToolApp {
                             }
                         });
                     } else {
-                        let status_max_chars =
-                            ((ui.available_width() - 16.0) / 8.0).max(32.0) as usize;
-                        let shaped_status =
-                            shape_arabic_wrapped(&self.status_message, status_max_chars);
                         a11y::accessible_status_region(
                             ui,
                             "a11y_status_region",
                             &mut self.status_a11y,
                             &self.status_message,
-                            shaped_status,
                             self.status_is_error,
                             self.is_busy,
                             color,
@@ -4038,7 +4032,6 @@ impl TweakToolApp {
                             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                             .show(ui, |ui| {
                                 let detail_col_width = (modal_width - 360.0).max(180.0);
-                                let detail_max_chars = (detail_col_width / 7.5).max(24.0) as usize;
                                 egui::ScrollArea::vertical()
                                     .id_salt("batch_results_table_scroll")
                                     .max_height(300.0)
@@ -4161,30 +4154,26 @@ impl TweakToolApp {
                                                         });
 
                                                     // Details column
-                                                    let (detail_text, detail_color) = match item
+                                                    let (detail_logical, detail_color) = match item
                                                         .status
                                                     {
                                                         BatchItemStatus::Applied => (
-                                                            tr_text_wrapped(
+                                                            raw_text(
                                                                 lang,
                                                                 "تم التطبيق بنجاح",
                                                                 "Applied successfully",
-                                                                detail_max_chars,
                                                             ),
                                                             egui::Color32::from_rgb(187, 202, 191),
                                                         ),
                                                         BatchItemStatus::Failed => (
-                                                            LocalizedText::plain(
-                                                                item.message.clone(),
-                                                            ),
+                                                            item.message.as_str(),
                                                             egui::Color32::from_rgb(255, 179, 173),
                                                         ),
                                                         BatchItemStatus::Skipped => (
-                                                            tr_text_wrapped(
+                                                            raw_text(
                                                                 lang,
                                                                 "تم التخطي بعد فشل سابق",
                                                                 &item.message,
-                                                                detail_max_chars,
                                                             ),
                                                             egui::Color32::from_rgb(187, 202, 191),
                                                         ),
@@ -4192,10 +4181,9 @@ impl TweakToolApp {
 
                                                     ui.scope(|ui| {
                                                         ui.set_max_width(detail_col_width);
-                                                        localized_label_styled(
+                                                        localized_wrapped_label_styled(
                                                             ui,
-                                                            &detail_text,
-                                                            true,
+                                                            detail_logical,
                                                             |rt| rt.color(detail_color),
                                                         );
                                                     });
@@ -4426,7 +4414,6 @@ impl TweakToolApp {
                                 .filter(|k| Self::is_retired_key(k))
                                 .count();
                             if retired_count > 0 {
-                                let max_chars = ((modal_w - 48.0) / 8.0).max(32.0) as usize;
                                 let notice_ar = format!(
                                     "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
                                     retired_count
@@ -4435,11 +4422,11 @@ impl TweakToolApp {
                                     "Note: {} retired option(s) will be skipped when loading into selection.",
                                     retired_count
                                 );
-                                let notice =
-                                    tr_text_wrapped(lang, &notice_ar, &notice_en, max_chars);
-                                localized_label_styled(ui, &notice, true, |rt| {
-                                    rt.color(palette.warning_fg)
-                                });
+                                localized_wrapped_label_styled(
+                                    ui,
+                                    raw_text(lang, &notice_ar, &notice_en),
+                                    |rt| rt.color(palette.warning_fg),
+                                );
                             }
 
                             ui.add_space(4.0);
@@ -4586,14 +4573,12 @@ impl TweakToolApp {
                                     }
 
                                     if shown_rows == 0 {
-                                        let max_chars = ((modal_w - 64.0) / 8.0).max(28.0) as usize;
-                                        let empty_lbl = tr_text_wrapped(
+                                        let empty_lbl = raw_text(
                                             lang,
                                             "لا توجد تغييرات سجل تطابق التصفية الحالية.",
                                             "No registry entries match the current filter.",
-                                            max_chars,
                                         );
-                                        localized_label_styled(ui, &empty_lbl, true, |rt| {
+                                        localized_wrapped_label_styled(ui, empty_lbl, |rt| {
                                             rt.color(palette.text_muted)
                                         });
                                     }
@@ -4965,7 +4950,6 @@ impl TweakToolApp {
         let timer = self.timer_info.as_ref();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
             let title = tr_text(
                 lang,
                 "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
@@ -5077,7 +5061,6 @@ impl TweakToolApp {
 
             ui.add_space(6.0);
             sub_card_frame(&palette).show(ui, |ui| {
-                let inner_max_chars = ((ui.available_width() - 12.0) / 8.0).max(30.0) as usize;
                 for (idx, item) in report.checks.iter().enumerate() {
                     if idx > 0 {
                         ui.add_space(4.0);
@@ -5153,11 +5136,11 @@ impl TweakToolApp {
 
                     inline_requirement_note(ui, &palette, &item.requirement);
 
-                    let details =
-                        tr_text_wrapped(lang, &item.details_ar, &item.details_en, inner_max_chars);
-                    localized_label_styled(ui, &details, true, |rt| {
-                        rt.small().color(palette.text_muted)
-                    });
+                    localized_wrapped_label_styled(
+                        ui,
+                        raw_text(lang, &item.details_ar, &item.details_en),
+                        |rt| rt.small().color(palette.text_muted),
+                    );
                 }
             });
 
@@ -5169,13 +5152,11 @@ impl TweakToolApp {
             } else {
                 palette.danger_fg
             };
-            let summary = tr_text_wrapped(
-                lang,
-                &report.summary_ar,
-                &report.summary_en,
-                outer_max_chars,
+            localized_wrapped_label_styled(
+                ui,
+                raw_text(lang, &report.summary_ar, &report.summary_en),
+                |rt| rt.small().color(summary_color),
             );
-            localized_label_styled(ui, &summary, true, |rt| rt.small().color(summary_color));
         });
         ui.add_space(8.0);
 
@@ -5194,7 +5175,6 @@ impl TweakToolApp {
         let mut toggle_clicked = false;
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
             let title = self.tr_fmt(
                 "⚡ محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
                 "⚡ Auto-Boost Background Optimizer",
@@ -5354,8 +5334,7 @@ impl TweakToolApp {
 
             if let (Some(ar_ev), Some(en_ev)) = (&snap.last_event_ar, &snap.last_event_en) {
                 ui.add_space(4.0);
-                let ev_text = self.tr_wrapped(ar_ev, en_ev, outer_max_chars);
-                localized_label_styled(ui, &ev_text, true, |rt| {
+                localized_wrapped_label_styled(ui, raw_text(self.lang, ar_ev, en_ev), |rt| {
                     rt.small().color(palette.text_muted)
                 });
             }
@@ -5393,7 +5372,6 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
             let title = tr_text(
                 lang,
                 "⚡ فحص استجابة النظام وتأخير النواة (DPC Latency Monitor)",
@@ -5467,13 +5445,11 @@ impl TweakToolApp {
                     ui.label(avg_text);
                 });
 
-                let msg = tr_text_wrapped(
-                    lang,
-                    &report.message_ar,
-                    &report.message_en,
-                    outer_max_chars,
+                localized_wrapped_label_styled(
+                    ui,
+                    raw_text(lang, &report.message_ar, &report.message_en),
+                    |rt| rt.small().color(palette.text_muted),
                 );
-                localized_label_styled(ui, &msg, true, |rt| rt.small().color(palette.text_muted));
             }
         });
         ui.add_space(8.0);
@@ -5773,7 +5749,6 @@ impl TweakToolApp {
 
             // Row 2: Indented badge strip + wrapped localized description + optional inline advisory, disabled, & blocked callouts
             ui.add_space(3.0);
-            let wrap_label = lang != AppLang::Arabic;
             egui::Frame::none()
                 .inner_margin(egui::Margin {
                     left: 22.0,
@@ -5894,12 +5869,11 @@ impl TweakToolApp {
                     });
 
                     ui.add_space(3.0);
-                    let desc_max_chars = ((ui.available_width() - 32.0) / 10.0).max(18.0) as usize;
-                    let desc_text =
-                        self.tr_wrapped(def.description_ar, def.description_en, desc_max_chars);
-                    localized_label_styled(ui, &desc_text, wrap_label, |rt| {
-                        rt.color(palette.text_muted)
-                    });
+                    localized_wrapped_label_styled(
+                        ui,
+                        raw_text(self.lang, def.description_ar, def.description_en),
+                        |rt| rt.color(palette.text_muted),
+                    );
 
                     if is_unsupported {
                         ui.add_space(4.0);
@@ -5925,16 +5899,11 @@ impl TweakToolApp {
                             .rounding(egui::Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(8.0, 5.0))
                             .show(ui, |ui| {
-                                let adv_max_chars =
-                                    ((ui.available_width() - 28.0) / 10.0).max(16.0) as usize;
-                                let adv_text = self.tr_wrapped(
-                                    &adv_ar_prefixed,
-                                    &adv_en_prefixed,
-                                    adv_max_chars,
+                                localized_wrapped_label_styled(
+                                    ui,
+                                    raw_text(self.lang, &adv_ar_prefixed, &adv_en_prefixed),
+                                    |rt| rt.small().color(palette.warning_fg),
                                 );
-                                localized_label_styled(ui, &adv_text, wrap_label, |rt| {
-                                    rt.small().color(palette.warning_fg)
-                                });
                             });
                     }
 
@@ -5949,15 +5918,8 @@ impl TweakToolApp {
                             .rounding(egui::Rounding::same(4.0))
                             .inner_margin(egui::Margin::symmetric(8.0, 4.0))
                             .show(ui, |ui| {
-                                let alert_max =
-                                    ((ui.available_width() - 16.0) / 7.5).max(32.0) as usize;
-                                let alert_text = tr_text_wrapped(
-                                    lang,
-                                    &format!("⚠ {}", detail),
-                                    &format!("⚠ {}", detail),
-                                    alert_max,
-                                );
-                                localized_label_styled(ui, &alert_text, wrap_label, |rt| {
+                                let alert_text = format!("⚠ {}", detail);
+                                localized_wrapped_label_styled(ui, &alert_text, |rt| {
                                     rt.small()
                                         .monospace()
                                         .color(egui::Color32::from_rgb(255, 180, 171))
@@ -5989,21 +5951,19 @@ impl TweakToolApp {
         let mut newly_selected_path: Option<std::path::PathBuf> = None;
 
         // Top Header: Title, Subtitle, Refresh & Restore Point actions
-        let max_chars = ((ui.available_width() - 24.0) / 8.5).max(24.0) as usize;
         let heading = tr_text(
             lang,
             "💾 نظام اللقطات والاسترجاع الآمن (Snapshots & Rollback)",
             "💾 Safe Snapshots & System Rollback",
         );
-        let subtitle = tr_text_wrapped(
+        let subtitle = raw_text(
             lang,
             "استعرض اللقطات المحفوظة للسجل والخدمات، أو استرجع تعديلات محددة بشكل انتقائي.",
             "Inspect recorded registry & service states, or selectively roll back applied tweaks.",
-            max_chars,
         );
 
         localized_heading(ui, &heading);
-        localized_label_styled(ui, &subtitle, true, |rt| rt.color(palette.text_muted));
+        localized_wrapped_label_styled(ui, subtitle, |rt| rt.color(palette.text_muted));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             let refresh_btn = tr_text(lang, "🔄 تحديث", "🔄 Refresh");
@@ -6041,7 +6001,6 @@ impl TweakToolApp {
         let render_left_pane =
             |ui: &mut egui::Ui, newly_selected_path: &mut Option<std::path::PathBuf>| {
                 panel_card_frame(ui, &palette).show(ui, |ui| {
-                    let left_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
                     let count = snaps.len();
                     let list_title = tr_text_lazy(
                         lang,
@@ -6064,24 +6023,22 @@ impl TweakToolApp {
                     if !is_loaded && snapshots_loading {
                         ui.horizontal_wrapped(|ui| {
                             ui.spinner();
-                            let loading_txt = tr_text_wrapped(
+                            let loading_txt = raw_text(
                                 lang,
                                 "جارٍ قراءة اللقطات المحفوظة...",
                                 "Loading saved snapshots...",
-                                left_max_chars.saturating_sub(4).max(16),
                             );
-                            localized_label_styled(ui, &loading_txt, true, |rt| {
+                            localized_wrapped_label_styled(ui, loading_txt, |rt| {
                                 rt.color(palette.text_muted)
                             });
                         });
                     } else if snaps.is_empty() {
-                        let empty_txt = tr_text_wrapped(
+                        let empty_txt = raw_text(
                             lang,
                             "لا توجد لقطات محفوظة على القرص بعد. قم بتطبيق أي تعديل لإنشاء لقطة استرجاع تلقائية.",
                             "No saved snapshots found on disk yet. Apply tweaks to create an automatic rollback snapshot.",
-                            left_max_chars,
                         );
-                        localized_label_styled(ui, &empty_txt, true, |rt| {
+                        localized_wrapped_label_styled(ui, empty_txt, |rt| {
                             rt.color(palette.text_muted)
                         });
                         if let Some(last) = self.last_snapshot.as_deref() {
@@ -6210,7 +6167,6 @@ impl TweakToolApp {
         )>,
                                  restore_all_clicked: &mut bool| {
             panel_card_frame(ui, &palette).show(ui, |ui| {
-                let right_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
                 if let Some(snap) = selected_snap {
                     let (badge_text, badge_color) = snapshot_status_badge(lang, snap, &palette);
 
@@ -6236,13 +6192,12 @@ impl TweakToolApp {
                         }
                     });
                     if snap.is_corrupt() {
-                        let corrupt_sub = tr_text_wrapped(
+                        let corrupt_sub = raw_text(
                             lang,
                             "تعذر تحليل ملف اللقطة — يمكنك استرجاع اللقطات السليمة الأخرى.",
                             "Snapshot file could not be parsed — other valid snapshots remain restorable.",
-                            right_max_chars,
                         );
-                        localized_label_styled(ui, &corrupt_sub, true, |rt| {
+                        localized_wrapped_label_styled(ui, corrupt_sub, |rt| {
                             rt.small().color(palette.danger_fg)
                         });
                     } else {
@@ -6260,10 +6215,11 @@ impl TweakToolApp {
                             "Schema {} · {} Active · {} Restored",
                             ver_str, active_n, restored_n
                         );
-                        let meta = tr_text_wrapped(lang, &meta_ar, &meta_en, right_max_chars);
-                        localized_label_styled(ui, &meta, true, |rt| {
-                            rt.small().color(palette.text_muted)
-                        });
+                        localized_wrapped_label_styled(
+                            ui,
+                            raw_text(lang, &meta_ar, &meta_en),
+                            |rt| rt.small().color(palette.text_muted),
+                        );
                     }
 
                     ui.add_space(6.0);
@@ -6303,13 +6259,12 @@ impl TweakToolApp {
                                     palette.warning_fg.gamma_multiply(0.5),
                                 ))
                                 .show(ui, |ui| {
-                                    let legacy_notice = tr_text_wrapped(
+                                    let legacy_notice = raw_text(
                                         lang,
                                         "لقطة قديمة (Schema v2): الاسترجاع الانتقائي غير مدعوم لهذا الإصدار. استخدم زر «استرجاع اللقطة بالكامل».",
                                         "Legacy Schema v2 snapshot: selective tweak rollback is disabled. Use Restore Full Snapshot instead.",
-                                        right_max_chars.saturating_sub(4).max(18),
                                     );
-                                    localized_label_styled(ui, &legacy_notice, true, |rt| {
+                                    localized_wrapped_label_styled(ui, legacy_notice, |rt| {
                                         rt.small().color(palette.warning_fg)
                                     });
                                 });
@@ -6317,13 +6272,12 @@ impl TweakToolApp {
                         }
 
                         if snap.options.is_empty() {
-                            let no_opts = tr_text_wrapped(
+                            let no_opts = raw_text(
                                 lang,
                                 "لا توجد تعديلات مسجلة داخل هذه اللقطة.",
                                 "No tweak options recorded in this snapshot.",
-                                right_max_chars,
                             );
-                            localized_label_styled(ui, &no_opts, true, |rt| {
+                            localized_wrapped_label_styled(ui, no_opts, |rt| {
                                 rt.color(palette.text_muted)
                             });
                         } else {
@@ -6471,13 +6425,12 @@ impl TweakToolApp {
                         }
                     });
                 } else {
-                    let placeholder = tr_text_wrapped(
+                    let placeholder = raw_text(
                         lang,
                         "اختر لقطة من القائمة لعرض تفاصيل التعديلات واسترجاعها بشكل انتقائي.",
                         "Select a saved snapshot from the timeline to inspect tweaks and perform selective rollback.",
-                        right_max_chars,
                     );
-                    localized_label_styled(ui, &placeholder, true, |rt| {
+                    localized_wrapped_label_styled(ui, placeholder, |rt| {
                         rt.color(palette.text_muted)
                     });
                     ui.add_space(12.0);
@@ -6983,13 +6936,12 @@ impl TweakToolApp {
                 localized_label_styled(ui, &title, false, |rt| rt.strong().size(16.0));
                 ui.add_space(4.0);
 
-                let outer_max_chars = ((ui.available_width() - 16.0) / 8.5).max(30.0) as usize;
-                let desc = self.tr_wrapped(
+                let desc = raw_text(
+                    self.lang,
                     "أدوات إصلاح سريعة وشاملة للمكونات الحيوية في ويندوز مع التحقق الدقيق واستعادة الخدمات عند أي تعثر.",
                     "Quick and safe repair operations for vital Windows subsystems with service state preservation.",
-                    outer_max_chars,
                 );
-                localized_label_styled(ui, &desc, true, |rt| rt.color(palette.text_muted));
+                localized_wrapped_label_styled(ui, desc, |rt| rt.color(palette.text_muted));
                 ui.add_space(10.0);
 
                 let repair_actions = [
@@ -7041,12 +6993,11 @@ impl TweakToolApp {
                             clicked_action = Some(action_id);
                         }
                         ui.add_space(2.0);
-                        let inner_max_chars =
-                            ((ui.available_width() - 12.0) / 8.5).max(28.0) as usize;
-                        let desc_text = self.tr_wrapped(desc_ar, desc_en, inner_max_chars);
-                        localized_label_styled(ui, &desc_text, true, |rt| {
-                            rt.small().color(palette.text_muted)
-                        });
+                        localized_wrapped_label_styled(
+                            ui,
+                            raw_text(self.lang, desc_ar, desc_en),
+                            |rt| rt.small().color(palette.text_muted),
+                        );
                     });
                     ui.add_space(4.0);
                 }
@@ -9316,6 +9267,126 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_arabic_modal_banners_and_status_disable_ltr_rewrap_across_resolutions() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::Arabic);
+        app.pending_restart_keys = vec![
+            "telemetry".to_string(),
+            "debloat".to_string(),
+            "hags".to_string(),
+        ];
+        app.set_status(
+            "فشل تطبيق بعض التعديلات (Testsigning). يرجى مراجعة تفاصيل الدفعة قبل إعادة المحاولة.",
+            "Some tweaks failed (Testsigning). Review batch details before retrying.",
+            true,
+        );
+
+        let keys = vec!["telemetry".to_string(), "debloat".to_string()];
+        let catalog_keys: Vec<&str> = catalog_slice().iter().map(|d| d.key).collect();
+        let plan = get_tweak_plan(&keys, &catalog_keys, true);
+
+        let viewports = [
+            (1024.0_f32, 768.0_f32, 1.0_f32),
+            (1024.0, 768.0, 1.5),
+            (1280.0, 720.0, 1.25),
+            (1366.0, 768.0, 1.5),
+            (1920.0, 1080.0, 1.5),
+            (2560.0, 1440.0, 2.0),
+        ];
+
+        fn collect_text_shapes<'a>(
+            shape: &'a egui::Shape,
+            out: &mut Vec<&'a egui::epaint::TextShape>,
+        ) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_text_shapes(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let assert_no_arabic_ltr_rewrap = |out: &egui::FullOutput, label: &str| {
+            let mut shapes = Vec::new();
+            for clipped in &out.shapes {
+                collect_text_shapes(&clipped.shape, &mut shapes);
+            }
+            for ts in shapes {
+                let text = ts.galley.text();
+                if contains_presentation_forms(text) {
+                    let explicit_lines = text.split('\n').count();
+                    assert_eq!(
+                        ts.galley.rows.len(),
+                        explicit_lines,
+                        "{}: egui LTR re-wrapped shaped Arabic ({} rows vs {} explicit lines): {:?}",
+                        label,
+                        ts.galley.rows.len(),
+                        explicit_lines,
+                        text
+                    );
+                }
+            }
+            if let Some(update) = &out.platform_output.accesskit_update {
+                for (_, node) in &update.nodes {
+                    if let Some(name) = node.name() {
+                        assert!(
+                            !contains_presentation_forms(name),
+                            "{}: AccessKit leaked presentation forms: {:?}",
+                            label,
+                            name
+                        );
+                    }
+                }
+            }
+        };
+
+        for (phys_w, phys_h, scale) in viewports {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(phys_w / scale, phys_h / scale),
+                )),
+                ..Default::default()
+            };
+            raw_input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(scale);
+
+            // 1. Loading modal notice + pending restart banner + status region
+            app.active_modal = Some(ActiveModal::PlanReview(Box::new(
+                PlanReviewModalState::loading(1, true, keys.clone()),
+            )));
+            let out_loading = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            assert_no_arabic_ltr_rewrap(
+                &out_loading,
+                &format!("loading {}x{}@{}x", phys_w, phys_h, scale),
+            );
+
+            // 2. Plan warning banner + registry diff error notice
+            let mut err_state = PlanReviewModalState::loading(2, true, keys.clone());
+            err_state.apply_result(
+                plan.clone(),
+                Err("Access denied reading HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection".to_string()),
+            );
+            err_state.active_tab = review_modal::ReviewModalTab::Diffs;
+            app.active_modal = Some(ActiveModal::PlanReview(Box::new(err_state)));
+            let out_diff_err = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+            assert_no_arabic_ltr_rewrap(
+                &out_diff_err,
+                &format!("diff_err {}x{}@{}x", phys_w, phys_h, scale),
+            );
         }
     }
 
