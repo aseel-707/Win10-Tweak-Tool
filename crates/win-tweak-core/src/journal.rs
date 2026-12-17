@@ -2699,11 +2699,7 @@ impl Journal {
                 }
             }
 
-            let restore_keys: &[String] = if needs_full_restore {
-                &[]
-            } else {
-                &selected
-            };
+            let restore_keys: &[String] = if needs_full_restore { &[] } else { &selected };
 
             let outcome = self.restore_snapshot_unlocked(
                 &path,
