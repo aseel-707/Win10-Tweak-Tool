@@ -3284,7 +3284,7 @@ impl TweakToolApp {
                             localized_strong(ui, &header_title);
                             render_header_controls(ui, self);
                         });
-                    } else if ui.available_width() < 920.0 {
+                    } else if ui.available_width() < 1160.0 {
                         ui.horizontal_wrapped(|ui| {
                             sidebar_toggled |=
                                 render_sidebar_toggle(ui, sidebar_lang, sidebar_open);
@@ -4287,8 +4287,11 @@ impl TweakToolApp {
                 ui.separator();
 
                 // 3-column per-tweak table (dynamic height + horizontal scroll on narrow viewports)
+                let footer_reserved = if is_compact_modal { 84.0 } else { 58.0 };
                 let chrome_reserved = if is_compact_modal { 224.0 } else { 196.0 };
-                let table_max_h = (modal_max_height - chrome_reserved).clamp(56.0, 320.0);
+                let table_max_h = (ui.available_height() - footer_reserved - pad_y * 2.0 - 28.0)
+                    .min(modal_max_height - chrome_reserved)
+                    .clamp(56.0, 320.0);
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(30, 32, 35))
                     .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
@@ -4300,198 +4303,327 @@ impl TweakToolApp {
                             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                             .show(ui, |ui| {
                                 let inner_table_w = (modal_width - pad_x * 2.0 - 40.0).max(240.0);
-                                let tweak_col_width = if is_compact_modal {
-                                    (inner_table_w * 0.28).clamp(84.0, 145.0)
-                                } else {
-                                    180.0
-                                };
+                                let tweak_col_width = 180.0_f32;
                                 let tweak_max_chars = (tweak_col_width / 10.5).max(10.0) as usize;
-                                let detail_col_width = if is_compact_modal {
-                                    (inner_table_w - tweak_col_width - 110.0).max(120.0)
-                                } else {
-                                    (inner_table_w - tweak_col_width - 130.0).max(180.0)
-                                };
+                                let detail_col_width =
+                                    (inner_table_w - tweak_col_width - 130.0).max(180.0);
                                 let detail_max_chars = (detail_col_width / 10.5).max(12.0) as usize;
-                                egui::ScrollArea::both()
-                                    .id_salt("batch_results_table_scroll")
-                                    .max_height(table_max_h)
-                                    .show(ui, |ui| {
-                                        egui::Grid::new("batch_results_table_grid")
-                                            .num_columns(3)
-                                            .spacing([
-                                                if is_compact_modal { 8.0 } else { 14.0 },
-                                                if is_compact_modal { 6.0 } else { 10.0 },
-                                            ])
-                                            .striped(true)
-                                            .min_col_width(if is_compact_modal {
-                                                64.0
-                                            } else {
-                                                90.0
-                                            })
-                                            .show(ui, |ui| {
-                                                // Header row
-                                                let col_tweak = tr_text(lang, "التعديل", "Tweak");
-                                                let col_status = tr_text(lang, "الحالة", "Status");
-                                                let col_details =
-                                                    tr_text(lang, "التفاصيل", "Details");
-                                                localized_label_styled(
-                                                    ui,
-                                                    &col_tweak,
-                                                    false,
-                                                    |rt| {
-                                                        rt.strong().color(egui::Color32::from_rgb(
-                                                            187, 202, 191,
-                                                        ))
-                                                    },
-                                                );
-                                                localized_label_styled(
-                                                    ui,
-                                                    &col_status,
-                                                    false,
-                                                    |rt| {
-                                                        rt.strong().color(egui::Color32::from_rgb(
-                                                            187, 202, 191,
-                                                        ))
-                                                    },
-                                                );
-                                                localized_label_styled(
-                                                    ui,
-                                                    &col_details,
-                                                    false,
-                                                    |rt| {
-                                                        rt.strong().color(egui::Color32::from_rgb(
-                                                            187, 202, 191,
-                                                        ))
-                                                    },
-                                                );
-                                                ui.end_row();
+                                if is_compact_modal {
+                                    let card_max_chars =
+                                        ((inner_table_w - 16.0) / 10.5).max(16.0) as usize;
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("batch_results_table_scroll")
+                                        .max_height(table_max_h)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            for item in &res.results {
+                                                let tweak_name = find_tweak(&item.key)
+                                                    .map(|def| {
+                                                        tr_text_wrapped(
+                                                            lang,
+                                                            def.name_ar,
+                                                            def.name_en,
+                                                            card_max_chars,
+                                                        )
+                                                    })
+                                                    .unwrap_or_else(|| {
+                                                        LocalizedText::plain(item.key.clone())
+                                                    });
+                                                let (badge_text, fg, bg, border) = match item.status
+                                                {
+                                                    BatchItemStatus::Applied => (
+                                                        tr_text(lang, "تم التطبيق", "Applied"),
+                                                        egui::Color32::from_rgb(78, 222, 163),
+                                                        egui::Color32::from_rgba_unmultiplied(
+                                                            16, 185, 129, 38,
+                                                        ),
+                                                        egui::Color32::from_rgba_unmultiplied(
+                                                            78, 222, 163, 77,
+                                                        ),
+                                                    ),
+                                                    BatchItemStatus::Failed => (
+                                                        tr_text(lang, "فشل", "Failed"),
+                                                        egui::Color32::from_rgb(255, 179, 173),
+                                                        egui::Color32::from_rgba_unmultiplied(
+                                                            147, 0, 10, 77,
+                                                        ),
+                                                        egui::Color32::from_rgba_unmultiplied(
+                                                            255, 179, 173, 102,
+                                                        ),
+                                                    ),
+                                                    BatchItemStatus::Skipped => (
+                                                        tr_text(lang, "تم التخطي", "Skipped"),
+                                                        egui::Color32::from_rgb(255, 185, 95),
+                                                        egui::Color32::from_rgba_unmultiplied(
+                                                            238, 152, 0, 38,
+                                                        ),
+                                                        egui::Color32::from_rgba_unmultiplied(
+                                                            255, 185, 95, 77,
+                                                        ),
+                                                    ),
+                                                };
+                                                let (detail_text, detail_color) = match item.status
+                                                {
+                                                    BatchItemStatus::Applied => (
+                                                        tr_text_wrapped(
+                                                            lang,
+                                                            "تم التطبيق بنجاح",
+                                                            "Applied successfully",
+                                                            card_max_chars,
+                                                        ),
+                                                        egui::Color32::from_rgb(187, 202, 191),
+                                                    ),
+                                                    BatchItemStatus::Failed => (
+                                                        LocalizedText::plain(item.message.clone()),
+                                                        egui::Color32::from_rgb(255, 179, 173),
+                                                    ),
+                                                    BatchItemStatus::Skipped => (
+                                                        tr_text_wrapped(
+                                                            lang,
+                                                            "تم التخطي بعد فشل سابق",
+                                                            &item.message,
+                                                            card_max_chars,
+                                                        ),
+                                                        egui::Color32::from_rgb(187, 202, 191),
+                                                    ),
+                                                };
 
-                                                // Data rows
-                                                for item in &res.results {
-                                                    let tweak_name = find_tweak(&item.key)
-                                                        .map(|def| {
-                                                            tr_text_wrapped(
-                                                                lang,
-                                                                def.name_ar,
-                                                                def.name_en,
-                                                                tweak_max_chars,
-                                                            )
-                                                        })
-                                                        .unwrap_or_else(|| {
-                                                            LocalizedText::plain(item.key.clone())
-                                                        });
-                                                    ui.scope(|ui| {
-                                                        ui.set_max_width(tweak_col_width);
+                                                localized_label_styled(
+                                                    ui,
+                                                    &tweak_name,
+                                                    lang != AppLang::Arabic,
+                                                    |rt| {
+                                                        rt.strong().color(egui::Color32::from_rgb(
+                                                            226, 226, 230,
+                                                        ))
+                                                    },
+                                                );
+                                                egui::Frame::none()
+                                                    .fill(bg)
+                                                    .stroke(egui::Stroke::new(1.0, border))
+                                                    .rounding(egui::Rounding::same(4.0))
+                                                    .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                                                    .show(ui, |ui| {
                                                         localized_label_styled(
                                                             ui,
-                                                            &tweak_name,
-                                                            true,
-                                                            |rt| {
-                                                                rt.strong().color(
-                                                                    egui::Color32::from_rgb(
-                                                                        226, 226, 230,
-                                                                    ),
-                                                                )
-                                                            },
+                                                            &badge_text,
+                                                            false,
+                                                            |rt| rt.small().color(fg),
                                                         );
                                                     });
+                                                localized_label_styled(
+                                                    ui,
+                                                    &detail_text,
+                                                    lang != AppLang::Arabic
+                                                        || item.status == BatchItemStatus::Failed,
+                                                    |rt| rt.small().color(detail_color),
+                                                );
+                                                ui.separator();
+                                            }
+                                        });
+                                } else {
+                                    egui::ScrollArea::both()
+                                        .id_salt("batch_results_table_scroll")
+                                        .max_height(table_max_h)
+                                        .show(ui, |ui| {
+                                            egui::Grid::new("batch_results_table_grid")
+                                                .num_columns(3)
+                                                .spacing([14.0, 10.0])
+                                                .striped(true)
+                                                .min_col_width(90.0)
+                                                .show(ui, |ui| {
+                                                    // Header row
+                                                    let col_tweak =
+                                                        tr_text(lang, "التعديل", "Tweak");
+                                                    let col_status =
+                                                        tr_text(lang, "الحالة", "Status");
+                                                    let col_details =
+                                                        tr_text(lang, "التفاصيل", "Details");
+                                                    localized_label_styled(
+                                                        ui,
+                                                        &col_tweak,
+                                                        false,
+                                                        |rt| {
+                                                            rt.strong().color(
+                                                                egui::Color32::from_rgb(
+                                                                    187, 202, 191,
+                                                                ),
+                                                            )
+                                                        },
+                                                    );
+                                                    localized_label_styled(
+                                                        ui,
+                                                        &col_status,
+                                                        false,
+                                                        |rt| {
+                                                            rt.strong().color(
+                                                                egui::Color32::from_rgb(
+                                                                    187, 202, 191,
+                                                                ),
+                                                            )
+                                                        },
+                                                    );
+                                                    localized_label_styled(
+                                                        ui,
+                                                        &col_details,
+                                                        false,
+                                                        |rt| {
+                                                            rt.strong().color(
+                                                                egui::Color32::from_rgb(
+                                                                    187, 202, 191,
+                                                                ),
+                                                            )
+                                                        },
+                                                    );
+                                                    ui.end_row();
 
-                                                    // Status badge pill
-                                                    let (badge_text, fg, bg, border) = match item
-                                                        .status
-                                                    {
-                                                        BatchItemStatus::Applied => (
-                                                            tr_text(lang, "تم التطبيق", "Applied"),
-                                                            egui::Color32::from_rgb(78, 222, 163),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                16, 185, 129, 38,
-                                                            ),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                78, 222, 163, 77,
-                                                            ),
-                                                        ),
-                                                        BatchItemStatus::Failed => (
-                                                            tr_text(lang, "فشل", "Failed"),
-                                                            egui::Color32::from_rgb(255, 179, 173),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                147, 0, 10, 77,
-                                                            ),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                255, 179, 173, 102,
-                                                            ),
-                                                        ),
-                                                        BatchItemStatus::Skipped => (
-                                                            tr_text(lang, "تم التخطي", "Skipped"),
-                                                            egui::Color32::from_rgb(255, 185, 95),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                238, 152, 0, 38,
-                                                            ),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                255, 185, 95, 77,
-                                                            ),
-                                                        ),
-                                                    };
-
-                                                    egui::Frame::none()
-                                                        .fill(bg)
-                                                        .stroke(egui::Stroke::new(1.0, border))
-                                                        .rounding(egui::Rounding::same(4.0))
-                                                        .inner_margin(egui::Margin::symmetric(
-                                                            8.0, 2.0,
-                                                        ))
-                                                        .show(ui, |ui| {
+                                                    // Data rows
+                                                    for item in &res.results {
+                                                        let tweak_name = find_tweak(&item.key)
+                                                            .map(|def| {
+                                                                tr_text_wrapped(
+                                                                    lang,
+                                                                    def.name_ar,
+                                                                    def.name_en,
+                                                                    tweak_max_chars,
+                                                                )
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                LocalizedText::plain(
+                                                                    item.key.clone(),
+                                                                )
+                                                            });
+                                                        ui.scope(|ui| {
+                                                            ui.set_max_width(tweak_col_width);
                                                             localized_label_styled(
                                                                 ui,
-                                                                &badge_text,
-                                                                false,
-                                                                |rt| rt.small().color(fg),
+                                                                &tweak_name,
+                                                                true,
+                                                                |rt| {
+                                                                    rt.strong().color(
+                                                                        egui::Color32::from_rgb(
+                                                                            226, 226, 230,
+                                                                        ),
+                                                                    )
+                                                                },
                                                             );
                                                         });
 
-                                                    // Details column
-                                                    let (detail_text, detail_color) = match item
-                                                        .status
-                                                    {
-                                                        BatchItemStatus::Applied => (
-                                                            tr_text_wrapped(
-                                                                lang,
-                                                                "تم التطبيق بنجاح",
-                                                                "Applied successfully",
-                                                                detail_max_chars,
-                                                            ),
-                                                            egui::Color32::from_rgb(187, 202, 191),
-                                                        ),
-                                                        BatchItemStatus::Failed => (
-                                                            LocalizedText::plain(
-                                                                item.message.clone(),
-                                                            ),
-                                                            egui::Color32::from_rgb(255, 179, 173),
-                                                        ),
-                                                        BatchItemStatus::Skipped => (
-                                                            tr_text_wrapped(
-                                                                lang,
-                                                                "تم التخطي بعد فشل سابق",
-                                                                &item.message,
-                                                                detail_max_chars,
-                                                            ),
-                                                            egui::Color32::from_rgb(187, 202, 191),
-                                                        ),
-                                                    };
+                                                        // Status badge pill
+                                                        let (badge_text, fg, bg, border) =
+                                                            match item.status {
+                                                                BatchItemStatus::Applied => (
+                                                                    tr_text(
+                                                                        lang,
+                                                                        "تم التطبيق",
+                                                                        "Applied",
+                                                                    ),
+                                                                    egui::Color32::from_rgb(
+                                                                        78, 222, 163,
+                                                                    ),
+                                                                    egui::Color32::from_rgba_unmultiplied(
+                                                                        16, 185, 129, 38,
+                                                                    ),
+                                                                    egui::Color32::from_rgba_unmultiplied(
+                                                                        78, 222, 163, 77,
+                                                                    ),
+                                                                ),
+                                                                BatchItemStatus::Failed => (
+                                                                    tr_text(lang, "فشل", "Failed"),
+                                                                    egui::Color32::from_rgb(
+                                                                        255, 179, 173,
+                                                                    ),
+                                                                    egui::Color32::from_rgba_unmultiplied(
+                                                                        147, 0, 10, 77,
+                                                                    ),
+                                                                    egui::Color32::from_rgba_unmultiplied(
+                                                                        255, 179, 173, 102,
+                                                                    ),
+                                                                ),
+                                                                BatchItemStatus::Skipped => (
+                                                                    tr_text(
+                                                                        lang,
+                                                                        "تم التخطي",
+                                                                        "Skipped",
+                                                                    ),
+                                                                    egui::Color32::from_rgb(
+                                                                        255, 185, 95,
+                                                                    ),
+                                                                    egui::Color32::from_rgba_unmultiplied(
+                                                                        238, 152, 0, 38,
+                                                                    ),
+                                                                    egui::Color32::from_rgba_unmultiplied(
+                                                                        255, 185, 95, 77,
+                                                                    ),
+                                                                ),
+                                                            };
 
-                                                    ui.scope(|ui| {
-                                                        ui.set_max_width(detail_col_width);
-                                                        localized_label_styled(
-                                                            ui,
-                                                            &detail_text,
-                                                            true,
-                                                            |rt| rt.color(detail_color),
-                                                        );
-                                                    });
+                                                        egui::Frame::none()
+                                                            .fill(bg)
+                                                            .stroke(egui::Stroke::new(1.0, border))
+                                                            .rounding(egui::Rounding::same(4.0))
+                                                            .inner_margin(egui::Margin::symmetric(
+                                                                8.0, 2.0,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                localized_label_styled(
+                                                                    ui,
+                                                                    &badge_text,
+                                                                    false,
+                                                                    |rt| rt.small().color(fg),
+                                                                );
+                                                            });
 
-                                                    ui.end_row();
-                                                }
-                                            });
-                                    });
+                                                        // Details column
+                                                        let (detail_text, detail_color) =
+                                                            match item.status {
+                                                                BatchItemStatus::Applied => (
+                                                                    tr_text_wrapped(
+                                                                        lang,
+                                                                        "تم التطبيق بنجاح",
+                                                                        "Applied successfully",
+                                                                        detail_max_chars,
+                                                                    ),
+                                                                    egui::Color32::from_rgb(
+                                                                        187, 202, 191,
+                                                                    ),
+                                                                ),
+                                                                BatchItemStatus::Failed => (
+                                                                    LocalizedText::plain(
+                                                                        item.message.clone(),
+                                                                    ),
+                                                                    egui::Color32::from_rgb(
+                                                                        255, 179, 173,
+                                                                    ),
+                                                                ),
+                                                                BatchItemStatus::Skipped => (
+                                                                    tr_text_wrapped(
+                                                                        lang,
+                                                                        "تم التخطي بعد فشل سابق",
+                                                                        &item.message,
+                                                                        detail_max_chars,
+                                                                    ),
+                                                                    egui::Color32::from_rgb(
+                                                                        187, 202, 191,
+                                                                    ),
+                                                                ),
+                                                            };
+
+                                                        ui.scope(|ui| {
+                                                            ui.set_max_width(detail_col_width);
+                                                            localized_label_styled(
+                                                                ui,
+                                                                &detail_text,
+                                                                true,
+                                                                |rt| rt.color(detail_color),
+                                                            );
+                                                        });
+
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                        });
+                                }
                             });
                     });
 
@@ -4626,7 +4758,7 @@ impl TweakToolApp {
         );
         let modal_w = modal_bounds.x;
         let modal_h = modal_bounds.y;
-        let is_compact_modal = modal_w < 580.0 || modal_h < 460.0;
+        let is_compact_modal = modal_w < 700.0 || modal_h < 520.0;
 
         let mut close_requested = false;
         let mut load_requested = false;
@@ -4674,7 +4806,9 @@ impl TweakToolApp {
 
                             ui.add_space(4.0);
 
-                            let compact_outer_body_h = (modal_h - 116.0).max(96.0);
+                            let outer_body_h = (ui.available_height() - 68.0)
+                                .min(modal_h - 116.0)
+                                .max(72.0);
                             let mut render_profile_diff_body = |ui: &mut egui::Ui| {
                                 // Profile path + SHA-256 verification badge + summary stats
                                 let report = &state.payload.report;
@@ -4969,17 +5103,13 @@ impl TweakToolApp {
                                 }
                             };
 
-                            if is_compact_modal {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("profile_diff_compact_body_scroll")
-                                    .max_height(compact_outer_body_h)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        render_profile_diff_body(ui);
-                                    });
-                            } else {
-                                render_profile_diff_body(ui);
-                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt("profile_diff_outer_body_scroll")
+                                .max_height(outer_body_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    render_profile_diff_body(ui);
+                                });
 
                             ui.add_space(6.0);
                             ui.separator();
@@ -5380,7 +5510,7 @@ impl TweakToolApp {
             );
             let btn_text = tr_text(lang, "🔄 فحص التوافق الآن", "🔄 Run Audit");
 
-            if ui.available_width() < 640.0 {
+            if ui.available_width() < 900.0 {
                 localized_label_styled(ui, &title, true, |rt| rt.strong());
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -5494,7 +5624,7 @@ impl TweakToolApp {
                         _ => LocalizedText::shaped(&item.name),
                     };
 
-                    if ui.available_width() < 580.0 {
+                    if ui.available_width() < 620.0 {
                         ui.horizontal_wrapped(|ui| {
                             ui.add(
                                 egui::Label::new(
@@ -7670,7 +7800,7 @@ fn split_header_row(
         add_left(ui);
 
         if let Some(right_w) = prev_right_width {
-            let gap = (ui.available_width() - right_w).max(0.0);
+            let gap = (ui.available_width() - right_w - 2.0).max(0.0);
             if gap > 0.0 {
                 ui.add_space(gap);
             }
@@ -7686,7 +7816,7 @@ fn split_header_row(
                 .request_discard("split_header_row initial measurement");
         } else if prev_right_width.is_some_and(|prev| (prev - measured_w).abs() > 0.5) {
             ui.ctx().data_mut(|d| d.insert_temp(width_id, measured_w));
-            ui.ctx().request_repaint();
+            ui.ctx().request_discard("split_header_row width updated");
         }
     });
 }

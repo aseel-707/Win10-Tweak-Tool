@@ -470,7 +470,7 @@ fn render_plan_review_window(
     );
     let modal_width = modal_bounds.x;
     let modal_max_height = modal_bounds.y;
-    let is_compact_modal = modal_width < 580.0 || modal_max_height < 460.0;
+    let is_compact_modal = modal_width < 700.0 || modal_max_height < 520.0;
     let pad_x = if is_compact_modal { 10.0 } else { 16.0 };
     let pad_y = if is_compact_modal { 7.0 } else { 11.0 };
 
@@ -552,15 +552,15 @@ fn render_plan_review_window(
 
                     ui.separator();
 
-                    // Compute dynamic body scroll height from modal height minus header, chrome, and footer
+                    // Compute dynamic body scroll height from remaining modal height minus footer
                     let footer_reserved = if is_compact_modal {
-                        if is_admin { 90.0 } else { 116.0 }
+                        if is_admin { 104.0 } else { 140.0 }
                     } else if is_admin {
-                        58.0
+                        76.0
                     } else {
-                        82.0
+                        112.0
                     };
-                    let header_reserved = if is_compact_modal { 42.0 } else { 52.0 };
+                    let header_reserved = if is_compact_modal { 48.0 } else { 56.0 };
                     let has_banner = state.plan.as_ref().is_some_and(|p| {
                         let (unsup, irrev, sens, rest) = plan_warning_summary(p);
                         !p.success || unsup > 0 || !p.errors.is_empty() || irrev > 0 || sens > 0 || rest > 0
@@ -571,16 +571,16 @@ fn render_plan_review_window(
                         0.0
                     };
                     let tabs_reserved = if is_compact_modal { 46.0 } else { 54.0 };
-                    let body_scroll_budget = (modal_max_height
-                        - header_reserved
-                        - footer_reserved
+                    let avail_body_h = (ui.available_height() - footer_reserved - 16.0).max(60.0);
+                    let capped_body_h =
+                        (modal_max_height - header_reserved - footer_reserved - 24.0).max(60.0);
+                    let outer_body_max_h = avail_body_h.min(capped_body_h);
+                    let body_scroll_budget = (outer_body_max_h
                         - banner_reserved
                         - tabs_reserved
                         - pad_y * 2.0
-                        - 24.0)
+                        - 20.0)
                         .clamp(72.0, 380.0);
-                    let compact_outer_body_h =
-                        (modal_max_height - header_reserved - footer_reserved - 28.0).max(96.0);
 
                     // ---- Modal Body ----
                     let mut render_modal_body = |ui: &mut egui::Ui| {
@@ -728,17 +728,13 @@ fn render_plan_review_window(
                             });
                     };
 
-                    if is_compact_modal {
-                        egui::ScrollArea::vertical()
-                            .id_salt("plan_review_compact_body_scroll")
-                            .max_height(compact_outer_body_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                render_modal_body(ui);
-                            });
-                    } else {
-                        render_modal_body(ui);
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("plan_review_outer_body_scroll")
+                        .max_height(outer_body_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            render_modal_body(ui);
+                        });
 
                     ui.separator();
 
@@ -1483,9 +1479,11 @@ fn render_restore_confirm_window(
                     ui.separator();
 
                     // Scrollable Body so footer actions always stay inside viewport bounds
-                    let header_footer_reserved = if is_admin { 128.0 } else { 156.0 };
-                    let body_max_h =
-                        (modal_max_height - header_footer_reserved - pad_y * 2.0).max(60.0);
+                    let footer_reserved = if is_admin { 64.0 } else { 96.0 };
+                    let header_footer_reserved = if is_admin { 132.0 } else { 164.0 };
+                    let body_max_h = (ui.available_height() - footer_reserved - pad_y * 2.0 - 16.0)
+                        .min(modal_max_height - header_footer_reserved - pad_y * 2.0)
+                        .max(60.0);
                     egui::Frame::none()
                         .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                         .show(ui, |ui| {
