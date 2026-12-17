@@ -4,6 +4,7 @@
 pub mod a11y;
 pub mod bidi;
 pub mod layout;
+mod modal_shell;
 mod review_modal;
 pub mod theme;
 pub mod widgets;
@@ -13,6 +14,9 @@ pub use theme::{AppTheme, ThemePalette};
 use bidi::{shape_arabic, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
+use modal_shell::{
+    modal_backdrop_color, ModalFocusController, ModalKind, ModalShell, ModalShellConfig, ModalSize,
+};
 use review_modal::{
     render_active_modal, render_pending_restart_banner, ActiveModal, ModalAction,
     PlanReviewModalState, RestoreConfirmModalState,
@@ -26,8 +30,7 @@ use widgets::{
     localized_checkbox_with_description, localized_colored_label, localized_heading,
     localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box,
     localized_labeled_text_edit_singleline, localized_selectable_label, localized_strong,
-    localized_tab, localized_text_edit_singleline, localized_wrapped_label_styled,
-    set_root_language,
+    localized_tab, localized_wrapped_label_styled, set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
 use win_tweak_core::get_hardware_profile;
@@ -991,6 +994,7 @@ pub struct TweakToolApp {
     next_plan_request_id: u64,
     pending_restart_keys: Vec<String>,
     profile_diff_modal: Option<ProfileDiffModalState>,
+    modal_focus: ModalFocusController,
     worker_tx: mpsc::Sender<WorkerMessage>,
     worker_rx: mpsc::Receiver<WorkerMessage>,
     lang_pref_writer: Option<LangPrefWriter>,
@@ -1333,6 +1337,7 @@ impl TweakToolApp {
             next_plan_request_id: 0,
             pending_restart_keys: Vec::new(),
             profile_diff_modal: None,
+            modal_focus: ModalFocusController::default(),
             worker_tx,
             worker_rx,
             lang_pref_writer: None,
@@ -1464,6 +1469,61 @@ impl TweakToolApp {
     /// Returns true while the pre-apply plan review modal is open.
     pub fn is_plan_modal_open(&self) -> bool {
         matches!(self.active_modal, Some(ActiveModal::PlanReview(_)))
+    }
+
+    fn active_modal_kind(&self) -> Option<ModalKind> {
+        if self.profile_diff_modal.is_some() {
+            Some(ModalKind::ProfileDiff)
+        } else if self.show_batch_results_modal && self.last_batch_result.is_some() {
+            Some(ModalKind::BatchResults)
+        } else {
+            match self.active_modal {
+                Some(ActiveModal::PlanReview(_)) => Some(ModalKind::PlanReview),
+                Some(ActiveModal::RestoreConfirm(_)) => Some(ModalKind::RestoreConfirm),
+                None => None,
+            }
+        }
+    }
+
+    /// Returns true while any modal dialog is open.
+    pub fn has_active_modal(&self) -> bool {
+        self.active_modal_kind().is_some()
+    }
+
+    /// Opens the rollback confirmation modal.
+    pub fn open_restore_confirm_modal(&mut self) {
+        self.open_restore_confirm();
+    }
+
+    /// Populates a batch execution result and opens the BatchResults modal.
+    pub fn open_batch_results_modal(&mut self, result: BatchResult) {
+        self.last_batch_result = Some(result);
+        self.show_batch_results_modal = true;
+    }
+
+    /// Opens the ProfileDiff preview modal with the supplied report and validated keys.
+    pub fn open_profile_diff_modal(
+        &mut self,
+        report: ProfileDiffReport,
+        validated_keys: Vec<String>,
+        profile_version: u32,
+    ) {
+        self.profile_diff_modal = Some(ProfileDiffModalState {
+            payload: ProfileDiffPayload {
+                report,
+                validated_keys,
+                profile_version,
+            },
+            changes_only: false,
+            filter_query: String::new(),
+        });
+    }
+
+    /// Closes all active modal dialogs.
+    pub fn close_active_modals(&mut self) {
+        self.active_modal = None;
+        self.show_batch_results_modal = false;
+        self.profile_diff_modal = None;
     }
 
     /// Sets whether a background worker operation is currently marked busy.
@@ -3655,8 +3715,15 @@ impl TweakToolApp {
             self.refresh_telemetry(just_restored_or_focused);
         }
 
+        self.modal_focus
+            .sync_before_frame(ctx, self.active_modal_kind());
+        let any_modal_open = self.has_active_modal();
+
         // ---------------- TOP PANEL: Header, Controls & Telemetry ----------------
         egui::TopBottomPanel::top("top_header").show(ctx, |ui| {
+            if any_modal_open {
+                ui.disable();
+            }
             let banner_name = raw_text(
                 self.lang,
                 "رأس التطبيق وأدوات التحكم والقياس",
@@ -3955,6 +4022,9 @@ impl TweakToolApp {
 
         // ---------------- BOTTOM PANEL: Action Bar & Live Status ----------------
         egui::TopBottomPanel::bottom("bottom_actions").show(ctx, |ui| {
+            if any_modal_open {
+                ui.disable();
+            }
             let toolbar_name = raw_text(
                 self.lang,
                 "شريط الإجراءات والحالة",
@@ -4115,6 +4185,9 @@ impl TweakToolApp {
             .default_width(235.0)
             .width_range(180.0..=360.0)
             .show(ctx, |ui| {
+                if any_modal_open {
+                    ui.disable();
+                }
                 let nav_name = raw_text(self.lang, "التنقل بين الفئات", "Category Navigation");
                 let tablist_name = raw_text(self.lang, "قائمة فئات التعديلات", "Tweak Categories");
                 a11y::landmark_region(
@@ -4247,6 +4320,9 @@ impl TweakToolApp {
 
         // ---------------- CENTRAL PANEL: Search & Tweak Cards ----------------
         egui::CentralPanel::default().show(ctx, |ui| {
+            if any_modal_open {
+                ui.disable();
+            }
             let main_name = raw_text(self.lang, "المحتوى الرئيسي والتعديلات", "Main Tweak Content");
             a11y::landmark_region(ui, "a11y_landmark_main", Role::Main, main_name, |ui| {
                 render_pending_restart_banner(
@@ -4347,41 +4423,49 @@ impl TweakToolApp {
         });
 
         // ---------------- MODAL OVERLAYS: Plan Review, Rollback Confirm & Profile Diff ----------------
-        let modal_action = if let Some(ref mut modal) = self.active_modal {
-            render_active_modal(
-                ctx,
-                modal,
-                self.lang,
-                self.theme,
-                self.is_admin,
-                self.is_busy || self.daemon_stopping,
-            )
-        } else {
-            ModalAction::None
-        };
+        // Render the top dialog once. If it closes, the dialog underneath
+        // receives input starting on the next frame.
+        match self.active_modal_kind() {
+            Some(ModalKind::ProfileDiff) => self.render_profile_diff_modal(ctx),
+            Some(ModalKind::BatchResults) => self.render_batch_results_modal(ctx),
+            Some(ModalKind::PlanReview | ModalKind::RestoreConfirm) => {
+                let modal_action = if let Some(ref mut modal) = self.active_modal {
+                    render_active_modal(
+                        ctx,
+                        modal,
+                        &mut self.modal_focus,
+                        self.lang,
+                        self.theme,
+                        self.is_admin,
+                        self.is_busy || self.daemon_stopping,
+                    )
+                } else {
+                    ModalAction::None
+                };
 
-        match modal_action {
-            ModalAction::None => {}
-            ModalAction::Close => {
-                self.active_modal = None;
+                match modal_action {
+                    ModalAction::None => {}
+                    ModalAction::Close => {
+                        self.active_modal = None;
+                    }
+                    ModalAction::ConfirmApply {
+                        keys,
+                        create_restore_point,
+                    } => {
+                        self.active_modal = None;
+                        self.apply_selected_keys(ctx, keys, create_restore_point);
+                    }
+                    ModalAction::ConfirmRestore => {
+                        self.active_modal = None;
+                        self.restore_defaults(ctx);
+                    }
+                }
             }
-            ModalAction::ConfirmApply {
-                keys,
-                create_restore_point,
-            } => {
-                self.active_modal = None;
-                self.apply_selected_keys(ctx, keys, create_restore_point);
-            }
-            ModalAction::ConfirmRestore => {
-                self.active_modal = None;
-                self.restore_defaults(ctx);
-            }
+            None => {}
         }
-        // Floating Batch Execution Results Modal
-        self.render_batch_results_modal(ctx);
 
-        // Floating Profile Diff Preview Modal
-        self.render_profile_diff_modal(ctx);
+        self.modal_focus
+            .sync_after_frame(ctx, self.active_modal_kind());
 
         // Update daemon visibility flag and schedule next repaint only when visible
         let gaming_panel_visible = !is_minimized
@@ -4478,26 +4562,10 @@ impl TweakToolApp {
             return;
         };
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_batch_results_modal = false;
-            return;
-        }
-
         let lang = self.lang;
+        let theme = self.theme;
         let palette = self.palette();
         let screen_rect = ctx.screen_rect();
-
-        // Dimmed themed backdrop behind the modal
-        egui::Area::new(egui::Id::new("batch_results_modal_backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen_rect.min)
-            .interactable(true)
-            .show(ctx, |ui| {
-                let (rect, _response) =
-                    ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
-                ui.painter().rect_filled(rect, 0.0, palette.modal_backdrop);
-            });
-
         let applied_count = res.applied_count();
         let failed_count = res.failed_count();
         let skipped_count = res.skipped_count();
@@ -4518,7 +4586,6 @@ impl TweakToolApp {
             .rounding(egui::Rounding::same(8.0))
             .inner_margin(egui::Margin::same(0.0));
 
-        let mut close_clicked = false;
         let mut copy_clicked = false;
         let mut rollback_clicked = false;
         let mut retry_clicked = false;
@@ -4527,45 +4594,41 @@ impl TweakToolApp {
             .batch_report_copied_at
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
 
-        egui::Window::new("Batch Execution Results")
-            .id(egui::Id::new("batch_execution_results_modal"))
-            .order(egui::Order::Foreground)
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .min_width(modal_width)
-            .max_width(modal_width)
-            .frame(modal_frame)
-            .show(ctx, |ui| {
-                // Header bar
-                let rtl = lang.is_rtl();
-                egui::Frame::none()
-                    .fill(palette.modal_header_fill)
-                    .inner_margin(egui::Margin::symmetric(16.0, 12.0))
-                    .show(ui, |ui| {
-                        layout::horizontal_dir(ui, rtl, |ui| {
-                            let title =
-                                tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
-                            localized_label_styled(ui, &title, false, |rt| {
-                                rt.strong().size(16.0).color(palette.text_primary)
-                            });
-                            layout::trailing_controls_row(ui, rtl, |ui| {
-                                let close_text =
-                                    LocalizedText::new("✕", raw_text(lang, "إغلاق", "Close"));
-                                if localized_button_styled(ui, &close_text, true, |rt| {
-                                    rt.color(palette.text_muted)
-                                })
-                                .clicked()
-                                {
-                                    close_clicked = true;
-                                }
-                            });
-                        });
-                    });
+        let dialog_name = raw_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
+        let title = tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
+        let rtl = lang.is_rtl();
 
-                ui.separator();
-
+        let shell_resp = ModalShell::show(
+            ctx,
+            &mut self.modal_focus,
+            ModalShellConfig {
+                kind: ModalKind::BatchResults,
+                window_id: egui::Id::new("batch_execution_results_modal"),
+                window_name: "Batch Execution Results",
+                backdrop_id: egui::Id::new("batch_results_modal_backdrop"),
+                a11y_id_salt: "a11y_batch_results_dialog",
+                header_id_salt: "batch_results_modal_header",
+                dialog_name: dialog_name.to_owned(),
+                close_label: ModalShellConfig::default_close_label(lang),
+                backdrop_color: modal_backdrop_color(theme),
+                window_frame: Some(modal_frame),
+                header_frame: Some(
+                    egui::Frame::none()
+                        .fill(palette.modal_header_fill)
+                        .inner_margin(egui::Margin::symmetric(16.0, 12.0)),
+                ),
+                size: ModalSize::Constrained {
+                    min_width: modal_width,
+                    max_width: modal_width,
+                    max_height: None,
+                },
+            },
+            |ui| {
+                localized_label_styled(ui, &title, false, |rt| {
+                    rt.strong().size(16.0).color(palette.text_primary)
+                });
+            },
+            |ui| {
                 // Summary bar
                 egui::Frame::none()
                     .fill(palette.modal_surface)
@@ -4815,9 +4878,10 @@ impl TweakToolApp {
                             });
                         });
                     });
-            });
+            },
+        );
 
-        if close_clicked {
+        if shell_resp.closed {
             self.show_batch_results_modal = false;
         }
         if copy_clicked {
@@ -4837,12 +4901,9 @@ impl TweakToolApp {
         if self.profile_diff_modal.is_none() {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.profile_diff_modal = None;
-            return;
-        }
 
         let lang = self.lang;
+        let theme = self.theme;
         let palette = self.palette();
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 32.0).clamp(360.0, 920.0);
@@ -4853,355 +4914,331 @@ impl TweakToolApp {
 
         if let Some(state) = self.profile_diff_modal.as_mut() {
             let dialog_name = raw_text(lang, "معاينة فروق ملف التعديلات", "Profile Diff Preview");
-            egui::Window::new("profile_diff_preview_window")
-                .id(egui::Id::new("profile_diff_preview_modal"))
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size(egui::vec2(modal_w, modal_h))
-                .show(ctx, |ui| {
-                    a11y::landmark_region(
-                        ui,
-                        "a11y_profile_diff_dialog",
-                        Role::Dialog,
-                        dialog_name,
-                        |ui| {
-                            // Header row: title + close button in active reading direction
-                            layout::split_header_row(
-                                ui,
-                                "profile_diff_modal_header",
-                                lang.is_rtl(),
-                                |ui| {
-                                    let title = tr_text(
-                                        lang,
-                                        "معاينة فروق ملف التعديلات",
-                                        "Profile Diff Preview",
-                                    );
-                                    localized_heading(ui, &title);
-                                },
-                                |ui| {
-                                    let close_icon = LocalizedText::new(
-                                        "✖",
-                                        raw_text(lang, "إغلاق النافذة", "Close modal"),
-                                    );
-                                    if localized_icon_button(ui, &close_icon).clicked() {
-                                        close_requested = true;
-                                    }
-                                },
-                            );
+            let title = tr_text(lang, "معاينة فروق ملف التعديلات", "Profile Diff Preview");
 
-                            ui.add_space(4.0);
+            let shell_resp = ModalShell::show(
+                ctx,
+                &mut self.modal_focus,
+                ModalShellConfig {
+                    kind: ModalKind::ProfileDiff,
+                    window_id: egui::Id::new("profile_diff_preview_modal"),
+                    window_name: "profile_diff_preview_window",
+                    backdrop_id: egui::Id::new("profile_diff_modal_backdrop"),
+                    a11y_id_salt: "a11y_profile_diff_dialog",
+                    header_id_salt: "profile_diff_modal_header",
+                    dialog_name: dialog_name.to_owned(),
+                    close_label: ModalShellConfig::default_close_label(lang),
+                    backdrop_color: modal_backdrop_color(theme),
+                    window_frame: Some(
+                        egui::Frame::window(&ctx.style())
+                            .fill(palette.modal_surface)
+                            .stroke(egui::Stroke::new(1.0, palette.modal_border)),
+                    ),
+                    header_frame: Some(
+                        egui::Frame::none()
+                            .fill(palette.modal_header_fill)
+                            .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+                    ),
+                    size: ModalSize::Fixed(egui::vec2(modal_w, modal_h)),
+                },
+                |ui| {
+                    localized_heading(ui, &title);
+                },
+                |ui| {
+                    ui.add_space(4.0);
 
-                            // Profile path + SHA-256 verification badge + summary stats
-                            let report = &state.payload.report;
-                            let path_str = report
-                                .profile_path
-                                .as_deref()
-                                .unwrap_or("<in-memory profile>");
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(path_str)
-                                            .monospace()
-                                            .color(palette.info_fg),
-                                    )
-                                    .wrap(),
-                                );
+                    // Profile path + SHA-256 verification badge + summary stats
+                    let report = &state.payload.report;
+                    let path_str = report
+                        .profile_path
+                        .as_deref()
+                        .unwrap_or("<in-memory profile>");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(path_str)
+                                    .monospace()
+                                    .color(palette.info_fg),
+                            )
+                            .wrap(),
+                        );
 
-                                let (badge_text, badge_color) = match report.checksum_verified {
-                                    Some(true) => (
-                                        tr_text(
-                                            lang,
-                                            "✓ تم التحقق من SHA-256",
-                                            "✓ SHA-256 Verified",
-                                        ),
-                                        palette.success_fg,
-                                    ),
-                                    None => (
-                                        tr_text_lazy(
-                                            lang,
-                                            || {
-                                                format!(
-                                                    "⚠ ملف قديم غير موقّع (v{})",
-                                                    state.payload.profile_version
-                                                )
-                                            },
-                                            || {
-                                                format!(
-                                                    "⚠ Unsigned Legacy Profile (v{})",
-                                                    state.payload.profile_version
-                                                )
-                                            },
-                                        ),
-                                        palette.warning_fg,
-                                    ),
-                                    Some(false) => (
-                                        tr_text(
-                                            lang,
-                                            "✖ فشل التحقق من SHA-256",
-                                            "✖ SHA-256 Verification Failed",
-                                        ),
-                                        palette.danger_fg,
-                                    ),
-                                };
-                                localized_colored_label(ui, badge_color, &badge_text);
-                            });
-
-                            ui.add_space(2.0);
-                            let summary = tr_text_lazy(
-                                lang,
-                                || {
-                                    format!(
-                                        "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
-                                        report.total_options,
-                                        report.changes_count,
-                                        report.unchanged_count
-                                    )
-                                },
-                                || {
-                                    format!(
-                                        "{} options | {} registry changes | {} already match",
-                                        report.total_options,
-                                        report.changes_count,
-                                        report.unchanged_count
-                                    )
-                                },
-                            );
-                            localized_colored_label(ui, palette.text_muted, &summary);
-
-                            let retired_count = state
-                                .payload
-                                .validated_keys
-                                .iter()
-                                .filter(|k| Self::is_retired_key(k))
-                                .count();
-                            if retired_count > 0 {
-                                let notice_ar = format!(
-                                    "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
-                                    retired_count
-                                );
-                                let notice_en = format!(
-                                    "Note: {} retired option(s) will be skipped when loading into selection.",
-                                    retired_count
-                                );
-                                localized_wrapped_label_styled(
-                                    ui,
-                                    raw_text(lang, &notice_ar, &notice_en),
-                                    |rt| rt.color(palette.warning_fg),
-                                );
-                            }
-
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-
-                            // Compact filter toolbar: Changes Only / All toggle + search input
-                            ui.horizontal_wrapped(|ui| {
-                                let changes_only_lbl =
-                                    tr_text(lang, "التغييرات فقط", "Changes Only");
-                                if localized_selectable_label(
-                                    ui,
-                                    state.changes_only,
-                                    &changes_only_lbl,
-                                )
-                                .clicked()
-                                {
-                                    state.changes_only = true;
-                                }
-
-                                let all_lbl = tr_text(lang, "الكل", "All");
-                                if localized_selectable_label(ui, !state.changes_only, &all_lbl)
-                                    .clicked()
-                                {
-                                    state.changes_only = false;
-                                }
-
-                                ui.add_space(8.0);
-
-                                let filter_hint = tr_text(
+                        let (badge_text, badge_color) = match report.checksum_verified {
+                            Some(true) => (
+                                tr_text(lang, "✓ تم التحقق من SHA-256", "✓ SHA-256 Verified"),
+                                palette.success_fg,
+                            ),
+                            None => (
+                                tr_text_lazy(
                                     lang,
-                                    "تصفية حسب المفتاح أو مسار السجل...",
-                                    "Filter by key or registry path...",
-                                );
-                                let search_w = (modal_w - 280.0).clamp(160.0, 280.0);
-                                localized_text_edit_singleline(
-                                    ui,
-                                    &mut state.filter_query,
-                                    &filter_hint,
-                                    search_w,
-                                );
-                                if !state.filter_query.is_empty() {
-                                    let clear_lbl = LocalizedText::new(
-                                        "✖",
-                                        raw_text(lang, "مسح التصفية", "Clear filter"),
-                                    );
-                                    if localized_icon_button(ui, &clear_lbl).clicked() {
-                                        state.filter_query.clear();
-                                    }
-                                }
-                            });
+                                    || {
+                                        format!(
+                                            "⚠ ملف قديم غير موقّع (v{})",
+                                            state.payload.profile_version
+                                        )
+                                    },
+                                    || {
+                                        format!(
+                                            "⚠ Unsigned Legacy Profile (v{})",
+                                            state.payload.profile_version
+                                        )
+                                    },
+                                ),
+                                palette.warning_fg,
+                            ),
+                            Some(false) => (
+                                tr_text(
+                                    lang,
+                                    "✖ فشل التحقق من SHA-256",
+                                    "✖ SHA-256 Verification Failed",
+                                ),
+                                palette.danger_fg,
+                            ),
+                        };
+                        localized_colored_label(ui, badge_color, &badge_text);
+                    });
 
-                            ui.add_space(6.0);
-
-                            // Scrollable diff rows + Non-Registry Operations
-                            let scroll_max_h = (modal_h - 240.0).max(110.0);
-                            let query_lower = state.filter_query.trim().to_ascii_lowercase();
-                            egui::ScrollArea::vertical()
-                                .id_salt("profile_diff_scroll")
-                                .max_height(scroll_max_h)
-                                .show(ui, |ui| {
-                                    let mut shown_rows = 0usize;
-                                    for item in &report.items {
-                                        if state.changes_only && !item.will_change {
-                                            continue;
-                                        }
-                                        if !query_lower.is_empty() {
-                                            let matches = item
-                                                .tweak_key
-                                                .to_ascii_lowercase()
-                                                .contains(&query_lower)
-                                                || item
-                                                    .path
-                                                    .to_ascii_lowercase()
-                                                    .contains(&query_lower)
-                                                || item
-                                                    .name
-                                                    .to_ascii_lowercase()
-                                                    .contains(&query_lower);
-                                            if !matches {
-                                                continue;
-                                            }
-                                        }
-                                        shown_rows += 1;
-                                        let cur_str = match &item.current_value {
-                                            Some(v) => v.to_string(),
-                                            None => "<Not Set>".to_string(),
-                                        };
-                                        let val_name = if item.name.is_empty() {
-                                            "(Default)"
-                                        } else {
-                                            item.name.as_str()
-                                        };
-                                        let (tag, accent) = if item.will_change {
-                                            ("[CHANGE]", palette.warning_fg)
-                                        } else {
-                                            ("[OK]", palette.success_fg)
-                                        };
-
-                                        sub_card_frame(&palette).show(ui, |ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(tag)
-                                                        .monospace()
-                                                        .strong()
-                                                        .color(accent),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(&item.tweak_key)
-                                                        .monospace()
-                                                        .strong(),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} -> {}",
-                                                        cur_str, item.proposed_value
-                                                    ))
-                                                    .monospace()
-                                                    .color(accent),
-                                                );
-                                            });
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&item.path)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(val_name)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.info_fg),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            });
-                                        });
-                                        ui.add_space(4.0);
-                                    }
-
-                                    if shown_rows == 0 {
-                                        let empty_lbl = raw_text(
-                                            lang,
-                                            "لا توجد تغييرات سجل تطابق التصفية الحالية.",
-                                            "No registry entries match the current filter.",
-                                        );
-                                        localized_wrapped_label_styled(ui, empty_lbl, |rt| {
-                                            rt.color(palette.text_muted)
-                                        });
-                                    }
-
-                                    if !report.uncovered_operations.is_empty() {
-                                        ui.add_space(6.0);
-                                        panel_card_frame(ui, &palette).show(ui, |ui| {
-                                            let ops_count = report.uncovered_operations.len();
-                                            let non_reg_title = tr_text_lazy(
-                                                lang,
-                                                || format!("عمليات غير متعلقة بالسجل ({})", ops_count),
-                                                || format!("Non-Registry Operations ({})", ops_count),
-                                            );
-                                            localized_strong(ui, &non_reg_title);
-                                            ui.add_space(4.0);
-                                            for op in &report.uncovered_operations {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!("• {}", op))
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            }
-                                        });
-                                    }
-                                });
-
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-
-                            // Footer actions: Close + Load Into Selection in active reading direction
-                            layout::split_header_row(
-                                ui,
-                                "profile_diff_modal_footer",
-                                lang.is_rtl(),
-                                |_| {},
-                                |ui| {
-                                    let close_lbl = tr_text(lang, "إغلاق", "Close");
-                                    if localized_button(ui, &close_lbl).clicked() {
-                                        close_requested = true;
-                                    }
-
-                                    let load_lbl =
-                                        tr_text(lang, "تحميل إلى التحديد", "Load Into Selection");
-                                    if localized_button_styled(ui, &load_lbl, true, |rt| {
-                                        rt.color(palette.success_fg).strong()
-                                    })
-                                    .clicked()
-                                    {
-                                        load_requested = true;
-                                    }
-                                },
-                            );
+                    ui.add_space(2.0);
+                    let summary = tr_text_lazy(
+                        lang,
+                        || {
+                            format!(
+                                "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
+                                report.total_options, report.changes_count, report.unchanged_count
+                            )
+                        },
+                        || {
+                            format!(
+                                "{} options | {} registry changes | {} already match",
+                                report.total_options, report.changes_count, report.unchanged_count
+                            )
                         },
                     );
-                });
+                    localized_colored_label(ui, palette.text_muted, &summary);
+
+                    let retired_count = state
+                        .payload
+                        .validated_keys
+                        .iter()
+                        .filter(|k| Self::is_retired_key(k))
+                        .count();
+                    if retired_count > 0 {
+                        let notice_ar = format!(
+                            "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
+                            retired_count
+                        );
+                        let notice_en = format!(
+                            "Note: {} retired option(s) will be skipped when loading into selection.",
+                            retired_count
+                        );
+                        localized_wrapped_label_styled(
+                            ui,
+                            raw_text(lang, &notice_ar, &notice_en),
+                            |rt| rt.color(palette.warning_fg),
+                        );
+                    }
+
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // Compact filter toolbar: Changes Only / All toggle + search input
+                    ui.horizontal_wrapped(|ui| {
+                        let changes_only_lbl = tr_text(lang, "التغييرات فقط", "Changes Only");
+                        if localized_selectable_label(ui, state.changes_only, &changes_only_lbl)
+                            .clicked()
+                        {
+                            state.changes_only = true;
+                        }
+
+                        let all_lbl = tr_text(lang, "الكل", "All");
+                        if localized_selectable_label(ui, !state.changes_only, &all_lbl).clicked() {
+                            state.changes_only = false;
+                        }
+
+                        ui.add_space(8.0);
+
+                        let filter_label = tr_text(lang, "تصفية:", "Filter:");
+                        let filter_hint = tr_text(
+                            lang,
+                            "تصفية حسب المفتاح أو مسار السجل...",
+                            "Filter by key or registry path...",
+                        );
+                        let search_w = (modal_w - 320.0).clamp(160.0, 260.0);
+                        localized_labeled_text_edit_singleline(
+                            ui,
+                            &mut state.filter_query,
+                            &filter_label,
+                            &filter_hint,
+                            search_w,
+                        );
+                        if !state.filter_query.is_empty() {
+                            let clear_lbl = LocalizedText::new(
+                                "✖",
+                                raw_text(lang, "مسح التصفية", "Clear filter"),
+                            );
+                            if localized_icon_button(ui, &clear_lbl).clicked() {
+                                state.filter_query.clear();
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    // Scrollable diff rows + Non-Registry Operations
+                    let scroll_max_h = (modal_h - 240.0).max(110.0);
+                    let query_lower = state.filter_query.trim().to_ascii_lowercase();
+                    egui::ScrollArea::vertical()
+                        .id_salt("profile_diff_scroll")
+                        .max_height(scroll_max_h)
+                        .show(ui, |ui| {
+                            let mut shown_rows = 0usize;
+                            for item in &report.items {
+                                if state.changes_only && !item.will_change {
+                                    continue;
+                                }
+                                if !query_lower.is_empty() {
+                                    let matches = item
+                                        .tweak_key
+                                        .to_ascii_lowercase()
+                                        .contains(&query_lower)
+                                        || item.path.to_ascii_lowercase().contains(&query_lower)
+                                        || item.name.to_ascii_lowercase().contains(&query_lower);
+                                    if !matches {
+                                        continue;
+                                    }
+                                }
+                                shown_rows += 1;
+                                let cur_str = match &item.current_value {
+                                    Some(v) => v.to_string(),
+                                    None => "<Not Set>".to_string(),
+                                };
+                                let val_name = if item.name.is_empty() {
+                                    "(Default)"
+                                } else {
+                                    item.name.as_str()
+                                };
+                                let (tag, accent) = if item.will_change {
+                                    ("[CHANGE]", palette.warning_fg)
+                                } else {
+                                    ("[OK]", palette.success_fg)
+                                };
+
+                                sub_card_frame(&palette).show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(tag)
+                                                .monospace()
+                                                .strong()
+                                                .color(accent),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&item.tweak_key)
+                                                .monospace()
+                                                .strong(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} -> {}",
+                                                cur_str, item.proposed_value
+                                            ))
+                                            .monospace()
+                                            .color(accent),
+                                        );
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&item.path)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(val_name)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.info_fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
+
+                            if shown_rows == 0 {
+                                let empty_lbl = raw_text(
+                                    lang,
+                                    "لا توجد تغييرات سجل تطابق التصفية الحالية.",
+                                    "No registry entries match the current filter.",
+                                );
+                                localized_wrapped_label_styled(ui, empty_lbl, |rt| {
+                                    rt.color(palette.text_muted)
+                                });
+                            }
+
+                            if !report.uncovered_operations.is_empty() {
+                                ui.add_space(6.0);
+                                panel_card_frame(ui, &palette).show(ui, |ui| {
+                                    let ops_count = report.uncovered_operations.len();
+                                    let non_reg_title = tr_text_lazy(
+                                        lang,
+                                        || format!("عمليات غير متعلقة بالسجل ({})", ops_count),
+                                        || format!("Non-Registry Operations ({})", ops_count),
+                                    );
+                                    localized_strong(ui, &non_reg_title);
+                                    ui.add_space(4.0);
+                                    for op in &report.uncovered_operations {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("• {}", op))
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Footer actions: Close + Load Into Selection in active reading direction
+                    layout::split_header_row(
+                        ui,
+                        "profile_diff_modal_footer",
+                        lang.is_rtl(),
+                        |_| {},
+                        |ui| {
+                            let close_lbl = tr_text(lang, "إغلاق", "Close");
+                            if localized_button(ui, &close_lbl).clicked() {
+                                close_requested = true;
+                            }
+
+                            let load_lbl =
+                                tr_text(lang, "تحميل إلى التحديد", "Load Into Selection");
+                            if localized_button_styled(ui, &load_lbl, true, |rt| {
+                                rt.color(palette.success_fg).strong()
+                            })
+                            .clicked()
+                            {
+                                load_requested = true;
+                            }
+                        },
+                    );
+                },
+            );
+            if shell_resp.closed {
+                close_requested = true;
+            }
         }
 
         if load_requested {
@@ -10580,7 +10617,7 @@ mod tests {
             );
 
             // Warning confirmation button ("Confirm & Restore") >= 4.5:1
-            let restore_ratio = theme::contrast_ratio(mp.primary_btn_text, mp.warn_border);
+            let restore_ratio = theme::contrast_ratio(mp.warn_btn_text, mp.warn_btn_fill);
             assert!(
                 restore_ratio >= 4.5,
                 "{:?}: Confirm & Restore button contrast {:.2} < 4.5",

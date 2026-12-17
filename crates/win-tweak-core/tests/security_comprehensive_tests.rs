@@ -23,7 +23,9 @@ use win_tweak_core::models::{
     RegistrySnapshotEntry, Snapshot,
 };
 use win_tweak_core::plan::get_tweak_plan;
-use win_tweak_core::presets::{export_profile, import_profile_with_info};
+use win_tweak_core::presets::{
+    diff_profile, export_profile, import_profile, import_profile_with_info,
+};
 use win_tweak_core::registry::{
     parse_registry_path, reg_get_raw, reg_key_exists, reg_remove_key_if_empty, reg_remove_value,
     reg_set_raw,
@@ -2139,5 +2141,189 @@ fn test_export_profile_rejects_symlinks_ancestor_junctions_and_traversal() {
         let bare_info = import_profile_with_info(&bare_dir.join("bare_profile.json")).unwrap();
         assert_eq!(bare_info.checksum_verified, Some(true));
         assert_eq!(bare_info.keys, keys);
+    }
+}
+
+#[test]
+fn test_import_profile_hardening_rejects_unsafe_paths_and_allows_local_relative_paths() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let tmp = tempdir().unwrap();
+    let keys = vec!["telemetry".to_string(), "harden_smb".to_string()];
+
+    // 1. Reject empty, UNC, Win32 device prefixes, reserved DOS device names, '..', drive/root-relative
+    let unsafe_paths = [
+        "",
+        "   ",
+        r"\\server\share\profile.json",
+        "//server/share/profile.json",
+        r"\\?\UNC\server\share\profile.json",
+        r"\\.\COM1",
+        r"\\.\PhysicalDrive0",
+        r"\\?\C:\profile.json",
+        "//./NUL",
+        "//?/C:/profile.json",
+        r"\??\C:\profile.json",
+        "CON",
+        "NUL",
+        "con.json",
+        r"C:\Temp\NUL",
+        r"C:\Temp\CON\profile.json",
+        "COM1",
+        "LPT1",
+        "PRN",
+        "AUX",
+        r"..\escaped.json",
+        r"C:\Temp\..\escaped.json",
+        r"C:drive_relative.json",
+        r"\root_relative.json",
+        r"C:\",
+    ];
+
+    for raw in unsafe_paths {
+        let p = Path::new(raw);
+        assert!(
+            matches!(import_profile_with_info(p), Err(TweakError::Safety(_))),
+            "import_profile_with_info must reject unsafe path {:?} with Safety error",
+            raw
+        );
+        assert!(
+            matches!(import_profile(p), Err(TweakError::Safety(_))),
+            "import_profile must reject unsafe path {:?} with Safety error",
+            raw
+        );
+        assert!(
+            matches!(diff_profile(p), Err(TweakError::Safety(_))),
+            "diff_profile must reject unsafe path {:?} with Safety error",
+            raw
+        );
+    }
+
+    // 2. Reject interior NUL byte
+    let nul_wide: Vec<u16> = tmp
+        .path()
+        .join("prof")
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .chain("ile.json".encode_utf16())
+        .collect();
+    let nul_path = PathBuf::from(OsString::from_wide(&nul_wide));
+    assert!(
+        matches!(
+            import_profile_with_info(&nul_path),
+            Err(TweakError::Safety(_))
+        ),
+        "import_profile_with_info must reject interior NUL byte"
+    );
+
+    // 3. Reject directory target
+    assert!(
+        matches!(
+            import_profile_with_info(tmp.path()),
+            Err(TweakError::Safety(_))
+        ),
+        "import_profile_with_info must reject directory target"
+    );
+
+    // Prepare real profiles for valid local absolute/relative tests
+    let outside_dir = tmp.path().join("outside_real");
+    let outside_sub = outside_dir.join("nested");
+    fs::create_dir_all(&outside_sub).unwrap();
+    let real_profile = outside_dir.join("real_profile.json");
+    let real_nested_profile = outside_sub.join("nested_profile.json");
+    export_profile(&real_profile, &keys).unwrap();
+    export_profile(&real_nested_profile, &keys).unwrap();
+
+    // 4. Valid local absolute and relative profile paths succeed
+    let abs_info = import_profile_with_info(&real_profile)
+        .expect("Valid absolute local profile path must succeed");
+    assert_eq!(abs_info.checksum_verified, Some(true));
+    assert_eq!(abs_info.keys, keys);
+
+    {
+        let _env_guard = ENV_MUTEX.lock().unwrap();
+        let prev_cwd = std::env::current_dir().unwrap();
+        struct CwdGuard(PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let _cwd_guard = CwdGuard(prev_cwd);
+
+        std::env::set_current_dir(&outside_dir).unwrap();
+
+        let bare_rel = import_profile_with_info(Path::new("real_profile.json"))
+            .expect("Valid bare relative local profile path must succeed");
+        assert_eq!(bare_rel.checksum_verified, Some(true));
+        assert_eq!(bare_rel.keys, keys);
+
+        let nested_rel = import_profile_with_info(Path::new(r".\nested\nested_profile.json"))
+            .expect("Valid nested relative local profile path must succeed");
+        assert_eq!(nested_rel.checksum_verified, Some(true));
+        assert_eq!(nested_rel.keys, keys);
+    }
+}
+
+#[test]
+fn test_import_profile_hardening_blocks_ancestor_junctions_and_leaf_symlinks() {
+    let tmp = tempdir().unwrap();
+    let keys = vec!["telemetry".to_string(), "harden_smb".to_string()];
+
+    let outside_dir = tmp.path().join("outside_real");
+    let outside_sub = outside_dir.join("nested");
+    fs::create_dir_all(&outside_sub).unwrap();
+    let real_profile = outside_dir.join("real_profile.json");
+    let real_nested_profile = outside_sub.join("nested_profile.json");
+    export_profile(&real_profile, &keys).unwrap();
+    export_profile(&real_nested_profile, &keys).unwrap();
+
+    // 1. Reject immediate parent directory junction
+    let parent_junction = tmp.path().join("import_parent_junction");
+    assert!(create_junction(&parent_junction, &outside_dir));
+    let res_parent_j = import_profile_with_info(&parent_junction.join("real_profile.json"));
+    assert!(
+        matches!(res_parent_j, Err(TweakError::Safety(_))),
+        "import_profile_with_info must reject immediate parent junction, got {:?}",
+        res_parent_j
+    );
+    let _ = fs::remove_dir(&parent_junction);
+
+    // 2. Reject grandparent directory junction
+    let gp_junction = tmp.path().join("import_gp_junction");
+    assert!(create_junction(&gp_junction, &outside_dir));
+    let res_gp_j =
+        import_profile_with_info(&gp_junction.join("nested").join("nested_profile.json"));
+    assert!(
+        matches!(res_gp_j, Err(TweakError::Safety(_))),
+        "import_profile_with_info must reject grandparent junction, got {:?}",
+        res_gp_j
+    );
+    let _ = fs::remove_dir(&gp_junction);
+
+    // 3. Reject leaf directory junction
+    let leaf_junction = tmp.path().join("leaf_junction.json");
+    assert!(create_junction(&leaf_junction, &outside_dir));
+    let res_leaf_j = import_profile_with_info(&leaf_junction);
+    assert!(
+        matches!(res_leaf_j, Err(TweakError::Safety(_))),
+        "import_profile_with_info must reject leaf junction, got {:?}",
+        res_leaf_j
+    );
+    let _ = fs::remove_dir(&leaf_junction);
+
+    // 4. Reject leaf file symlink when permitted
+    let leaf_symlink = tmp.path().join("leaf_symlink.json");
+    if std::os::windows::fs::symlink_file(&real_profile, &leaf_symlink).is_ok() {
+        let res_sym = import_profile_with_info(&leaf_symlink);
+        assert!(
+            matches!(res_sym, Err(TweakError::Safety(_))),
+            "import_profile_with_info must reject leaf file symlink, got {:?}",
+            res_sym
+        );
+        let _ = fs::remove_file(&leaf_symlink);
     }
 }
