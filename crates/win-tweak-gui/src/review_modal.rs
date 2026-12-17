@@ -9,6 +9,7 @@ use win_tweak_core::plan::{PlanItem, TweakPlan};
 
 use crate::a11y;
 use crate::bidi::LocalizedText;
+use crate::layout;
 use crate::widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_colored_label, localized_label_styled, localized_strong, localized_tab,
@@ -328,7 +329,8 @@ pub(crate) fn render_pending_restart_banner(
                 .rounding(egui::Rounding::same(8.0))
                 .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    let rtl = lang.is_rtl();
+                    layout::horizontal_dir(ui, rtl, |ui| {
                         let heading = tr_text_lazy(
                             lang,
                             || {
@@ -348,7 +350,7 @@ pub(crate) fn render_pending_restart_banner(
                             rt.strong().color(palette.warn_text)
                         });
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        layout::trailing_controls_row(ui, rtl, |ui| {
                             let dismiss_label = tr_text(lang, "تجاهل", "Dismiss");
                             if localized_button(ui, &dismiss_label).clicked() {
                                 dismiss_clicked = true;
@@ -463,11 +465,12 @@ fn render_plan_review_window(
                 dialog_name,
                 |ui| {
                     // ---- Modal Header ----
+                    let rtl = lang.is_rtl();
                     egui::Frame::none()
                         .fill(palette.header_fill)
                         .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            layout::horizontal_dir(ui, rtl, |ui| {
                                 let count = state.selected_keys.len();
                                 let title = if state.confirm_mode {
                                     tr_text_lazy(
@@ -486,18 +489,15 @@ fn render_plan_review_window(
                                     rt.strong().size(17.0)
                                 });
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let close_btn = LocalizedText::new(
-                                            "✖",
-                                            raw_text(lang, "إغلاق النافذة", "Close modal"),
-                                        );
-                                        if localized_button(ui, &close_btn).clicked() {
-                                            action = ModalAction::Close;
-                                        }
-                                    },
-                                );
+                                layout::trailing_controls_row(ui, rtl, |ui| {
+                                    let close_btn = LocalizedText::new(
+                                        "✖",
+                                        raw_text(lang, "إغلاق النافذة", "Close modal"),
+                                    );
+                                    if localized_button(ui, &close_btn).clicked() {
+                                        action = ModalAction::Close;
+                                    }
+                                });
                             });
                         });
 
@@ -558,7 +558,7 @@ fn render_plan_review_window(
                                     tablist_name,
                                     |ui| {
                                         sub_card_frame(palette).show(ui, |ui| {
-                                            ui.horizontal_wrapped(|ui| {
+                                            layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                                                 let adv_tab_label = tr_text_lazy(
                                                     lang,
                                                     || {
@@ -644,7 +644,7 @@ fn render_plan_review_window(
                         .fill(palette.header_fill)
                         .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                         .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
+                            layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                                 let rp_label = tr_text(
                                     lang,
                                     "إنشاء نقطة استعادة نظام ويندوز قبل التطبيق",
@@ -657,50 +657,47 @@ fn render_plan_review_window(
                                     &rp_label,
                                 );
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let count = state.selected_keys.len();
-                                        let confirm_label = tr_text_lazy(
-                                            lang,
-                                            || format!("تأكيد والتطبيق ({})", count),
-                                            || format!("Confirm & Apply ({})", count),
+                                layout::trailing_controls_row(ui, rtl, |ui| {
+                                    let count = state.selected_keys.len();
+                                    let confirm_label = tr_text_lazy(
+                                        lang,
+                                        || format!("تأكيد والتطبيق ({})", count),
+                                        || format!("Confirm & Apply ({})", count),
+                                    );
+                                    let confirm_resp = if can_confirm {
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(confirm_label.visual())
+                                                .strong()
+                                                .color(palette.primary_btn_text),
+                                        )
+                                        .fill(palette.primary_btn_fill);
+                                        let r = ui.add(btn);
+                                        a11y::set_accessible_name(
+                                            ui.ctx(),
+                                            r.id,
+                                            confirm_label.logical(),
                                         );
-                                        let confirm_resp = if can_confirm {
-                                            let btn = egui::Button::new(
-                                                egui::RichText::new(confirm_label.visual())
-                                                    .strong()
-                                                    .color(palette.primary_btn_text),
-                                            )
-                                            .fill(palette.primary_btn_fill);
-                                            let r = ui.add(btn);
-                                            a11y::set_accessible_name(
-                                                ui.ctx(),
-                                                r.id,
-                                                confirm_label.logical(),
-                                            );
-                                            r
-                                        } else {
-                                            localized_button_styled(
-                                                ui,
-                                                &confirm_label,
-                                                false,
-                                                |rt| rt.strong(),
-                                            )
+                                        r
+                                    } else {
+                                        localized_button_styled(
+                                            ui,
+                                            &confirm_label,
+                                            false,
+                                            |rt| rt.strong(),
+                                        )
+                                    };
+                                    if confirm_resp.clicked() && can_confirm {
+                                        action = ModalAction::ConfirmApply {
+                                            keys: state.selected_keys.clone(),
+                                            create_restore_point: state.create_restore_point,
                                         };
-                                        if confirm_resp.clicked() && can_confirm {
-                                            action = ModalAction::ConfirmApply {
-                                                keys: state.selected_keys.clone(),
-                                                create_restore_point: state.create_restore_point,
-                                            };
-                                        }
+                                    }
 
-                                        let cancel_label = tr_text(lang, "إلغاء", "Cancel");
-                                        if localized_button(ui, &cancel_label).clicked() {
-                                            action = ModalAction::Close;
-                                        }
-                                    },
-                                );
+                                    let cancel_label = tr_text(lang, "إلغاء", "Cancel");
+                                    if localized_button(ui, &cancel_label).clicked() {
+                                        action = ModalAction::Close;
+                                    }
+                                });
                             });
 
                             if !is_admin {
@@ -949,12 +946,13 @@ fn render_diffs_tab(
     };
 
     // Filter row: checkbox + search bar
-    ui.horizontal_wrapped(|ui| {
+    let rtl = lang.is_rtl();
+    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
         let changed_only_lbl =
             tr_text(lang, "إظهار القيم المتغيرة فقط", "Show changed values only");
         localized_checkbox(ui, show_changed_only, &changed_only_lbl);
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        layout::trailing_controls_row(ui, rtl, |ui| {
             let search_hint = tr_text(
                 lang,
                 "🔍 تصفية مسارات السجل أو مفاتيح التعديلات...",
@@ -1088,11 +1086,11 @@ fn render_diffs_tab(
                 || format!("{} عمليات النظام خارج السجل ({})", chevron, ops_count),
                 || format!("{} Non-Registry System Operations ({})", chevron, ops_count),
             );
-            ui.horizontal(|ui| {
+            layout::horizontal_dir(ui, rtl, |ui| {
                 if localized_button(ui, &ops_header).clicked() {
                     *ops_expanded = !*ops_expanded;
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                layout::trailing_controls_row(ui, rtl, |ui| {
                     let subtitle = tr_text(
                         lang,
                         "مهام الخدمات و PowerShell",
@@ -1184,11 +1182,12 @@ fn render_restore_confirm_window(
                 dialog_name,
                 |ui| {
                     // Header
+                    let rtl = lang.is_rtl();
                     egui::Frame::none()
                         .fill(palette.header_fill)
                         .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            layout::horizontal_dir(ui, rtl, |ui| {
                                 let title = tr_text(
                                     lang,
                                     "⏮️ تأكيد استرجاع الإعدادات الافتراضية (Rollback)",
@@ -1198,18 +1197,15 @@ fn render_restore_confirm_window(
                                     rt.strong().size(16.5)
                                 });
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let close_btn = LocalizedText::new(
-                                            "✖",
-                                            raw_text(lang, "إغلاق النافذة", "Close modal"),
-                                        );
-                                        if localized_button(ui, &close_btn).clicked() {
-                                            action = ModalAction::Close;
-                                        }
-                                    },
-                                );
+                                layout::trailing_controls_row(ui, rtl, |ui| {
+                                    let close_btn = LocalizedText::new(
+                                        "✖",
+                                        raw_text(lang, "إغلاق النافذة", "Close modal"),
+                                    );
+                                    if localized_button(ui, &close_btn).clicked() {
+                                        action = ModalAction::Close;
+                                    }
+                                });
                             });
                         });
 
@@ -1300,7 +1296,7 @@ fn render_restore_confirm_window(
                         .fill(palette.header_fill)
                         .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                         .show(ui, |ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            layout::trailing_controls_row(ui, rtl, |ui| {
                                 let confirm_label =
                                     tr_text(lang, "تأكيد والاسترجاع", "Confirm & Restore");
                                 let confirm_resp = if can_restore {
