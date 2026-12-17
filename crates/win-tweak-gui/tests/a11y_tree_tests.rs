@@ -655,7 +655,6 @@ fn test_dpi_matrix_and_compact_sidebar_preserve_landmarks_and_logical_arabic() {
     for (phys_w, phys_h) in resolutions {
         for scale in scales {
             let logical_size = egui::vec2(phys_w / scale, phys_h / scale);
-            ctx.set_pixels_per_point(scale);
             let mut raw_input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical_size)),
                 ..Default::default()
@@ -674,7 +673,11 @@ fn test_dpi_matrix_and_compact_sidebar_preserve_landmarks_and_logical_arabic() {
 
                     // Warmup frame then assertion frame
                     let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
-                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| {
+                        assert!((ctx.pixels_per_point() - scale).abs() < f32::EPSILON);
+                        assert_eq!(ctx.screen_rect().size(), logical_size);
+                        app.render_ui(ctx);
+                    });
 
                     let expect_compact = is_compact_viewport(logical_size);
                     if expect_compact {
