@@ -64,7 +64,13 @@ pub(crate) fn landmark_region<R>(
 
     let before_rect = ui.min_rect();
     let result = ctx.with_accessibility_parent(id, || add_contents(ui));
-    let bounds = ui.min_rect().union(before_rect);
+    let raw_bounds = ui.min_rect().union(before_rect);
+    let clipped = raw_bounds.intersect(ui.clip_rect());
+    let bounds = if clipped.is_positive() {
+        clipped
+    } else {
+        raw_bounds
+    };
 
     ctx.accesskit_node_builder(id, |builder| {
         builder.set_bounds(to_accesskit_rect(bounds));
@@ -158,13 +164,13 @@ impl StatusLiveState {
 ///
 /// Uses `state` to deduplicate updates across 50 ms busy repaints and keeps the AccessKit
 /// node ID and raw logical `name` stable so screen readers announce exactly once per change.
+/// Measures and wraps Arabic status messages using `egui::Fonts` with LTR re-wrapping disabled.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn accessible_status_region(
     ui: &mut egui::Ui,
     id_salt: impl Hash,
     state: &mut StatusLiveState,
     logical_message: &str,
-    shaped_message: String,
     is_error: bool,
     is_busy: bool,
     color: egui::Color32,
@@ -188,18 +194,19 @@ pub(crate) fn accessible_status_region(
         builder.set_name(name);
     });
 
-    let status_text = crate::bidi::LocalizedText::new(shaped_message, logical_message);
     let resp = ctx.with_accessibility_parent(id, || {
         if is_busy {
             ui.horizontal(|ui| {
                 ui.spinner();
-                crate::widgets::localized_label_styled(ui, &status_text, true, |rt| {
+                crate::widgets::localized_wrapped_label_styled(ui, logical_message, |rt| {
                     rt.color(color)
                 });
             })
             .response
         } else {
-            crate::widgets::localized_label_styled(ui, &status_text, true, |rt| rt.color(color))
+            crate::widgets::localized_wrapped_label_styled(ui, logical_message, |rt| {
+                rt.color(color)
+            })
         }
     });
 
@@ -208,4 +215,142 @@ pub(crate) fn accessible_status_region(
     });
 
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_accessible_status_region_wraps_arabic_without_ltr_rewrap_and_keeps_logical_a11y() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        let msg =
+            "تم تطبيق 5 تعديلات بنجاح (Testsigning) مع إنشاء نقطة استعادة لنظام ويندوز قبل التعديل.";
+        let mut live_state = StatusLiveState::default();
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(320.0, 200.0),
+            )),
+            ..Default::default()
+        };
+
+        let out = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                accessible_status_region(
+                    ui,
+                    "test_status_region",
+                    &mut live_state,
+                    msg,
+                    true,
+                    false,
+                    egui::Color32::LIGHT_RED,
+                );
+            });
+        });
+
+        let mut text_shapes = Vec::new();
+        fn collect<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::TextShape>) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut text_shapes);
+        }
+
+        let ts = text_shapes
+            .first()
+            .expect("Status region must render a text shape");
+        assert_eq!(
+            ts.galley.rows.len(),
+            ts.galley.text().split('\n').count(),
+            "accessible_status_region must disable egui LTR re-wrapping for Arabic"
+        );
+        assert!(ts.galley.rows.len() >= 2);
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update must be emitted");
+        let alert_node = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Alert && n.name() == Some(msg))
+            .expect("Alert live region must expose logical Unicode status message");
+        assert!(!contains_arabic_presentation_forms(
+            alert_node.1.name().unwrap_or_default()
+        ));
+    }
+
+    #[test]
+    fn test_landmark_region_clamps_overflowing_content_to_clip_rect() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1080.0, 760.0),
+            )),
+            ..Default::default()
+        };
+
+        let out = ctx.run(raw, |ctx| {
+            egui::SidePanel::right("test_nav_panel")
+                .resizable(true)
+                .default_width(235.0)
+                .width_range(180.0..=360.0)
+                .show(ctx, |ui| {
+                    landmark_region(ui, "test_nav", Role::Navigation, "Navigation", |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.label("Tab 1");
+                            });
+                    });
+                });
+
+            egui::CentralPanel::default().show(ctx, |ui| {
+                landmark_region(ui, "test_main", Role::Main, "Main", |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add(egui::Label::new("W".repeat(120)).extend());
+                    });
+                });
+            });
+        });
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update must be present");
+        let nav_bounds = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Navigation)
+            .and_then(|(_, n)| n.bounds())
+            .expect("Navigation landmark must expose bounds");
+        let main_bounds = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Main)
+            .and_then(|(_, n)| n.bounds())
+            .expect("Main landmark must expose bounds");
+
+        assert!(
+            nav_bounds.x0 >= main_bounds.x1 - 4.0,
+            "Navigation ({:?}) must stay to the right of clamped Main ({:?})",
+            nav_bounds,
+            main_bounds
+        );
+    }
 }
