@@ -18,7 +18,9 @@ use crate::power::{
     get_active_power_scheme, get_power_setting_value, CPMAXCORES, CPMINCORES, HETEROPOLICY,
     SCHEDPOLICY, SUB_PROCESSOR,
 };
+use crate::registry::RegistryReadCache;
 use indexmap::IndexMap;
+use std::sync::{Arc, Mutex};
 
 const SERVICES_STANDARD: &[&str] = &[
     "DiagTrack",
@@ -200,16 +202,44 @@ pub(crate) struct ProbeCache {
     power_scheme: Option<std::result::Result<String, String>>,
     adapter_dns: Option<std::result::Result<AdapterDnsList, String>>,
     bcd_dynamic_tick: Option<std::result::Result<Option<String>, TweakError>>,
+    reg_cache: Arc<Mutex<RegistryReadCache>>,
+    dry_journal: Journal,
 }
 
 impl ProbeCache {
     pub(crate) fn new() -> Self {
+        let reg_cache = Arc::new(Mutex::new(RegistryReadCache::new()));
+        let dry_journal = Journal::new_dry_run_with_cache(Arc::clone(&reg_cache));
         Self {
             tcp: None,
             power_scheme: None,
             adapter_dns: None,
             bcd_dynamic_tick: None,
+            reg_cache,
+            dry_journal,
         }
+    }
+
+    fn reg_get_raw_with_key_status(
+        &self,
+        path: &str,
+        name: &str,
+    ) -> crate::error::Result<(bool, Option<(String, serde_json::Value)>)> {
+        self.reg_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_raw_with_key_status(path, name)
+    }
+
+    fn reg_get_raw(
+        &self,
+        path: &str,
+        name: &str,
+    ) -> crate::error::Result<Option<(String, serde_json::Value)>> {
+        self.reg_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_raw(path, name)
     }
 
     fn from_prewarmed(
@@ -223,6 +253,7 @@ impl ProbeCache {
             power_scheme: Some(power_scheme),
             adapter_dns: Some(adapter_dns),
             bcd_dynamic_tick: Some(bcd_dynamic_tick),
+            ..Self::new()
         }
     }
 
@@ -242,9 +273,11 @@ impl ProbeCache {
         self.bcd_dynamic_tick = None;
     }
 
-    /// Invalidates only the cached subsystem slots affected by `key`.
+    /// Clears registry readback and invalidates the external slots affected by `key`.
     /// TCP verification reads fresh state even if this process made no TCP write.
     pub(crate) fn invalidate_for_tweak(&mut self, key: &str) {
+        // Keep the Arc shared with the dry-run journal, but discard pre-write reads.
+        *self.reg_cache.lock().unwrap_or_else(|p| p.into_inner()) = RegistryReadCache::new();
         match key {
             "network" | "tcp_latency" | "gaming_nic" => self.invalidate_tcp(),
             "timerres" => self.invalidate_bcd(),
@@ -283,11 +316,12 @@ fn probe_services(
     services: &[&str],
     target_start: u32,
     accept_disabled: bool,
+    cache: &ProbeCache,
 ) -> TweakLiveState {
     let mut entries = Vec::new();
     for &svc in services {
         let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{svc}");
-        match crate::registry::reg_get_raw_with_key_status(&reg_path, "Start") {
+        match cache.reg_get_raw_with_key_status(&reg_path, "Start") {
             Ok((false, _)) => {
                 // Service not installed on this Windows SKU — skip just like apply_service_startup_batch
                 continue;
@@ -556,13 +590,14 @@ fn probe_dns_provider(provider_id: &str, cache: &mut ProbeCache) -> TweakLiveSta
 
 fn probe_registry_via_dry_run(
     def: &TweakDefinition,
+    cache: &ProbeCache,
 ) -> std::result::Result<Vec<TweakProbeEntry>, TweakError> {
-    let journal = Journal::new_dry_run();
-    journal.clear_recorded_diffs();
-    journal.set_current_key(Some(def.key.to_string()));
-    (def.apply)(&journal)?;
-    journal.set_current_key(None);
-    let diffs = journal.get_recorded_diffs();
+    cache.dry_journal.clear_recorded_diffs();
+    cache.dry_journal.set_current_key(Some(def.key.to_string()));
+    let apply_res = (def.apply)(&cache.dry_journal);
+    cache.dry_journal.set_current_key(None);
+    apply_res?;
+    let diffs = cache.dry_journal.get_recorded_diffs();
     Ok(entries_from_registry_diffs(&diffs))
 }
 
@@ -582,8 +617,8 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
     }
 
     match def.key {
-        "services" => probe_services(def.key, SERVICES_STANDARD, 3, true),
-        "aggressive" => probe_services(def.key, SERVICES_AGGRESSIVE, 4, false),
+        "services" => probe_services(def.key, SERVICES_STANDARD, 3, true, cache),
+        "aggressive" => probe_services(def.key, SERVICES_AGGRESSIVE, 4, false, cache),
         "cpu_unpark" => probe_power_tweak(
             def.key,
             &[
@@ -603,7 +638,7 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
         "timerres" => probe_bcd_timerres(cache),
         k if k.starts_with("dns_") => probe_dns_provider(k, cache),
         "network" | "tcp_latency" | "gaming_nic" => {
-            let mut entries = match probe_registry_via_dry_run(def) {
+            let mut entries = match probe_registry_via_dry_run(def, cache) {
                 Ok(e) => e,
                 Err(err) => {
                     return TweakLiveState {
@@ -649,7 +684,7 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
             build_state_from_entries(def.key, entries, true, None)
         }
         "storage_latency" => {
-            let mut entries = match probe_registry_via_dry_run(def) {
+            let mut entries = match probe_registry_via_dry_run(def, cache) {
                 Ok(e) => e,
                 Err(err) => {
                     return TweakLiveState {
@@ -667,7 +702,8 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
             };
             // fsutil behavior set DisableDeleteNotify 0 writes DisableDeleteNotification = 0
             let trim_path = "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem";
-            let trim_val = crate::registry::reg_get_raw(trim_path, "DisableDeleteNotification")
+            let trim_val = cache
+                .reg_get_raw(trim_path, "DisableDeleteNotification")
                 .ok()
                 .flatten();
             let current_trim = trim_val.as_ref().map(|(_, v)| format_json_value(v));
@@ -686,7 +722,7 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
             });
             build_state_from_entries(def.key, entries, true, None)
         }
-        _ => match probe_registry_via_dry_run(def) {
+        _ => match probe_registry_via_dry_run(def, cache) {
             Ok(entries) => build_state_from_entries(def.key, entries, false, None),
             Err(err) => TweakLiveState {
                 key: def.key.to_string(),

@@ -1,6 +1,6 @@
 //! Shared accessible modal dialog shell and focus controller for Win-Tweak-GUI.
 //!
-//! Enforces consistent modal semantics across `PlanReview`, `RestoreConfirm`,
+//! Enforces consistent modal semantics across `PlanReview`, `ActionConfirm`,
 //! `BatchResults`, and `ProfileDiff`:
 //! - Click-blocking themed backdrop `egui::Area` at `egui::Order::Middle`
 //! - Modal `egui::Window` at `egui::Order::Foreground`
@@ -21,7 +21,7 @@ use crate::{raw_text, AppLang};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ModalKind {
     PlanReview,
-    RestoreConfirm,
+    ActionConfirm,
     BatchResults,
     ProfileDiff,
 }

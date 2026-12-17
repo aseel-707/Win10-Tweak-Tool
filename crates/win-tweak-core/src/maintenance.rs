@@ -94,7 +94,35 @@ pub fn install_directx_runtimes() -> Result<String> {
     install_selected_winget_apps(&["Microsoft.DirectX".to_string()])
 }
 
+/// Source used by the GUI's built-in catalog, not by generic CLI installs.
+pub const CURATED_WINGET_SOURCE: &str = "winget";
+
+pub fn install_curated_winget_apps(app_ids: &[String]) -> Result<String> {
+    install_winget_apps(app_ids, Some(CURATED_WINGET_SOURCE))
+}
+
 pub fn install_selected_winget_apps(app_ids: &[String]) -> Result<String> {
+    install_winget_apps(app_ids, None)
+}
+
+fn winget_install_args<'a>(id: &'a str, source: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = vec![
+        "install",
+        "--exact",
+        "--id",
+        id,
+        "--disable-interactivity",
+        "--silent",
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+    ];
+    if let Some(source) = source {
+        args.extend(["--source", source]);
+    }
+    args
+}
+
+fn install_winget_apps(app_ids: &[String], source: Option<&str>) -> Result<String> {
     if app_ids.is_empty() {
         return Err(TweakError::Safety(
             "No application IDs provided.".to_string(),
@@ -112,16 +140,7 @@ pub fn install_selected_winget_apps(app_ids: &[String]) -> Result<String> {
     let mut failures = Vec::new();
     for id in app_ids {
         let status = crate::hidden_command(&winget)
-            .args([
-                "install",
-                "--exact",
-                "--id",
-                id,
-                "--disable-interactivity",
-                "--silent",
-                "--accept-package-agreements",
-                "--accept-source-agreements",
-            ])
+            .args(winget_install_args(id, source))
             .output();
         if let Err(err) = winget_outcome(status) {
             failures.push(format!("{id}: {err}"));
@@ -871,5 +890,18 @@ mod maintenance_result_tests {
         .unwrap();
         assert!(disks[0].is_healthy);
         assert_eq!(disks[0].operational_status, "OK");
+    }
+}
+
+#[cfg(test)]
+mod winget_install_args_tests {
+    use super::*;
+
+    #[test]
+    fn curated_install_uses_exact_id_and_displayed_source() {
+        let args = winget_install_args("Git.Git", Some(CURATED_WINGET_SOURCE));
+        assert_eq!(&args[..4], &["install", "--exact", "--id", "Git.Git"]);
+        assert_eq!(&args[args.len() - 2..], &["--source", "winget"]);
+        assert!(!winget_install_args("Git.Git", None).contains(&"--source"));
     }
 }
