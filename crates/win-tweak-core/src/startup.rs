@@ -159,19 +159,19 @@ where
         return Ok(());
     }
 
-    let mut tx_guard = if !journal.is_active() && !journal.is_dry_run() {
+    let mut started_tx = if !journal.is_active() && !journal.is_dry_run() {
         let tx_key = format!("startup_item:{}", item.name);
         journal.start_snapshot(std::slice::from_ref(&tx_key))?;
         let guard = SnapshotAbortGuard::new(journal);
-        journal.set_current_key(Some(tx_key));
-        Some(guard)
+        journal.set_current_key(Some(tx_key.clone()));
+        Some((tx_key, guard))
     } else {
         None
     };
 
     let op_res = op(item, enable, journal);
 
-    if let Some(mut guard) = tx_guard.take() {
+    if let Some((tx_key, mut guard)) = started_tx.take() {
         journal.set_current_key(None);
         match &op_res {
             Ok(()) => {
@@ -179,6 +179,7 @@ where
                 guard.disarm();
             }
             Err(e) => {
+                journal.finish_batch_selection(0, &tx_key);
                 if journal
                     .complete_snapshot("CompletedWithErrors", &[e.to_string()])
                     .is_ok()
