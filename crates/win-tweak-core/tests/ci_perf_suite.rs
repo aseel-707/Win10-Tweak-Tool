@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use win_tweak_core::daemon::{run_daemon_single_cycle, DaemonConfig, DaemonState};
@@ -10,7 +9,6 @@ use win_tweak_core::hardware::{
     detect_cpu_architecture, detect_system_capabilities, get_hardware_profile,
 };
 use win_tweak_core::journal::Journal;
-use win_tweak_core::registry::reg_remove_value;
 
 #[repr(C)]
 #[allow(non_snake_case, non_camel_case_types)]
@@ -265,6 +263,46 @@ fn duration_ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
+fn run_isolated_snapshot_cycle(
+    journal: &Journal,
+    startup_dir: &Path,
+    src_file: &Path,
+    iter_idx: usize,
+) -> (f64, f64) {
+    let src_str = src_file
+        .to_str()
+        .expect("fixture source path must be valid UTF-8");
+    let dst_file = PathBuf::from(format!("{src_str}.disabled"));
+    let dst_str = dst_file
+        .to_str()
+        .expect("fixture destination path must be valid UTF-8");
+
+    let opt_name = format!("ci_bench_opt_{iter_idx}");
+    let create_start = Instant::now();
+    journal
+        .start_snapshot(std::slice::from_ref(&opt_name))
+        .expect("start_snapshot");
+    journal.set_current_key(Some(opt_name));
+    journal
+        .record_file_move(src_str, dst_str)
+        .expect("record_file_move");
+    fs::rename(src_file, &dst_file).expect("rename fixture file to .disabled");
+    journal.set_current_key(None);
+    journal
+        .complete_snapshot("CIBenchSnapshot", &[])
+        .expect("complete_snapshot");
+    let create_ms = duration_ms(create_start.elapsed());
+
+    let revert_start = Instant::now();
+    let restored = journal
+        .revert_with_startup_dir(&[], startup_dir)
+        .expect("revert_with_startup_dir");
+    let revert_ms = duration_ms(revert_start.elapsed());
+    assert_eq!(restored, 1);
+
+    (create_ms, revert_ms)
+}
+
 #[test]
 fn test_stats_percentiles_and_edge_cases() {
     let single = compute_stats(&[4.25]);
@@ -310,6 +348,47 @@ fn test_win32_process_telemetry_snapshot_is_valid() {
     assert!(
         snap.thread_count.unwrap_or(0) >= 1,
         "process thread count must be >= 1"
+    );
+}
+
+#[test]
+fn test_isolated_snapshot_fixture_preserves_preexisting_state() {
+    let tmp = tempdir().expect("create isolated temp dir for preservation test");
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).expect("create journal");
+    let startup_dir = tmp.path().join("startup_fixture");
+    fs::create_dir_all(&startup_dir).expect("create startup fixture dir");
+
+    let preexisting_target = startup_dir.join("bench_startup_item.lnk");
+    let preexisting_target_bytes = b"preexisting-target-content";
+    fs::write(&preexisting_target, preexisting_target_bytes).expect("write preexisting target");
+
+    let preexisting_sibling = startup_dir.join("preexisting_other.lnk");
+    let preexisting_sibling_bytes = b"preexisting-sibling-content";
+    fs::write(&preexisting_sibling, preexisting_sibling_bytes).expect("write preexisting sibling");
+
+    for iter in 0..2 {
+        let (create_ms, revert_ms) =
+            run_isolated_snapshot_cycle(&journal, &startup_dir, &preexisting_target, iter);
+        assert!(create_ms.is_finite() && create_ms >= 0.0);
+        assert!(revert_ms.is_finite() && revert_ms >= 0.0);
+    }
+
+    assert!(
+        preexisting_target.exists(),
+        "pre-existing target file must be preserved after revert, never unconditionally deleted"
+    );
+    assert_eq!(
+        fs::read(&preexisting_target).expect("read restored target"),
+        preexisting_target_bytes
+    );
+    assert!(
+        !startup_dir.join("bench_startup_item.lnk.disabled").exists(),
+        "temporary .disabled file must be restored back to original path"
+    );
+    assert_eq!(
+        fs::read(&preexisting_sibling).expect("read preexisting sibling"),
+        preexisting_sibling_bytes,
+        "pre-existing sibling file must remain untouched"
     );
 }
 
@@ -449,11 +528,15 @@ fn run_core_perf_suite() {
         )),
     }
 
-    // 3. Snapshot creation and restoration duration (isolated temp dir + isolated HKCU test value)
+    // 3. Snapshot creation and restoration duration (isolated disposable temp dir fixture;
+    //    never writes to live HKCU/HKLM registry keys or deletes pre-existing user state)
     let tmp = tempdir().expect("create isolated temp dir for journal benchmark");
     let journal = Journal::new(Some(tmp.path().join("snapshots"))).expect("create journal");
-    let journal_test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
-    let journal_val_name = format!("WinTweakBench_CI_TxVal_{}", std::process::id());
+    let startup_dir = tmp.path().join("startup_fixture");
+    fs::create_dir_all(&startup_dir).expect("create isolated startup fixture dir");
+    let fixture_file = startup_dir.join("ci_bench_startup_item.lnk");
+    let fixture_payload = b"win-tweak-ci-perf-fixture";
+    fs::write(&fixture_file, fixture_payload).expect("write disposable fixture file");
 
     const SNAP_WARMUP: usize = 2;
     const SNAP_ITERS: usize = 20;
@@ -461,37 +544,18 @@ fn run_core_perf_suite() {
     let mut snap_revert_samples = Vec::with_capacity(SNAP_ITERS);
 
     for i in 0..(SNAP_WARMUP + SNAP_ITERS) {
-        let opt_name = format!("ci_bench_opt_{i}");
-        let create_start = Instant::now();
-        journal
-            .start_snapshot(std::slice::from_ref(&opt_name))
-            .expect("start_snapshot");
-        journal.set_current_key(Some(opt_name));
-        journal
-            .set_reg(
-                journal_test_key,
-                &journal_val_name,
-                &json!(i as u32),
-                "DWord",
-            )
-            .expect("set_reg");
-        journal.set_current_key(None);
-        journal
-            .complete_snapshot("CIBenchSnapshot", &[])
-            .expect("complete_snapshot");
-        let create_ms = duration_ms(create_start.elapsed());
-
-        let revert_start = Instant::now();
-        let restored = journal.revert(&[]).expect("revert");
-        let revert_ms = duration_ms(revert_start.elapsed());
-        assert_eq!(restored, 1);
+        let (create_ms, revert_ms) =
+            run_isolated_snapshot_cycle(&journal, &startup_dir, &fixture_file, i);
 
         if i >= SNAP_WARMUP {
             snap_create_samples.push(create_ms);
             snap_revert_samples.push(revert_ms);
         }
     }
-    let _ = reg_remove_value(journal_test_key, &journal_val_name);
+    assert_eq!(
+        fs::read(&fixture_file).expect("verify fixture preserved after benchmark cycles"),
+        fixture_payload
+    );
 
     metrics.push(measured_metric(
         "snapshot_creation_ms",
@@ -501,7 +565,7 @@ fn run_core_perf_suite() {
         "synthetic_harness",
         "warm",
         &snap_create_samples,
-    ).with_notes("Isolated tempdir journal start_snapshot + HKCU test reg write + complete_snapshot (2 warmup + 20 measured)."));
+    ).with_notes("Isolated tempdir journal start_snapshot + disposable startup file-move fixture + complete_snapshot (2 warmup + 20 measured; zero live registry writes)."));
     metrics.push(measured_metric(
         "snapshot_restoration_ms",
         "engine",
@@ -510,7 +574,7 @@ fn run_core_perf_suite() {
         "synthetic_harness",
         "warm",
         &snap_revert_samples,
-    ).with_notes("Isolated tempdir journal.revert(&[]) restoring test HKCU value (2 warmup + 20 measured)."));
+    ).with_notes("Isolated tempdir journal.revert_with_startup_dir restoring disposable fixture file (2 warmup + 20 measured; preserves pre-existing state)."));
 
     // 4. Background daemon single cycle duration (strictly read-only / no-op config)
     let mut daemon_state = DaemonState::default();

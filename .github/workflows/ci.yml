@@ -198,6 +198,12 @@ jobs:
             -OutputJson perf-results.json `
             -OutputSummary perf-summary.md
 
+      - name: Run baseline comparison fixture tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m unittest discover -s scripts -p "test_*.py" -v
+
       - name: Compare against baseline (non-blocking warnings)
         shell: pwsh
         run: |
