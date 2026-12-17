@@ -62,10 +62,14 @@ pub fn localized_button_styled(
     style: impl FnOnce(egui::RichText) -> egui::RichText,
 ) -> egui::Response {
     let rich = style(egui::RichText::new(text.visual()));
+    let mut button = egui::Button::new(rich);
+    if needs_arabic_shaping(text.logical()) {
+        button = button.wrap_mode(egui::TextWrapMode::Extend);
+    }
     let response = if enabled {
-        ui.add(egui::Button::new(rich))
+        ui.add(button)
     } else {
-        ui.add_enabled(false, egui::Button::new(rich))
+        ui.add_enabled(false, button)
     };
     apply_logical_accessibility_and_copy(
         ui,
@@ -108,7 +112,27 @@ pub fn localized_checkbox_with_description(
     text: &LocalizedText,
     description: Option<&str>,
 ) -> egui::Response {
-    let response = if enabled {
+    let response = if needs_arabic_shaping(text.logical()) {
+        let prev_wrap_mode = ui.style().wrap_mode;
+        let visual = if ui.wrap_mode() == egui::TextWrapMode::Wrap {
+            let font_id = egui::TextStyle::Button.resolve(ui.style());
+            let wrap_width =
+                ui.available_width() - (ui.spacing().icon_width + ui.spacing().icon_spacing);
+            ui.fonts(|fonts| {
+                shape_arabic_wrapped_for_fonts(text.logical(), fonts, &font_id, wrap_width)
+            })
+        } else {
+            text.visual().to_owned()
+        };
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        let resp = if enabled {
+            ui.checkbox(checked, visual)
+        } else {
+            ui.add_enabled(false, egui::Checkbox::new(checked, visual))
+        };
+        ui.style_mut().wrap_mode = prev_wrap_mode;
+        resp
+    } else if enabled {
         ui.checkbox(checked, text.visual())
     } else {
         ui.add_enabled(false, egui::Checkbox::new(checked, text.visual()))
@@ -131,10 +155,39 @@ pub fn localized_checkbox_with_description(
     response
 }
 
+fn selectable_label_localized(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: &LocalizedText,
+) -> egui::Response {
+    if needs_arabic_shaping(text.logical()) {
+        let prev_wrap_mode = ui.style().wrap_mode;
+        let visual = if ui.wrap_mode() == egui::TextWrapMode::Wrap {
+            let font_id = egui::TextStyle::Button.resolve(ui.style());
+            let wrap_width = ui.available_width() - 2.0 * ui.spacing().button_padding.x;
+            ui.fonts(|fonts| {
+                shape_arabic_wrapped_for_fonts(text.logical(), fonts, &font_id, wrap_width)
+            })
+        } else {
+            text.visual().to_owned()
+        };
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        let response = ui.selectable_label(selected, visual);
+        ui.style_mut().wrap_mode = prev_wrap_mode;
+        response
+    } else {
+        ui.selectable_label(selected, text.visual())
+    }
+}
+
 /// Renders a category navigation tab with `Role::Tab`, explicit `selected` state,
 /// `text.visual` for rendering, and `text.logical` for AccessKit and clipboard copy.
+///
+/// For Arabic text in wrapping containers (such as the resizable sidebar), measures and wraps
+/// logical lines with `egui::Fonts` and disables `egui` LTR re-wrapping so shaped Arabic
+/// never inverts or splits unexpectedly across font metrics.
 pub fn localized_tab(ui: &mut egui::Ui, selected: bool, text: &LocalizedText) -> egui::Response {
-    let response = ui.selectable_label(selected, text.visual());
+    let response = selectable_label_localized(ui, selected, text);
     apply_logical_accessibility_and_copy(
         ui,
         &response,
@@ -157,7 +210,7 @@ pub fn localized_selectable_label(
     selected: bool,
     text: &LocalizedText,
 ) -> egui::Response {
-    let response = ui.selectable_label(selected, text.visual());
+    let response = selectable_label_localized(ui, selected, text);
     apply_logical_accessibility_and_copy(
         ui,
         &response,
@@ -284,7 +337,11 @@ pub const MIN_TARGET_SIZE: egui::Vec2 = egui::vec2(24.0, 24.0);
 /// Renders an icon button enforcing at least a 24x24 logical pixel hit target
 /// (`MIN_TARGET_SIZE`) while exposing `text.logical` to AccessKit and clipboard actions.
 pub fn localized_icon_button(ui: &mut egui::Ui, text: &LocalizedText) -> egui::Response {
-    let response = ui.add(egui::Button::new(text.visual()).min_size(MIN_TARGET_SIZE));
+    let mut button = egui::Button::new(text.visual()).min_size(MIN_TARGET_SIZE);
+    if needs_arabic_shaping(text.logical()) {
+        button = button.wrap_mode(egui::TextWrapMode::Extend);
+    }
+    let response = ui.add(button);
     apply_logical_accessibility_and_copy(
         ui,
         &response,
@@ -833,6 +890,79 @@ mod tests {
                     ));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_localized_tab_wraps_arabic_with_fonts_and_disables_ltr_rewrap() {
+        let logical_tab = "🛡️ الأمان والخصوصية (2)";
+        let tab_text = LocalizedText::shaped(logical_tab);
+
+        fn collect_text_shapes<'a>(
+            shape: &'a egui::Shape,
+            out: &mut Vec<&'a egui::epaint::TextShape>,
+        ) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_text_shapes(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for sidebar_w in [96.0_f32, 130.0, 180.0, 235.0] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 768.0),
+                )),
+                ..Default::default()
+            };
+
+            let out = ctx.run(raw_input, |ctx| {
+                set_root_language(ctx, "ar");
+                egui::SidePanel::left("test_tabs_panel")
+                    .exact_width(sidebar_w)
+                    .show(ctx, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                        localized_tab(ui, true, &tab_text);
+                    });
+            });
+
+            let mut text_shapes = Vec::new();
+            for clipped in &out.shapes {
+                collect_text_shapes(&clipped.shape, &mut text_shapes);
+            }
+            let ts = text_shapes
+                .first()
+                .expect("localized_tab must emit a TextShape");
+            let explicit_lines = ts.galley.text().split('\n').count();
+            assert_eq!(
+                ts.galley.rows.len(),
+                explicit_lines,
+                "sidebar_w={:.1}: egui LTR re-wrapped shaped Arabic tab ({} rows vs {} explicit lines): {:?}",
+                sidebar_w,
+                ts.galley.rows.len(),
+                explicit_lines,
+                ts.galley.text()
+            );
+
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit update must be emitted");
+            assert!(
+                update.nodes.iter().any(|(_, n)| {
+                    n.role() == egui::accesskit::Role::Tab && n.name() == Some(logical_tab)
+                }),
+                "sidebar_w={:.1}: AccessKit tab node must expose logical Arabic",
+                sidebar_w
+            );
         }
     }
 }

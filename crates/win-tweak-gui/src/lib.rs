@@ -3561,10 +3561,6 @@ impl TweakToolApp {
                                             [egui::Rect::NOTHING; ActiveTab::ALL.len()];
                                         let mut focused_tab_idx: Option<usize> = None;
 
-                                        let tab_max_chars = ((ui.available_width() - 16.0) / 7.5)
-                                            .max(16.0)
-                                            as usize;
-
                                         for (idx, tab) in ActiveTab::ALL.iter().copied().enumerate()
                                         {
                                             let is_active = self.active_tab == tab;
@@ -3579,18 +3575,12 @@ impl TweakToolApp {
 
                                             let label_text = if self.lang == AppLang::Arabic {
                                                 if !tab_keys.is_empty() && selected_in_tab > 0 {
-                                                    LocalizedText::shaped_wrapped(
-                                                        format!(
-                                                            "{} ({})",
-                                                            raw_title, selected_in_tab
-                                                        ),
-                                                        tab_max_chars,
-                                                    )
+                                                    LocalizedText::shaped(format!(
+                                                        "{} ({})",
+                                                        raw_title, selected_in_tab
+                                                    ))
                                                 } else {
-                                                    LocalizedText::shaped_wrapped(
-                                                        raw_title,
-                                                        tab_max_chars,
-                                                    )
+                                                    LocalizedText::shaped(raw_title)
                                                 }
                                             } else if !tab_keys.is_empty() && selected_in_tab > 0 {
                                                 LocalizedText::plain(format!(
