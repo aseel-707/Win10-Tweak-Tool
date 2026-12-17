@@ -29,11 +29,12 @@ pub(crate) enum ModalKind {
 
 /// Returns the themed semi-transparent backdrop scrim color for modal overlays.
 pub(crate) fn modal_backdrop_color(theme: AppTheme) -> egui::Color32 {
-    match theme {
-        AppTheme::DarkObsidian => egui::Color32::from_rgba_unmultiplied(8, 11, 16, 195),
-        AppTheme::MidnightOled => egui::Color32::from_rgba_unmultiplied(0, 0, 0, 215),
-        AppTheme::CyberNeon => egui::Color32::from_rgba_unmultiplied(6, 9, 18, 205),
-    }
+    let backdrop_alpha = match theme {
+        AppTheme::DarkObsidian => 195,
+        AppTheme::MidnightOled => 215,
+        AppTheme::CyberNeon => 205,
+    };
+    crate::theme::ThemePalette::tint(theme.palette().panel_fill, backdrop_alpha)
 }
 
 /// Tracks modal open/close transitions to capture background focus, move initial focus
