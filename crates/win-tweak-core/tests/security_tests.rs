@@ -274,15 +274,94 @@ fn test_elevation_check_integrity() {
 
 #[test]
 fn test_services_handle_safety_on_invalid_service() {
-    // Non-existent service name
+    // Non-existent service name (also outside catalog allowlist)
     let non_existent_svc = "ThisServiceDoesNotExist_WinTweakSecurityAudit_99999";
 
-    // Attempting to configure or stop a non-existent service must return Err without leaking handles
+    // Attempting to configure a non-allowlisted service must fail with Safety before opening SCM
     let res_cfg = ServiceManager::set_service_startup(non_existent_svc, 4); // 4 = SERVICE_DISABLED
-    assert!(res_cfg.is_err());
+    assert!(
+        matches!(res_cfg, Err(TweakError::Safety(_))),
+        "Expected TweakError::Safety for non-allowlisted service, got: {res_cfg:?}"
+    );
 
+    // Attempting to stop a non-existent service must still return Err without leaking handles
     let res_stop = ServiceManager::stop_service(non_existent_svc);
     assert!(res_stop.is_err());
+}
+
+#[test]
+fn test_service_write_boundaries_reject_non_allowlisted_services() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let snap_path = journal.start_snapshot(&["services".to_string()]).unwrap();
+    journal.set_current_key(Some("services".to_string()));
+
+    let dry_journal = Journal::new(Some(tmp.path().join("dry_snapshots"))).unwrap();
+    dry_journal.set_dry_run(true);
+
+    for blocked in ["WinDefend", "EventLog", "LanmanServer", "Spooler"] {
+        assert!(
+            matches!(
+                ServiceManager::set_service_startup(blocked, 4),
+                Err(TweakError::Safety(_))
+            ),
+            "ServiceManager::set_service_startup must reject '{blocked}' with TweakError::Safety"
+        );
+        assert!(
+            matches!(
+                journal.save_service_original_state(blocked),
+                Err(TweakError::Safety(_))
+            ),
+            "Journal::save_service_original_state must reject '{blocked}' with TweakError::Safety"
+        );
+        assert!(
+            matches!(
+                journal.set_service_startup(blocked, 4),
+                Err(TweakError::Safety(_))
+            ),
+            "Journal::set_service_startup must reject '{blocked}' with TweakError::Safety"
+        );
+        assert!(
+            matches!(
+                dry_journal.set_service_startup(blocked, 4),
+                Err(TweakError::Safety(_))
+            ),
+            "Journal::set_service_startup (dry-run) must reject '{blocked}' with TweakError::Safety"
+        );
+    }
+
+    journal.complete_snapshot("Completed", &[]).unwrap();
+    let snap = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert!(
+        snap.services.is_empty(),
+        "Rejected non-allowlisted services must not be recorded in the snapshot"
+    );
+}
+
+#[test]
+fn test_journal_set_service_startup_dry_run_accepts_allowlisted_case_insensitively() {
+    let tmp = tempdir().unwrap();
+    let dry_journal = Journal::new(Some(tmp.path().join("dry_snapshots"))).unwrap();
+    dry_journal.set_dry_run(true);
+
+    for &svc in win_tweak_core::allowlist::ALLOWED_SERVICE_NAMES {
+        assert!(
+            dry_journal.set_service_startup(svc, 4).is_ok(),
+            "Allowlisted service '{svc}' must pass validation in dry-run mode"
+        );
+        assert!(
+            dry_journal
+                .set_service_startup(&svc.to_ascii_lowercase(), 3)
+                .is_ok(),
+            "Lowercase allowlisted service '{svc}' must pass validation in dry-run mode"
+        );
+        assert!(
+            dry_journal
+                .set_service_startup(&svc.to_ascii_uppercase(), 2)
+                .is_ok(),
+            "Uppercase allowlisted service '{svc}' must pass validation in dry-run mode"
+        );
+    }
 }
 
 // =========================================================================
@@ -858,6 +937,147 @@ fn test_handle_based_deletion_blocks_directory_replaced_with_junction() {
     );
 
     let _ = fs::remove_dir(&fake_sub);
+}
+
+#[test]
+fn test_handle_based_deletion_blocks_nested_targets_and_traversal_beneath_ancestor_junction() {
+    use std::path::Path;
+    use win_tweak_core::cleaner::{safe_delete_dir_via_handle, safe_delete_file_via_handle};
+
+    let tmp = tempdir().unwrap();
+    let outside_vault = tmp.path().join("outside_vault");
+    let outside_nested = outside_vault.join("nested");
+    let outside_empty_leaf = outside_nested.join("empty_leaf_dir");
+    let outside_sibling_empty = outside_vault.join("empty_sibling_dir");
+    fs::create_dir_all(&outside_empty_leaf).unwrap();
+    fs::create_dir_all(&outside_sibling_empty).unwrap();
+
+    let outside_top_file = outside_vault.join("top_secret.txt");
+    let outside_nested_file = outside_nested.join("nested_secret.txt");
+    fs::write(&outside_top_file, "TOP_SECRET").unwrap();
+    fs::write(&outside_nested_file, "NESTED_SECRET").unwrap();
+
+    let cleanup_root = tmp.path().join("cleanup_sandbox");
+    fs::create_dir_all(&cleanup_root).unwrap();
+
+    let ancestor_junction = cleanup_root.join("ancestor_junction");
+    assert!(
+        create_junction(&ancestor_junction, &outside_vault),
+        "Failed to create ancestor junction"
+    );
+
+    // 1. Nested file beneath an intermediate ancestor junction must be rejected with TweakError::Safety
+    let nested_file_via_junction = ancestor_junction.join("nested").join("nested_secret.txt");
+    let file_res = safe_delete_file_via_handle(&nested_file_via_junction);
+    assert!(
+        matches!(file_res, Err(TweakError::Safety(_))),
+        "safe_delete_file_via_handle must reject nested file beneath ancestor junction, got: {:?}",
+        file_res
+    );
+    assert!(
+        outside_nested_file.is_file(),
+        "Outside nested file must remain untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_nested_file).unwrap(),
+        "NESTED_SECRET"
+    );
+
+    // 2. Nested empty directory beneath an intermediate ancestor junction must be rejected with TweakError::Safety
+    let nested_dir_via_junction = ancestor_junction.join("nested").join("empty_leaf_dir");
+    let dir_res = safe_delete_dir_via_handle(&nested_dir_via_junction);
+    assert!(
+        matches!(dir_res, Err(TweakError::Safety(_))),
+        "safe_delete_dir_via_handle must reject nested empty dir beneath ancestor junction, got: {:?}",
+        dir_res
+    );
+    assert!(
+        outside_empty_leaf.is_dir(),
+        "Outside nested empty directory must remain untouched"
+    );
+
+    // 3. '..' traversal beneath an ancestor junction must be rejected for both helpers
+    let traversal_file = ancestor_junction
+        .join("nested")
+        .join("..")
+        .join("top_secret.txt");
+    let traversal_file_res = safe_delete_file_via_handle(&traversal_file);
+    assert!(
+        matches!(traversal_file_res, Err(TweakError::Safety(_))),
+        "safe_delete_file_via_handle must reject '..' traversal beneath junction, got: {:?}",
+        traversal_file_res
+    );
+    assert!(
+        outside_top_file.is_file(),
+        "Outside file targeted via '..' traversal must remain untouched"
+    );
+
+    let traversal_dir = ancestor_junction
+        .join("nested")
+        .join("..")
+        .join("empty_sibling_dir");
+    let traversal_dir_res = safe_delete_dir_via_handle(&traversal_dir);
+    assert!(
+        matches!(traversal_dir_res, Err(TweakError::Safety(_))),
+        "safe_delete_dir_via_handle must reject '..' traversal beneath junction, got: {:?}",
+        traversal_dir_res
+    );
+    assert!(
+        outside_sibling_empty.is_dir(),
+        "Outside directory targeted via '..' traversal must remain untouched"
+    );
+
+    // 4. Relative paths and '.' components must be rejected with TweakError::Safety
+    assert!(matches!(
+        safe_delete_file_via_handle(Path::new("relative_target.txt")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        safe_delete_dir_via_handle(Path::new("relative_dir")),
+        Err(TweakError::Safety(_))
+    ));
+
+    let real_file = cleanup_root.join("real_file.txt");
+    let real_empty_dir = cleanup_root.join("real_empty_dir");
+    fs::write(&real_file, b"ok").unwrap();
+    fs::create_dir_all(&real_empty_dir).unwrap();
+
+    assert!(matches!(
+        safe_delete_file_via_handle(&cleanup_root.join(".").join("real_file.txt")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        safe_delete_dir_via_handle(&cleanup_root.join(".").join("real_empty_dir")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        safe_delete_file_via_handle(&real_file.join(".")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        safe_delete_file_via_handle(Path::new(r"C:\nonexistent_volume_root_guard.tmp")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(real_file.is_file());
+    assert!(real_empty_dir.is_dir());
+
+    // 5. Normal deletions (including dotfiles) under a real directory still succeed and return Ok(true)
+    let hidden_file = cleanup_root.join(".hidden_file");
+    fs::write(&hidden_file, b"ok").unwrap();
+    assert!(matches!(
+        safe_delete_file_via_handle(&hidden_file),
+        Ok(true)
+    ));
+    assert!(!hidden_file.exists());
+    assert!(matches!(safe_delete_file_via_handle(&real_file), Ok(true)));
+    assert!(!real_file.exists());
+    assert!(matches!(
+        safe_delete_dir_via_handle(&real_empty_dir),
+        Ok(true)
+    ));
+    assert!(!real_empty_dir.exists());
+
+    let _ = fs::remove_dir(&ancestor_junction);
 }
 
 #[test]
