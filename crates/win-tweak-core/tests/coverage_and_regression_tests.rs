@@ -27,7 +27,9 @@ use win_tweak_core::operations::{
 };
 use win_tweak_core::plan::{get_catalog_readiness, get_tweak_plan};
 use win_tweak_core::power::restore_power_setting;
-use win_tweak_core::registry::{reg_remove_key_if_empty, reg_remove_value, reg_set_raw};
+use win_tweak_core::registry::{
+    reg_get_raw, reg_remove_key_if_empty, reg_remove_value, reg_set_raw,
+};
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -242,8 +244,27 @@ fn test_invoke_tweak_batch_empty_unknown_unsupported_and_dry_run() {
 
 #[test]
 fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback() {
+    struct RegValueGuard {
+        path: &'static str,
+        name: String,
+    }
+
+    impl Drop for RegValueGuard {
+        fn drop(&mut self) {
+            let _ = reg_remove_value(self.path, &self.name);
+        }
+    }
+
     let tmp = tempdir().unwrap();
     let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let test_reg_path = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let test_reg_val = format!("WinTweakTest_Cov_MidBatch_{}", std::process::id());
+    let _reg_guard = RegValueGuard {
+        path: test_reg_path,
+        name: test_reg_val.clone(),
+    };
+    reg_set_raw(test_reg_path, &test_reg_val, &json!("original"), "String").unwrap();
+
     let keys = vec![
         "safe".to_string(),
         "cleanup".to_string(), // reversible == false
@@ -251,15 +272,13 @@ fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback
         "copilot".to_string(),
     ];
 
-    let batch = invoke_tweak_batch_with_applier(&keys, true, &journal, |def, _j| {
-        if def.key == "telemetry" {
-            Err(TweakError::Registry(
-                "Access denied writing HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection"
-                    .to_string(),
-            ))
-        } else {
-            Ok(())
-        }
+    let batch = invoke_tweak_batch_with_applier(&keys, true, &journal, |def, j| match def.key {
+        "safe" => j.set_reg(test_reg_path, &test_reg_val, &json!("modified"), "String"),
+        "telemetry" => Err(TweakError::Registry(
+            "Access denied writing HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection"
+                .to_string(),
+        )),
+        _ => Ok(()),
     })
     .expect("Mid-batch failure should return BatchResult instead of Err");
 
@@ -331,6 +350,10 @@ fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback
         .revert(&rollback_keys)
         .expect("Scoped rollback of applied reversible keys must succeed");
     assert_eq!(reverted, 1);
+    assert_eq!(
+        reg_get_raw(test_reg_path, &test_reg_val).unwrap(),
+        Some(("String".to_string(), json!("original")))
+    );
 
     let snap_after: win_tweak_core::models::Snapshot =
         serde_json::from_str(&fs::read_to_string(snap_path).unwrap()).unwrap();
