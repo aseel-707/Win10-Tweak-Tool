@@ -4248,7 +4248,13 @@ impl TweakToolApp {
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .anchor(
+                egui::Align2::LEFT_CENTER,
+                egui::vec2(
+                    review_modal::modal_horizontal_center_offset(screen_rect.width(), modal_width),
+                    0.0,
+                ),
+            )
             .min_width(modal_width)
             .max_width(modal_width)
             .max_height(modal_max_height)
@@ -4850,7 +4856,13 @@ impl TweakToolApp {
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .anchor(
+                    egui::Align2::LEFT_CENTER,
+                    egui::vec2(
+                        review_modal::modal_horizontal_center_offset(screen.width(), modal_w),
+                        0.0,
+                    ),
+                )
                 .min_width(modal_w)
                 .max_width(modal_w)
                 .max_height(modal_h)
@@ -11415,6 +11427,8 @@ mod tests {
                 egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(logical_w, logical_h));
             ctx.set_pixels_per_point(scale);
             let raw_input = raw_input_for_dpi(phys_w, phys_h, scale);
+            // Settle ctx.screen_rect() to the new DPI scale before rendering the first modal
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
 
             for theme in themes {
                 app.set_theme(theme);
