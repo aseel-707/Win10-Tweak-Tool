@@ -4146,7 +4146,7 @@ impl TweakToolApp {
         );
         let modal_width = modal_bounds.x;
         let modal_max_height = modal_bounds.y;
-        let is_compact_modal = modal_width < 560.0 || modal_max_height < 460.0;
+        let is_compact_modal = modal_width < 680.0 || modal_max_height < 480.0;
         let pad_x = if is_compact_modal { 10.0 } else { 16.0 };
         let pad_y = if is_compact_modal { 8.0 } else { 12.0 };
         let modal_frame = egui::Frame::window(&ctx.style())
@@ -4315,18 +4315,19 @@ impl TweakToolApp {
                             .rounding(egui::Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                             .show(ui, |ui| {
+                                let inner_table_w = (modal_width - pad_x * 2.0 - 40.0).max(240.0);
                                 let tweak_col_width = if is_compact_modal {
-                                    ((modal_width - pad_x * 2.0) * 0.34).clamp(100.0, 160.0)
+                                    (inner_table_w * 0.28).clamp(88.0, 150.0)
                                 } else {
                                     180.0
                                 };
-                                let tweak_max_chars = (tweak_col_width / 9.5).max(12.0) as usize;
+                                let tweak_max_chars = (tweak_col_width / 10.5).max(10.0) as usize;
                                 let detail_col_width = if is_compact_modal {
-                                    (modal_width - pad_x * 2.0 - tweak_col_width - 110.0).max(120.0)
+                                    (inner_table_w - tweak_col_width - 96.0).max(140.0)
                                 } else {
-                                    (modal_width - 360.0).max(180.0)
+                                    (inner_table_w - tweak_col_width - 130.0).max(180.0)
                                 };
-                                let detail_max_chars = (detail_col_width / 9.5).max(14.0) as usize;
+                                let detail_max_chars = (detail_col_width / 10.5).max(12.0) as usize;
                                 egui::ScrollArea::both()
                                     .id_salt("batch_results_table_scroll")
                                     .max_height(table_max_h)
@@ -5602,7 +5603,7 @@ impl TweakToolApp {
         let mut toggle_clicked = false;
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 20.0) / 10.0).max(20.0) as usize;
+            let outer_max_chars = ((ui.available_width() - 24.0) / 10.5).max(18.0) as usize;
             let title = tr_text_wrapped(
                 self.lang,
                 "⚡ محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
@@ -5638,7 +5639,7 @@ impl TweakToolApp {
             };
 
             if ui.available_width() < 640.0 {
-                localized_strong(ui, &title);
+                localized_label_styled(ui, &title, true, |rt| rt.strong());
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     localized_label_styled(ui, &state_badge, false, |rt| {
@@ -5745,21 +5746,19 @@ impl TweakToolApp {
             if !snap.active_games.is_empty() {
                 ui.add_space(4.0);
                 let active_list = snap.active_games.join(", ");
-                ui.horizontal_wrapped(|ui| {
-                    let prefix = self.tr_fmt("🚀 ألعاب معززة حالياً:", "🚀 Active Boosted Games:");
-                    localized_label_styled(ui, &prefix, false, |rt| {
-                        rt.small().strong().color(palette.success_fg)
-                    });
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(active_list)
-                                .small()
-                                .monospace()
-                                .color(palette.success_fg),
-                        )
-                        .wrap(),
-                    );
+                let prefix = self.tr_fmt("🚀 ألعاب معززة حالياً:", "🚀 Active Boosted Games:");
+                localized_label_styled(ui, &prefix, false, |rt| {
+                    rt.small().strong().color(palette.success_fg)
                 });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(active_list)
+                            .small()
+                            .monospace()
+                            .color(palette.success_fg),
+                    )
+                    .wrap(),
+                );
             }
 
             if let (Some(ar_ev), Some(en_ev)) = (&snap.last_event_ar, &snap.last_event_en) {
@@ -5803,7 +5802,7 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 20.0) / 10.0).max(20.0) as usize;
+            let outer_max_chars = ((ui.available_width() - 24.0) / 10.5).max(18.0) as usize;
             let title = tr_text_wrapped(
                 lang,
                 "⚡ فحص استجابة النظام وتأخير النواة (DPC Latency Monitor)",
@@ -5813,7 +5812,7 @@ impl TweakToolApp {
             let btn_text = tr_text(lang, "⚡ بدء القياس الآن", "⚡ Run Test Now");
 
             if ui.available_width() < 600.0 {
-                localized_strong(ui, &title);
+                localized_label_styled(ui, &title, true, |rt| rt.strong());
                 ui.add_space(4.0);
                 if localized_button_styled(ui, &btn_text, can_run, |rt| rt.color(palette.info_fg))
                     .clicked()
@@ -5901,7 +5900,7 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let dns_max_chars = ((ui.available_width() - 20.0) / 10.0).max(20.0) as usize;
+            let dns_max_chars = ((ui.available_width() - 24.0) / 10.5).max(18.0) as usize;
             let title = tr_text_wrapped(
                 lang,
                 "🌐 اختبار سرعة استجابة سيرفرات DNS (DNS Latency Benchmark)",
@@ -5911,7 +5910,7 @@ impl TweakToolApp {
             let btn_text = tr_text(lang, "🌐 فحص واختيار الأسرع", "🌐 Benchmark All DNS");
 
             if ui.available_width() < 620.0 {
-                localized_strong(ui, &title);
+                localized_label_styled(ui, &title, true, |rt| rt.strong());
                 ui.add_space(4.0);
                 if localized_button_styled(ui, &btn_text, can_bench, |rt| rt.color(palette.info_fg))
                     .clicked()
@@ -6152,7 +6151,7 @@ impl TweakToolApp {
         };
 
         a11y::tweak_card_group(ui, ("a11y_tweak_card", def.key), raw_title, |ui| {
-            let max_chars = ((ui.available_width() - 64.0) / 10.0).max(18.0) as usize;
+            let max_chars = ((ui.available_width() - 64.0) / 11.0).max(16.0) as usize;
             let title = if lang == AppLang::Arabic {
                 LocalizedText::shaped_wrapped(def.name_ar, max_chars)
             } else {
@@ -6310,7 +6309,7 @@ impl TweakToolApp {
                     });
 
                     ui.add_space(3.0);
-                    let desc_max_chars = ((ui.available_width() - 32.0) / 10.0).max(18.0) as usize;
+                    let desc_max_chars = ((ui.available_width() - 32.0) / 10.5).max(16.0) as usize;
                     let desc_text =
                         self.tr_wrapped(def.description_ar, def.description_en, desc_max_chars);
                     localized_label_styled(ui, &desc_text, wrap_label, |rt| {
@@ -6342,7 +6341,7 @@ impl TweakToolApp {
                             .inner_margin(egui::Margin::symmetric(8.0, 5.0))
                             .show(ui, |ui| {
                                 let adv_max_chars =
-                                    ((ui.available_width() - 28.0) / 10.0).max(16.0) as usize;
+                                    ((ui.available_width() - 28.0) / 10.5).max(16.0) as usize;
                                 let adv_text = self.tr_wrapped(
                                     &adv_ar_prefixed,
                                     &adv_en_prefixed,
@@ -7290,7 +7289,7 @@ impl TweakToolApp {
                 ),
             ];
 
-            let app_row_max_chars = ((ui.available_width() - 44.0) / 9.5).max(18.0) as usize;
+            let app_row_max_chars = ((ui.available_width() - 48.0) / 11.0).max(16.0) as usize;
             for (app_id, desc_ar, desc_en) in &available_apps {
                 let mut selected = self.apps_selected.contains(*app_id);
                 let ar_line = format!("{} - {}", app_id, desc_ar);

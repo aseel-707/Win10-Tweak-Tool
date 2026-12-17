@@ -1276,30 +1276,15 @@ fn render_diffs_tab(
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for op in &report.uncovered_operations {
-                            if let Some((key, desc)) = op.split_once(':') {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("{}:", key.trim()))
-                                            .monospace()
-                                            .strong()
-                                            .size(12.0)
-                                            .color(palette.warn_text),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(desc.trim())
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(palette.muted_text),
-                                    );
-                                });
-                            } else {
-                                ui.label(
+                            ui.add(
+                                egui::Label::new(
                                     egui::RichText::new(op)
                                         .monospace()
                                         .size(12.0)
                                         .color(palette.muted_text),
-                                );
-                            }
+                                )
+                                .wrap(),
+                            );
                         }
                     });
             }
