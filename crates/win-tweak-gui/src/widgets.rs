@@ -5,8 +5,10 @@ use eframe::egui;
 
 use crate::bidi::LocalizedText;
 
-/// Sets the BCP-47 language tag (e.g. `"ar"` or `"en"`) on the root AccessKit node.
+/// Sets the BCP-47 language tag (e.g. `"ar"` or `"en"`) on the root AccessKit node
+/// and synchronizes the active layout direction in `egui::Context`.
 pub fn set_root_language(ctx: &egui::Context, language: &str) {
+    crate::layout::set_rtl(ctx, language == "ar");
     ctx.accesskit_node_builder(egui::accesskit_root_id(), |builder| {
         builder.set_language(language.to_owned());
     });
@@ -235,11 +237,8 @@ pub fn localized_checkbox_with_description(
     text: &LocalizedText,
     description: Option<&str>,
 ) -> egui::Response {
-    let response = if enabled {
-        ui.checkbox(checked, text.visual())
-    } else {
-        ui.add_enabled(false, egui::Checkbox::new(checked, text.visual()))
-    };
+    let rtl = crate::layout::is_rtl(ui.ctx());
+    let response = crate::layout::directional_checkbox(ui, enabled, checked, text.visual(), rtl);
     apply_logical_accessibility_and_copy(
         ui,
         &response,
@@ -983,5 +982,92 @@ mod tests {
             );
             assert!(!contains_presentation_forms(expected));
         }
+    }
+
+    #[test]
+    fn test_localized_checkbox_rtl_places_box_on_right_with_logical_a11y() {
+        use egui::accesskit::Role;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        let chk_text = LocalizedText::shaped("تعطيل القياس عن بُعد");
+        let desc = "[آمن] [قابل للتراجع] — يقلل جمع البيانات";
+        let mut checked = true;
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 200.0),
+            )),
+            ..Default::default()
+        };
+
+        let out = ctx.run(raw_input, |ctx| {
+            set_root_language(ctx, "ar");
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::layout::horizontal_dir(ui, true, |ui| {
+                    localized_checkbox_with_description(
+                        ui,
+                        true,
+                        &mut checked,
+                        &chk_text,
+                        Some(desc),
+                    );
+                });
+            });
+        });
+
+        let mut text_rects = Vec::new();
+        let mut box_rects = Vec::new();
+        fn collect(shape: &egui::Shape, texts: &mut Vec<egui::Rect>, rects: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(ts) => texts.push(ts.visual_bounding_rect()),
+                egui::Shape::Rect(rs) => rects.push(rs.rect),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, texts, rects);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut text_rects, &mut box_rects);
+        }
+
+        let text_rect = text_rects
+            .first()
+            .copied()
+            .expect("Arabic checkbox label must be rendered");
+        let icon_rect = box_rects
+            .iter()
+            .copied()
+            .find(|r| r.width() <= 24.0 && r.height() <= 24.0)
+            .expect("RTL checkbox box must be rendered");
+        assert!(
+            icon_rect.min.x >= text_rect.max.x - 1.0,
+            "Arabic checkbox square ({:?}) must sit to the right of its label ({:?})",
+            icon_rect,
+            text_rect
+        );
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update must be emitted");
+        let (_, cb_node) = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::CheckBox)
+            .expect("CheckBox node must exist in AccessKit tree");
+        assert_eq!(cb_node.name(), Some(chk_text.logical()));
+        assert_eq!(cb_node.description(), Some(desc));
+        assert!(!contains_presentation_forms(
+            cb_node.name().unwrap_or_default()
+        ));
+        assert!(!contains_presentation_forms(
+            cb_node.description().unwrap_or_default()
+        ));
     }
 }

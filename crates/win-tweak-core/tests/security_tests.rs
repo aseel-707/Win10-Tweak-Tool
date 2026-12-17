@@ -724,6 +724,147 @@ fn test_handle_based_deletion_blocks_directory_replaced_with_junction() {
 }
 
 #[test]
+fn test_handle_based_deletion_blocks_nested_targets_and_traversal_beneath_ancestor_junction() {
+    use std::path::Path;
+    use win_tweak_core::cleaner::{safe_delete_dir_via_handle, safe_delete_file_via_handle};
+
+    let tmp = tempdir().unwrap();
+    let outside_vault = tmp.path().join("outside_vault");
+    let outside_nested = outside_vault.join("nested");
+    let outside_empty_leaf = outside_nested.join("empty_leaf_dir");
+    let outside_sibling_empty = outside_vault.join("empty_sibling_dir");
+    fs::create_dir_all(&outside_empty_leaf).unwrap();
+    fs::create_dir_all(&outside_sibling_empty).unwrap();
+
+    let outside_top_file = outside_vault.join("top_secret.txt");
+    let outside_nested_file = outside_nested.join("nested_secret.txt");
+    fs::write(&outside_top_file, "TOP_SECRET").unwrap();
+    fs::write(&outside_nested_file, "NESTED_SECRET").unwrap();
+
+    let cleanup_root = tmp.path().join("cleanup_sandbox");
+    fs::create_dir_all(&cleanup_root).unwrap();
+
+    let ancestor_junction = cleanup_root.join("ancestor_junction");
+    assert!(
+        create_junction(&ancestor_junction, &outside_vault),
+        "Failed to create ancestor junction"
+    );
+
+    // 1. Nested file beneath an intermediate ancestor junction must be rejected with TweakError::Safety
+    let nested_file_via_junction = ancestor_junction.join("nested").join("nested_secret.txt");
+    let file_res = safe_delete_file_via_handle(&nested_file_via_junction);
+    assert!(
+        matches!(file_res, Err(TweakError::Safety(_))),
+        "safe_delete_file_via_handle must reject nested file beneath ancestor junction, got: {:?}",
+        file_res
+    );
+    assert!(
+        outside_nested_file.is_file(),
+        "Outside nested file must remain untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_nested_file).unwrap(),
+        "NESTED_SECRET"
+    );
+
+    // 2. Nested empty directory beneath an intermediate ancestor junction must be rejected with TweakError::Safety
+    let nested_dir_via_junction = ancestor_junction.join("nested").join("empty_leaf_dir");
+    let dir_res = safe_delete_dir_via_handle(&nested_dir_via_junction);
+    assert!(
+        matches!(dir_res, Err(TweakError::Safety(_))),
+        "safe_delete_dir_via_handle must reject nested empty dir beneath ancestor junction, got: {:?}",
+        dir_res
+    );
+    assert!(
+        outside_empty_leaf.is_dir(),
+        "Outside nested empty directory must remain untouched"
+    );
+
+    // 3. '..' traversal beneath an ancestor junction must be rejected for both helpers
+    let traversal_file = ancestor_junction
+        .join("nested")
+        .join("..")
+        .join("top_secret.txt");
+    let traversal_file_res = safe_delete_file_via_handle(&traversal_file);
+    assert!(
+        matches!(traversal_file_res, Err(TweakError::Safety(_))),
+        "safe_delete_file_via_handle must reject '..' traversal beneath junction, got: {:?}",
+        traversal_file_res
+    );
+    assert!(
+        outside_top_file.is_file(),
+        "Outside file targeted via '..' traversal must remain untouched"
+    );
+
+    let traversal_dir = ancestor_junction
+        .join("nested")
+        .join("..")
+        .join("empty_sibling_dir");
+    let traversal_dir_res = safe_delete_dir_via_handle(&traversal_dir);
+    assert!(
+        matches!(traversal_dir_res, Err(TweakError::Safety(_))),
+        "safe_delete_dir_via_handle must reject '..' traversal beneath junction, got: {:?}",
+        traversal_dir_res
+    );
+    assert!(
+        outside_sibling_empty.is_dir(),
+        "Outside directory targeted via '..' traversal must remain untouched"
+    );
+
+    // 4. Relative paths and '.' components must be rejected with TweakError::Safety
+    assert!(matches!(
+        safe_delete_file_via_handle(Path::new("relative_target.txt")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        safe_delete_dir_via_handle(Path::new("relative_dir")),
+        Err(TweakError::Safety(_))
+    ));
+
+    let real_file = cleanup_root.join("real_file.txt");
+    let real_empty_dir = cleanup_root.join("real_empty_dir");
+    fs::write(&real_file, b"ok").unwrap();
+    fs::create_dir_all(&real_empty_dir).unwrap();
+
+    assert!(matches!(
+        safe_delete_file_via_handle(&cleanup_root.join(".").join("real_file.txt")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        safe_delete_dir_via_handle(&cleanup_root.join(".").join("real_empty_dir")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        safe_delete_file_via_handle(&real_file.join(".")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        safe_delete_file_via_handle(Path::new(r"C:\nonexistent_volume_root_guard.tmp")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(real_file.is_file());
+    assert!(real_empty_dir.is_dir());
+
+    // 5. Normal deletions (including dotfiles) under a real directory still succeed and return Ok(true)
+    let hidden_file = cleanup_root.join(".hidden_file");
+    fs::write(&hidden_file, b"ok").unwrap();
+    assert!(matches!(
+        safe_delete_file_via_handle(&hidden_file),
+        Ok(true)
+    ));
+    assert!(!hidden_file.exists());
+    assert!(matches!(safe_delete_file_via_handle(&real_file), Ok(true)));
+    assert!(!real_file.exists());
+    assert!(matches!(
+        safe_delete_dir_via_handle(&real_empty_dir),
+        Ok(true)
+    ));
+    assert!(!real_empty_dir.exists());
+
+    let _ = fs::remove_dir(&ancestor_junction);
+}
+
+#[test]
 fn test_system32_exe_resolver_found_and_not_found() {
     use win_tweak_core::get_system32_exe;
 
