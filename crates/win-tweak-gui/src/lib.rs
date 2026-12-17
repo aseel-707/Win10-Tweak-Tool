@@ -3882,9 +3882,10 @@ impl TweakToolApp {
         }
 
         let lang = self.lang;
+        let palette = self.palette();
         let screen_rect = ctx.screen_rect();
 
-        // Dimmed Dark Obsidian backdrop behind the modal
+        // Dimmed themed backdrop behind the modal
         egui::Area::new(egui::Id::new("batch_results_modal_backdrop"))
             .order(egui::Order::Middle)
             .fixed_pos(screen_rect.min)
@@ -3892,11 +3893,7 @@ impl TweakToolApp {
             .show(ctx, |ui| {
                 let (rect, _response) =
                     ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(12, 14, 17, 178),
-                );
+                ui.painter().rect_filled(rect, 0.0, palette.modal_backdrop);
             });
 
         let applied_count = res.applied_count();
@@ -3912,8 +3909,8 @@ impl TweakToolApp {
 
         let modal_width = (screen_rect.width() - 32.0).clamp(480.0, 760.0);
         let modal_frame = egui::Frame::window(&ctx.style())
-            .fill(egui::Color32::from_rgb(30, 32, 35))
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 74, 66)))
+            .fill(palette.modal_surface)
+            .stroke(egui::Stroke::new(1.0, palette.modal_border))
             .rounding(egui::Rounding::same(8.0))
             .inner_margin(egui::Margin::same(0.0));
 
@@ -3939,16 +3936,14 @@ impl TweakToolApp {
             .show(ctx, |ui| {
                 // Header bar
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(26, 28, 31))
+                    .fill(palette.modal_header_fill)
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let title =
                                 tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
                             localized_label_styled(ui, &title, false, |rt| {
-                                rt.strong()
-                                    .size(16.0)
-                                    .color(egui::Color32::from_rgb(226, 226, 230))
+                                rt.strong().size(16.0).color(palette.text_primary)
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -3956,7 +3951,7 @@ impl TweakToolApp {
                                     let close_text =
                                         LocalizedText::new("✕", raw_text(lang, "إغلاق", "Close"));
                                     if localized_button_styled(ui, &close_text, true, |rt| {
-                                        rt.color(egui::Color32::from_rgb(187, 202, 191))
+                                        rt.color(palette.text_muted)
                                     })
                                     .clicked()
                                     {
@@ -3971,7 +3966,7 @@ impl TweakToolApp {
 
                 // Summary bar
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(30, 32, 35))
+                    .fill(palette.modal_surface)
                     .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -3991,15 +3986,15 @@ impl TweakToolApp {
                                 || format!("{} Skipped", skipped_count),
                             );
                             localized_label_styled(ui, &applied_lbl, false, |rt| {
-                                rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
+                                rt.strong().color(palette.success_fg)
                             });
-                            ui.colored_label(egui::Color32::from_rgb(187, 202, 191), "·");
+                            ui.colored_label(palette.text_muted, "·");
                             localized_label_styled(ui, &failed_lbl, false, |rt| {
-                                rt.strong().color(egui::Color32::from_rgb(255, 179, 173))
+                                rt.strong().color(palette.danger_fg)
                             });
-                            ui.colored_label(egui::Color32::from_rgb(187, 202, 191), "·");
+                            ui.colored_label(palette.text_muted, "·");
                             localized_label_styled(ui, &skipped_lbl, false, |rt| {
-                                rt.strong().color(egui::Color32::from_rgb(255, 185, 95))
+                                rt.strong().color(palette.warning_fg)
                             });
 
                             if let Some(snap_path) = &res.snapshot_path {
@@ -4016,7 +4011,7 @@ impl TweakToolApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         localized_label_styled(ui, &snap_lbl, false, |rt| {
-                                            rt.small().color(egui::Color32::from_rgb(187, 202, 191))
+                                            rt.small().color(palette.text_muted)
                                         });
                                     },
                                 );
@@ -4028,12 +4023,12 @@ impl TweakToolApp {
 
                 // 3-column per-tweak table
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(30, 32, 35))
+                    .fill(palette.modal_surface)
                     .inner_margin(egui::Margin::same(16.0))
                     .show(ui, |ui| {
                         egui::Frame::none()
-                            .fill(egui::Color32::from_rgb(26, 28, 31))
-                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 74, 66)))
+                            .fill(palette.inner_card_fill)
+                            .stroke(egui::Stroke::new(1.0, palette.modal_border))
                             .rounding(egui::Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                             .show(ui, |ui| {
@@ -4058,31 +4053,19 @@ impl TweakToolApp {
                                                     ui,
                                                     &col_tweak,
                                                     false,
-                                                    |rt| {
-                                                        rt.strong().color(egui::Color32::from_rgb(
-                                                            187, 202, 191,
-                                                        ))
-                                                    },
+                                                    |rt| rt.strong().color(palette.text_muted),
                                                 );
                                                 localized_label_styled(
                                                     ui,
                                                     &col_status,
                                                     false,
-                                                    |rt| {
-                                                        rt.strong().color(egui::Color32::from_rgb(
-                                                            187, 202, 191,
-                                                        ))
-                                                    },
+                                                    |rt| rt.strong().color(palette.text_muted),
                                                 );
                                                 localized_label_styled(
                                                     ui,
                                                     &col_details,
                                                     false,
-                                                    |rt| {
-                                                        rt.strong().color(egui::Color32::from_rgb(
-                                                            187, 202, 191,
-                                                        ))
-                                                    },
+                                                    |rt| rt.strong().color(palette.text_muted),
                                                 );
                                                 ui.end_row();
 
@@ -4100,11 +4083,7 @@ impl TweakToolApp {
                                                         &tweak_name,
                                                         false,
                                                         |rt| {
-                                                            rt.strong().color(
-                                                                egui::Color32::from_rgb(
-                                                                    226, 226, 230,
-                                                                ),
-                                                            )
+                                                            rt.strong().color(palette.text_primary)
                                                         },
                                                     );
 
@@ -4114,32 +4093,38 @@ impl TweakToolApp {
                                                     {
                                                         BatchItemStatus::Applied => (
                                                             tr_text(lang, "تم التطبيق", "Applied"),
-                                                            egui::Color32::from_rgb(78, 222, 163),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                16, 185, 129, 38,
+                                                            palette.success_fg,
+                                                            ThemePalette::tint(
+                                                                palette.success_fg,
+                                                                36,
                                                             ),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                78, 222, 163, 77,
+                                                            ThemePalette::tint(
+                                                                palette.success_fg,
+                                                                96,
                                                             ),
                                                         ),
                                                         BatchItemStatus::Failed => (
                                                             tr_text(lang, "فشل", "Failed"),
-                                                            egui::Color32::from_rgb(255, 179, 173),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                147, 0, 10, 77,
+                                                            palette.danger_fg,
+                                                            ThemePalette::tint(
+                                                                palette.danger_fg,
+                                                                36,
                                                             ),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                255, 179, 173, 102,
+                                                            ThemePalette::tint(
+                                                                palette.danger_fg,
+                                                                96,
                                                             ),
                                                         ),
                                                         BatchItemStatus::Skipped => (
                                                             tr_text(lang, "تم التخطي", "Skipped"),
-                                                            egui::Color32::from_rgb(255, 185, 95),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                238, 152, 0, 38,
+                                                            palette.warning_fg,
+                                                            ThemePalette::tint(
+                                                                palette.warning_fg,
+                                                                36,
                                                             ),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                255, 185, 95, 77,
+                                                            ThemePalette::tint(
+                                                                palette.warning_fg,
+                                                                96,
                                                             ),
                                                         ),
                                                     };
@@ -4161,34 +4146,33 @@ impl TweakToolApp {
                                                         });
 
                                                     // Details column
-                                                    let (detail_text, detail_color) = match item
-                                                        .status
-                                                    {
-                                                        BatchItemStatus::Applied => (
-                                                            tr_text_wrapped(
-                                                                lang,
-                                                                "تم التطبيق بنجاح",
-                                                                "Applied successfully",
-                                                                detail_max_chars,
+                                                    let (detail_text, detail_color) =
+                                                        match item.status {
+                                                            BatchItemStatus::Applied => (
+                                                                tr_text_wrapped(
+                                                                    lang,
+                                                                    "تم التطبيق بنجاح",
+                                                                    "Applied successfully",
+                                                                    detail_max_chars,
+                                                                ),
+                                                                palette.text_muted,
                                                             ),
-                                                            egui::Color32::from_rgb(187, 202, 191),
-                                                        ),
-                                                        BatchItemStatus::Failed => (
-                                                            LocalizedText::plain(
-                                                                item.message.clone(),
+                                                            BatchItemStatus::Failed => (
+                                                                LocalizedText::plain(
+                                                                    item.message.clone(),
+                                                                ),
+                                                                palette.danger_fg,
                                                             ),
-                                                            egui::Color32::from_rgb(255, 179, 173),
-                                                        ),
-                                                        BatchItemStatus::Skipped => (
-                                                            tr_text_wrapped(
-                                                                lang,
-                                                                "تم التخطي بعد فشل سابق",
-                                                                &item.message,
-                                                                detail_max_chars,
+                                                            BatchItemStatus::Skipped => (
+                                                                tr_text_wrapped(
+                                                                    lang,
+                                                                    "تم التخطي بعد فشل سابق",
+                                                                    &item.message,
+                                                                    detail_max_chars,
+                                                                ),
+                                                                palette.text_muted,
                                                             ),
-                                                            egui::Color32::from_rgb(187, 202, 191),
-                                                        ),
-                                                    };
+                                                        };
 
                                                     ui.scope(|ui| {
                                                         ui.set_max_width(detail_col_width);
@@ -4211,7 +4195,7 @@ impl TweakToolApp {
 
                 // Footer action bar
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(26, 28, 31))
+                    .fill(palette.modal_header_fill)
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -4221,7 +4205,7 @@ impl TweakToolApp {
                                 tr_text(lang, "📋 نسخ تقرير التشخيص", "📋 Copy Diagnostic Report")
                             };
                             if localized_button_styled(ui, &copy_label, true, |rt| {
-                                rt.color(egui::Color32::from_rgb(226, 226, 230))
+                                rt.color(palette.text_primary)
                             })
                             .clicked()
                             {
@@ -4238,7 +4222,7 @@ impl TweakToolApp {
                                         || format!("Retry Remaining ({})", retry_count),
                                     );
                                     if localized_button_styled(ui, &retry_label, can_retry, |rt| {
-                                        rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
+                                        rt.strong().color(palette.success_fg)
                                     })
                                     .clicked()
                                     {
@@ -4255,7 +4239,7 @@ impl TweakToolApp {
                                         ui,
                                         &rollback_label,
                                         can_rollback,
-                                        |rt| rt.color(egui::Color32::from_rgb(255, 179, 173)),
+                                        |rt| rt.color(palette.danger_fg),
                                     )
                                     .clicked()
                                     {
@@ -5557,6 +5541,7 @@ impl TweakToolApp {
 
     fn format_live_badge(
         lang: AppLang,
+        palette: &ThemePalette,
         state: Option<&TweakLiveState>,
         apply_block: Option<&(WriteBlockCause, String)>,
         probing: bool,
@@ -5567,7 +5552,7 @@ impl TweakToolApp {
                 || format!("محظور ({})", cause.short_label_ar()),
                 || format!("Blocked ({})", cause.short_label_en()),
             );
-            return (lbl, egui::Color32::from_rgb(239, 68, 68));
+            return (lbl, palette.danger_fg);
         }
 
         let Some(st) = state else {
@@ -5576,7 +5561,7 @@ impl TweakToolApp {
             } else {
                 tr_text(lang, "غير مفحوص", "Not Scanned")
             };
-            return (lbl, egui::Color32::from_rgb(148, 163, 184));
+            return (lbl, palette.text_muted);
         };
 
         let scope = st.scope.as_label();
@@ -5587,7 +5572,7 @@ impl TweakToolApp {
                     || format!("نشط ({})", scope),
                     || format!("Active ({})", scope),
                 ),
-                egui::Color32::from_rgb(16, 185, 129),
+                palette.success_fg,
             ),
             TweakLiveStatus::Partial => (
                 tr_text_lazy(
@@ -5595,7 +5580,7 @@ impl TweakToolApp {
                     || format!("جزئي ({}/{})", st.matched_checks, st.total_checks),
                     || format!("Partial ({}/{} keys)", st.matched_checks, st.total_checks),
                 ),
-                egui::Color32::from_rgb(245, 158, 11),
+                palette.warning_fg,
             ),
             TweakLiveStatus::Inactive => (
                 tr_text_lazy(
@@ -5603,12 +5588,11 @@ impl TweakToolApp {
                     || format!("غير نشط ({})", scope),
                     || format!("Inactive ({})", scope),
                 ),
-                egui::Color32::from_rgb(148, 163, 184),
+                palette.text_muted,
             ),
-            TweakLiveStatus::ActionOnly => (
-                tr_text(lang, "إجراء فوري", "Action Only"),
-                egui::Color32::from_rgb(56, 189, 248),
-            ),
+            TweakLiveStatus::ActionOnly => {
+                (tr_text(lang, "إجراء فوري", "Action Only"), palette.info_fg)
+            }
             TweakLiveStatus::Blocked => {
                 let cause = st
                     .block_cause
@@ -5619,13 +5603,10 @@ impl TweakToolApp {
                         || format!("محظور ({})", cause.short_label_ar()),
                         || format!("Blocked ({})", cause.short_label_en()),
                     ),
-                    egui::Color32::from_rgb(239, 68, 68),
+                    palette.danger_fg,
                 )
             }
-            TweakLiveStatus::Error => (
-                tr_text(lang, "خطأ فحص", "Probe Error"),
-                egui::Color32::from_rgb(239, 68, 68),
-            ),
+            TweakLiveStatus::Error => (tr_text(lang, "خطأ فحص", "Probe Error"), palette.danger_fg),
         }
     }
 
@@ -5678,10 +5659,12 @@ impl TweakToolApp {
         };
 
         let lang = self.lang;
+        let palette = self.palette();
         let live_state = self.live_states.get(def.key).cloned();
         let apply_block = self.last_apply_blocks.get(def.key).cloned();
         let (live_badge, live_color) = Self::format_live_badge(
             lang,
+            &palette,
             live_state.as_ref(),
             apply_block.as_ref(),
             self.live_state_probing,
@@ -5786,12 +5769,7 @@ impl TweakToolApp {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         ui.spacing_mut().item_spacing.y = 3.0;
 
-                        let live_bg = egui::Color32::from_rgba_unmultiplied(
-                            live_color.r(),
-                            live_color.g(),
-                            live_color.b(),
-                            36,
-                        );
+                        let live_bg = ThemePalette::tint(live_color, 36);
                         let live_frame = egui::Frame::none()
                             .fill(live_bg)
                             .rounding(egui::Rounding::same(10.0))
@@ -9323,6 +9301,7 @@ mod tests {
     fn test_theme_palettes_meet_wcag_aa_contrast() {
         for theme in AppTheme::ALL {
             let p = theme.palette();
+            let visuals = p.to_visuals();
             let surfaces = [
                 ("panel_fill", p.panel_fill),
                 ("window_fill", p.window_fill),
@@ -9330,6 +9309,8 @@ mod tests {
                 ("inner_card_fill", p.inner_card_fill),
                 ("inactive_bg", p.inactive_bg),
                 ("hovered_bg", p.hovered_bg),
+                ("modal_surface", p.modal_surface),
+                ("modal_header_fill", p.modal_header_fill),
             ];
 
             // WCAG 2.2 AA 1.4.3: Normal text >= 4.5:1 across all surfaces
@@ -9358,6 +9339,7 @@ mod tests {
                     ("inactive_border", p.inactive_border),
                     ("hovered_border", p.hovered_border),
                     ("focus_stroke", p.focus_stroke),
+                    ("modal_border", p.modal_border),
                 ] {
                     let ratio = theme::contrast_ratio(stroke_color, bg);
                     assert!(
@@ -9379,6 +9361,163 @@ mod tests {
                 theme,
                 active_ratio
             );
+
+            // WCAG 2.2 AA 1.4.11 / 2.4.11: Selection & active widget focus strokes on active_bg >= 3.0:1
+            let selection_stroke_ratio =
+                theme::contrast_ratio(visuals.selection.stroke.color, visuals.selection.bg_fill);
+            assert!(
+                selection_stroke_ratio >= 3.0,
+                "{:?}: selection.stroke on selection.bg_fill contrast {:.2} < 3.0",
+                theme,
+                selection_stroke_ratio
+            );
+            let active_stroke_ratio = theme::contrast_ratio(
+                visuals.widgets.active.bg_stroke.color,
+                visuals.widgets.active.bg_fill,
+            );
+            assert!(
+                active_stroke_ratio >= 3.0,
+                "{:?}: widgets.active.bg_stroke on widgets.active.bg_fill contrast {:.2} < 3.0",
+                theme,
+                active_stroke_ratio
+            );
+
+            // WCAG 2.2 AA 1.4.3: Modal CTA confirmation buttons >= 4.5:1
+            let primary_cta_ratio = theme::contrast_ratio(p.primary_btn_fg, p.primary_btn_fill);
+            assert!(
+                primary_cta_ratio >= 4.5,
+                "{:?}: primary_btn_fg on primary_btn_fill contrast {:.2} < 4.5",
+                theme,
+                primary_cta_ratio
+            );
+            let warn_cta_ratio = theme::contrast_ratio(p.warn_btn_fg, p.warn_btn_fill);
+            assert!(
+                warn_cta_ratio >= 4.5,
+                "{:?}: warn_btn_fg on warn_btn_fill contrast {:.2} < 4.5",
+                theme,
+                warn_cta_ratio
+            );
+
+            // WCAG 2.2 AA 1.4.3: Alpha-composited badge pills on panel_fill and card_fill >= 4.5:1
+            for (surface_name, surface) in
+                [("panel_fill", p.panel_fill), ("card_fill", p.card_fill)]
+            {
+                for (fg_name, fg) in [
+                    ("danger_fg", p.danger_fg),
+                    ("success_fg", p.success_fg),
+                    ("warning_fg", p.warning_fg),
+                    ("info_fg", p.info_fg),
+                    ("text_muted", p.text_muted),
+                ] {
+                    for alpha in [36_u8, 40_u8] {
+                        let composited_bg =
+                            theme::composite_over(ThemePalette::tint(fg, alpha), surface);
+                        let ratio = theme::contrast_ratio(fg, composited_bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{:?}: {} on alpha-{} pill over {} contrast {:.2} < 4.5",
+                            theme,
+                            fg_name,
+                            alpha,
+                            surface_name,
+                            ratio
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_format_live_badge_uses_theme_palette_tokens_with_aa_contrast() {
+        let block_cause = (
+            WriteBlockCause::InsufficientPrivileges,
+            "Access denied".to_string(),
+        );
+        let mk_state = |status: TweakLiveStatus| TweakLiveState {
+            key: "telemetry".to_string(),
+            status,
+            scope: win_tweak_core::TweakScope::Hklm,
+            total_checks: 2,
+            matched_checks: 1,
+            mismatched_checks: 1,
+            block_cause: Some(WriteBlockCause::InsufficientPrivileges),
+            detail: None,
+            entries: Vec::new(),
+        };
+
+        for theme in AppTheme::ALL {
+            let p = theme.palette();
+            let cases = [
+                ("apply_block", None, Some(&block_cause), p.danger_fg),
+                ("not_scanned", None, None, p.text_muted),
+                (
+                    "active",
+                    Some(mk_state(TweakLiveStatus::Active)),
+                    None,
+                    p.success_fg,
+                ),
+                (
+                    "partial",
+                    Some(mk_state(TweakLiveStatus::Partial)),
+                    None,
+                    p.warning_fg,
+                ),
+                (
+                    "inactive",
+                    Some(mk_state(TweakLiveStatus::Inactive)),
+                    None,
+                    p.text_muted,
+                ),
+                (
+                    "action_only",
+                    Some(mk_state(TweakLiveStatus::ActionOnly)),
+                    None,
+                    p.info_fg,
+                ),
+                (
+                    "blocked",
+                    Some(mk_state(TweakLiveStatus::Blocked)),
+                    None,
+                    p.danger_fg,
+                ),
+                (
+                    "probe_error",
+                    Some(mk_state(TweakLiveStatus::Error)),
+                    None,
+                    p.danger_fg,
+                ),
+            ];
+
+            for (case_name, state, apply_block, expected_fg) in cases {
+                let (_label, fg) = TweakToolApp::format_live_badge(
+                    AppLang::English,
+                    &p,
+                    state.as_ref(),
+                    apply_block,
+                    false,
+                );
+                assert_eq!(
+                    fg, expected_fg,
+                    "{:?}: format_live_badge({}) must use ThemePalette semantic token",
+                    theme, case_name
+                );
+
+                for (surface_name, surface) in
+                    [("panel_fill", p.panel_fill), ("card_fill", p.card_fill)]
+                {
+                    let composited_bg = theme::composite_over(ThemePalette::tint(fg, 36), surface);
+                    let ratio = theme::contrast_ratio(fg, composited_bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{:?}: live badge '{}' over {} contrast {:.2} < 4.5",
+                        theme,
+                        case_name,
+                        surface_name,
+                        ratio
+                    );
+                }
+            }
         }
     }
 
@@ -9405,10 +9544,11 @@ mod tests {
             assert_eq!(visuals.widgets.active.bg_fill, p.active_bg);
             assert_eq!(visuals.widgets.active.fg_stroke.color, p.active_fg);
             assert_eq!(visuals.widgets.active.bg_stroke.width, 2.0_f32);
-            assert_eq!(visuals.widgets.active.bg_stroke.color, p.focus_stroke);
+            assert_eq!(visuals.widgets.active.bg_stroke.color, p.selection_stroke);
+            assert_eq!(visuals.widgets.open.bg_stroke.color, p.focus_stroke);
             assert_eq!(visuals.selection.bg_fill, p.active_bg);
             assert_eq!(visuals.selection.stroke.width, 2.0_f32);
-            assert_eq!(visuals.selection.stroke.color, p.focus_stroke);
+            assert_eq!(visuals.selection.stroke.color, p.selection_stroke);
         }
     }
 
