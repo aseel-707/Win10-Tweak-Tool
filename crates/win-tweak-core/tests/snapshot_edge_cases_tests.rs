@@ -566,6 +566,137 @@ fn malformed_registry_baselines_are_rejected_before_restore() {
 }
 
 #[test]
+fn unsupported_reg_none_baseline_aborts_set_and_remove_without_mutation() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use win_tweak_core::error::TweakError;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_NONE,
+        REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    struct DisposableRegKey {
+        subpath: String,
+    }
+    impl Drop for DisposableRegKey {
+        fn drop(&mut self) {
+            let sub_w = wide(&self.subpath);
+            unsafe {
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()));
+            }
+        }
+    }
+
+    let subpath = format!(
+        "Software\\WinTweakTest_UnsupportedBaseline_{}",
+        std::process::id()
+    );
+    let _cleanup = DisposableRegKey {
+        subpath: subpath.clone(),
+    };
+    let full_path = format!("HKCU:\\{}", subpath);
+    let val_name = "UnsupportedRegNone";
+    let original_bytes: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF];
+
+    // Create disposable HKCU key and seed a REG_NONE value directly via Win32.
+    {
+        let sub_w = wide(&subpath);
+        let val_w = wide(val_name);
+        let mut hkey = HKEY::default();
+        let err = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub_w.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        assert_eq!(err, ERROR_SUCCESS);
+        let set_err = unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR(val_w.as_ptr()),
+                0,
+                REG_NONE,
+                Some(&original_bytes),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        assert_eq!(set_err, ERROR_SUCCESS);
+    }
+
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let snap_path = journal.start_snapshot(&["reg_none_test".into()]).unwrap();
+    let wal_path = std::path::PathBuf::from(format!("{}.wal", snap_path.display()));
+    journal.set_current_key(Some("reg_none_test".into()));
+
+    // Both set_reg and remove_reg_value must reject the unsupported REG_NONE baseline.
+    let set_err = journal
+        .set_reg(&full_path, val_name, &json!(1u32), "DWord")
+        .unwrap_err();
+    assert!(matches!(set_err, TweakError::Registry(_)));
+
+    let remove_err = journal.remove_reg_value(&full_path, val_name).unwrap_err();
+    assert!(matches!(remove_err, TweakError::Registry(_)));
+
+    // WAL must remain empty.
+    let wal_contents = fs::read_to_string(&wal_path).unwrap();
+    assert!(wal_contents.trim().is_empty());
+
+    // Original REG_NONE value and bytes must still be intact in the disposable key.
+    {
+        let sub_w = wide(&subpath);
+        let val_w = wide(val_name);
+        let mut hkey = HKEY::default();
+        let open_err = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub_w.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        assert_eq!(open_err, ERROR_SUCCESS);
+
+        let mut raw_type = REG_VALUE_TYPE::default();
+        let mut buf = [0u8; 16];
+        let mut len = buf.len() as u32;
+        let query_err = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(val_w.as_ptr()),
+                None,
+                Some(&mut raw_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut len),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        assert_eq!(query_err, ERROR_SUCCESS);
+        assert_eq!(raw_type, REG_NONE);
+        assert_eq!(&buf[..len as usize], &original_bytes);
+    }
+}
+
+#[test]
 fn failed_apply_completion_aborts_transaction_and_preserves_wal_for_restore() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::PathBuf;
