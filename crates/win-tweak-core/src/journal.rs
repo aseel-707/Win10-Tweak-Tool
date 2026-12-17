@@ -241,7 +241,7 @@ fn has_selected_owner(owners: &[String], selected_keys: &HashSet<&str>) -> bool 
 }
 
 fn has_unrestored_owner(owners: &[String], restored_keys: &HashSet<&str>) -> bool {
-    owners.iter().any(|o| !restored_keys.contains(o.as_str()))
+    owners.is_empty() || owners.iter().any(|o| !restored_keys.contains(o.as_str()))
 }
 
 fn check_collection_overlaps<'a, 'b, T, I, FOwners, FFind, FLabel>(
@@ -2424,11 +2424,16 @@ impl Journal {
             }
         }
 
-        if snapshot
-            .options
-            .iter()
-            .all(|o| snapshot.restored_keys.contains(o))
-        {
+        let all_options_restored = if snapshot.options.is_empty() {
+            keys.is_empty()
+        } else {
+            snapshot
+                .options
+                .iter()
+                .all(|o| snapshot.restored_keys.contains(o))
+        };
+
+        if errors.is_empty() && all_options_restored {
             snapshot.status = "Restored".to_string();
         } else if !snapshot.restored_keys.is_empty() {
             snapshot.status = "PartiallyRestored".to_string();
@@ -3162,5 +3167,180 @@ mod power_rollback_tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("DNS restore error for Wi-Fi"));
         assert!(errors[0].contains("Wi-Fi adapter disconnected"));
+    }
+
+    #[test]
+    fn test_has_unrestored_owner_treats_empty_owners_as_unrestored() {
+        let empty_restored: HashSet<&str> = HashSet::new();
+        let restored: HashSet<&str> = HashSet::from(["startup", "telemetry"]);
+
+        assert!(has_unrestored_owner(&[], &empty_restored));
+        assert!(has_unrestored_owner(&[], &restored));
+        assert!(!has_unrestored_owner(&["startup".to_string()], &restored));
+        assert!(has_unrestored_owner(
+            &["startup".to_string(), "other".to_string()],
+            &restored
+        ));
+    }
+
+    #[test]
+    fn test_check_newer_snapshot_overlap_blocks_unowned_entries_unless_newer_restored() {
+        use crate::models::{canonical_registry_id, RegistrySnapshotEntry, TcpGlobalSnapshotEntry};
+
+        let reg_path = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+        let reg_name = "WinTweakTest_UnownedOverlap";
+        let reg_id = canonical_registry_id(reg_path, reg_name);
+
+        let mut older = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["startup".to_string()],
+            ..Default::default()
+        };
+        older.registry.insert(
+            reg_id.clone(),
+            RegistrySnapshotEntry {
+                path: reg_path.to_string(),
+                name: reg_name.to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(1)),
+                owners: vec!["startup".to_string()],
+            },
+        );
+
+        let mut newer = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec![],
+            ..Default::default()
+        };
+        newer.registry.insert(
+            reg_id,
+            RegistrySnapshotEntry {
+                path: reg_path.to_string(),
+                name: reg_name.to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(2)),
+                owners: vec![],
+            },
+        );
+
+        let keys = vec!["startup".to_string()];
+        let selected_keys: HashSet<&str> = HashSet::from(["startup"]);
+
+        let err = Journal::check_newer_snapshot_overlap(
+            &older,
+            &newer,
+            "snapshot_newer.json",
+            &keys,
+            &selected_keys,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Restore newer dependent options first: snapshot_newer.json (Registry)"),
+            "Unexpected error: {err}"
+        );
+
+        // Once the newer snapshot is marked Restored, its unowned entries must not block.
+        let mut newer_restored = newer.clone();
+        newer_restored.status = "Restored".to_string();
+        Journal::check_newer_snapshot_overlap(
+            &older,
+            &newer_restored,
+            "snapshot_newer.json",
+            &keys,
+            &selected_keys,
+        )
+        .unwrap();
+
+        // Also verify unowned TCP and Power entries block selective restore of overlapping older entries.
+        let older_tcp = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["tcp_opt".to_string()],
+            tcp: Some(TcpGlobalSnapshotEntry {
+                autotuninglevel: "normal".to_string(),
+                ecncapability: "disabled".to_string(),
+                rss: "enabled".to_string(),
+                congestionprovider: "default".to_string(),
+                owners: vec!["tcp_opt".to_string()],
+            }),
+            ..Default::default()
+        };
+        let newer_tcp = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec![],
+            tcp: Some(TcpGlobalSnapshotEntry {
+                autotuninglevel: "disabled".to_string(),
+                ecncapability: "disabled".to_string(),
+                rss: "enabled".to_string(),
+                congestionprovider: "default".to_string(),
+                owners: vec![],
+            }),
+            ..Default::default()
+        };
+        let tcp_keys = vec!["tcp_opt".to_string()];
+        let tcp_selected: HashSet<&str> = HashSet::from(["tcp_opt"]);
+        let tcp_err = Journal::check_newer_snapshot_overlap(
+            &older_tcp,
+            &newer_tcp,
+            "snapshot_newer_tcp.json",
+            &tcp_keys,
+            &tcp_selected,
+        )
+        .unwrap_err();
+        assert!(
+            tcp_err
+                .to_string()
+                .contains("Restore newer dependent options first: snapshot_newer_tcp.json (TCP Global Settings)"),
+            "Unexpected TCP error: {tcp_err}"
+        );
+
+        let older_power = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["cpu_unpark".to_string()],
+            power: Some(PowerSnapshot {
+                scheme: SCHEME_A.to_string(),
+                created_schemes: vec![],
+                settings: IndexMap::new(),
+                owners: vec!["cpu_unpark".to_string()],
+            }),
+            ..Default::default()
+        };
+        let newer_power = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec![],
+            power: Some(PowerSnapshot {
+                scheme: SCHEME_A.to_string(),
+                created_schemes: vec![],
+                settings: IndexMap::new(),
+                owners: vec![],
+            }),
+            ..Default::default()
+        };
+        let power_keys = vec!["cpu_unpark".to_string()];
+        let power_selected: HashSet<&str> = HashSet::from(["cpu_unpark"]);
+        let power_err = Journal::check_newer_snapshot_overlap(
+            &older_power,
+            &newer_power,
+            "snapshot_newer_power.json",
+            &power_keys,
+            &power_selected,
+        )
+        .unwrap_err();
+        assert!(
+            power_err
+                .to_string()
+                .contains("Restore newer dependent options first: snapshot_newer_power.json (Power policy changes)"),
+            "Unexpected Power error: {power_err}"
+        );
     }
 }
