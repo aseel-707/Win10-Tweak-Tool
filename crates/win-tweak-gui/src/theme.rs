@@ -3,8 +3,47 @@
 //! All GUI surfaces, text states, interactive widget states, focus strokes, and
 //! semantic status indicators derive from [`ThemePalette`] via [`AppTheme::palette`].
 
+use std::collections::BTreeMap;
+
 use eframe::egui;
 use serde::{Deserialize, Serialize};
+
+/// Named Fluent type ramp style keys registered in `egui::Style::text_styles`.
+pub const TEXT_STYLE_TITLE: &str = "fluent_title";
+pub const TEXT_STYLE_SUBTITLE: &str = "fluent_subtitle";
+pub const TEXT_STYLE_SECTION: &str = "fluent_section";
+pub const TEXT_STYLE_CAPTION: &str = "fluent_caption";
+pub const TEXT_STYLE_MONO_SMALL: &str = "fluent_mono_small";
+
+/// Returns an `egui::TextStyle::Name` handle for one of the centralized Fluent styles.
+#[inline]
+pub fn named_text_style(name: &'static str) -> egui::TextStyle {
+    egui::TextStyle::Name(name.into())
+}
+
+/// Visual state of a tweak card used to differentiate queued, active, blocked, and idle states.
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
+pub enum CardVisualState {
+    #[default]
+    Idle,
+    Queued,
+    Active,
+    Blocked,
+}
+
+/// Opaque sRGB interpolation between `base` and `accent` using an 8-bit blend factor (`0..=255`).
+///
+/// Producing an opaque `Color32` ensures identical contrast under both gamma-byte and linear
+/// `egui-wgpu` framebuffer compositing paths.
+#[inline]
+pub const fn blend_srgb(base: egui::Color32, accent: egui::Color32, alpha: u8) -> egui::Color32 {
+    let a = alpha as u16;
+    let inv = 255_u16 - a;
+    let r = ((base.r() as u16 * inv + accent.r() as u16 * a + 127) / 255) as u8;
+    let g = ((base.g() as u16 * inv + accent.g() as u16 * a + 127) / 255) as u8;
+    let b = ((base.b() as u16 * inv + accent.b() as u16 * a + 127) / 255) as u8;
+    egui::Color32::from_rgb(r, g, b)
+}
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum AppTheme {
@@ -308,6 +347,43 @@ impl ThemePalette {
         visuals
     }
 
+    /// Builds the centralized Fluent type ramp for `egui::Style::text_styles`.
+    pub fn text_styles() -> BTreeMap<egui::TextStyle, egui::FontId> {
+        BTreeMap::from([
+            (egui::TextStyle::Heading, egui::FontId::proportional(17.0)),
+            (egui::TextStyle::Body, egui::FontId::proportional(14.0)),
+            (egui::TextStyle::Button, egui::FontId::proportional(13.5)),
+            (egui::TextStyle::Small, egui::FontId::proportional(12.0)),
+            (egui::TextStyle::Monospace, egui::FontId::monospace(12.0)),
+            (
+                named_text_style(TEXT_STYLE_TITLE),
+                egui::FontId::proportional(17.0),
+            ),
+            (
+                named_text_style(TEXT_STYLE_SUBTITLE),
+                egui::FontId::proportional(16.0),
+            ),
+            (
+                named_text_style(TEXT_STYLE_SECTION),
+                egui::FontId::proportional(14.5),
+            ),
+            (
+                named_text_style(TEXT_STYLE_CAPTION),
+                egui::FontId::proportional(11.5),
+            ),
+            (
+                named_text_style(TEXT_STYLE_MONO_SMALL),
+                egui::FontId::monospace(11.5),
+            ),
+        ])
+    }
+
+    /// Applies both the palette visuals and the centralized Fluent type ramp to an `egui::Style`.
+    pub fn apply_to_style(&self, style: &mut egui::Style) {
+        style.visuals = self.to_visuals();
+        style.text_styles = Self::text_styles();
+    }
+
     /// Standard themed card container frame.
     pub fn card_frame(&self, style: &egui::Style) -> egui::Frame {
         egui::Frame::group(style)
@@ -315,6 +391,65 @@ impl ThemePalette {
             .fill(self.card_fill)
             .stroke(egui::Stroke::new(1.0_f32, self.inactive_border))
             .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+    }
+
+    /// Returns `(fill, border_color, border_width)` for a tweak card in the given visual state.
+    pub const fn card_surface_colors(
+        &self,
+        state: CardVisualState,
+    ) -> (egui::Color32, egui::Color32, f32) {
+        match state {
+            CardVisualState::Idle => (self.card_fill, self.inactive_border, 1.0),
+            CardVisualState::Queued => (
+                blend_srgb(self.card_fill, self.info_fg, 22),
+                self.info_fg,
+                1.5,
+            ),
+            CardVisualState::Active => (
+                blend_srgb(self.card_fill, self.success_fg, 22),
+                self.success_fg,
+                1.5,
+            ),
+            CardVisualState::Blocked => (
+                blend_srgb(self.card_fill, self.danger_fg, 26),
+                self.danger_fg,
+                1.5,
+            ),
+        }
+    }
+
+    /// Tint an opaque badge against its actual card surface.
+    pub fn card_badge_fill(&self, state: CardVisualState, fg: egui::Color32) -> egui::Color32 {
+        let surface = self.card_surface_colors(state).0;
+        let tinted = blend_srgb(surface, fg, 24);
+        if contrast_ratio(fg, tinted) >= 4.5 {
+            tinted
+        } else {
+            surface
+        }
+    }
+
+    /// Elevated tweak card container frame varied by queued, active, blocked, or idle state.
+    pub fn card_frame_for_state(&self, style: &egui::Style, state: CardVisualState) -> egui::Frame {
+        let (fill, border_color, border_width) = self.card_surface_colors(state);
+        self.card_frame(style)
+            .fill(fill)
+            .stroke(egui::Stroke::new(border_width, border_color))
+    }
+
+    /// Subtle opaque surface fill for the active sidebar navigation tab.
+    pub const fn nav_tab_active_fill(&self) -> egui::Color32 {
+        blend_srgb(self.panel_fill, self.active_bg, 34)
+    }
+
+    /// Distinct warning button surface fill derived from `inactive_bg` and `warning_fg`.
+    pub const fn warning_button_fill(&self) -> egui::Color32 {
+        blend_srgb(self.inactive_bg, self.warning_fg, 30)
+    }
+
+    /// Distinct hovered warning button surface fill derived from `hovered_bg` and `warning_fg`.
+    pub const fn warning_button_hovered_fill(&self) -> egui::Color32 {
+        blend_srgb(self.hovered_bg, self.warning_fg, 42)
     }
 
     /// Nested themed inner card frame.
