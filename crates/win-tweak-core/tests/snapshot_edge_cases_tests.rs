@@ -319,10 +319,23 @@ fn dry_run_restore_does_not_write_snapshot_or_create_a_lock() {
     let journal = Journal::new(Some(snap_dir.clone())).unwrap();
     journal.set_dry_run(true);
     let path = snap_dir.join("snapshot_preview.json");
-    let snapshot = Snapshot {
+    let mut snapshot = Snapshot {
         options: vec!["preview".into()],
         ..Default::default()
     };
+    snapshot.registry.insert(
+        r"hkcu:\software\microsoft\windows\currentversion\run_disabled|wintweaktest_dryrunpreview"
+            .to_string(),
+        win_tweak_core::models::RegistrySnapshotEntry {
+            path: r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled".to_string(),
+            name: "WinTweakTest_DryRunPreview".to_string(),
+            key_existed: true,
+            exists: false,
+            kind: None,
+            value: None,
+            owners: vec!["preview".into()],
+        },
+    );
     let original = serde_json::to_vec(&snapshot).unwrap();
     fs::write(&path, &original).unwrap();
     journal.restore_snapshot(&path, &[]).unwrap();

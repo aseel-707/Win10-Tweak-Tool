@@ -842,11 +842,24 @@ fn test_revert_blocked_by_corrupt_newer_snapshot() {
     let older_path = snap_dir.join("snapshot_20260101_000001.json");
     let newer_corrupt_path = snap_dir.join("snapshot_20260102_000001.json");
 
-    let older = win_tweak_core::models::Snapshot {
+    let mut older = win_tweak_core::models::Snapshot {
         status: "Completed".to_string(),
         options: vec!["older_opt".to_string()],
         ..win_tweak_core::models::Snapshot::default()
     };
+    older.registry.insert(
+        r"hkcu:\software\microsoft\windows\currentversion\run_disabled|wintweaktest_corruptnewer"
+            .to_string(),
+        win_tweak_core::models::RegistrySnapshotEntry {
+            path: r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled".to_string(),
+            name: "WinTweakTest_CorruptNewer".to_string(),
+            key_existed: true,
+            exists: false,
+            kind: None,
+            value: None,
+            owners: vec!["older_opt".to_string()],
+        },
+    );
     std::fs::write(&older_path, serde_json::to_string_pretty(&older).unwrap()).unwrap();
     std::fs::write(&newer_corrupt_path, "{ not valid json !!!").unwrap();
 
