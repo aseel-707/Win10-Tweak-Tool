@@ -346,8 +346,8 @@ fn test_journal_service_and_bcd_snapshot_capture() {
         .unwrap();
     journal.set_current_key(Some("svc_bcd_opt".to_string()));
 
-    // Capture service state (LanmanServer is standard on all Windows)
-    let svc_res = journal.save_service_original_state("LanmanServer");
+    // Capture service state using an allowlisted catalog service
+    let svc_res = journal.save_service_original_state("WerSvc");
     assert!(svc_res.is_ok());
 
     // Capture BCD state (requires elevation to query bcdedit)
@@ -368,10 +368,14 @@ fn test_journal_service_and_bcd_snapshot_capture() {
     let content = std::fs::read_to_string(&snap_path).unwrap();
     let snap: win_tweak_core::models::Snapshot = serde_json::from_str(&content).unwrap();
 
-    assert!(snap.services.contains_key("LanmanServer"));
-    let svc_entry = &snap.services["LanmanServer"];
-    assert_eq!(svc_entry.name, "LanmanServer");
+    assert!(snap.services.contains_key("WerSvc"));
+    let svc_entry = &snap.services["WerSvc"];
+    assert_eq!(svc_entry.name, "WerSvc");
     assert!(svc_entry.owners.contains(&"svc_bcd_opt".to_string()));
+    assert!(
+        Journal::validate_snapshot_for_restore(&snap, &[]).is_ok(),
+        "Snapshot captured via save_service_original_state must pass restore validation"
+    );
 
     if win_tweak_core::is_elevated() {
         assert!(snap.bcd.contains_key("disabledynamictick"));
