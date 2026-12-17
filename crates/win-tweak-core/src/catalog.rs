@@ -803,7 +803,7 @@ static CATALOG: &[TweakDefinition] = &[
         key: "storage_latency",
         name_ar: "تحسين زمن استجابة أقراص SSD / NVMe",
         name_en: "Optimize Storage Latency",
-        reversible: false,
+        reversible: true,
         gui_only: false,
         risk_tier: RiskTier::Caution,
         requires_restart: false,
@@ -819,6 +819,10 @@ static CATALOG: &[TweakDefinition] = &[
                 "DWord",
             )?;
             if !j.is_dry_run() {
+                j.save_registry_original_state(
+                    "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+                    "DisableDeleteNotification",
+                )?;
                 let fsutil = crate::get_system32_exe("fsutil.exe")?;
                 let status = std::process::Command::new(fsutil)
                     .args(["behavior", "set", "DisableDeleteNotify", "0"])
