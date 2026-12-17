@@ -16,7 +16,7 @@ use crate::widgets::{
     localized_label_styled, localized_strong, localized_tab, localized_text_edit_singleline,
     localized_wrapped_label_styled,
 };
-use crate::{raw_text, tr_text, tr_text_lazy, AppLang, AppTheme};
+use crate::{raw_text, tr_text, tr_text_lazy, AppLang, AppTheme, ThemePalette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReviewModalTab {
@@ -130,6 +130,8 @@ pub(crate) struct ModalPalette {
     pub(crate) proposed_border: egui::Color32,
     pub(crate) primary_btn_fill: egui::Color32,
     pub(crate) primary_btn_text: egui::Color32,
+    pub(crate) warn_btn_fill: egui::Color32,
+    pub(crate) warn_btn_text: egui::Color32,
     pub(crate) card_fill: egui::Color32,
     pub(crate) inner_card_fill: egui::Color32,
 }
@@ -151,28 +153,25 @@ fn sub_card_frame(palette: ModalPalette) -> egui::Frame {
 
 pub(crate) fn modal_palette(theme: AppTheme) -> ModalPalette {
     let p = theme.palette();
-    let backdrop_alpha = match theme {
-        AppTheme::DarkObsidian => 195,
-        AppTheme::MidnightOled => 215,
-        AppTheme::CyberNeon => 205,
-    };
     ModalPalette {
-        backdrop: crate::theme::ThemePalette::tint(p.panel_fill, backdrop_alpha),
-        header_fill: p.panel_fill,
-        border: p.inactive_border,
+        backdrop: p.modal_backdrop,
+        header_fill: p.modal_header_fill,
+        border: p.modal_border,
         accent_primary: p.success_fg,
         accent_secondary: p.info_fg,
         muted_text: p.text_muted,
         warn_text: p.warning_fg,
-        warn_fill: crate::theme::ThemePalette::tint(p.warning_fg, 28),
+        warn_fill: ThemePalette::tint(p.warning_fg, 28),
         warn_border: p.warning_fg,
         error_text: p.danger_fg,
-        error_fill: crate::theme::ThemePalette::tint(p.danger_fg, 30),
+        error_fill: ThemePalette::tint(p.danger_fg, 30),
         error_border: p.danger_fg,
-        proposed_fill: crate::theme::ThemePalette::tint(p.success_fg, 32),
+        proposed_fill: ThemePalette::tint(p.success_fg, 32),
         proposed_border: p.success_fg,
-        primary_btn_fill: p.active_bg,
-        primary_btn_text: p.active_fg,
+        primary_btn_fill: p.primary_btn_fill,
+        primary_btn_text: p.primary_btn_fg,
+        warn_btn_fill: p.warn_btn_fill,
+        warn_btn_text: p.warn_btn_fg,
         card_fill: p.card_fill,
         inner_card_fill: p.inner_card_fill,
     }
@@ -1361,8 +1360,8 @@ fn render_restore_confirm_window(
                                         ui,
                                         &confirm_label,
                                         true,
-                                        Some(palette.warn_border),
-                                        |rt| rt.strong().color(palette.primary_btn_text),
+                                        Some(palette.warn_btn_fill),
+                                        |rt| rt.strong().color(palette.warn_btn_text),
                                     )
                                 } else {
                                     localized_button_styled(ui, &confirm_label, false, |rt| {
