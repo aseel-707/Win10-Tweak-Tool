@@ -4,7 +4,7 @@ use tempfile::tempdir;
 use win_tweak_core::{
     error::TweakError,
     journal::Journal,
-    models::Snapshot,
+    models::{canonical_registry_id, RegistrySnapshotEntry, Snapshot},
     operations::invoke_tweak_batch_with_applier,
     startup::{set_startup_program_state_with_dir, StartupProgram},
 };
@@ -906,6 +906,127 @@ fn historical_empty_error_snapshot_with_lingering_key_does_not_block_targeted_or
             .unwrap();
         assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"demo");
         assert!(!t.path().join("demo.lnk.disabled").exists());
+    }
+}
+
+#[test]
+fn failed_full_restore_of_empty_options_snapshot_is_not_marked_restored() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+    let p = j.start_snapshot(&[]).unwrap();
+    j.record_file_move(
+        t.path().join("demo.lnk").to_str().unwrap(),
+        t.path().join("demo.lnk.disabled").to_str().unwrap(),
+    )
+    .unwrap();
+    j.complete_snapshot("Completed", &[]).unwrap();
+
+    // Neither file exists, so full restore must fail and must NOT mark the snapshot Restored.
+    let result = j.restore_snapshot_with_startup_dir(&p, &[], t.path());
+    assert!(result.is_err());
+
+    let snap = Journal::read_json_snapshot(&p).unwrap();
+    assert_eq!(snap.status, "Completed");
+    assert!(snap.restored_keys.is_empty());
+
+    // Once the disabled file is present, a subsequent full restore succeeds and marks Restored.
+    fs::write(t.path().join("demo.lnk.disabled"), b"sample").unwrap();
+    j.restore_snapshot_with_startup_dir(&p, &[], t.path())
+        .unwrap();
+    let restored_snap = Journal::read_json_snapshot(&p).unwrap();
+    assert_eq!(restored_snap.status, "Restored");
+    assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"sample");
+}
+
+#[test]
+fn selective_restore_of_empty_options_snapshot_is_not_marked_restored() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+    let p = j.start_snapshot(&[]).unwrap();
+    j.record_file_move(
+        t.path().join("demo.lnk").to_str().unwrap(),
+        t.path().join("demo.lnk.disabled").to_str().unwrap(),
+    )
+    .unwrap();
+    j.complete_snapshot("Completed", &[]).unwrap();
+
+    let backup = t.path().join("demo.lnk.disabled");
+    fs::write(&backup, b"sample").unwrap();
+
+    let result = j.restore_snapshot_with_startup_dir(&p, &["startup".into()], t.path());
+    assert!(result.is_err());
+    assert!(backup.exists());
+    assert!(!t.path().join("demo.lnk").exists());
+
+    let snap = Journal::read_json_snapshot(&p).unwrap();
+    assert_eq!(snap.status, "Completed");
+    assert!(snap.restored_keys.is_empty());
+}
+
+#[test]
+fn selective_restore_blocked_by_newer_unowned_entry() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+
+    let reg_path = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let reg_name = "WinTweakTest_UnownedOverlap";
+    let reg_id = canonical_registry_id(reg_path, reg_name);
+
+    let mut older = Snapshot {
+        version: 3,
+        status: "Completed".to_string(),
+        options: vec!["startup".to_string()],
+        ..Default::default()
+    };
+    older.registry.insert(
+        reg_id.clone(),
+        RegistrySnapshotEntry {
+            path: reg_path.to_string(),
+            name: reg_name.to_string(),
+            key_existed: true,
+            exists: true,
+            kind: Some("DWord".to_string()),
+            value: Some(serde_json::json!(1)),
+            owners: vec!["startup".to_string()],
+        },
+    );
+
+    let mut newer = Snapshot {
+        version: 3,
+        status: "Completed".to_string(),
+        options: vec![],
+        ..Default::default()
+    };
+    newer.registry.insert(
+        reg_id,
+        RegistrySnapshotEntry {
+            path: reg_path.to_string(),
+            name: reg_name.to_string(),
+            key_existed: true,
+            exists: true,
+            kind: Some("DWord".to_string()),
+            value: Some(serde_json::json!(2)),
+            owners: vec![],
+        },
+    );
+
+    let older_path = j.snapshot_dir().join("snapshot_20260101_000001.json");
+    let newer_path = j.snapshot_dir().join("snapshot_20260101_000002.json");
+    fs::write(&older_path, serde_json::to_string_pretty(&older).unwrap()).unwrap();
+    fs::write(&newer_path, serde_json::to_string_pretty(&newer).unwrap()).unwrap();
+
+    let err = j
+        .restore_snapshot(&older_path, &["startup".to_string()])
+        .unwrap_err();
+    match err {
+        TweakError::Journal(msg) => {
+            assert!(
+                msg.contains("Restore newer dependent options first")
+                    && msg.contains("snapshot_20260101_000002.json"),
+                "Expected overlap error referencing newer snapshot, got: {msg}"
+            );
+        }
+        other => panic!("Expected TweakError::Journal, got: {other:?}"),
     }
 }
 
