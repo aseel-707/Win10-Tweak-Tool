@@ -61,11 +61,27 @@ pub fn localized_button_styled(
     enabled: bool,
     style: impl FnOnce(egui::RichText) -> egui::RichText,
 ) -> egui::Response {
+    localized_button_styled_fill(ui, text, enabled, None, style)
+}
+
+/// Renders a styled, optionally enabled button with an optional custom fill color,
+/// displaying `text.visual` while exposing `text.logical` to AccessKit and clipboard actions.
+pub fn localized_button_styled_fill(
+    ui: &mut egui::Ui,
+    text: &LocalizedText,
+    enabled: bool,
+    fill: Option<egui::Color32>,
+    style: impl FnOnce(egui::RichText) -> egui::RichText,
+) -> egui::Response {
     let rich = style(egui::RichText::new(text.visual()));
+    let mut button = egui::Button::new(rich);
+    if let Some(bg) = fill {
+        button = button.fill(bg);
+    }
     let response = if enabled {
-        ui.add(egui::Button::new(rich))
+        ui.add(button)
     } else {
-        ui.add_enabled(false, egui::Button::new(rich))
+        ui.add_enabled(false, button)
     };
     apply_logical_accessibility_and_copy(
         ui,
@@ -202,9 +218,37 @@ pub fn localized_label_styled(
     response
 }
 
-/// Renders a heading label displaying `text.visual` with logical AccessKit/clipboard text.
+/// Renders a semantic heading (`Role::Heading` with level 1) displaying `text.visual`
+/// with logical AccessKit/clipboard text.
 pub fn localized_heading(ui: &mut egui::Ui, text: &LocalizedText) -> egui::Response {
-    localized_label_styled(ui, text, false, |rt| rt.heading())
+    localized_heading_level(ui, text, 1)
+}
+
+/// Renders a semantic heading (`Role::Heading` with `level` clamped to `1..=6`)
+/// displaying `text.visual` with logical AccessKit/clipboard text.
+pub fn localized_heading_level(
+    ui: &mut egui::Ui,
+    text: &LocalizedText,
+    level: usize,
+) -> egui::Response {
+    localized_heading_styled(ui, text, level, |rt| rt.heading())
+}
+
+/// Renders a custom-styled semantic heading (`Role::Heading` with `level` clamped to `1..=6`)
+/// displaying `text.visual` with logical AccessKit/clipboard text.
+pub fn localized_heading_styled(
+    ui: &mut egui::Ui,
+    text: &LocalizedText,
+    level: usize,
+    style: impl FnOnce(egui::RichText) -> egui::RichText,
+) -> egui::Response {
+    let response = localized_label_styled(ui, text, false, style);
+    let clamped_level = level.clamp(1, 6);
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_role(egui::accesskit::Role::Heading);
+        builder.set_level(clamped_level);
+    });
+    response
 }
 
 /// Renders a bold/strong label displaying `text.visual` with logical AccessKit/clipboard text.
@@ -616,5 +660,74 @@ mod tests {
                 .intersects(badge_shape.visual_bounding_rect().shrink(1.0)),
             "Wrapped badge must not overlap controls on the preceding row"
         );
+    }
+
+    #[test]
+    fn test_localized_heading_levels_and_filled_button_accesskit_semantics() {
+        use egui::accesskit::Role;
+
+        for (h1, h2, h3, btn) in [
+            (
+                LocalizedText::plain("Main Title"),
+                LocalizedText::plain("Section Title"),
+                LocalizedText::plain("Subsection Title"),
+                LocalizedText::plain("Confirm & Apply"),
+            ),
+            (
+                LocalizedText::shaped("العنوان الرئيسي"),
+                LocalizedText::shaped("عنوان القسم"),
+                LocalizedText::shaped("عنوان فرعي"),
+                LocalizedText::shaped("تأكيد والتطبيق"),
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    localized_heading(ui, &h1);
+                    localized_heading_level(ui, &h2, 2);
+                    localized_heading_styled(ui, &h3, 3, |rt| rt.strong());
+                    localized_button_styled_fill(
+                        ui,
+                        &btn,
+                        true,
+                        Some(egui::Color32::from_rgb(16, 185, 129)),
+                        |rt| rt.strong(),
+                    );
+                });
+            });
+
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit update must be emitted");
+
+            for (expected_name, expected_level) in [
+                (h1.logical(), 1usize),
+                (h2.logical(), 2usize),
+                (h3.logical(), 3usize),
+            ] {
+                let (_, node) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == Role::Heading && n.name() == Some(expected_name))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "Expected Role::Heading node with logical name {:?}",
+                            expected_name
+                        )
+                    });
+                assert_eq!(node.level(), Some(expected_level));
+                assert!(!contains_presentation_forms(node.name().unwrap_or("")));
+            }
+
+            let (_, btn_node) = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Button && n.name() == Some(btn.logical()))
+                .expect("Filled button must expose Role::Button and logical name");
+            assert!(!contains_presentation_forms(btn_node.name().unwrap_or("")));
+        }
     }
 }

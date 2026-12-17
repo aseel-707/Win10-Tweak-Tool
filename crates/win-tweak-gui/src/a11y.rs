@@ -171,7 +171,7 @@ pub(crate) fn accessible_status_region(
 ) -> egui::Response {
     state.sync(logical_message, is_error);
 
-    let id = ui.make_persistent_id(id_salt);
+    let id = egui::Id::new(id_salt);
     let role = if is_error { Role::Alert } else { Role::Status };
     let live = if is_error {
         Live::Assertive
@@ -202,6 +202,128 @@ pub(crate) fn accessible_status_region(
             crate::widgets::localized_label_styled(ui, &status_text, true, |rt| rt.color(color))
         }
     });
+
+    ctx.accesskit_node_builder(id, |builder| {
+        builder.set_bounds(to_accesskit_rect(resp.rect));
+    });
+
+    resp
+}
+
+/// Wraps a data grid in a semantic AccessKit `Role::Table` container with explicit
+/// row and column counts so screen readers expose table navigation semantics.
+pub(crate) fn table_container<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    logical_name: impl Into<String>,
+    row_count: usize,
+    column_count: usize,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let id = ui.make_persistent_id(id_salt);
+    let name = logical_name.into();
+    let ctx = ui.ctx().clone();
+
+    ctx.accesskit_node_builder(id, |builder| {
+        builder.set_role(Role::Table);
+        builder.set_name(name);
+        builder.set_row_count(row_count);
+        builder.set_column_count(column_count);
+    });
+
+    let before_rect = ui.min_rect();
+    let result = ctx.with_accessibility_parent(id, || add_contents(ui));
+    let bounds = ui.min_rect().union(before_rect);
+
+    ctx.accesskit_node_builder(id, |builder| {
+        builder.set_bounds(to_accesskit_rect(bounds));
+    });
+
+    result
+}
+
+/// Wraps a single grid row in a semantic AccessKit `Role::Row` container with its
+/// 0-based `row_index`.
+pub(crate) fn table_row<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    row_index: usize,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let id = ui.make_persistent_id(id_salt);
+    let ctx = ui.ctx().clone();
+
+    ctx.accesskit_node_builder(id, |builder| {
+        builder.set_role(Role::Row);
+        builder.set_row_index(row_index);
+    });
+
+    let start_y = ui.cursor().top();
+    let result = ctx.with_accessibility_parent(id, || add_contents(ui));
+    let min_rect = ui.min_rect();
+    let bounds = egui::Rect::from_min_max(
+        egui::pos2(min_rect.left(), start_y.min(min_rect.bottom())),
+        min_rect.max,
+    );
+
+    ctx.accesskit_node_builder(id, |builder| {
+        builder.set_bounds(to_accesskit_rect(bounds));
+    });
+
+    result
+}
+
+/// Wraps a column header cell in a semantic AccessKit `Role::ColumnHeader` node
+/// with `row_index = 0` and 0-based `column_index`.
+pub(crate) fn table_column_header(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    column_index: usize,
+    logical_name: impl Into<String>,
+    add_contents: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let name = logical_name.into();
+    let ctx = ui.ctx().clone();
+
+    ctx.accesskit_node_builder(id, |builder| {
+        builder.set_role(Role::ColumnHeader);
+        builder.set_name(name);
+        builder.set_row_index(0);
+        builder.set_column_index(column_index);
+    });
+
+    let resp = ctx.with_accessibility_parent(id, || add_contents(ui));
+
+    ctx.accesskit_node_builder(id, |builder| {
+        builder.set_bounds(to_accesskit_rect(resp.rect));
+    });
+
+    resp
+}
+
+/// Wraps a data cell in a semantic AccessKit `Role::Cell` node with 0-based
+/// `row_index` and `column_index` and logical `name`.
+pub(crate) fn table_cell(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    row_index: usize,
+    column_index: usize,
+    logical_name: impl Into<String>,
+    add_contents: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let name = logical_name.into();
+    let ctx = ui.ctx().clone();
+
+    ctx.accesskit_node_builder(id, |builder| {
+        builder.set_role(Role::Cell);
+        builder.set_name(name);
+        builder.set_row_index(row_index);
+        builder.set_column_index(column_index);
+    });
+
+    let resp = ctx.with_accessibility_parent(id, || add_contents(ui));
 
     ctx.accesskit_node_builder(id, |builder| {
         builder.set_bounds(to_accesskit_rect(resp.rect));
