@@ -50,12 +50,24 @@ fn is_braced_guid(value: &str) -> bool {
 
 /// Extracts the `{current}` boot loader object GUID from `bcdedit /enum {current} /v` output.
 ///
-/// Field names (`identifier`) and GUIDs are never localized by `bcdedit.exe`.
+/// BCDEdit returns only the requested boot loader entry. Read the first field
+/// after its section heading, without depending on its translated label.
+/// An unexpected layout or a non-GUID field fails closed.
 pub fn parse_bcd_current_guid(stdout: &str) -> Option<String> {
-    let raw = parse_bcd_enum_value(stdout, "identifier")?;
-    let trimmed = raw.trim();
-    if is_braced_guid(trimmed) {
-        Some(trimmed.to_string())
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let _heading = lines.next()?;
+    let separator = lines.next()?;
+    if separator.len() < 3 || !separator.bytes().all(|b| b == b'-') {
+        return None;
+    }
+    let mut fields = lines.next()?.split_whitespace();
+    let _label = fields.next()?;
+    let guid = fields.next()?;
+    if fields.next().is_none() && is_braced_guid(guid) {
+        Some(guid.to_string())
     } else {
         None
     }
@@ -64,10 +76,10 @@ pub fn parse_bcd_current_guid(stdout: &str) -> Option<String> {
 /// Maps an allowed BCD boolean element name to its BCD store element type ID under
 /// `HKLM\BCD00000000\Objects\{guid}\Elements`.
 ///
-/// `26000041` corresponds to `BcdOSLoaderBoolean_DisableDynamicTick`.
+/// `260000a5` corresponds to `BcdOSLoaderBoolean_DisableDynamicTick`.
 fn bcd_boolean_element_id(name: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("disabledynamictick") {
-        Some("26000041")
+        Some("260000a5")
     } else {
         None
     }
@@ -468,7 +480,7 @@ disabledynamictick      Yes
         let localized = "\
 Windows-Startladeprogramm
 -------------------------
-identifier              {ABCDEF01-2345-6789-ABCD-EF0123456789}
+Bezeichner             {ABCDEF01-2345-6789-ABCD-EF0123456789}
 device                  partition=C:
 locale                  de-DE
 disabledynamictick      Ja
@@ -492,6 +504,7 @@ identifier              {current}
 Windows Boot Loader
 -------------------
 device                  partition=C:
+inherit                 {ABCDEF01-2345-6789-ABCD-EF0123456789}
 ";
         assert_eq!(parse_bcd_current_guid(missing), None);
 
@@ -527,11 +540,11 @@ identifier              ..\\..\\System
     fn test_bcd_boolean_element_id_mapping() {
         assert_eq!(
             bcd_boolean_element_id("disabledynamictick"),
-            Some("26000041")
+            Some("260000a5")
         );
         assert_eq!(
             bcd_boolean_element_id("DisableDynamicTick"),
-            Some("26000041")
+            Some("260000a5")
         );
         assert_eq!(bcd_boolean_element_id("useplatformclock"), None);
     }
