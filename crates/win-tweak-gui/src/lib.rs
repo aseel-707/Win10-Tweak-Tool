@@ -7558,6 +7558,16 @@ fn merge_secondary_windows_fonts(
     loaded_any
 }
 
+/// Installs the post-startup production font set before headless timing.
+#[doc(hidden)]
+pub fn install_steady_state_windows_fonts(ctx: &egui::Context) {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let fonts_dir = std::path::PathBuf::from(sys_root).join("Fonts");
+    let mut fonts = load_primary_windows_fonts(&fonts_dir);
+    merge_secondary_windows_fonts(&mut fonts, &fonts_dir);
+    ctx.set_fonts(fonts);
+}
+
 pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
