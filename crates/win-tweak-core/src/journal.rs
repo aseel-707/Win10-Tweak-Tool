@@ -456,7 +456,7 @@ pub struct Journal {
     is_restoring: Mutex<bool>,
     dry_run: Mutex<bool>,
     dry_run_read_cache: Mutex<Option<Arc<Mutex<RegistryReadCache>>>>,
-    recorded_diffs: Mutex<IndexMap<String, crate::models::RegistryDiffItem>>,
+    recorded_diffs: Mutex<IndexMap<(String, String), crate::models::RegistryDiffItem>>,
     applied_tcp_params: Mutex<HashMap<String, String>>,
 }
 
@@ -571,7 +571,7 @@ impl Journal {
         }
     }
 
-    fn dry_run_get_raw(&self, path: &str, name: &str) -> Option<(String, Value)> {
+    fn dry_run_get_raw(&self, path: &str, name: &str) -> Result<Option<(String, Value)>> {
         let cache = {
             let mut slot = self
                 .dry_run_read_cache
@@ -580,7 +580,7 @@ impl Journal {
             Arc::clone(slot.get_or_insert_with(|| Arc::new(Mutex::new(RegistryReadCache::new()))))
         };
         let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-        guard.get_raw(path, name).ok().flatten()
+        guard.get_raw(path, name)
     }
 
     pub fn is_dry_run(&self) -> bool {
@@ -920,7 +920,7 @@ impl Journal {
 
     pub fn set_reg(&self, path: &str, name: &str, value: &Value, kind: &str) -> Result<()> {
         if self.is_dry_run() {
-            let cur_opt = self.dry_run_get_raw(path, name);
+            let cur_opt = self.dry_run_get_raw(path, name)?;
             let (current_value, will_change) = match cur_opt {
                 Some((cur_kind, cur_val)) => {
                     let equiv = Self::values_equivalent(&cur_kind, kind, &cur_val, value);
@@ -946,7 +946,7 @@ impl Journal {
                 will_change,
             };
 
-            let target_id = canonical_registry_id(path, name);
+            let target_id = crate::models::registry_value_identity(path, name);
             let mut diffs = self
                 .recorded_diffs
                 .lock()
@@ -970,7 +970,7 @@ impl Journal {
 
     pub fn remove_reg_value(&self, path: &str, name: &str) -> Result<()> {
         if self.is_dry_run() {
-            let target_id = canonical_registry_id(path, name);
+            let target_id = crate::models::registry_value_identity(path, name);
             let existing_current = self
                 .recorded_diffs
                 .lock()
@@ -979,7 +979,7 @@ impl Journal {
                 .map(|existing| existing.current_value.clone());
             let current_value = match existing_current {
                 Some(cached_val) => cached_val,
-                None => self.dry_run_get_raw(path, name).map(|(_, v)| v),
+                None => self.dry_run_get_raw(path, name)?.map(|(_, v)| v),
             };
             let will_change = current_value.is_some();
             let tweak_key = self

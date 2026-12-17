@@ -412,7 +412,7 @@ type CachedRegReadResult = (bool, Option<(RegValueKind, Value)>);
 #[derive(Default)]
 pub struct RegistryReadCache {
     keys: HashMap<(usize, String), CachedRegKey>,
-    values: HashMap<String, CachedRegReadResult>,
+    values: HashMap<(String, String), CachedRegReadResult>,
 }
 
 impl RegistryReadCache {
@@ -435,7 +435,7 @@ impl RegistryReadCache {
         name: &str,
     ) -> Result<CachedRegReadResult> {
         let (root, subpath) = parse_registry_path(path)?;
-        let value_id = crate::models::canonical_registry_id(path, name);
+        let value_id = crate::models::registry_value_identity(path, name);
         if let Some(cached) = self.values.get(&value_id) {
             return Ok(cached.clone());
         }
@@ -505,7 +505,7 @@ impl RegistryReadCache {
         name: &str,
         result: CachedRegReadResult,
     ) {
-        let value_id = crate::models::canonical_registry_id(path, name);
+        let value_id = crate::models::registry_value_identity(path, name);
         self.values.insert(value_id, result);
     }
 }

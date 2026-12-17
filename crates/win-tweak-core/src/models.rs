@@ -386,7 +386,7 @@ fn strip_prefix_ci_slashes<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-pub fn canonical_registry_id(path: &str, name: &str) -> String {
+fn canonical_registry_path(path: &str, extra_capacity: usize) -> String {
     let trimmed = strip_prefix_ci_slashes(path, "microsoft.powershell.core\\registry::")
         .or_else(|| strip_prefix_ci_slashes(path, "registry::"))
         .unwrap_or(path);
@@ -423,8 +423,7 @@ pub fn canonical_registry_id(path: &str, name: &str) -> String {
 
     let capacity = canonical_hive.map_or(0, |h| h.len() + usize::from(!clean_rest.is_empty()))
         + clean_rest.len()
-        + 1
-        + name.len();
+        + extra_capacity;
     let mut out = String::with_capacity(capacity);
     if let Some(hive) = canonical_hive {
         out.push_str(hive);
@@ -439,6 +438,15 @@ pub fn canonical_registry_id(path: &str, name: &str) -> String {
             out.push(ch.to_ascii_lowercase());
         }
     }
+    out
+}
+
+pub(crate) fn registry_value_identity(path: &str, name: &str) -> (String, String) {
+    (canonical_registry_path(path, 0), name.to_ascii_lowercase())
+}
+
+pub fn canonical_registry_id(path: &str, name: &str) -> String {
+    let mut out = canonical_registry_path(path, 1 + name.len());
     out.push('|');
     for ch in name.chars() {
         out.push(ch.to_ascii_lowercase());
