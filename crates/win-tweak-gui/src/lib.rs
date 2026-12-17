@@ -691,7 +691,7 @@ fn disabled_reason_caption(
     ar: &str,
     en: &str,
 ) {
-    let max_chars = ((ui.available_width() - 16.0) / 8.5).max(26.0) as usize;
+    let max_chars = ((ui.available_width() - 20.0) / 9.5).max(18.0) as usize;
     let caption = tr_text_wrapped(lang, ar, en, max_chars);
     localized_label_styled(ui, &caption, true, |rt| {
         rt.small().color(palette.text_muted)
@@ -3769,7 +3769,7 @@ impl TweakToolApp {
                                             let mut focused_tab_idx: Option<usize> = None;
 
                                             let tab_max_chars =
-                                                ((ui.available_width() - 16.0) / 8.0).max(14.0)
+                                                ((ui.available_width() - 20.0) / 9.5).max(14.0)
                                                     as usize;
 
                                             for (idx, tab) in
@@ -4320,13 +4320,13 @@ impl TweakToolApp {
                                 } else {
                                     180.0
                                 };
-                                let tweak_max_chars = (tweak_col_width / 9.0).max(14.0) as usize;
+                                let tweak_max_chars = (tweak_col_width / 9.5).max(12.0) as usize;
                                 let detail_col_width = if is_compact_modal {
                                     (modal_width - pad_x * 2.0 - tweak_col_width - 110.0).max(120.0)
                                 } else {
                                     (modal_width - 360.0).max(180.0)
                                 };
-                                let detail_max_chars = (detail_col_width / 9.0).max(16.0) as usize;
+                                let detail_max_chars = (detail_col_width / 9.5).max(14.0) as usize;
                                 egui::ScrollArea::both()
                                     .id_salt("batch_results_table_scroll")
                                     .max_height(table_max_h)
@@ -5242,7 +5242,7 @@ impl TweakToolApp {
                 };
 
                 if is_narrow {
-                    let max_chars = ((avail_w - 16.0) / 8.5).max(24.0) as usize;
+                    let max_chars = ((avail_w - 20.0) / 9.5).max(20.0) as usize;
                     render_summary(ui, max_chars, true);
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
@@ -5255,7 +5255,7 @@ impl TweakToolApp {
                         }
                     });
                 } else {
-                    let max_chars = ((avail_w - 160.0) / 8.5).max(32.0) as usize;
+                    let max_chars = ((avail_w - 160.0) / 9.5).max(24.0) as usize;
                     ui.horizontal(|ui| {
                         render_summary(ui, max_chars, false);
 
@@ -5481,7 +5481,7 @@ impl TweakToolApp {
 
             ui.add_space(6.0);
             sub_card_frame(&palette).show(ui, |ui| {
-                let inner_max_chars = ((ui.available_width() - 16.0) / 9.0).max(20.0) as usize;
+                let inner_max_chars = ((ui.available_width() - 20.0) / 9.5).max(18.0) as usize;
                 for (idx, item) in report.checks.iter().enumerate() {
                     if idx > 0 {
                         ui.add_space(4.0);
@@ -5598,7 +5598,7 @@ impl TweakToolApp {
         let mut toggle_clicked = false;
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 16.0) / 9.0).max(22.0) as usize;
+            let outer_max_chars = ((ui.available_width() - 20.0) / 10.0).max(20.0) as usize;
             let title = tr_text_wrapped(
                 self.lang,
                 "⚡ محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
@@ -5682,14 +5682,14 @@ impl TweakToolApp {
                     },
                 );
                 localized_label_styled(ui, &ram_text, false, |rt| rt.small());
-                ui.label(" | ");
+                ui.add(egui::Label::new(" | ").extend());
 
                 let games_text = self.tr_lazy(
                     || format!("🎮 ألعاب مراقبة: {}", monitored_count),
                     || format!("🎮 Monitored: {} titles", monitored_count),
                 );
                 localized_label_styled(ui, &games_text, false, |rt| rt.small());
-                ui.label(" | ");
+                ui.add(egui::Label::new(" | ").extend());
 
                 let timer_res_ms = self.daemon.config.timer_resolution_ms;
                 let (timer_text, timer_color) = if snap.timer_locked {
@@ -5707,7 +5707,7 @@ impl TweakToolApp {
                     )
                 };
                 localized_label_styled(ui, &timer_text, false, |rt| rt.small().color(timer_color));
-                ui.label(" | ");
+                ui.add(egui::Label::new(" | ").extend());
 
                 let cycles = snap.cycles_completed;
                 let cycles_text = self.tr_lazy(
@@ -5799,7 +5799,7 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 16.0) / 9.0).max(22.0) as usize;
+            let outer_max_chars = ((ui.available_width() - 20.0) / 10.0).max(20.0) as usize;
             let title = tr_text_wrapped(
                 lang,
                 "⚡ فحص استجابة النظام وتأخير النواة (DPC Latency Monitor)",
@@ -5897,7 +5897,7 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let dns_max_chars = ((ui.available_width() - 16.0) / 9.0).max(22.0) as usize;
+            let dns_max_chars = ((ui.available_width() - 20.0) / 10.0).max(20.0) as usize;
             let title = tr_text_wrapped(
                 lang,
                 "🌐 اختبار سرعة استجابة سيرفرات DNS (DNS Latency Benchmark)",
@@ -6452,7 +6452,7 @@ impl TweakToolApp {
         let render_left_pane =
             |ui: &mut egui::Ui, newly_selected_path: &mut Option<std::path::PathBuf>| {
                 panel_card_frame(ui, &palette).show(ui, |ui| {
-                    let left_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
+                    let left_max_chars = ((ui.available_width() - 28.0) / 9.5).max(18.0) as usize;
                     let count = snaps.len();
                     let list_title = tr_text_lazy(
                         lang,
@@ -6621,7 +6621,7 @@ impl TweakToolApp {
         )>,
                                  restore_all_clicked: &mut bool| {
             panel_card_frame(ui, &palette).show(ui, |ui| {
-                let right_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
+                let right_max_chars = ((ui.available_width() - 28.0) / 9.5).max(18.0) as usize;
                 if let Some(snap) = selected_snap {
                     let (badge_text, badge_color) = snapshot_status_badge(lang, snap, &palette);
 

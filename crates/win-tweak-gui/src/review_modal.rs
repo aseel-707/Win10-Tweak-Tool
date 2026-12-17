@@ -353,7 +353,7 @@ pub(crate) fn render_pending_restart_banner(
                     let dismiss_label = tr_text(lang, "تجاهل", "Dismiss");
 
                     if is_narrow {
-                        let heading_max_chars = ((avail_w - 20.0) / 8.5).max(24.0) as usize;
+                        let heading_max_chars = ((avail_w - 24.0) / 9.5).max(20.0) as usize;
                         let heading =
                             tr_text_wrapped(lang, &heading_ar, &heading_en, heading_max_chars);
                         localized_label_styled(ui, &heading, true, |rt| {
@@ -366,7 +366,7 @@ pub(crate) fn render_pending_restart_banner(
                             }
                         });
                     } else {
-                        let heading_max_chars = ((avail_w - 110.0) / 8.5).max(32.0) as usize;
+                        let heading_max_chars = ((avail_w - 110.0) / 9.5).max(24.0) as usize;
                         let heading =
                             tr_text_wrapped(lang, &heading_ar, &heading_en, heading_max_chars);
                         ui.horizontal(|ui| {
@@ -400,7 +400,7 @@ pub(crate) fn render_pending_restart_banner(
                         })
                         .collect();
                     let list_str = names.join(" • ");
-                    let max_chars = ((ui.available_width() - 24.0) / 8.0).max(24.0) as usize;
+                    let max_chars = ((ui.available_width() - 28.0) / 9.5).max(20.0) as usize;
                     let list_text = tr_text_wrapped(lang, &list_str, &list_str, max_chars);
                     localized_label_styled(ui, &list_text, true, |rt| {
                         rt.size(12.0).color(palette.muted_text)
@@ -508,7 +508,7 @@ fn render_plan_review_window(
                                 let count = state.selected_keys.len();
                                 let title_size = if is_compact_modal { 15.0 } else { 17.0 };
                                 let title_max_chars =
-                                    ((modal_width - pad_x * 2.0 - 52.0) / 9.5).max(20.0) as usize;
+                                    ((modal_width - pad_x * 2.0 - 56.0) / 10.5).max(18.0) as usize;
                                 let (title_ar, title_en) = if state.confirm_mode {
                                     (
                                         format!("✅ مراجعة وتأكيد التعديلات ({} تعديل)", count),
@@ -584,7 +584,7 @@ fn render_plan_review_window(
                                         ui.spinner();
                                         ui.add_space(8.0);
                                         let max_chars =
-                                            ((modal_width - pad_x * 2.0 - 24.0) / 8.5).max(24.0)
+                                            ((modal_width - pad_x * 2.0 - 28.0) / 9.5).max(20.0)
                                                 as usize;
                                         let loading_msg = tr_text_wrapped(
                                             lang,
@@ -825,7 +825,7 @@ fn render_plan_review_window(
                             if !is_admin {
                                 ui.add_space(4.0);
                                 let note_max_chars =
-                                    ((modal_width - pad_x * 2.0 - 16.0) / 8.5).max(24.0) as usize;
+                                    ((modal_width - pad_x * 2.0 - 20.0) / 9.5).max(20.0) as usize;
                                 let admin_note = tr_text_wrapped(
                                     lang,
                                     "⚠️ صلاحيات المسؤول مطلوبة للتطبيق. يمكنك معاينة الخطة والفروقات فقط.",
@@ -1049,7 +1049,7 @@ fn render_diffs_tab(
         Some(Ok(r)) => r,
         Some(Err(err)) => {
             panel_card_frame(ui, palette).show(ui, |ui| {
-                let max_chars = ((ui.available_width() - 32.0) / 8.5).max(24.0) as usize;
+                let max_chars = ((ui.available_width() - 36.0) / 9.5).max(20.0) as usize;
                 let msg = tr_text_wrapped(
                     lang,
                     &format!("تعذر حساب فروقات السجل: {}", err),
@@ -1359,7 +1359,7 @@ fn render_restore_confirm_window(
                             ui.horizontal(|ui| {
                                 let title_size = if is_compact_modal { 14.5 } else { 16.5 };
                                 let title_max_chars =
-                                    ((modal_width - pad_x * 2.0 - 52.0) / 9.0).max(20.0) as usize;
+                                    ((modal_width - pad_x * 2.0 - 56.0) / 10.5).max(18.0) as usize;
                                 let title = tr_text_wrapped(
                                     lang,
                                     "⏮️ تأكيد استرجاع الإعدادات الافتراضية (Rollback)",
@@ -1395,7 +1395,7 @@ fn render_restore_confirm_window(
                         .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                         .show(ui, |ui| {
                             let max_chars =
-                                ((modal_width - pad_x * 2.0 - 36.0) / 8.5).max(22.0) as usize;
+                                ((modal_width - pad_x * 2.0 - 60.0) / 10.0).max(20.0) as usize;
                             egui::ScrollArea::vertical()
                                 .id_salt("restore_confirm_body_scroll")
                                 .max_height(body_max_h)
@@ -1516,7 +1516,7 @@ fn render_restore_confirm_window(
                             if !is_admin {
                                 ui.add_space(4.0);
                                 let note_max_chars =
-                                    ((modal_width - pad_x * 2.0 - 16.0) / 8.5).max(24.0) as usize;
+                                    ((modal_width - pad_x * 2.0 - 20.0) / 9.5).max(20.0) as usize;
                                 let admin_note = tr_text_wrapped(
                                     lang,
                                     "⚠️ صلاحيات المسؤول مطلوبة لاسترجاع الإعدادات.",
