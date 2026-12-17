@@ -571,7 +571,11 @@ fn failed_apply_completion_aborts_transaction_and_preserves_wal_for_restore() {
 
     let mut snap_path: Option<PathBuf> = None;
     let mut reader_lock: Option<fs::File> = None;
-    let res = invoke_tweak_batch_with_applier(&["startup".into()], false, &journal, |_, j| {
+    let keys = ["startup".into(), "storage_latency".into()];
+    let res = invoke_tweak_batch_with_applier(&keys, false, &journal, |def, j| {
+        if def.key == "storage_latency" {
+            return Err(TweakError::Journal("injected failure before capture".into()));
+        }
         j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
         fs::rename(&src, &dst).unwrap();
         let path = j.active_snapshot_path().expect("active snapshot path");
@@ -611,6 +615,17 @@ fn failed_apply_completion_aborts_transaction_and_preserves_wal_for_restore() {
     let replayed = Journal::read_json_snapshot(&snap_path).unwrap();
     assert_eq!(replayed.status, "InProgress");
     assert_eq!(replayed.file_moves.len(), 1);
+
+    let err = journal
+        .restore_snapshot_with_startup_dir(
+            &snap_path,
+            &["storage_latency".into()],
+            &startup_dir,
+        )
+        .expect_err("ownerless key must not be restored from an interrupted batch");
+    assert!(err.to_string().contains("storage_latency"));
+    assert!(!src.exists() && dst.exists());
+    assert!(wal_path.exists());
 
     journal
         .restore_snapshot_with_startup_dir(&snap_path, &[], &startup_dir)
