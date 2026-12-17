@@ -983,14 +983,22 @@ fn format_cpu_banner(hw: &HardwareProfile) -> String {
 
 impl Default for TweakToolApp {
     fn default() -> Self {
-        Self::with_journal(Arc::new(Journal::default()))
+        Self::new(None)
     }
 }
 
 impl TweakToolApp {
+    pub fn new(ctx: Option<egui::Context>) -> Self {
+        Self::with_journal_and_ctx(Arc::new(Journal::default()), ctx)
+    }
+
     /// Creates a `TweakToolApp` backed by a caller-supplied `Journal`
     /// (e.g., an isolated temporary snapshot directory for headless tests and benchmarks).
     pub fn with_journal(journal: Arc<Journal>) -> Self {
+        Self::with_journal_and_ctx(journal, None)
+    }
+
+    fn with_journal_and_ctx(journal: Arc<Journal>, ctx: Option<egui::Context>) -> Self {
         let is_admin = is_elevated();
         let mut sys = System::new();
         sys.refresh_cpu_usage();
@@ -1011,6 +1019,7 @@ impl TweakToolApp {
 
         let (worker_tx, worker_rx) = mpsc::channel();
         let init_tx = worker_tx.clone();
+        let anticheat_ctx = ctx.clone();
         let anticheat_probing = std::thread::Builder::new()
             .name("win-tweak-init-anticheat".to_string())
             .spawn(move || {
@@ -1022,10 +1031,14 @@ impl TweakToolApp {
                     announce: false,
                     clears_busy: false,
                 });
+                if let Some(c) = anticheat_ctx {
+                    c.request_repaint();
+                }
             })
             .is_ok();
 
         let live_tx = worker_tx.clone();
+        let live_ctx = ctx;
         let live_state_probing = std::thread::Builder::new()
             .name("win-tweak-init-live-state".to_string())
             .spawn(move || {
@@ -1035,6 +1048,9 @@ impl TweakToolApp {
                     announce: false,
                     clears_busy: false,
                 });
+                if let Some(c) = live_ctx {
+                    c.request_repaint();
+                }
             })
             .is_ok();
 
@@ -7262,6 +7278,102 @@ fn wrap_plain_words(text: &str, max_chars: usize) -> String {
     lines.join("\n")
 }
 
+const PRIMARY_FONT_CANDIDATES: &[(&str, &str)] = &[
+    ("segoe_ui", "segoeui.ttf"),
+    ("arial", "arial.ttf"),
+    ("tahoma", "tahoma.ttf"),
+];
+
+const MONOSPACE_FONT_CANDIDATES: &[(&str, &str)] = &[
+    ("consolas", "consola.ttf"),
+    ("lucida_console", "lucon.ttf"),
+    ("courier_new", "cour.ttf"),
+];
+
+/// Loads a single primary Windows proportional font from `fonts_dir` into an
+/// empty `FontDefinitions`, assigning it to both `Proportional` and `Monospace`
+/// so Arabic and English text render cleanly on frame zero without bundled defaults.
+fn load_primary_windows_fonts(fonts_dir: &std::path::Path) -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::empty();
+
+    for &(font_name, file_name) in PRIMARY_FONT_CANDIDATES {
+        if let Ok(font_bytes) = std::fs::read(fonts_dir.join(file_name)) {
+            fonts
+                .font_data
+                .insert(font_name.to_owned(), egui::FontData::from_owned(font_bytes));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push(font_name.to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push(font_name.to_owned());
+            return fonts;
+        }
+    }
+
+    egui::FontDefinitions::default()
+}
+
+/// Loads secondary Windows symbol, emoji, and monospace fonts from `fonts_dir`
+/// and merges them into `fonts` while preserving primary fallback entries.
+/// Returns `true` if at least one secondary font was loaded.
+fn merge_secondary_windows_fonts(
+    fonts: &mut egui::FontDefinitions,
+    fonts_dir: &std::path::Path,
+) -> bool {
+    let mut loaded_any = false;
+
+    // Load Segoe UI Symbol as fallback for system symbols and icons
+    if let Ok(font_bytes) = std::fs::read(fonts_dir.join("seguisym.ttf")) {
+        fonts.font_data.insert(
+            "segoe_symbol".to_owned(),
+            egui::FontData::from_owned(font_bytes),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push("segoe_symbol".to_owned());
+        loaded_any = true;
+    }
+
+    // Load Segoe UI Emoji as fallback for emoji rendering
+    if let Ok(font_bytes) = std::fs::read(fonts_dir.join("seguiemj.ttf")) {
+        fonts.font_data.insert(
+            "segoe_emoji".to_owned(),
+            egui::FontData::from_owned(font_bytes),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push("segoe_emoji".to_owned());
+        loaded_any = true;
+    }
+
+    // Load Consolas (or fallback monospace font) ahead of the primary fallback
+    for &(font_name, file_name) in MONOSPACE_FONT_CANDIDATES {
+        if let Ok(font_bytes) = std::fs::read(fonts_dir.join(file_name)) {
+            fonts
+                .font_data
+                .insert(font_name.to_owned(), egui::FontData::from_owned(font_bytes));
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .insert(0, font_name.to_owned());
+            loaded_any = true;
+            break;
+        }
+    }
+
+    loaded_any
+}
+
 pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -7275,66 +7387,27 @@ pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
         "Windows 10 & 11 Tweak Tool",
         native_options,
         Box::new(|cc| {
-            let mut fonts = egui::FontDefinitions::default();
-
             let sys_root =
                 std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
             let fonts_dir = std::path::PathBuf::from(sys_root).join("Fonts");
 
-            // Load Segoe UI as primary font for native Windows look & Arabic glyphs
-            if let Ok(font_bytes) = std::fs::read(fonts_dir.join("segoeui.ttf")) {
-                fonts.font_data.insert(
-                    "segoe_ui".to_owned(),
-                    egui::FontData::from_owned(font_bytes),
-                );
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Proportional)
-                    .or_default()
-                    .insert(0, "segoe_ui".to_owned());
-            }
+            // Load only the primary Windows font synchronously before frame zero
+            let primary_fonts = load_primary_windows_fonts(&fonts_dir);
+            cc.egui_ctx.set_fonts(primary_fonts.clone());
 
-            // Load Segoe UI Symbol as fallback for system symbols and icons
-            if let Ok(font_bytes) = std::fs::read(fonts_dir.join("seguisym.ttf")) {
-                fonts.font_data.insert(
-                    "segoe_symbol".to_owned(),
-                    egui::FontData::from_owned(font_bytes),
-                );
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Proportional)
-                    .or_default()
-                    .push("segoe_symbol".to_owned());
-            }
+            // Load secondary symbol, emoji, and monospace fonts off the UI thread
+            let font_ctx = cc.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("win-tweak-init-fonts".to_string())
+                .spawn(move || {
+                    let mut merged_fonts = primary_fonts;
+                    if merge_secondary_windows_fonts(&mut merged_fonts, &fonts_dir) {
+                        font_ctx.set_fonts(merged_fonts);
+                        font_ctx.request_repaint();
+                    }
+                });
 
-            // Load Segoe UI Emoji as fallback for emoji rendering
-            if let Ok(font_bytes) = std::fs::read(fonts_dir.join("seguiemj.ttf")) {
-                fonts.font_data.insert(
-                    "segoe_emoji".to_owned(),
-                    egui::FontData::from_owned(font_bytes),
-                );
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Proportional)
-                    .or_default()
-                    .push("segoe_emoji".to_owned());
-            }
-
-            // Load Consolas for Monospace
-            if let Ok(font_bytes) = std::fs::read(fonts_dir.join("consola.ttf")) {
-                fonts.font_data.insert(
-                    "consolas".to_owned(),
-                    egui::FontData::from_owned(font_bytes),
-                );
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Monospace)
-                    .or_default()
-                    .insert(0, "consolas".to_owned());
-            }
-
-            cc.egui_ctx.set_fonts(fonts);
-            let mut app = TweakToolApp::default();
+            let mut app = TweakToolApp::new(Some(cc.egui_ctx.clone()));
             app.set_lang(load_lang_pref());
             if restore_session {
                 app.restore_relaunch_session();
@@ -11024,5 +11097,157 @@ mod tests {
                 catalog.len()
             )
         );
+    }
+
+    struct TempFontsDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempFontsDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "win_tweak_fonts_{}_{}_{}",
+                tag,
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp fonts dir");
+            Self { path }
+        }
+
+        fn write_font(&self, file_name: &str, bytes: &[u8]) {
+            std::fs::write(self.path.join(file_name), bytes).expect("write dummy font file");
+        }
+    }
+
+    impl Drop for TempFontsDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn primary_font_fallback_chain_prefers_segoe_then_arial_then_tahoma() {
+        // Case 1: All candidates present -> picks segoeui.ttf only
+        let dir_all = TempFontsDir::new("primary_all");
+        dir_all.write_font("segoeui.ttf", b"segoe");
+        dir_all.write_font("arial.ttf", b"arial");
+        dir_all.write_font("tahoma.ttf", b"tahoma");
+        let fonts = load_primary_windows_fonts(&dir_all.path);
+        assert_eq!(fonts.font_data.len(), 1);
+        assert!(fonts.font_data.contains_key("segoe_ui"));
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Proportional),
+            Some(&vec!["segoe_ui".to_owned()])
+        );
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["segoe_ui".to_owned()])
+        );
+
+        // Case 2: segoeui.ttf missing -> falls back to arial.ttf
+        let dir_arial = TempFontsDir::new("primary_arial");
+        dir_arial.write_font("arial.ttf", b"arial");
+        dir_arial.write_font("tahoma.ttf", b"tahoma");
+        let fonts = load_primary_windows_fonts(&dir_arial.path);
+        assert_eq!(fonts.font_data.len(), 1);
+        assert!(fonts.font_data.contains_key("arial"));
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Proportional),
+            Some(&vec!["arial".to_owned()])
+        );
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["arial".to_owned()])
+        );
+
+        // Case 3: segoeui.ttf and arial.ttf missing -> falls back to tahoma.ttf
+        let dir_tahoma = TempFontsDir::new("primary_tahoma");
+        dir_tahoma.write_font("tahoma.ttf", b"tahoma");
+        let fonts = load_primary_windows_fonts(&dir_tahoma.path);
+        assert_eq!(fonts.font_data.len(), 1);
+        assert!(fonts.font_data.contains_key("tahoma"));
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Proportional),
+            Some(&vec!["tahoma".to_owned()])
+        );
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["tahoma".to_owned()])
+        );
+    }
+
+    #[test]
+    fn secondary_font_merge_preserves_primary_and_monospace_fallback_order() {
+        // Full set with consola.ttf
+        let dir_full = TempFontsDir::new("secondary_full");
+        dir_full.write_font("segoeui.ttf", b"segoe");
+        dir_full.write_font("seguisym.ttf", b"symbol");
+        dir_full.write_font("seguiemj.ttf", b"emoji");
+        dir_full.write_font("consola.ttf", b"consolas");
+        dir_full.write_font("lucon.ttf", b"lucon");
+        dir_full.write_font("cour.ttf", b"cour");
+
+        let mut fonts = load_primary_windows_fonts(&dir_full.path);
+        assert_eq!(fonts.font_data.len(), 1);
+        assert!(merge_secondary_windows_fonts(&mut fonts, &dir_full.path));
+        assert_eq!(fonts.font_data.len(), 4);
+        assert!(!fonts.font_data.contains_key("Ubuntu-Light"));
+        assert!(!fonts.font_data.contains_key("Hack"));
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Proportional),
+            Some(&vec![
+                "segoe_ui".to_owned(),
+                "segoe_symbol".to_owned(),
+                "segoe_emoji".to_owned(),
+            ])
+        );
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["consolas".to_owned(), "segoe_ui".to_owned()])
+        );
+
+        // consola.ttf missing -> falls back to lucon.ttf
+        let dir_lucon = TempFontsDir::new("secondary_lucon");
+        dir_lucon.write_font("arial.ttf", b"arial");
+        dir_lucon.write_font("lucon.ttf", b"lucon");
+        dir_lucon.write_font("cour.ttf", b"cour");
+        let mut fonts = load_primary_windows_fonts(&dir_lucon.path);
+        assert!(merge_secondary_windows_fonts(&mut fonts, &dir_lucon.path));
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["lucida_console".to_owned(), "arial".to_owned()])
+        );
+        assert!(!fonts.font_data.contains_key("courier_new"));
+
+        // consola.ttf and lucon.ttf missing -> falls back to cour.ttf
+        let dir_cour = TempFontsDir::new("secondary_cour");
+        dir_cour.write_font("tahoma.ttf", b"tahoma");
+        dir_cour.write_font("cour.ttf", b"cour");
+        let mut fonts = load_primary_windows_fonts(&dir_cour.path);
+        assert!(merge_secondary_windows_fonts(&mut fonts, &dir_cour.path));
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["courier_new".to_owned(), "tahoma".to_owned()])
+        );
+    }
+
+    #[test]
+    fn font_loading_uses_bundled_fonts_when_windows_fonts_are_missing() {
+        let empty_dir = TempFontsDir::new("empty");
+        let bundled = egui::FontDefinitions::default();
+        assert!(!bundled.font_data.is_empty());
+        for dir in [
+            empty_dir.path.clone(),
+            empty_dir.path.join("does_not_exist"),
+        ] {
+            let mut fonts = load_primary_windows_fonts(&dir);
+            assert!(!merge_secondary_windows_fonts(&mut fonts, &dir));
+            assert_eq!(fonts.families, bundled.families);
+            assert!(fonts.font_data.keys().eq(bundled.font_data.keys()));
+        }
     }
 }
