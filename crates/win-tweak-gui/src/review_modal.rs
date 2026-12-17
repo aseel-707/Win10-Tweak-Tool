@@ -560,9 +560,9 @@ fn render_plan_review_window(
                                         let btn = egui::Button::new(
                                             egui::RichText::new(confirm_label.visual())
                                                 .strong()
-                                                .color(palette.active_fg),
+                                                .color(palette.primary_btn_fg),
                                         )
-                                        .fill(palette.active_bg);
+                                        .fill(palette.primary_btn_fill);
                                         let r = ui.add(btn);
                                         a11y::set_accessible_name(
                                             ui.ctx(),
@@ -1173,9 +1173,9 @@ fn render_restore_confirm_window(
                                     let btn = egui::Button::new(
                                         egui::RichText::new(confirm_label.visual())
                                             .strong()
-                                            .color(palette.active_fg),
+                                            .color(palette.warn_btn_fg),
                                     )
-                                    .fill(palette.warning_border);
+                                    .fill(palette.warn_btn_fill);
                                     let r = ui.add(btn);
                                     a11y::set_accessible_name(
                                         ui.ctx(),

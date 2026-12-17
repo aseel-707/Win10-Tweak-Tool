@@ -591,6 +591,127 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerKind {
+    Busy,
+    AntiCheat,
+    LiveState,
+    Winget,
+    StartupLoad,
+    StartupToggle,
+    Snapshots,
+    DaemonStop,
+    PlanReview { request_id: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkerSpec {
+    name: &'static str,
+    kind: WorkerKind,
+    clears_busy: bool,
+    clears_daemon_stopping: bool,
+}
+
+impl WorkerSpec {
+    fn new(name: &'static str, kind: WorkerKind, clears_busy: bool) -> Self {
+        Self {
+            name,
+            kind,
+            clears_busy,
+            clears_daemon_stopping: matches!(kind, WorkerKind::DaemonStop),
+        }
+    }
+
+    fn busy(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: WorkerKind::Busy,
+            clears_busy: true,
+            clears_daemon_stopping: false,
+        }
+    }
+
+    fn busy_with_daemon(name: &'static str, clears_daemon_stopping: bool) -> Self {
+        Self {
+            name,
+            kind: WorkerKind::Busy,
+            clears_busy: true,
+            clears_daemon_stopping,
+        }
+    }
+}
+
+fn extract_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        if !msg.is_empty() {
+            return (*msg).to_string();
+        }
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        if !msg.is_empty() {
+            return msg.clone();
+        }
+    }
+    "unknown panic payload".to_string()
+}
+
+fn spawn_worker(
+    worker_tx: &mpsc::Sender<WorkerMessage>,
+    ctx: Option<&egui::Context>,
+    spec: WorkerSpec,
+    work: impl FnOnce(mpsc::Sender<WorkerMessage>) + Send + 'static,
+) -> bool {
+    let tx = worker_tx.clone();
+    let ctx_clone = ctx.cloned();
+    std::thread::Builder::new()
+        .name(spec.name.to_string())
+        .spawn(move || {
+            let work_tx = tx.clone();
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || work(work_tx)))
+            {
+                let details = extract_panic_payload(payload.as_ref());
+                eprintln!(
+                    "[win-tweak-gui] background worker '{}' panicked: {}",
+                    spec.name, details
+                );
+                let _ = tx.send(WorkerMessage::WorkerPanicked {
+                    kind: spec.kind,
+                    worker_name: spec.name,
+                    clears_busy: spec.clears_busy,
+                    clears_daemon_stopping: spec.clears_daemon_stopping,
+                    details,
+                });
+            }
+            if let Some(c) = ctx_clone {
+                c.request_repaint();
+            }
+        })
+        .is_ok()
+}
+
+/// Exercises the real worker in a separate release-profile process without
+/// creating a GUI or touching settings.
+#[doc(hidden)]
+#[cfg(feature = "worker-panic-smoke")]
+pub fn run_worker_panic_smoke() {
+    let (tx, rx) = mpsc::channel();
+    assert!(spawn_worker(
+        &tx,
+        None,
+        WorkerSpec::busy("release-panic-smoke"),
+        |_| panic!("release-panic-smoke-marker"),
+    ));
+    assert!(matches!(
+        rx.recv_timeout(std::time::Duration::from_secs(10)),
+        Ok(WorkerMessage::WorkerPanicked {
+            worker_name: "release-panic-smoke",
+            clears_busy: true,
+            details,
+            ..
+        }) if details == "release-panic-smoke-marker"
+    ));
+}
+
 enum WorkerMessage {
     WingetProbed(bool),
     AntiCheatAudit {
@@ -661,6 +782,13 @@ enum WorkerMessage {
         report: LiveStateReport,
         announce: bool,
         clears_busy: bool,
+    },
+    WorkerPanicked {
+        kind: WorkerKind,
+        worker_name: &'static str,
+        clears_busy: bool,
+        clears_daemon_stopping: bool,
+        details: String,
     },
     RamFlushed {
         trimmed: usize,
@@ -1173,43 +1301,37 @@ impl TweakToolApp {
         let default_en = "Ready to apply or rollback tweaks safely.".to_string();
 
         let (worker_tx, worker_rx) = mpsc::channel();
-        let init_tx = worker_tx.clone();
-        let anticheat_ctx = ctx.clone();
-        let anticheat_probing = std::thread::Builder::new()
-            .name("win-tweak-init-anticheat".to_string())
-            .spawn(move || {
+        let anticheat_probing = spawn_worker(
+            &worker_tx,
+            ctx.as_ref(),
+            WorkerSpec::new("win-tweak-init-anticheat", WorkerKind::AntiCheat, false),
+            move |tx| {
                 let report = audit_anticheat_compliance();
                 let timer = query_timer_resolution();
-                let _ = init_tx.send(WorkerMessage::AntiCheatAudit {
+                let _ = tx.send(WorkerMessage::AntiCheatAudit {
                     report,
                     timer,
                     announce: false,
                     clears_busy: false,
                 });
-                if let Some(c) = anticheat_ctx {
-                    c.request_repaint();
-                }
-            })
-            .is_ok();
+            },
+        );
 
         let live_state_generation = 0u64;
-        let live_tx = worker_tx.clone();
-        let live_ctx = ctx;
-        let live_state_probing = std::thread::Builder::new()
-            .name("win-tweak-init-live-state".to_string())
-            .spawn(move || {
+        let live_state_probing = spawn_worker(
+            &worker_tx,
+            ctx.as_ref(),
+            WorkerSpec::new("win-tweak-init-live-state", WorkerKind::LiveState, false),
+            move |tx| {
                 let report = probe_all_tweaks();
-                let _ = live_tx.send(WorkerMessage::LiveStateProbed {
+                let _ = tx.send(WorkerMessage::LiveStateProbed {
                     generation: live_state_generation,
                     report,
                     announce: false,
                     clears_busy: false,
                 });
-                if let Some(c) = live_ctx {
-                    c.request_repaint();
-                }
-            })
-            .is_ok();
+            },
+        );
 
         Self {
             journal,
@@ -1430,6 +1552,15 @@ impl TweakToolApp {
         (active, partial, inactive, blocked)
     }
 
+    fn spawn_worker(
+        &self,
+        ctx: Option<&egui::Context>,
+        spec: WorkerSpec,
+        work: impl FnOnce(mpsc::Sender<WorkerMessage>) + Send + 'static,
+    ) -> bool {
+        spawn_worker(&self.worker_tx, ctx, spec, work)
+    }
+
     fn start_live_state_probe(&mut self, ctx: Option<&egui::Context>, announce: bool) {
         if announce && self.is_busy {
             return;
@@ -1450,11 +1581,14 @@ impl TweakToolApp {
                 false,
             );
         }
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.cloned();
-        if std::thread::Builder::new()
-            .name("win-tweak-live-state-probe".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            ctx,
+            WorkerSpec::new(
+                "win-tweak-live-state-probe",
+                WorkerKind::LiveState,
+                announce,
+            ),
+            move |tx| {
                 let report = probe_all_tweaks();
                 let _ = tx.send(WorkerMessage::LiveStateProbed {
                     generation,
@@ -1462,12 +1596,8 @@ impl TweakToolApp {
                     announce,
                     clears_busy: announce,
                 });
-                if let Some(c) = ctx_clone {
-                    c.request_repaint();
-                }
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.live_state_probing = false;
             if announce {
                 self.is_busy = false;
@@ -2223,6 +2353,75 @@ impl TweakToolApp {
                         }
                     }
                 }
+                WorkerMessage::WorkerPanicked {
+                    kind,
+                    worker_name,
+                    clears_busy,
+                    clears_daemon_stopping,
+                    details,
+                } => {
+                    match kind {
+                        WorkerKind::Busy => {}
+                        WorkerKind::AntiCheat => {
+                            self.anticheat_probing = false;
+                        }
+                        WorkerKind::LiveState => {
+                            self.live_state_probing = false;
+                            self.pending_live_state_probe = None;
+                        }
+                        WorkerKind::Winget => {
+                            self.winget_probing = false;
+                            if self.winget_available.is_none() {
+                                self.winget_available = Some(false);
+                            }
+                        }
+                        WorkerKind::StartupLoad => {
+                            self.startup_loading = false;
+                            if self.startup_programs.is_none() {
+                                self.startup_programs = Some(Vec::new());
+                            }
+                        }
+                        WorkerKind::StartupToggle => {
+                            self.startup_loading = false;
+                        }
+                        WorkerKind::Snapshots => {
+                            self.snapshots_loading = false;
+                            self.pending_snapshots_load = None;
+                            if self.snapshots.is_none() {
+                                self.snapshots = Some(Vec::new());
+                            }
+                        }
+                        WorkerKind::DaemonStop => {
+                            self.daemon_stopping = false;
+                        }
+                        WorkerKind::PlanReview { request_id } => {
+                            if matches!(
+                                self.active_modal,
+                                Some(ActiveModal::PlanReview(ref modal))
+                                    if modal.loading && modal.request_id == request_id
+                            ) {
+                                self.active_modal = None;
+                            }
+                        }
+                    }
+                    if clears_busy {
+                        self.is_busy = false;
+                    }
+                    if clears_daemon_stopping {
+                        self.daemon_stopping = false;
+                    }
+                    self.set_status(
+                        format!(
+                            "توقفت مهمة الخلفية ({}) بشكل غير متوقع: {}",
+                            worker_name, details
+                        ),
+                        format!(
+                            "Background worker ({}) failed unexpectedly: {}",
+                            worker_name, details
+                        ),
+                        true,
+                    );
+                }
             }
         }
     }
@@ -2232,17 +2431,14 @@ impl TweakToolApp {
             return;
         }
         self.winget_probing = true;
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-winget-probe".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-winget-probe", WorkerKind::Winget, false),
+            move |tx| {
                 let ok = test_winget_available();
                 let _ = tx.send(WorkerMessage::WingetProbed(ok));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.winget_probing = false;
             self.winget_available = Some(false);
         }
@@ -2261,11 +2457,10 @@ impl TweakToolApp {
                 false,
             );
         }
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-anticheat-audit".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-anticheat-audit", WorkerKind::AntiCheat, announce),
+            move |tx| {
                 let report = audit_anticheat_compliance();
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::AntiCheatAudit {
@@ -2274,10 +2469,8 @@ impl TweakToolApp {
                     announce,
                     clears_busy: announce,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.anticheat_probing = false;
             if announce {
                 self.is_busy = false;
@@ -2298,21 +2491,18 @@ impl TweakToolApp {
                 false,
             );
         }
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-startup-load".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-startup-load", WorkerKind::StartupLoad, announce),
+            move |tx| {
                 let result = get_startup_programs().map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::StartupProgramsLoaded {
                     result,
                     announce,
                     clears_busy: announce,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.startup_loading = false;
             if announce {
                 self.is_busy = false;
@@ -2362,11 +2552,10 @@ impl TweakToolApp {
             );
         }
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-startup-toggle".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-startup-toggle", WorkerKind::StartupToggle, true),
+            move |tx| {
                 let outcome = execute_startup_program_toggle(
                     || set_startup_program_state(&target, enable, &journal),
                     get_startup_programs,
@@ -2376,10 +2565,8 @@ impl TweakToolApp {
                     enable,
                     outcome,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.startup_loading = false;
             self.set_status(
@@ -2424,11 +2611,10 @@ impl TweakToolApp {
             "Stopping Auto-Boost daemon and restoring state...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-daemon-stop".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-daemon-stop", WorkerKind::DaemonStop, false),
+            move |tx| {
                 if let Some(h) = handle {
                     let _ = h.join();
                 }
@@ -2440,10 +2626,8 @@ impl TweakToolApp {
                 }
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::DaemonStopped { timer });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.daemon_stopping = false;
         }
     }
@@ -2458,17 +2642,14 @@ impl TweakToolApp {
             "Measuring system responsiveness and DPC latency...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-dpc-bench".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-dpc-bench"),
+            move |tx| {
                 let report = measure_system_responsiveness(1000);
                 let _ = tx.send(WorkerMessage::DpcMeasured(report));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2483,17 +2664,14 @@ impl TweakToolApp {
             "Benchmarking DNS provider latencies...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-dns-bench".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-dns-bench"),
+            move |tx| {
                 let results = benchmark_dns_providers(1200);
                 let _ = tx.send(WorkerMessage::DnsBenchmarked(results));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2508,21 +2686,18 @@ impl TweakToolApp {
             "Flushing background process working sets...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-flush-ram".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-flush-ram"),
+            move |tx| {
                 let trimmed = trim_all_background_working_sets();
                 let process_memory_mb = get_current_process_memory_mb();
                 let _ = tx.send(WorkerMessage::RamFlushed {
                     trimmed,
                     process_memory_mb,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.set_status(
                 "تعذر بدء مهمة تفريغ الرام في الخلفية.",
@@ -2542,17 +2717,14 @@ impl TweakToolApp {
             "Checking physical disk health...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-disk-health".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-disk-health"),
+            move |tx| {
                 let res = test_disk_health().map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::DiskHealthChecked(res));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2567,18 +2739,15 @@ impl TweakToolApp {
             "Creating Windows System Restore Point...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-restore-point".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-restore-point"),
+            move |tx| {
                 let res = create_system_restore_point("Manual Restore Point from Win10-Tweak-Tool")
                     .map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::RestorePointCreated(res));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2603,11 +2772,10 @@ impl TweakToolApp {
         }
         let out_dir = dirs_or_desktop();
         let english = self.lang == AppLang::English;
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-report-export".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-report-export"),
+            move |tx| {
                 let result = if is_html {
                     export_html_benchmark_report(&out_dir, english)
                 } else {
@@ -2615,10 +2783,8 @@ impl TweakToolApp {
                 }
                 .map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::ReportExported { is_html, result });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2635,17 +2801,14 @@ impl TweakToolApp {
         }
         self.is_busy = true;
         self.set_status(busy_ar, busy_en, false);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-bg-action".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-bg-action"),
+            move |tx| {
                 let (ar, en, is_error) = work();
                 let _ = tx.send(WorkerMessage::ActionStatus { ar, en, is_error });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2666,7 +2829,11 @@ impl TweakToolApp {
         if self.applied_theme == Some(resolved) {
             return;
         }
-        ctx.set_visuals(resolved.palette().to_visuals());
+        // egui picks a style slot as OS appearance changes. Populate both so
+        // a concrete app theme cannot briefly pick up egui's default colors.
+        let visuals = resolved.palette().to_visuals();
+        ctx.set_visuals_of(egui::Theme::Light, visuals.clone());
+        ctx.set_visuals_of(egui::Theme::Dark, visuals);
         self.applied_theme = Some(resolved);
     }
 
@@ -2773,15 +2940,14 @@ impl TweakToolApp {
             false,
         );
         let session = self.capture_relaunch_session(unix_timestamp_now());
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.cloned();
         let lang_pref_tx = self
             .lang_pref_writer
             .as_ref()
             .and_then(|writer| writer.tx.clone());
-        if std::thread::Builder::new()
-            .name("win-tweak-admin-relaunch".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            ctx,
+            WorkerSpec::busy("win-tweak-admin-relaunch"),
+            move |tx| {
                 if let Some(tx) = lang_pref_tx {
                     let (done_tx, done_rx) = mpsc::channel();
                     if tx.send(LangPrefCommand::Flush(done_tx)).is_ok() {
@@ -2792,19 +2958,21 @@ impl TweakToolApp {
                     .as_deref()
                     .map(|path| save_relaunch_session_to(path, &session))
                     .unwrap_or(false);
-                let succeeded = relaunch(RELAUNCH_ADMIN_ARGS);
-                if !succeeded && saved {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    relaunch(RELAUNCH_ADMIN_ARGS)
+                }));
+                if !matches!(&outcome, Ok(true)) && saved {
                     if let Some(path) = session_path.as_deref() {
                         remove_relaunch_session_at(path);
                     }
                 }
+                let succeeded = match outcome {
+                    Ok(succeeded) => succeeded,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                };
                 let _ = tx.send(WorkerMessage::AdminRelaunchComplete { succeeded });
-                if let Some(ctx) = ctx_clone {
-                    ctx.request_repaint();
-                }
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.set_status(
                 "تعذر بدء مهمة الترقية لمسؤول في الخلفية.",
@@ -2912,12 +3080,14 @@ impl TweakToolApp {
             PlanReviewModalState::loading(request_id, confirm_mode, ordered_keys.clone()),
         )));
 
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-
-        if std::thread::Builder::new()
-            .name("win-tweak-plan-preview".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new(
+                "win-tweak-plan-preview",
+                WorkerKind::PlanReview { request_id },
+                false,
+            ),
+            move |tx| {
                 let catalog = catalog_slice();
                 let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
                 let plan = get_tweak_plan(&ordered_keys, &catalog_keys, true);
@@ -2931,10 +3101,8 @@ impl TweakToolApp {
                     plan,
                     diff,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.active_modal = None;
             self.set_status(
                 "تعذر تشغيل مهمة فحص الخطة في الخلفية.",
@@ -2971,11 +3139,10 @@ impl TweakToolApp {
             false,
         );
         let initial_dir = dirs_or_desktop();
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-profile-export".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-profile-export"),
+            move |tx| {
                 let picked = rfd::FileDialog::new()
                     .add_filter("JSON Profile", &["json"])
                     .set_file_name("win-tweak-profile.json")
@@ -2983,10 +3150,8 @@ impl TweakToolApp {
                     .save_file();
                 let outcome = picked.map(|path| export_profile_to_path(&path, &keys));
                 let _ = tx.send(WorkerMessage::ProfileExported(outcome));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.set_status(
                 "تعذّر بدء عملية تصدير ملف التعديلات في الخلفية.",
@@ -3007,21 +3172,18 @@ impl TweakToolApp {
             false,
         );
         let initial_dir = dirs_or_desktop();
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-profile-diff".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-profile-diff"),
+            move |tx| {
                 let picked = rfd::FileDialog::new()
                     .add_filter("JSON Profile", &["json"])
                     .set_directory(initial_dir)
                     .pick_file();
                 let outcome = picked.map(|path| load_and_diff_profile_for_gui(&path));
                 let _ = tx.send(WorkerMessage::ProfileDiffLoaded(outcome));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.set_status(
                 "تعذّر بدء عملية استيراد وفحص ملف التعديلات في الخلفية.",
@@ -3134,12 +3296,12 @@ impl TweakToolApp {
         }
 
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
+        let stopping_daemon = old_daemon_handle.is_some();
 
-        if std::thread::Builder::new()
-            .name("win-tweak-apply-batch".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy_with_daemon("win-tweak-apply-batch", stopping_daemon),
+            move |tx| {
                 if let Some(h) = old_daemon_handle {
                     let _ = h.join();
                     let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
@@ -3170,7 +3332,6 @@ impl TweakToolApp {
                                 restore_point_notice: None,
                                 restore_daemon_on_failure,
                             });
-                            ctx_clone.request_repaint();
                             return;
                         }
                         Err(e) => {
@@ -3189,7 +3350,6 @@ impl TweakToolApp {
                                 restore_point_notice: None,
                                 restore_daemon_on_failure,
                             });
-                            ctx_clone.request_repaint();
                             return;
                         }
                     }
@@ -3205,10 +3365,8 @@ impl TweakToolApp {
                     restore_point_notice,
                     restore_daemon_on_failure,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.daemon_stopping = false;
         }
@@ -3267,11 +3425,11 @@ impl TweakToolApp {
         );
 
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-batch-rollback".to_string())
-            .spawn(move || {
+        let stopping_daemon = daemon_handle.is_some();
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy_with_daemon("win-tweak-batch-rollback", stopping_daemon),
+            move |tx| {
                 if let Some(h) = daemon_handle {
                     let _ = h.join();
                     let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
@@ -3285,10 +3443,8 @@ impl TweakToolApp {
                     .map_err(|e| e.to_string());
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::RestoreComplete { result, timer });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.daemon_stopping = false;
         }
@@ -3372,11 +3528,10 @@ impl TweakToolApp {
             );
         }
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.cloned();
-        if std::thread::Builder::new()
-            .name("win-tweak-snapshots-load".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            ctx,
+            WorkerSpec::new("win-tweak-snapshots-load", WorkerKind::Snapshots, announce),
+            move |tx| {
                 let result = journal.list_snapshots().map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::SnapshotsLoaded {
                     generation,
@@ -3384,12 +3539,8 @@ impl TweakToolApp {
                     announce,
                     clears_busy: announce,
                 });
-                if let Some(c) = ctx_clone {
-                    c.request_repaint();
-                }
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.snapshots_loading = false;
             if announce {
                 self.is_busy = false;
@@ -3434,11 +3585,11 @@ impl TweakToolApp {
         }
 
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-snapshot-restore".to_string())
-            .spawn(move || {
+        let stopping_daemon = daemon_handle.is_some();
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy_with_daemon("win-tweak-snapshot-restore", stopping_daemon),
+            move |tx| {
                 if let Some(h) = daemon_handle {
                     let _ = h.join();
                     let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
@@ -3456,10 +3607,8 @@ impl TweakToolApp {
                     result,
                     timer,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.daemon_stopping = false;
         }
@@ -3484,11 +3633,11 @@ impl TweakToolApp {
         );
 
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-restore".to_string())
-            .spawn(move || {
+        let stopping_daemon = daemon_handle.is_some();
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy_with_daemon("win-tweak-restore", stopping_daemon),
+            move |tx| {
                 if let Some(h) = daemon_handle {
                     let _ = h.join();
                     let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
@@ -3499,10 +3648,8 @@ impl TweakToolApp {
                 let result = journal.revert(&[]).map_err(|e| e.to_string());
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::RestoreComplete { result, timer });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.daemon_stopping = false;
         }
@@ -4350,7 +4497,7 @@ impl TweakToolApp {
         let palette = self.palette();
         let screen_rect = ctx.screen_rect();
 
-        // Dimmed theme-aware backdrop behind the modal
+        // Dimmed themed backdrop behind the modal
         egui::Area::new(egui::Id::new("batch_results_modal_backdrop"))
             .order(egui::Order::Middle)
             .fixed_pos(screen_rect.min)
@@ -4376,7 +4523,7 @@ impl TweakToolApp {
 
         let modal_width = (screen_rect.width() - 32.0).clamp(480.0, 760.0);
         let modal_frame = egui::Frame::window(&ctx.style())
-            .fill(palette.window_fill)
+            .fill(palette.modal_surface)
             .stroke(egui::Stroke::new(1.0, palette.modal_border))
             .rounding(egui::Rounding::same(8.0))
             .inner_margin(egui::Margin::same(0.0));
@@ -4431,7 +4578,7 @@ impl TweakToolApp {
 
                 // Summary bar
                 egui::Frame::none()
-                    .fill(palette.window_fill)
+                    .fill(palette.modal_surface)
                     .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                     .show(ui, |ui| {
                         layout::horizontal_wrapped_dir(ui, rtl, |ui| {
@@ -4485,12 +4632,12 @@ impl TweakToolApp {
 
                 // 3-column per-tweak table
                 egui::Frame::none()
-                    .fill(palette.window_fill)
+                    .fill(palette.modal_surface)
                     .inner_margin(egui::Margin::same(16.0))
                     .show(ui, |ui| {
                         egui::Frame::none()
                             .fill(palette.inner_card_fill)
-                            .stroke(egui::Stroke::new(1.0, palette.inactive_border))
+                            .stroke(egui::Stroke::new(1.0, palette.modal_border))
                             .rounding(egui::Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                             .show(ui, |ui| {
@@ -10180,6 +10327,7 @@ mod tests {
     fn test_theme_palettes_meet_wcag_aa_contrast() {
         for theme in AppTheme::ALL {
             let p = theme.palette();
+            let visuals = p.to_visuals();
             let surfaces = [
                 ("panel_fill", p.panel_fill),
                 ("window_fill", p.window_fill),
@@ -10187,6 +10335,7 @@ mod tests {
                 ("inner_card_fill", p.inner_card_fill),
                 ("inactive_bg", p.inactive_bg),
                 ("hovered_bg", p.hovered_bg),
+                ("modal_surface", p.modal_surface),
                 ("modal_header_fill", p.modal_header_fill),
             ];
 
@@ -10238,6 +10387,178 @@ mod tests {
                 theme,
                 active_ratio
             );
+
+            // egui uses the selection stroke for the focused text input frame as well.
+            let input_bg = visuals.extreme_bg_color;
+            let text = visuals.widgets.inactive.fg_stroke.color;
+            let selection = visuals.selection.bg_fill;
+            assert!(
+                theme::contrast_ratio(text, selection) >= 4.5,
+                "{theme:?} selected text"
+            );
+            assert!(
+                theme::contrast_ratio(selection, input_bg) >= 3.0,
+                "{theme:?} selection highlight"
+            );
+            assert!(
+                theme::contrast_ratio(visuals.selection.stroke.color, input_bg) >= 3.0,
+                "{theme:?} focused input frame"
+            );
+            let selection_stroke_ratio =
+                theme::contrast_ratio(visuals.selection.stroke.color, visuals.selection.bg_fill);
+            assert!(
+                selection_stroke_ratio >= 3.0,
+                "{:?}: selection.stroke on selection.bg_fill contrast {:.2} < 3.0",
+                theme,
+                selection_stroke_ratio
+            );
+            let active_stroke_ratio = theme::contrast_ratio(
+                visuals.widgets.active.bg_stroke.color,
+                visuals.widgets.active.bg_fill,
+            );
+            assert!(
+                active_stroke_ratio >= 3.0,
+                "{:?}: widgets.active.bg_stroke on widgets.active.bg_fill contrast {:.2} < 3.0",
+                theme,
+                active_stroke_ratio
+            );
+
+            // WCAG 2.2 AA 1.4.3: Modal CTA confirmation buttons >= 4.5:1
+            let primary_cta_ratio = theme::contrast_ratio(p.primary_btn_fg, p.primary_btn_fill);
+            assert!(
+                primary_cta_ratio >= 4.5,
+                "{:?}: primary_btn_fg on primary_btn_fill contrast {:.2} < 4.5",
+                theme,
+                primary_cta_ratio
+            );
+            let warn_cta_ratio = theme::contrast_ratio(p.warn_btn_fg, p.warn_btn_fill);
+            assert!(
+                warn_cta_ratio >= 4.5,
+                "{:?}: warn_btn_fg on warn_btn_fill contrast {:.2} < 4.5",
+                theme,
+                warn_cta_ratio
+            );
+
+            // WCAG 2.2 AA 1.4.3: Alpha-composited badge pills on panel_fill and card_fill >= 4.5:1
+            for (surface_name, surface) in
+                [("panel_fill", p.panel_fill), ("card_fill", p.card_fill)]
+            {
+                for (fg_name, fg) in [
+                    ("danger_fg", p.danger_fg),
+                    ("success_fg", p.success_fg),
+                    ("warning_fg", p.warning_fg),
+                    ("info_fg", p.info_fg),
+                    ("text_muted", p.text_muted),
+                ] {
+                    for alpha in [36_u8, 40_u8] {
+                        let composited_bg =
+                            theme::composite_over(ThemePalette::tint(fg, alpha), surface);
+                        let ratio = theme::contrast_ratio(fg, composited_bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{:?}: {} on alpha-{} pill over {} contrast {:.2} < 4.5",
+                            theme,
+                            fg_name,
+                            alpha,
+                            surface_name,
+                            ratio
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_format_live_badge_uses_theme_palette_tokens_with_aa_contrast() {
+        let block_cause = (
+            WriteBlockCause::InsufficientPrivileges,
+            "Access denied".to_string(),
+        );
+        let mk_state = |status: TweakLiveStatus| TweakLiveState {
+            key: "telemetry".to_string(),
+            status,
+            scope: win_tweak_core::TweakScope::Hklm,
+            total_checks: 2,
+            matched_checks: 1,
+            mismatched_checks: 1,
+            block_cause: Some(WriteBlockCause::InsufficientPrivileges),
+            detail: None,
+            entries: Vec::new(),
+        };
+
+        for theme in AppTheme::ALL {
+            let p = theme.palette();
+            let cases = [
+                ("apply_block", None, Some(&block_cause), p.danger_fg),
+                ("not_scanned", None, None, p.text_muted),
+                (
+                    "active",
+                    Some(mk_state(TweakLiveStatus::Active)),
+                    None,
+                    p.success_fg,
+                ),
+                (
+                    "partial",
+                    Some(mk_state(TweakLiveStatus::Partial)),
+                    None,
+                    p.warning_fg,
+                ),
+                (
+                    "inactive",
+                    Some(mk_state(TweakLiveStatus::Inactive)),
+                    None,
+                    p.text_muted,
+                ),
+                (
+                    "action_only",
+                    Some(mk_state(TweakLiveStatus::ActionOnly)),
+                    None,
+                    p.info_fg,
+                ),
+                (
+                    "blocked",
+                    Some(mk_state(TweakLiveStatus::Blocked)),
+                    None,
+                    p.danger_fg,
+                ),
+                (
+                    "probe_error",
+                    Some(mk_state(TweakLiveStatus::Error)),
+                    None,
+                    p.danger_fg,
+                ),
+            ];
+
+            for (case_name, state, apply_block, expected_fg) in cases {
+                let (_label, fg) = TweakToolApp::format_live_badge(
+                    AppLang::English,
+                    p,
+                    state.as_ref(),
+                    apply_block,
+                    false,
+                );
+                assert_eq!(
+                    fg, expected_fg,
+                    "{:?}: format_live_badge({}) must use ThemePalette semantic token",
+                    theme, case_name
+                );
+
+                for (surface_name, surface) in
+                    [("panel_fill", p.panel_fill), ("card_fill", p.card_fill)]
+                {
+                    let composited_bg = theme::composite_over(ThemePalette::tint(fg, 36), surface);
+                    let ratio = theme::contrast_ratio(fg, composited_bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{:?}: live badge '{}' over {} contrast {:.2} < 4.5",
+                        theme,
+                        case_name,
+                        surface_name,
+                        ratio
+                    );
+                }
+            }
         }
     }
 
@@ -10541,10 +10862,11 @@ mod tests {
             assert_eq!(visuals.widgets.active.bg_fill, p.active_bg);
             assert_eq!(visuals.widgets.active.fg_stroke.color, p.active_fg);
             assert_eq!(visuals.widgets.active.bg_stroke.width, 2.0_f32);
-            assert_eq!(visuals.widgets.active.bg_stroke.color, p.focus_stroke);
-            assert_eq!(visuals.selection.bg_fill, p.active_bg);
+            assert_eq!(visuals.widgets.active.bg_stroke.color, p.active_stroke);
+            assert_eq!(visuals.widgets.open.bg_stroke.color, p.focus_stroke);
+            assert_eq!(visuals.selection.bg_fill, p.selection_fill);
             assert_eq!(visuals.selection.stroke.width, 2.0_f32);
-            assert_eq!(visuals.selection.stroke.color, p.focus_stroke);
+            assert_eq!(visuals.selection.stroke.color, p.text_primary);
         }
     }
 
@@ -10601,6 +10923,39 @@ mod tests {
             ctx.style().visuals.panel_fill,
             AppTheme::DarkObsidian.palette().panel_fill
         );
+    }
+
+    #[test]
+    fn test_system_and_explicit_theme_keep_distinct_accessible_input_roles() {
+        let mut app = TweakToolApp::default();
+        let ctx = egui::Context::default();
+
+        for option in AppTheme::ALL_OPTIONS {
+            app.theme = option;
+            for os in [egui::Theme::Light, egui::Theme::Dark, egui::Theme::Light] {
+                let input = egui::RawInput {
+                    system_theme: Some(os),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    app.apply_theme(ctx);
+                    let expected = option.palette_for(Some(os));
+                    let style = ctx.style();
+                    let visuals = &style.visuals;
+                    let selection = visuals.selection.bg_fill;
+                    let input_bg = visuals.extreme_bg_color;
+                    let input_text = visuals.widgets.inactive.fg_stroke.color;
+                    assert_eq!(selection, expected.selection_fill);
+                    assert_eq!(visuals.selection.stroke.color, expected.text_primary);
+                    assert_eq!(visuals.widgets.active.bg_fill, expected.active_bg);
+                    assert_eq!(visuals.widgets.active.bg_stroke.color, expected.active_stroke);
+                    assert_ne!(selection, expected.active_bg);
+                    assert!(theme::contrast_ratio(input_text, selection) >= 4.5);
+                    assert!(theme::contrast_ratio(selection, input_bg) >= 3.0);
+                    assert!(theme::contrast_ratio(expected.text_primary, input_bg) >= 3.0);
+                });
+            }
+        }
     }
 
     #[test]
@@ -11943,6 +12298,317 @@ mod tests {
 
         // Clean shutdown of daemon thread
         app.daemon.stop();
+    }
+
+    #[test]
+    fn test_extract_panic_payload_preserves_details() {
+        let static_msg: Box<dyn std::any::Any + Send> = Box::new("disk probe exploded");
+        assert_eq!(
+            extract_panic_payload(static_msg.as_ref()),
+            "disk probe exploded"
+        );
+
+        let owned_msg: Box<dyn std::any::Any + Send> =
+            Box::new(String::from("registry query failed: 42"));
+        assert_eq!(
+            extract_panic_payload(owned_msg.as_ref()),
+            "registry query failed: 42"
+        );
+
+        let empty_msg: Box<dyn std::any::Any + Send> = Box::new("");
+        assert_eq!(
+            extract_panic_payload(empty_msg.as_ref()),
+            "unknown panic payload"
+        );
+
+        let non_string: Box<dyn std::any::Any + Send> = Box::new(12345_u32);
+        assert_eq!(
+            extract_panic_payload(non_string.as_ref()),
+            "unknown panic payload"
+        );
+    }
+
+    #[test]
+    fn test_worker_panic_recovery_clears_busy_and_exits_wait_for_worker_idle() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::busy_with_daemon("test-busy-worker", true),
+            |_tx| {
+                panic!("simulated busy worker crash");
+            },
+        ));
+
+        let start = std::time::Instant::now();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "wait_for_worker_idle should exit promptly after worker panic"
+        );
+        assert!(!app.is_busy);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("test-busy-worker"));
+        assert!(app.status_message.contains("simulated busy worker crash"));
+
+        // Switching to Arabic preserves the panic details in bilingual status
+        app.set_lang(AppLang::Arabic);
+        assert!(app.status_message.contains("test-busy-worker"));
+        assert!(app.status_message.contains("simulated busy worker crash"));
+    }
+
+    #[test]
+    fn test_worker_panic_recovery_clears_tab_loading_flags_and_restores_idle_repaint() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        // AntiCheat (background, clears_busy = false)
+        app.anticheat_probing = true;
+        app.is_busy = false;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-anticheat-panic", WorkerKind::AntiCheat, false),
+            |_tx| panic!("anticheat boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.anticheat_probing);
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("anticheat boom"));
+
+        // LiveState (announced, clears_busy = true, also clears queued pending refresh)
+        app.live_state_probing = true;
+        app.pending_live_state_probe = Some(false);
+        app.is_busy = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-livestate-panic", WorkerKind::LiveState, true),
+            |_tx| panic!("live state boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.live_state_probing);
+        assert!(app.pending_live_state_probe.is_none());
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("live state boom"));
+
+        // Winget (populates fallback Some(false) to prevent infinite auto-reprobe)
+        app.winget_available = None;
+        app.winget_probing = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-winget-panic", WorkerKind::Winget, false),
+            |_tx| panic!("winget boom"),
+        ));
+        let start = std::time::Instant::now();
+        while app.winget_probing && start.elapsed() < std::time::Duration::from_secs(2) {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.winget_probing);
+        assert_eq!(app.winget_available, Some(false));
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("winget boom"));
+
+        // StartupLoad (clears startup_loading & is_busy, sets empty Vec fallback)
+        app.startup_programs = None;
+        app.startup_loading = true;
+        app.is_busy = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-startup-load-panic", WorkerKind::StartupLoad, true),
+            |_tx| panic!("startup load boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.startup_loading);
+        assert!(!app.is_busy);
+        assert!(app.startup_programs.is_some());
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("startup load boom"));
+
+        // StartupToggle (clears startup_loading & is_busy)
+        app.startup_loading = true;
+        app.is_busy = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-startup-toggle-panic", WorkerKind::StartupToggle, true),
+            |_tx| panic!("startup toggle boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.startup_loading);
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("startup toggle boom"));
+
+        // Snapshots (clears snapshots_loading, pending_snapshots_load & is_busy, sets empty Vec fallback)
+        app.snapshots = None;
+        app.snapshots_loading = true;
+        app.pending_snapshots_load = Some(false);
+        app.is_busy = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-snapshots-panic", WorkerKind::Snapshots, true),
+            |_tx| panic!("snapshots boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.snapshots_loading);
+        assert!(app.pending_snapshots_load.is_none());
+        assert!(!app.is_busy);
+        assert!(app.snapshots.is_some());
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("snapshots boom"));
+
+        // DaemonStop (clears daemon_stopping)
+        app.daemon_stopping = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-daemon-stop-panic", WorkerKind::DaemonStop, false),
+            |_tx| panic!("daemon stop boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("daemon stop boom"));
+
+        // Verify render_ui settles to its ~3-second idle repaint cadence after recovery,
+        // including when a panicking worker wakes the UI via `Some(&ctx)`.
+        let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
+        let run_frame = |app: &mut TweakToolApp, frame_idx: usize| -> std::time::Duration {
+            let input = egui::RawInput {
+                time: Some(frame_idx as f64 * 0.25),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.render_ui(ctx));
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .expect("root viewport output expected")
+                .repaint_delay
+        };
+
+        // Run warmup frames so initial theme, split_header_row, ScrollArea layout, and
+        // egui's 2-frame `outstanding` repaint settling complete. Note that egui subtracts
+        // `predicted_dt` (~16.7ms at 60Hz) from `request_repaint_after(3s)`, yielding ~2.983s.
+        let mut frame_idx = 1usize;
+        let mut root_repaint = std::time::Duration::ZERO;
+        for _ in 0..8 {
+            root_repaint = run_frame(&mut app, frame_idx);
+            frame_idx += 1;
+            if root_repaint >= std::time::Duration::from_millis(2900) {
+                break;
+            }
+        }
+        assert!(
+            root_repaint >= std::time::Duration::from_millis(2900)
+                && root_repaint <= std::time::Duration::from_secs(3),
+            "Expected ~3s idle repaint cadence after tab panic recovery, got {:?} (causes: {:?})",
+            root_repaint,
+            ctx.repaint_causes()
+        );
+
+        // Also verify end-to-end recovery when a worker spawned with `Some(&ctx)` panics:
+        // while active, render_ui uses the 50ms busy cadence; after panic recovery settles,
+        // render_ui returns to the ~3s idle cadence instead of staying stuck at 50ms or 0ns.
+        let (tx_gate, rx_gate) = mpsc::channel::<()>();
+        app.is_busy = true;
+        assert!(
+            app.spawn_worker(Some(&ctx), WorkerSpec::busy("test-ctx-panic"), move |_tx| {
+                let _ = rx_gate.recv();
+                panic!("ctx worker boom");
+            },)
+        );
+        let busy_repaint = run_frame(&mut app, frame_idx);
+        frame_idx += 1;
+        assert!(
+            busy_repaint <= std::time::Duration::from_millis(50),
+            "Expected <=50ms busy repaint cadence while worker is running, got {:?}",
+            busy_repaint
+        );
+
+        let _ = tx_gate.send(());
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("ctx worker boom"));
+
+        let mut recovered_repaint = std::time::Duration::ZERO;
+        for _ in 0..8 {
+            recovered_repaint = run_frame(&mut app, frame_idx);
+            frame_idx += 1;
+            if recovered_repaint >= std::time::Duration::from_millis(2900) {
+                break;
+            }
+        }
+        assert!(
+            recovered_repaint >= std::time::Duration::from_millis(2900)
+                && recovered_repaint <= std::time::Duration::from_secs(3),
+            "Expected ~3s idle repaint cadence after ctx-linked worker panic recovery, got {:?} (causes: {:?})",
+            recovered_repaint,
+            ctx.repaint_causes()
+        );
+    }
+
+    #[test]
+    fn test_worker_panic_recovery_clears_matching_plan_review_modal() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        app.active_modal = Some(ActiveModal::PlanReview(Box::new(
+            PlanReviewModalState::loading(42, true, vec!["telemetry".to_string()]),
+        )));
+        assert!(app.is_plan_review_loading());
+
+        // Mismatched request_id panic must not clear the active loading modal
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new(
+                "test-plan-preview-stale",
+                WorkerKind::PlanReview { request_id: 99 },
+                false,
+            ),
+            |_tx| panic!("stale plan panic"),
+        ));
+        let start = std::time::Instant::now();
+        while !app.status_is_error && start.elapsed() < std::time::Duration::from_secs(2) {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.is_plan_review_loading());
+        assert!(app.is_plan_modal_open());
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("stale plan panic"));
+
+        // Matching request_id panic clears the loading modal and reports error status
+        app.set_status("جاهز", "Ready", false);
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new(
+                "test-plan-preview-match",
+                WorkerKind::PlanReview { request_id: 42 },
+                false,
+            ),
+            |_tx| panic!("plan preview boom"),
+        ));
+        let start = std::time::Instant::now();
+        while app.is_plan_review_loading() && start.elapsed() < std::time::Duration::from_secs(2) {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.is_plan_review_loading());
+        assert!(!app.is_plan_modal_open());
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("plan preview boom"));
     }
 
     #[test]

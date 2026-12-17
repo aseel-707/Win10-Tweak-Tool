@@ -93,10 +93,17 @@ jobs:
           if (Test-Path Env:WIN_TWEAK_ALLOW_MISSING_MANIFEST) {
             Remove-Item Env:WIN_TWEAK_ALLOW_MISSING_MANIFEST
           }
-          cargo build --release --locked --workspace
+          cargo build --profile release-gui --locked -p win-tweak-tool -p win-tweak-gui
           if ($LASTEXITCODE -ne 0) {
-            throw "cargo build failed with exit code $LASTEXITCODE"
+            throw "GUI release build failed with exit code $LASTEXITCODE"
           }
+          cargo build --release --locked -p win-tweak-cli
+          if ($LASTEXITCODE -ne 0) {
+            throw "Standalone CLI release build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify recovery in a GUI release process
+        run: cargo run --profile release-gui --locked -p win-tweak-gui --features worker-panic-smoke --example worker_panic_smoke
 
       - name: Run read-only smoke tests
         shell: pwsh
@@ -125,7 +132,8 @@ jobs:
           }
 
           foreach ($binName in @('win-tweak-tool.exe', 'win-tweak-cli.exe')) {
-            $exe = Join-Path 'target/release' $binName
+            $profileDir = if ($binName -eq 'win-tweak-cli.exe') { 'target/release' } else { 'target/release-gui' }
+            $exe = Join-Path $profileDir $binName
             if (-not (Test-Path $exe)) {
               throw "Expected built binary not found: $exe"
             }
@@ -150,7 +158,7 @@ jobs:
             Assert-Smoke ($r.Code -eq 2) "$binName --plan rejects mutating action (exit 2)" $r.Out
           }
 
-          $guiExe = Join-Path 'target/release' 'win-tweak-gui.exe'
+          $guiExe = Join-Path 'target/release-gui' 'win-tweak-gui.exe'
           if (-not (Test-Path $guiExe) -or (Get-Item $guiExe).Length -le 0) {
             throw "Expected non-empty GUI binary not found: $guiExe"
           }
@@ -174,7 +182,8 @@ jobs:
           $sumLines = [System.Collections.Generic.List[string]]::new()
 
           foreach ($name in $binaries) {
-            $src = Join-Path 'target/release' "$name.exe"
+            $profileDir = if ($name -eq 'win-tweak-cli') { 'target/release' } else { 'target/release-gui' }
+            $src = Join-Path $profileDir "$name.exe"
             if (-not (Test-Path $src)) {
               throw "Missing build output: $src"
             }
