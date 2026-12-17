@@ -711,7 +711,7 @@ impl Journal {
     /// Scans `snapshot_*.json` files in `dir` in descending filename order (newest first)
     /// without creating `dir` if it does not exist. Verifies and pins `dir` once per scan,
     /// opens each snapshot through that verified session, validates full JSON syntax within
-    /// the 16 MiB cap, and parses only header fields without probing `.wal` sidecars.
+    /// the 16 MiB cap, and parses only header fields when there is no WAL to verify.
     pub fn list_snapshots_in_dir(dir: &Path) -> Result<Vec<SnapshotSummary>> {
         if crate::cleaner::is_reparse_point(dir) {
             return Err(TweakError::Safety(format!(
@@ -1673,6 +1673,29 @@ impl Journal {
         bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
     }
 
+    fn read_optional_wal_bytes_in_dir(
+        verified_dir: &crate::snapshot_security::VerifiedJournalDir,
+        path: &Path,
+        json_len: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let wal_path = Self::wal_path_for(path);
+        let Some(wal_file) = verified_dir.open_verified_optional_wal_file(&wal_path)? else {
+            return Ok(None);
+        };
+        let remaining_budget = MAX_SNAPSHOT_BYTES.saturating_sub(json_len as u64);
+        let mut wal_bytes = Vec::new();
+        wal_file
+            .take(remaining_budget + 1)
+            .read_to_end(&mut wal_bytes)?;
+        if wal_bytes.len() as u64 > remaining_budget {
+            return Err(TweakError::Journal(format!(
+                "Combined snapshot and WAL {:?} exceeds maximum allowed size ({} bytes).",
+                wal_path, MAX_SNAPSHOT_BYTES
+            )));
+        }
+        Ok(Some(wal_bytes))
+    }
+
     fn read_snapshot_header_in_dir(
         verified_dir: &crate::snapshot_security::VerifiedJournalDir,
         path: &Path,
@@ -1680,6 +1703,18 @@ impl Journal {
         let file = verified_dir.open_verified_snapshot_file(path)?;
         let bytes = Self::read_bounded_snapshot_bytes(file, path)?;
         let header: SnapshotHeader = serde_json::from_slice(Self::strip_utf8_bom(&bytes))?;
+        if let Some(wal_bytes) = Self::read_optional_wal_bytes_in_dir(verified_dir, path, bytes.len())?
+        {
+            let mut snapshot: Snapshot = serde_json::from_slice(Self::strip_utf8_bom(&bytes))?;
+            Self::replay_wal_bytes(&mut snapshot, &wal_bytes)?;
+            return Ok(SnapshotHeader {
+                version: snapshot.version,
+                created_at: snapshot.created_at,
+                status: snapshot.status,
+                options: snapshot.options,
+                restored_keys: snapshot.restored_keys,
+            });
+        }
         Ok(header)
     }
 
@@ -1690,23 +1725,10 @@ impl Journal {
         let file = verified_dir.open_verified_snapshot_file(path)?;
         let bytes = Self::read_bounded_snapshot_bytes(file, path)?;
         let mut snapshot: Snapshot = serde_json::from_slice(Self::strip_utf8_bom(&bytes))?;
-
-        let wal_path = Self::wal_path_for(path);
-        if let Some(wal_file) = verified_dir.open_verified_optional_wal_file(&wal_path)? {
-            let remaining_budget = MAX_SNAPSHOT_BYTES.saturating_sub(bytes.len() as u64);
-            let mut wal_bytes = Vec::new();
-            wal_file
-                .take(remaining_budget + 1)
-                .read_to_end(&mut wal_bytes)?;
-            if wal_bytes.len() as u64 > remaining_budget {
-                return Err(TweakError::Journal(format!(
-                    "Combined snapshot and WAL {:?} exceeds maximum allowed size ({} bytes).",
-                    wal_path, MAX_SNAPSHOT_BYTES
-                )));
-            }
+        if let Some(wal_bytes) = Self::read_optional_wal_bytes_in_dir(verified_dir, path, bytes.len())?
+        {
             Self::replay_wal_bytes(&mut snapshot, &wal_bytes)?;
         }
-
         Ok(snapshot)
     }
 
@@ -3426,7 +3448,7 @@ mod power_rollback_tests {
     }
 
     #[test]
-    fn test_list_snapshots_verifies_dir_once_skips_wal_and_handles_edge_cases() {
+    fn test_list_snapshots_verifies_dir_once_and_checks_wal() {
         use crate::models::{
             AppxSnapshotEntry, BcdSnapshotEntry, DnsSnapshotEntry, DohSnapshotEntry, PowerSnapshot,
             RegistrySnapshotEntry, ServiceSnapshotEntry, TcpGlobalSnapshotEntry,
@@ -3436,7 +3458,7 @@ mod power_rollback_tests {
         let snap_dir = dir.path().join("snapshots");
         let _journal = Journal::new(Some(snap_dir.clone())).unwrap();
 
-        // 1. Valid snapshot with rich body + a corrupt WAL sidecar that must NOT be opened
+        // 1. Valid snapshot with rich body and a corrupt WAL sidecar
         let mut rich = Snapshot {
             version: 3,
             created_at: "2026-12-09T10:00:00Z".to_string(),
@@ -3567,20 +3589,18 @@ mod power_rollback_tests {
         );
         assert_eq!(
             crate::snapshot_security::test_wal_open_attempt_count(),
-            0,
-            "list_snapshots_in_dir must perform zero WAL file opens"
+            2,
+            "list_snapshots_in_dir must check the optional WAL for each valid header"
         );
 
         assert_eq!(list.len(), 5);
 
         // Descending order: 20261209 -> 20261208 -> 20261207 -> 20261206 -> 20261205
         assert_eq!(list[0].filename, "snapshot_20261209_100000.json");
-        assert!(!list[0].is_corrupt());
-        assert_eq!(list[0].version, Some(3));
-        assert_eq!(list[0].status, "PartiallyRestored");
-        assert_eq!(list[0].options, vec!["telemetry", "gamemode"]);
-        assert_eq!(list[0].restored_keys, vec!["gamemode"]);
-        assert_eq!(list[0].pending_keys, vec!["telemetry"]);
+        assert!(list[0].is_corrupt());
+        assert_eq!(list[0].status, "Corrupt");
+        assert!(list[0].error.is_some());
+        assert!(list[0].pending_keys.is_empty());
 
         assert_eq!(list[1].filename, "snapshot_20261208_100000.json");
         assert!(!list[1].is_corrupt());
