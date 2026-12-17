@@ -243,6 +243,12 @@ fn test_invoke_tweak_batch_empty_unknown_unsupported_and_dry_run() {
 #[test]
 fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback() {
     let tmp = tempdir().unwrap();
+    let startup_dir = tmp.path().join("startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+    let src = startup_dir.join("safe_demo.lnk");
+    let dst = startup_dir.join("safe_demo.lnk.disabled");
+    fs::write(&src, b"demo").unwrap();
+
     let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
     let keys = vec![
         "safe".to_string(),
@@ -251,8 +257,12 @@ fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback
         "copilot".to_string(),
     ];
 
-    let batch = invoke_tweak_batch_with_applier(&keys, true, &journal, |def, _j| {
-        if def.key == "telemetry" {
+    let batch = invoke_tweak_batch_with_applier(&keys, true, &journal, |def, j| {
+        if def.key == "safe" {
+            j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
+            fs::rename(&src, &dst).unwrap();
+            Ok(())
+        } else if def.key == "telemetry" {
             Err(TweakError::Registry(
                 "Access denied writing HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection"
                     .to_string(),
@@ -316,7 +326,7 @@ fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback
     let rollback_keys = batch.rollback_applied_keys();
     assert_eq!(rollback_keys, vec!["safe".to_string()]);
 
-    // Snapshot file exists with CompletedWithErrors status
+    // Snapshot file exists with CompletedWithErrors status and filtered Options
     let snap_path = batch
         .snapshot_path
         .as_ref()
@@ -325,17 +335,24 @@ fn test_invoke_tweak_batch_mid_batch_failure_records_skipped_and_scoped_rollback
     let snap_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(snap_path).unwrap()).unwrap();
     assert_eq!(snap_json["Status"], "CompletedWithErrors");
+    assert_eq!(snap_json["Options"], json!(["safe"]));
+    assert!(snap_json["Notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n.as_str().is_some_and(|s| s.contains("cleanup"))));
 
     // Scoped Journal::revert(&rollback_keys) restores the 1 applied reversible key ("safe")
     let reverted = journal
-        .revert(&rollback_keys)
+        .revert_with_startup_dir(&rollback_keys, &startup_dir)
         .expect("Scoped rollback of applied reversible keys must succeed");
     assert_eq!(reverted, 1);
+    assert!(src.exists());
 
     let snap_after: win_tweak_core::models::Snapshot =
         serde_json::from_str(&fs::read_to_string(snap_path).unwrap()).unwrap();
     assert_eq!(snap_after.restored_keys, vec!["safe".to_string()]);
-    assert_eq!(snap_after.status, "PartiallyRestored");
+    assert_eq!(snap_after.status, "Restored");
 }
 
 // =========================================================================

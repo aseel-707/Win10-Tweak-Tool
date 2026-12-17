@@ -808,7 +808,7 @@ static CATALOG: &[TweakDefinition] = &[
         key: "storage_latency",
         name_ar: "تحسين زمن استجابة أقراص SSD / NVMe",
         name_en: "Optimize Storage Latency",
-        reversible: false,
+        reversible: true,
         gui_only: false,
         risk_tier: RiskTier::Caution,
         requires_restart: false,
@@ -821,6 +821,12 @@ static CATALOG: &[TweakDefinition] = &[
                 "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
                 "NtfsMemoryUsage",
                 &json!(2),
+                "DWord",
+            )?;
+            j.set_reg(
+                "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+                "DisableDeleteNotification",
+                &json!(0),
                 "DWord",
             )?;
             if !j.is_dry_run() {
