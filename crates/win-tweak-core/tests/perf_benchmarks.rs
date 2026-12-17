@@ -788,7 +788,10 @@ fn test_benchmark_core_startup_and_snapshot_listing() {
     // 4. list_snapshots_in_dir() over a populated temporary snapshot directory
     let tmp = tempdir().unwrap();
     let snap_dir = tmp.path().join("snapshots");
-    fs::create_dir_all(&snap_dir).unwrap();
+    // Initialize via Journal::new so elevated Windows runs create the directory with
+    // the protected Admin/SYSTEM DACL enforced by Journal::list_snapshots_in_dir.
+    let _journal = Journal::new(Some(snap_dir.clone()))
+        .expect("Journal::new must initialize protected snapshot directory");
 
     const SNAPSHOT_COUNT: usize = 25;
     const ENTRIES_PER_SNAPSHOT: usize = 10;
@@ -828,9 +831,14 @@ fn test_benchmark_core_startup_and_snapshot_listing() {
             Journal::list_snapshots_in_dir(&snap_dir).expect("list_snapshots_in_dir must succeed");
         list_ms.push(start.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(summaries.len(), SNAPSHOT_COUNT);
+        let parse_errors: Vec<(&str, &str)> = summaries
+            .iter()
+            .filter_map(|s| s.error.as_deref().map(|err| (s.filename.as_str(), err)))
+            .collect();
         assert!(
-            summaries.iter().all(|s| s.error.is_none()),
-            "All synthetic benchmark snapshots must parse cleanly"
+            parse_errors.is_empty(),
+            "All synthetic benchmark snapshots must parse cleanly, got errors: {:?}",
+            parse_errors
         );
     }
     let list_metric =
