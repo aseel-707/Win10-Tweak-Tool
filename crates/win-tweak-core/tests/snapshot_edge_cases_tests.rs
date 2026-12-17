@@ -574,7 +574,9 @@ fn failed_apply_completion_aborts_transaction_and_preserves_wal_for_restore() {
     let keys = ["startup".into(), "storage_latency".into()];
     let res = invoke_tweak_batch_with_applier(&keys, false, &journal, |def, j| {
         if def.key == "storage_latency" {
-            return Err(TweakError::Journal("injected failure before capture".into()));
+            return Err(TweakError::Journal(
+                "injected failure before capture".into(),
+            ));
         }
         j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
         fs::rename(&src, &dst).unwrap();
@@ -617,11 +619,7 @@ fn failed_apply_completion_aborts_transaction_and_preserves_wal_for_restore() {
     assert_eq!(replayed.file_moves.len(), 1);
 
     let err = journal
-        .restore_snapshot_with_startup_dir(
-            &snap_path,
-            &["storage_latency".into()],
-            &startup_dir,
-        )
+        .restore_snapshot_with_startup_dir(&snap_path, &["storage_latency".into()], &startup_dir)
         .expect_err("ownerless key must not be restored from an interrupted batch");
     assert!(err.to_string().contains("storage_latency"));
     assert!(!src.exists() && dst.exists());
