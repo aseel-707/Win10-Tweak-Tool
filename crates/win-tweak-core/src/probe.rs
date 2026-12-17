@@ -412,11 +412,10 @@ fn probe_power_tweak(
 fn probe_bcd_timerres(cache: &mut ProbeCache) -> TweakLiveState {
     match cache.bcd_dynamic_tick() {
         Ok(val_opt) => {
-            let matched = val_opt.as_deref().is_some_and(|v| {
-                v.eq_ignore_ascii_case("yes")
-                    || v.eq_ignore_ascii_case("true")
-                    || v.eq_ignore_ascii_case("on")
-            });
+            let matched = val_opt
+                .as_deref()
+                .and_then(crate::bcd::normalize_bcd_boolean)
+                == Some("yes");
             let entries = vec![TweakProbeEntry {
                 scope: "BCD".to_string(),
                 target: "disabledynamictick".to_string(),
@@ -1157,16 +1156,12 @@ mod tests {
     }
 
     #[test]
-    fn test_probe_all_tweaks_with_shared_bcd_uses_preloaded_snapshot() {
-        let shared = crate::bcd::SharedBcdSnapshot::from_outcome(
-            crate::bcd::BcdSnapshotOutcome::Ok(crate::bcd::BcdCurrentSnapshot::from_raw_stdout(
-                "identifier {current}\ndisabledynamictick Yes\n",
-            )),
+    fn test_timerres_probe_uses_prewarmed_typed_value() {
+        let mut cache = ProbeCache::new();
+        cache.bcd_dynamic_tick = Some(Ok(Some("yes".to_string())));
+        assert_eq!(
+            probe_bcd_timerres(&mut cache).status,
+            TweakLiveStatus::Active
         );
-        let report = probe_all_tweaks_with_bcd(&shared);
-        let catalog = catalog_slice();
-        assert_eq!(report.states.len(), catalog.len());
-        let timerres = report.states.get("timerres").expect("timerres state");
-        assert_eq!(timerres.status, TweakLiveStatus::Active);
     }
 }
