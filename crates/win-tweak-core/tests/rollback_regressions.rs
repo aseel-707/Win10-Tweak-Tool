@@ -700,3 +700,96 @@ fn historical_empty_error_snapshot_with_lingering_key_does_not_block_targeted_or
         assert!(!t.path().join("demo.lnk.disabled").exists());
     }
 }
+
+#[test]
+fn storage_latency_is_reversible_and_trim_registry_is_allowlisted() {
+    let def = win_tweak_core::catalog::find_tweak("storage_latency").unwrap();
+    assert!(def.reversible);
+    assert!(win_tweak_core::allowlist::is_allowed_registry_target(
+        r"HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem",
+        "NtfsMemoryUsage",
+    ));
+    assert!(win_tweak_core::allowlist::is_allowed_registry_target(
+        r"HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem",
+        "DisableDeleteNotification",
+    ));
+
+    let dry = Journal::new_dry_run();
+    dry.set_current_key(Some("storage_latency".into()));
+    (def.apply)(&dry).unwrap();
+    let diffs = dry.get_recorded_diffs();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].name, "NtfsMemoryUsage");
+}
+
+#[test]
+fn storage_latency_batch_rollback_marks_snapshot_restored_and_unblocks_older_restore() {
+    let (t, j, p) = fixture();
+    fs::write(t.path().join("demo.lnk.disabled"), b"older").unwrap();
+    let older = j.snapshot_dir().join("snapshot_000_old.json");
+    fs::rename(p, &older).unwrap();
+
+    let src = t.path().join("storage_latency.lnk");
+    let dst = t.path().join("storage_latency.lnk.disabled");
+    fs::write(&src, b"storage").unwrap();
+
+    let batch = invoke_tweak_batch_with_applier(&["storage_latency".into()], false, &j, |_, j| {
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
+        fs::rename(&src, &dst).unwrap();
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(batch.success);
+    let undo = batch.rollback_applied_keys();
+    assert_eq!(undo, vec!["storage_latency".to_string()]);
+
+    let snap_path = batch.snapshot_path.as_ref().unwrap();
+    j.restore_snapshot_with_startup_dir(snap_path, &undo, t.path())
+        .unwrap();
+    assert!(src.exists());
+
+    let snap = Journal::read_json_snapshot(snap_path).unwrap();
+    assert_eq!(snap.status, "Restored");
+    assert_eq!(snap.restored_keys, vec!["storage_latency".to_string()]);
+
+    assert_eq!(j.revert_with_startup_dir(&[], t.path()).unwrap(), 1);
+    assert!(t.path().join("demo.lnk").exists());
+}
+
+#[test]
+fn storage_latency_mid_tweak_fsutil_failure_rolls_back_and_unblocks_older_restore() {
+    let (t, j, p) = fixture();
+    fs::write(t.path().join("demo.lnk.disabled"), b"older").unwrap();
+    let older = j.snapshot_dir().join("snapshot_000_old.json");
+    fs::rename(p, &older).unwrap();
+
+    let src = t.path().join("storage_latency_partial.lnk");
+    let dst = t.path().join("storage_latency_partial.lnk.disabled");
+    fs::write(&src, b"partial").unwrap();
+
+    let batch = invoke_tweak_batch_with_applier(&["storage_latency".into()], false, &j, |_, j| {
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
+        fs::rename(&src, &dst).unwrap();
+        Err(TweakError::System(
+            "fsutil behavior set DisableDeleteNotify failed".to_string(),
+        ))
+    })
+    .unwrap();
+
+    assert!(!batch.success);
+    let undo = batch.rollback_applied_keys();
+    assert_eq!(undo, vec!["storage_latency".to_string()]);
+
+    let snap_path = batch.snapshot_path.as_ref().unwrap();
+    j.restore_snapshot_with_startup_dir(snap_path, &undo, t.path())
+        .unwrap();
+    assert!(src.exists());
+
+    let snap = Journal::read_json_snapshot(snap_path).unwrap();
+    assert_eq!(snap.status, "Restored");
+    assert_eq!(snap.restored_keys, vec!["storage_latency".to_string()]);
+
+    assert_eq!(j.revert_with_startup_dir(&[], t.path()).unwrap(), 1);
+    assert!(t.path().join("demo.lnk").exists());
+}
