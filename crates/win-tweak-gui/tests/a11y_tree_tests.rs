@@ -1990,6 +1990,7 @@ fn test_snapshot_cards_have_no_unnamed_wrappers_and_controls_expose_descriptions
         options: vec!["gamemode".to_string(), "telemetry".to_string()],
         restored_keys: vec!["telemetry".to_string()],
         pending_keys: vec!["gamemode".to_string()],
+        has_pending_ownerless: false,
         error: None,
     }]);
 
