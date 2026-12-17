@@ -62,7 +62,7 @@ impl AppTheme {
                 window_fill: egui::Color32::from_rgb(249, 249, 249),
                 card_fill: egui::Color32::from_rgb(255, 255, 255),
                 inner_card_fill: egui::Color32::from_rgb(245, 247, 250),
-                modal_backdrop: egui::Color32::from_rgba_unmultiplied(15, 23, 42, 115),
+                modal_backdrop: ThemePalette::tint(egui::Color32::from_rgb(15, 23, 42), 115),
                 modal_header_fill: egui::Color32::from_rgb(243, 245, 248),
                 modal_border: egui::Color32::from_rgb(112, 122, 136),
                 text_primary: egui::Color32::from_rgb(24, 27, 32),
@@ -75,16 +75,16 @@ impl AppTheme {
                 hovered_border: egui::Color32::from_rgb(78, 88, 102),
                 focus_stroke: egui::Color32::from_rgb(0, 95, 184),
                 danger_fg: egui::Color32::from_rgb(185, 28, 28),
-                danger_fill: egui::Color32::from_rgba_unmultiplied(185, 28, 28, 24),
+                danger_fill: ThemePalette::tint(egui::Color32::from_rgb(185, 28, 28), 24),
                 danger_border: egui::Color32::from_rgb(185, 28, 28),
-                success_fg: egui::Color32::from_rgb(15, 118, 70),
-                success_fill: egui::Color32::from_rgba_unmultiplied(15, 118, 70, 24),
-                success_border: egui::Color32::from_rgb(15, 118, 70),
+                success_fg: egui::Color32::from_rgb(11, 106, 62),
+                success_fill: ThemePalette::tint(egui::Color32::from_rgb(11, 106, 62), 24),
+                success_border: egui::Color32::from_rgb(11, 106, 62),
                 warning_fg: egui::Color32::from_rgb(138, 75, 0),
-                warning_fill: egui::Color32::from_rgba_unmultiplied(180, 100, 0, 26),
+                warning_fill: ThemePalette::tint(egui::Color32::from_rgb(180, 100, 0), 26),
                 warning_border: egui::Color32::from_rgb(138, 75, 0),
                 info_fg: egui::Color32::from_rgb(0, 95, 184),
-                info_fill: egui::Color32::from_rgba_unmultiplied(0, 95, 184, 24),
+                info_fill: ThemePalette::tint(egui::Color32::from_rgb(0, 95, 184), 24),
                 info_border: egui::Color32::from_rgb(0, 95, 184),
             },
             AppTheme::DarkObsidian => ThemePalette {
@@ -93,7 +93,7 @@ impl AppTheme {
                 window_fill: egui::Color32::from_rgb(22, 27, 34),
                 card_fill: egui::Color32::from_rgb(18, 24, 38),
                 inner_card_fill: egui::Color32::from_rgb(13, 17, 23),
-                modal_backdrop: egui::Color32::from_rgba_unmultiplied(8, 11, 16, 195),
+                modal_backdrop: ThemePalette::tint(egui::Color32::from_rgb(8, 11, 16), 195),
                 modal_header_fill: egui::Color32::from_rgb(13, 17, 23),
                 modal_border: egui::Color32::from_rgb(110, 122, 138),
                 text_primary: egui::Color32::from_rgb(240, 246, 252),
@@ -106,16 +106,16 @@ impl AppTheme {
                 hovered_border: egui::Color32::from_rgb(148, 163, 184),
                 focus_stroke: egui::Color32::from_rgb(56, 189, 248),
                 danger_fg: egui::Color32::from_rgb(248, 113, 113),
-                danger_fill: egui::Color32::from_rgba_unmultiplied(239, 68, 68, 30),
+                danger_fill: ThemePalette::tint(egui::Color32::from_rgb(248, 113, 113), 30),
                 danger_border: egui::Color32::from_rgb(220, 38, 38),
                 success_fg: egui::Color32::from_rgb(52, 211, 153),
-                success_fill: egui::Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+                success_fill: ThemePalette::tint(egui::Color32::from_rgb(52, 211, 153), 32),
                 success_border: egui::Color32::from_rgb(16, 185, 129),
                 warning_fg: egui::Color32::from_rgb(251, 191, 36),
-                warning_fill: egui::Color32::from_rgba_unmultiplied(245, 158, 11, 26),
+                warning_fill: ThemePalette::tint(egui::Color32::from_rgb(251, 191, 36), 28),
                 warning_border: egui::Color32::from_rgb(217, 119, 6),
                 info_fg: egui::Color32::from_rgb(56, 189, 248),
-                info_fill: egui::Color32::from_rgba_unmultiplied(56, 189, 248, 28),
+                info_fill: ThemePalette::tint(egui::Color32::from_rgb(56, 189, 248), 28),
                 info_border: egui::Color32::from_rgb(56, 189, 248),
             },
             AppTheme::MidnightOled => ThemePalette {
@@ -124,7 +124,7 @@ impl AppTheme {
                 window_fill: egui::Color32::from_rgb(8, 8, 8),
                 card_fill: egui::Color32::from_rgb(10, 10, 10),
                 inner_card_fill: egui::Color32::from_rgb(0, 0, 0),
-                modal_backdrop: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 215),
+                modal_backdrop: ThemePalette::tint(egui::Color32::from_rgb(0, 0, 0), 215),
                 modal_header_fill: egui::Color32::from_rgb(4, 4, 4),
                 modal_border: egui::Color32::from_rgb(118, 118, 118),
                 text_primary: egui::Color32::from_rgb(255, 255, 255),
@@ -137,16 +137,16 @@ impl AppTheme {
                 hovered_border: egui::Color32::from_rgb(163, 163, 163),
                 focus_stroke: egui::Color32::from_rgb(0, 255, 136),
                 danger_fg: egui::Color32::from_rgb(248, 113, 113),
-                danger_fill: egui::Color32::from_rgba_unmultiplied(239, 68, 68, 34),
+                danger_fill: ThemePalette::tint(egui::Color32::from_rgb(248, 113, 113), 30),
                 danger_border: egui::Color32::from_rgb(239, 68, 68),
                 success_fg: egui::Color32::from_rgb(52, 211, 153),
-                success_fill: egui::Color32::from_rgba_unmultiplied(0, 255, 136, 30),
+                success_fill: ThemePalette::tint(egui::Color32::from_rgb(52, 211, 153), 32),
                 success_border: egui::Color32::from_rgb(0, 255, 136),
                 warning_fg: egui::Color32::from_rgb(251, 191, 36),
-                warning_fill: egui::Color32::from_rgba_unmultiplied(245, 158, 11, 28),
+                warning_fill: ThemePalette::tint(egui::Color32::from_rgb(251, 191, 36), 28),
                 warning_border: egui::Color32::from_rgb(245, 158, 11),
                 info_fg: egui::Color32::from_rgb(56, 189, 248),
-                info_fill: egui::Color32::from_rgba_unmultiplied(56, 189, 248, 30),
+                info_fill: ThemePalette::tint(egui::Color32::from_rgb(56, 189, 248), 30),
                 info_border: egui::Color32::from_rgb(56, 189, 248),
             },
             AppTheme::CyberNeon => ThemePalette {
@@ -155,7 +155,7 @@ impl AppTheme {
                 window_fill: egui::Color32::from_rgb(18, 24, 38),
                 card_fill: egui::Color32::from_rgb(15, 23, 42),
                 inner_card_fill: egui::Color32::from_rgb(10, 14, 23),
-                modal_backdrop: egui::Color32::from_rgba_unmultiplied(6, 9, 18, 205),
+                modal_backdrop: ThemePalette::tint(egui::Color32::from_rgb(6, 9, 18), 205),
                 modal_header_fill: egui::Color32::from_rgb(12, 18, 32),
                 modal_border: egui::Color32::from_rgb(110, 125, 150),
                 text_primary: egui::Color32::from_rgb(0, 240, 255),
@@ -168,16 +168,16 @@ impl AppTheme {
                 hovered_border: egui::Color32::from_rgb(0, 240, 255),
                 focus_stroke: egui::Color32::from_rgb(0, 240, 255),
                 danger_fg: egui::Color32::from_rgb(252, 129, 129),
-                danger_fill: egui::Color32::from_rgba_unmultiplied(244, 63, 94, 34),
+                danger_fill: ThemePalette::tint(egui::Color32::from_rgb(252, 129, 129), 30),
                 danger_border: egui::Color32::from_rgb(244, 63, 94),
                 success_fg: egui::Color32::from_rgb(52, 211, 153),
-                success_fill: egui::Color32::from_rgba_unmultiplied(52, 211, 153, 34),
+                success_fill: ThemePalette::tint(egui::Color32::from_rgb(52, 211, 153), 32),
                 success_border: egui::Color32::from_rgb(52, 211, 153),
                 warning_fg: egui::Color32::from_rgb(251, 191, 36),
-                warning_fill: egui::Color32::from_rgba_unmultiplied(245, 158, 11, 30),
+                warning_fill: ThemePalette::tint(egui::Color32::from_rgb(251, 191, 36), 28),
                 warning_border: egui::Color32::from_rgb(245, 158, 11),
                 info_fg: egui::Color32::from_rgb(56, 189, 248),
-                info_fill: egui::Color32::from_rgba_unmultiplied(56, 189, 248, 30),
+                info_fill: ThemePalette::tint(egui::Color32::from_rgb(56, 189, 248), 30),
                 info_border: egui::Color32::from_rgb(56, 189, 248),
             },
         }
@@ -289,8 +289,13 @@ impl ThemePalette {
     }
 
     /// Returns a translucent tint derived from a semantic palette color.
+    ///
+    /// Uses gamma-space premultiplication (`Color32::gamma_multiply`) so tint
+    /// opacity scales perceptually under `egui-wgpu`'s preferred non-sRGB
+    /// (`Rgba8Unorm`/`Bgra8Unorm`) gamma framebuffer blending instead of
+    /// washing out translucent badge and banner backgrounds.
     pub fn tint(color: egui::Color32, alpha: u8) -> egui::Color32 {
-        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+        color.gamma_multiply(f32::from(alpha) / 255.0)
     }
 }
 
@@ -305,6 +310,37 @@ pub fn relative_luminance(color: egui::Color32) -> f64 {
         }
     }
     0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+}
+
+/// Composites a premultiplied `egui::Color32` foreground over an opaque background
+/// in gamma space, matching `egui-wgpu`'s preferred `Rgba8Unorm`/`Bgra8Unorm`
+/// (`fs_main_gamma_framebuffer`) Porter-Duff `source-over` GPU blending.
+pub fn composite_over(fg: egui::Color32, bg: egui::Color32) -> egui::Color32 {
+    let inv_alpha = 1.0 - f64::from(fg.a()) / 255.0;
+    let r = (f64::from(fg.r()) + f64::from(bg.r()) * inv_alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let g = (f64::from(fg.g()) + f64::from(bg.g()) * inv_alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let b = (f64::from(fg.b()) + f64::from(bg.b()) * inv_alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    egui::Color32::from_rgb(r, g, b)
+}
+
+/// Composites a premultiplied `egui::Color32` foreground over an opaque background
+/// in linear space, matching `egui-wgpu`'s sRGB (`fs_main_linear_framebuffer`) fallback.
+pub fn composite_over_linear(fg: egui::Color32, bg: egui::Color32) -> egui::Color32 {
+    let src = egui::Rgba::from(fg);
+    let dst = egui::Rgba::from(bg);
+    let inv_alpha = 1.0 - src.a();
+    egui::Color32::from(egui::Rgba::from_rgba_premultiplied(
+        (src.r() + dst.r() * inv_alpha).clamp(0.0, 1.0),
+        (src.g() + dst.g() * inv_alpha).clamp(0.0, 1.0),
+        (src.b() + dst.b() * inv_alpha).clamp(0.0, 1.0),
+        1.0,
+    ))
 }
 
 /// Computes the WCAG 2.2 contrast ratio between two sRGB colors in `[1.0, 21.0]`.
