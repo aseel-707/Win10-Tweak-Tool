@@ -120,6 +120,12 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ProvisionedRemovalOutcome {
+    AttemptedUnknown,
+    ConfirmedRemoved,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct AppxSnapshotEntry {
@@ -307,6 +313,10 @@ pub struct Snapshot {
     pub file_moves: IndexMap<String, FileMoveSnapshotEntry>,
     #[serde(default)]
     pub appx: IndexMap<String, AppxSnapshotEntry>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub provisioned_removal_outcomes: IndexMap<String, ProvisionedRemovalOutcome>,
+    #[serde(default)]
+    pub ownerless_reversible_restored: bool,
     #[serde(default, deserialize_with = "deserialize_power_opt")]
     pub power: Option<PowerSnapshot>,
     #[serde(default)]
@@ -331,6 +341,8 @@ impl Default for Snapshot {
             bcd: IndexMap::new(),
             file_moves: IndexMap::new(),
             appx: IndexMap::new(),
+            provisioned_removal_outcomes: IndexMap::new(),
+            ownerless_reversible_restored: false,
             power: None,
             tcp: None,
             restored_keys: Vec::new(),
@@ -606,6 +618,30 @@ impl Snapshot {
             || self.tcp.as_ref().is_some_and(|e| e.owners.is_empty())
             || self.power.as_ref().is_some_and(|p| {
                 p.owners.is_empty() || p.settings.values().any(|e| e.owners.is_empty())
+            })
+    }
+
+    pub(crate) fn has_pending_ownerless_reversible(&self) -> bool {
+        if self.ownerless_reversible_restored
+            || self.status == "Restored"
+            || !self.has_ownerless_entries()
+        {
+            return false;
+        }
+        self.registry.values().any(|e| e.owners.is_empty())
+            || self.services.values().any(|e| e.owners.is_empty())
+            || self.dns.values().any(|e| e.owners.is_empty())
+            || self.doh.values().any(|e| e.owners.is_empty())
+            || self.bcd.values().any(|e| e.owners.is_empty())
+            || self.file_moves.values().any(|e| e.owners.is_empty())
+            || self
+                .appx
+                .values()
+                .any(|e| !e.is_provisioned && e.owners.is_empty())
+            || self.tcp.as_ref().is_some_and(|e| e.owners.is_empty())
+            || self.power.as_ref().is_some_and(|p| {
+                ((!p.scheme.is_empty() || !p.created_schemes.is_empty()) && p.owners.is_empty())
+                    || p.settings.values().any(|e| e.owners.is_empty())
             })
     }
 

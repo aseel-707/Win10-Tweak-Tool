@@ -318,6 +318,15 @@ where
         return Ok(Vec::new());
     }
 
+    use crate::models::ProvisionedRemovalOutcome;
+    for pkg in &candidates {
+        journal.record_provisioned_removal(
+            &pkg.package_name,
+            &pkg.display_name,
+            ProvisionedRemovalOutcome::AttemptedUnknown,
+        )?;
+    }
+
     // Batch provisioned removals in a single PowerShell invocation via env var (zero interpolation)
     let pkg_list = candidates
         .iter()
@@ -330,7 +339,11 @@ where
     let mut purged = Vec::new();
     for pkg in candidates {
         if batch_results.ok.contains(&pkg.package_name) {
-            journal.save_appx_original_state(&pkg.package_name, &pkg.display_name, true, None)?;
+            journal.record_provisioned_removal(
+                &pkg.package_name,
+                &pkg.display_name,
+                ProvisionedRemovalOutcome::ConfirmedRemoved,
+            )?;
             purged.push(pkg.display_name);
             continue;
         }
@@ -345,11 +358,10 @@ where
         // Fallback to DISM only for failed packages
         match run_dism_single(&pkg.package_name) {
             Ok(()) => {
-                journal.save_appx_original_state(
+                journal.record_provisioned_removal(
                     &pkg.package_name,
                     &pkg.display_name,
-                    true,
-                    None,
+                    ProvisionedRemovalOutcome::ConfirmedRemoved,
                 )?;
                 purged.push(pkg.display_name);
             }
@@ -817,7 +829,25 @@ mod tests {
     }
 
     #[test]
-    fn test_purge_provisioned_bloatware_records_zero_entries_when_ps_and_dism_fail() {
+    fn test_provisioned_batch_cannot_run_without_a_durable_attempt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+        let result = purge_provisioned_bloatware_with(
+            &journal,
+            || {
+                Ok(vec![ProvisionedPackageInfo {
+                    display_name: "Microsoft.BingNews".to_string(),
+                    package_name: "Microsoft.BingNews_4.55.0_neutral_~_8wekyb3d8bbwe".to_string(),
+                }])
+            },
+            |_| panic!("no PowerShell call is permitted without journaling"),
+            |_| panic!("no DISM call is permitted without journaling"),
+        );
+        assert!(matches!(result, Err(TweakError::Journal(_))));
+    }
+
+    #[test]
+    fn test_purge_provisioned_bloatware_keeps_failed_attempts_unconfirmed() {
         let tmp = tempfile::tempdir().unwrap();
         let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
         let snap_path = journal
@@ -860,15 +890,15 @@ mod tests {
 
         let snap: crate::models::Snapshot =
             serde_json::from_str(&std::fs::read_to_string(&snap_path).unwrap()).unwrap();
-        assert!(
-            snap.appx.is_empty(),
-            "Failed provisioned purges must not record any is_provisioned entries, got: {:?}",
-            snap.appx
-        );
+        assert_eq!(snap.appx.len(), 2);
+        assert_eq!(snap.provisioned_removal_outcomes.len(), 2);
+        assert!(snap.provisioned_removal_outcomes.values().all(|outcome| {
+            *outcome == crate::models::ProvisionedRemovalOutcome::AttemptedUnknown
+        }));
     }
 
     #[test]
-    fn test_purge_provisioned_bloatware_records_only_confirmed_removals() {
+    fn test_purge_provisioned_bloatware_confirms_only_positive_results() {
         let tmp = tempfile::tempdir().unwrap();
         let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
         let snap_path = journal
@@ -922,7 +952,7 @@ mod tests {
 
         let snap: crate::models::Snapshot =
             serde_json::from_str(&std::fs::read_to_string(&snap_path).unwrap()).unwrap();
-        assert_eq!(snap.appx.len(), 2);
+        assert_eq!(snap.appx.len(), 3);
         assert!(snap
             .appx
             .get(ps_ok_pkg)
@@ -931,6 +961,18 @@ mod tests {
             .appx
             .get(dism_ok_pkg)
             .is_some_and(|e| e.is_provisioned && e.owners == vec!["provisioned_app"]));
-        assert!(!snap.appx.contains_key(both_fail_pkg));
+        use crate::models::ProvisionedRemovalOutcome::{AttemptedUnknown, ConfirmedRemoved};
+        assert_eq!(
+            snap.provisioned_removal_outcomes[&ps_ok_pkg.to_ascii_lowercase()],
+            ConfirmedRemoved
+        );
+        assert_eq!(
+            snap.provisioned_removal_outcomes[&dism_ok_pkg.to_ascii_lowercase()],
+            ConfirmedRemoved
+        );
+        assert_eq!(
+            snap.provisioned_removal_outcomes[&both_fail_pkg.to_ascii_lowercase()],
+            AttemptedUnknown
+        );
     }
 }

@@ -87,6 +87,11 @@ enum WalRecord {
         package_name: String,
         owner: String,
     },
+    ProvisionedRemoval {
+        key: String,
+        entry: crate::models::AppxSnapshotEntry,
+        outcome: crate::models::ProvisionedRemovalOutcome,
+    },
 }
 
 impl WalRecord {
@@ -182,6 +187,16 @@ impl WalRecord {
             Self::Appx { key, entry } => {
                 snapshot.appx.insert(key.clone(), entry.clone());
             }
+            Self::ProvisionedRemoval {
+                key,
+                entry,
+                outcome,
+            } => {
+                snapshot.appx.insert(key.clone(), entry.clone());
+                snapshot
+                    .provisioned_removal_outcomes
+                    .insert(entry.package_name.to_ascii_lowercase(), *outcome);
+            }
             Self::AddAppxOwner {
                 package_name,
                 owner,
@@ -202,6 +217,7 @@ struct ActiveSnapshot {
     wal_path: PathBuf,
     wal_file: fs::File,
     wal_synced_len: u64,
+    provisioned_journal_failed: bool,
     pending_wal_records: Vec<WalRecord>,
     base_snapshot_bytes: u64,
 }
@@ -287,6 +303,13 @@ fn has_only_irreversible_provisioned_pending(snapshot: &Snapshot) -> bool {
     }
 
     let restored: HashSet<&str> = snapshot.restored_keys.iter().map(String::as_str).collect();
+    let reversible_pending = |owners: &[String]| {
+        if owners.is_empty() {
+            !snapshot.ownerless_reversible_restored
+        } else {
+            is_entry_pending(owners, &restored)
+        }
+    };
     let mut has_pending_provisioned = false;
     let mut has_unowned_provisioned = false;
     let mut provisioned_owners: HashSet<&str> = HashSet::new();
@@ -306,7 +329,7 @@ fn has_only_irreversible_provisioned_pending(snapshot: &Snapshot) -> bool {
                     }
                 }
             }
-        } else {
+        } else if reversible_pending(&entry.owners) {
             return false;
         }
     }
@@ -318,37 +341,37 @@ fn has_only_irreversible_provisioned_pending(snapshot: &Snapshot) -> bool {
     let has_pending_reversible = snapshot
         .registry
         .values()
-        .any(|e| is_entry_pending(&e.owners, &restored))
+        .any(|e| reversible_pending(&e.owners))
         || snapshot
             .services
             .values()
-            .any(|e| is_entry_pending(&e.owners, &restored))
+            .any(|e| reversible_pending(&e.owners))
         || snapshot
             .dns
             .values()
-            .any(|e| is_entry_pending(&e.owners, &restored))
+            .any(|e| reversible_pending(&e.owners))
         || snapshot
             .doh
             .values()
-            .any(|e| is_entry_pending(&e.owners, &restored))
+            .any(|e| reversible_pending(&e.owners))
         || snapshot
             .bcd
             .values()
-            .any(|e| is_entry_pending(&e.owners, &restored))
+            .any(|e| reversible_pending(&e.owners))
         || snapshot
             .file_moves
             .values()
-            .any(|e| is_entry_pending(&e.owners, &restored))
+            .any(|e| reversible_pending(&e.owners))
         || snapshot
             .tcp
             .as_ref()
-            .is_some_and(|e| is_entry_pending(&e.owners, &restored))
+            .is_some_and(|e| reversible_pending(&e.owners))
         || snapshot.power.as_ref().is_some_and(|p| {
             ((!p.scheme.is_empty() || !p.created_schemes.is_empty())
-                && is_entry_pending(&p.owners, &restored))
+                && reversible_pending(&p.owners))
                 || p.settings
                     .values()
-                    .any(|s| is_entry_pending(&s.owners, &restored))
+                    .any(|s| reversible_pending(&s.owners))
         });
 
     if has_pending_reversible {
@@ -868,6 +891,7 @@ impl Journal {
             wal_path,
             wal_file,
             wal_synced_len: 0,
+            provisioned_journal_failed: false,
             pending_wal_records: Vec::new(),
             base_snapshot_bytes,
         });
@@ -899,6 +923,12 @@ impl Journal {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if let Some(state) = active.as_ref() {
+            if state.provisioned_journal_failed {
+                return Err(TweakError::Journal(
+                    "Cannot complete a snapshot after provisioned-package journal persistence failed."
+                        .to_string(),
+                ));
+            }
             let mut completed = state.snapshot.clone();
             completed.status = status.to_string();
             completed.notes.extend_from_slice(notes);
@@ -1542,6 +1572,94 @@ impl Journal {
         })
     }
 
+    pub(crate) fn record_provisioned_removal(
+        &self,
+        package_name: &str,
+        package_family: &str,
+        outcome: crate::models::ProvisionedRemovalOutcome,
+    ) -> Result<()> {
+        use crate::models::ProvisionedRemovalOutcome;
+
+        if self.should_skip_capture() {
+            return Err(TweakError::Journal(
+                "Provisioned package changes require an active recovery journal.".to_string(),
+            ));
+        }
+        let mut active = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let state = active.as_mut().ok_or_else(|| {
+            TweakError::Journal(
+                "Provisioned package changes require an active recovery journal.".to_string(),
+            )
+        })?;
+        if state.provisioned_journal_failed || !state.pending_wal_records.is_empty() {
+            return Err(TweakError::Journal(
+                "Cannot record a provisioned package while a WAL write is unresolved.".to_string(),
+            ));
+        }
+        let owner = self
+            .current_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let normalized = package_name.to_ascii_lowercase();
+        let previous = state
+            .snapshot
+            .provisioned_removal_outcomes
+            .get(&normalized)
+            .copied();
+        if outcome == ProvisionedRemovalOutcome::ConfirmedRemoved && previous.is_none() {
+            return Err(TweakError::Journal(
+                "Cannot confirm a provisioned removal without a durable attempt.".to_string(),
+            ));
+        }
+        let (key, entry) = match state
+            .snapshot
+            .appx
+            .iter()
+            .find(|(_, entry)| entry.package_name.eq_ignore_ascii_case(package_name))
+        {
+            Some((_, entry)) if !entry.is_provisioned => {
+                return Err(TweakError::Journal(format!(
+                    "Cannot replace the installed-package baseline for {package_name}."
+                )));
+            }
+            Some((key, entry)) => {
+                let mut entry = entry.clone();
+                add_owner(&mut entry.owners, owner.as_deref());
+                (key.clone(), entry)
+            }
+            None => (
+                package_name.to_string(),
+                crate::models::AppxSnapshotEntry {
+                    package_name: package_name.to_string(),
+                    package_family_name: package_family.to_string(),
+                    is_provisioned: true,
+                    manifest_path: None,
+                    owners: initial_owners(owner.as_deref()),
+                },
+            ),
+        };
+        let outcome = if previous == Some(ProvisionedRemovalOutcome::ConfirmedRemoved) {
+            ProvisionedRemovalOutcome::ConfirmedRemoved
+        } else {
+            outcome
+        };
+        let record = WalRecord::ProvisionedRemoval {
+            key,
+            entry,
+            outcome,
+        };
+        if let Err(error) = self.persist_wal_records(state, vec![record.clone()]) {
+            state.provisioned_journal_failed = true;
+            return Err(error);
+        }
+        record.apply(&mut state.snapshot);
+        Ok(())
+    }
+
     // Callers hold active_snapshot while editing and persisting the same baseline.
     fn persist_wal_records(
         &self,
@@ -2053,8 +2171,22 @@ impl Journal {
         } else {
             None
         };
-        self.restore_snapshot_unlocked(snapshot_path, None, keys, startup_dir_override, None)
-            .map(|_| ())
+        let restored =
+            self.restore_snapshot_unlocked(snapshot_path, None, keys, startup_dir_override, None)?;
+        if keys.is_empty() && !self.is_dry_run() && restored.status != "Restored" {
+            let done: HashSet<&str> = restored.restored_keys.iter().map(String::as_str).collect();
+            if restored
+                .appx
+                .values()
+                .any(|e| e.is_provisioned && is_entry_pending(&e.owners, &done))
+            {
+                return Err(TweakError::Journal(
+                    "Reversible changes, if any, were restored. Provisioned package changes or unconfirmed attempts cannot be restored automatically."
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn is_empty_failed_v3_snapshot(snapshot: &Snapshot) -> bool {
@@ -2201,9 +2333,10 @@ impl Journal {
 
         let restored_keys_set: HashSet<&str> =
             snapshot.restored_keys.iter().map(String::as_str).collect();
+        let was_ownerless_reversible_restored = snapshot.ownerless_reversible_restored;
         let should_restore = |owners: &[String]| {
             if owners.is_empty() {
-                return selected_keys.is_empty();
+                return selected_keys.is_empty() && !was_ownerless_reversible_restored;
             }
             let pending = || {
                 owners
@@ -2492,7 +2625,10 @@ impl Journal {
         for entry in snapshot
             .appx
             .values()
-            .filter(|entry| should_restore(&entry.owners))
+            .filter(|entry| {
+                should_restore(&entry.owners)
+                    || (keys.is_empty() && entry.is_provisioned && entry.owners.is_empty())
+            })
         {
             if keys.is_empty() && entry.is_provisioned {
                 for o in &entry.owners {
@@ -2503,8 +2639,17 @@ impl Journal {
                 {
                     skipped_provisioned_keys.insert("provisioned_app".to_string());
                 }
+                let outcome = snapshot
+                    .provisioned_removal_outcomes
+                    .get(&entry.package_name.to_ascii_lowercase());
+                let state = match outcome {
+                    Some(crate::models::ProvisionedRemovalOutcome::ConfirmedRemoved) => {
+                        "removal confirmed"
+                    }
+                    _ => "removal unconfirmed; review manually",
+                };
                 skipped_provisioned_notes.push(format!(
-                    "Skipped irreversible provisioned AppX package during full rollback: {}",
+                    "Skipped irreversible provisioned AppX package during full rollback: {} ({state})",
                     entry.package_name
                 ));
                 continue;
@@ -2589,8 +2734,10 @@ impl Journal {
 
         // Selective restores do not visit ownerless baselines. Keep those
         // snapshots pending until a successful full restore.
-        let ownerless_pending =
-            snapshot.has_ownerless_entries() && (!keys.is_empty() || !errors.is_empty());
+        if keys.is_empty() && errors.is_empty() && snapshot.has_pending_ownerless_reversible() {
+            snapshot.ownerless_reversible_restored = true;
+        }
+        let ownerless_pending = snapshot.has_pending_ownerless_reversible();
         if !had_skipped_provisioned
             && !ownerless_pending
             && snapshot
@@ -2740,10 +2887,8 @@ impl Journal {
                 pending
             };
 
-            let full_ownerless_restore = keys.is_empty()
-                && snap.version == 3
-                && snap.status != "Restored"
-                && snap.has_ownerless_entries();
+            let full_ownerless_restore =
+                keys.is_empty() && snap.version == 3 && snap.has_pending_ownerless_reversible();
             if selected.is_empty() && !full_ownerless_restore {
                 if snap.status != "Restored" {
                     newer_snapshots.push(TrackedNewerSnapshot::Loaded {
@@ -2803,7 +2948,7 @@ impl Journal {
             };
             let msg = if remaining.is_empty() {
                 if skipped_irreversible_provisioned_snapshots > 0 {
-                    format!("No unrestored journal found (only irreversible provisioned package removals remain). No guessed defaults written.{legacy_note}")
+                    format!("No unrestored journal found (only provisioned package changes or unconfirmed attempts remain). No guessed defaults written.{legacy_note}")
                 } else {
                     format!(
                         "No unrestored journal found. No guessed defaults written.{legacy_note}"
@@ -3467,6 +3612,41 @@ mod power_rollback_tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("DNS restore error for Wi-Fi"));
         assert!(errors[0].contains("Wi-Fi adapter disconnected"));
+    }
+
+    #[test]
+    fn test_completed_ownerless_reversible_work_does_not_block_older_restore() {
+        let mut snapshot = Snapshot {
+            version: 3,
+            status: "PartiallyRestored".to_string(),
+            options: vec!["provisioned_app".to_string()],
+            ..Default::default()
+        };
+        snapshot.file_moves.insert(
+            "fixture".to_string(),
+            crate::models::FileMoveSnapshotEntry {
+                source: "fixture.lnk".to_string(),
+                destination: "fixture.lnk.disabled".to_string(),
+                owners: Vec::new(),
+            },
+        );
+        snapshot.appx.insert(
+            "package".to_string(),
+            crate::models::AppxSnapshotEntry {
+                package_name: "fixture".to_string(),
+                package_family_name: "fixture".to_string(),
+                is_provisioned: true,
+                manifest_path: None,
+                owners: vec!["provisioned_app".to_string()],
+            },
+        );
+        assert!(snapshot.has_pending_ownerless_reversible());
+        assert!(!has_only_irreversible_provisioned_pending(&snapshot));
+        snapshot.ownerless_reversible_restored = true;
+        let reloaded: Snapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        assert!(!reloaded.has_pending_ownerless_reversible());
+        assert!(has_only_irreversible_provisioned_pending(&reloaded));
     }
 
     #[test]
