@@ -8,15 +8,9 @@ use win_tweak_core::models::{ProfileDiffReport, RegistryDiffItem};
 use win_tweak_core::plan::{PlanItem, TweakPlan};
 
 use crate::a11y;
-use crate::bidi::LocalizedText;
 use crate::layout;
-use crate::modal_shell::{
-    ModalFocusController, ModalKind, ModalShell, ModalShellConfig, ModalSize,
-};
-use crate::theme::{
-    named_text_style, TEXT_STYLE_CAPTION, TEXT_STYLE_MONO_SMALL, TEXT_STYLE_SUBTITLE,
-    TEXT_STYLE_TITLE,
-};
+use crate::modal_shell::{ModalFocusController, ModalKind, ModalShell, ModalShellConfig};
+use crate::theme::{named_text_style, TEXT_STYLE_SUBTITLE, TEXT_STYLE_TITLE};
 use crate::widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_colored_label, localized_inline_tab, localized_label_styled,
@@ -221,27 +215,54 @@ pub(crate) fn plan_warning_summary(plan: &TweakPlan) -> (usize, usize, usize, us
     (unsupported, irreversible, sensitive, restart)
 }
 
+pub(crate) fn diff_item_matches_normalized_query(
+    item: &RegistryDiffItem,
+    normalized_query: &str,
+) -> bool {
+    if normalized_query.is_empty() {
+        return true;
+    }
+    if crate::bidi::normalize_search_text(&item.tweak_key).contains(normalized_query)
+        || crate::bidi::normalize_search_text(&item.path).contains(normalized_query)
+        || crate::bidi::normalize_search_text(&item.name).contains(normalized_query)
+    {
+        return true;
+    }
+    if let Some(def) = find_tweak(&item.tweak_key) {
+        if crate::bidi::normalize_search_text(def.name_ar).contains(normalized_query)
+            || crate::bidi::normalize_search_text(def.name_en).contains(normalized_query)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn filter_diff_items<'a>(
     report: &'a ProfileDiffReport,
     show_changed_only: bool,
     query: &str,
 ) -> Vec<&'a RegistryDiffItem> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = crate::bidi::normalize_search_text(query);
     report
         .items
         .iter()
         .filter(|item| !show_changed_only || item.will_change)
-        .filter(|item| {
-            if q.is_empty() {
-                return true;
-            }
-            item.tweak_key.to_ascii_lowercase().contains(&q)
-                || item.path.to_ascii_lowercase().contains(&q)
-                || item.name.to_ascii_lowercase().contains(&q)
-        })
+        .filter(|item| diff_item_matches_normalized_query(item, &q))
         .collect()
 }
 
+/// Computes viewport-clamped modal dimensions that never exceed the available viewport
+/// (no minimum floor larger than the viewport on 150%–200% high-DPI screens).
+pub(crate) fn viewport_modal_bounds(
+    screen_size: egui::Vec2,
+    margin: egui::Vec2,
+    max_size: egui::Vec2,
+) -> egui::Vec2 {
+    let avail_w = (screen_size.x - margin.x).max(1.0);
+    let avail_h = (screen_size.y - margin.y).max(1.0);
+    egui::vec2(avail_w.min(max_size.x), avail_h.min(max_size.y))
+}
 pub(crate) fn render_pending_restart_banner(
     ui: &mut egui::Ui,
     lang: AppLang,
@@ -273,32 +294,47 @@ pub(crate) fn render_pending_restart_banner(
                 .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                 .show(ui, |ui| {
                     let rtl = lang.is_rtl();
-                    layout::horizontal_dir(ui, rtl, |ui| {
-                        let heading_max_w = (ui.available_width() - 96.0).max(120.0);
-                        let heading = match lang {
-                            AppLang::Arabic => format!(
-                                "🔄 إعادة التشغيل مطلوبة: {} تعديل(ات) مطبّقة تحتاج إلى إعادة تشغيل ويندوز لتفعيلها بالكامل.",
-                                count
-                            ),
-                            AppLang::English => format!(
-                                "🔄 Restart Required: {} applied tweak(s) require a Windows reboot to take full effect.",
-                                count
-                            ),
-                        };
-                        ui.scope(|ui| {
-                            ui.set_max_width(heading_max_w);
-                            localized_wrapped_label_styled(ui, &heading, |rt| {
-                                rt.strong().color(palette.warning_fg)
-                            });
-                        });
+                    let avail_w = ui.available_width();
+                    let is_narrow = avail_w < 540.0;
+                    let heading = match lang {
+                        AppLang::Arabic => format!(
+                            "🔄 إعادة التشغيل مطلوبة: {} تعديل(ات) مطبّقة تحتاج إلى إعادة تشغيل ويندوز لتفعيلها بالكامل.",
+                            count
+                        ),
+                        AppLang::English => format!(
+                            "🔄 Restart Required: {} applied tweak(s) require a Windows reboot to take full effect.",
+                            count
+                        ),
+                    };
+                    let dismiss_label = tr_text(lang, "تجاهل", "Dismiss");
 
-                        layout::trailing_controls_row(ui, rtl, |ui| {
-                            let dismiss_label = tr_text(lang, "تجاهل", "Dismiss");
+                    if is_narrow {
+                        localized_wrapped_label_styled(ui, &heading, |rt| {
+                            rt.strong().color(palette.warning_fg)
+                        });
+                        ui.add_space(4.0);
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             if localized_button(ui, &dismiss_label).clicked() {
                                 dismiss_clicked = true;
                             }
                         });
-                    });
+                    } else {
+                        let heading_max_w = (avail_w - 96.0).max(120.0);
+                        layout::horizontal_dir(ui, rtl, |ui| {
+                            ui.scope(|ui| {
+                                ui.set_max_width(heading_max_w);
+                                localized_wrapped_label_styled(ui, &heading, |rt| {
+                                    rt.strong().color(palette.warning_fg)
+                                });
+                            });
+
+                            layout::trailing_controls_row(ui, rtl, |ui| {
+                                if localized_button(ui, &dismiss_label).clicked() {
+                                    dismiss_clicked = true;
+                                }
+                            });
+                        });
+                    }
 
                     let names: Vec<String> = pending_restart_keys
                         .iter()
@@ -372,25 +408,34 @@ fn render_plan_review_window(
 ) -> ModalAction {
     let mut action = ModalAction::None;
     let screen_size = ctx.screen_rect().size();
-    let modal_width = (screen_size.x - 48.0).clamp(520.0, 920.0);
-    let modal_max_height = (screen_size.y - 48.0).clamp(420.0, 720.0);
+    let modal_bounds = viewport_modal_bounds(
+        screen_size,
+        egui::vec2(24.0, 24.0),
+        egui::vec2(920.0, 720.0),
+    );
+    let modal_width = modal_bounds.x;
+    let modal_max_height = modal_bounds.y;
+    let is_compact_modal = modal_width < 700.0 || modal_max_height < 520.0;
+    let pad_x = if is_compact_modal { 10.0 } else { 16.0 };
+    let pad_y = if is_compact_modal { 7.0 } else { 11.0 };
 
     let dialog_name = raw_text(lang, "مراجعة التعديلات المختارة", "Review Selected Changes");
-    let count = state.selected_keys.len();
-    let title = if state.confirm_mode {
-        tr_text_lazy(
-            lang,
-            || format!("✅ مراجعة وتأكيد التعديلات ({} تعديل)", count),
-            || format!("✅ Review Selected Changes ({} Tweaks)", count),
-        )
-    } else {
-        tr_text_lazy(
-            lang,
-            || format!("📋 معاينة خطة التعديلات ({} تعديل)", count),
-            || format!("📋 Preview Execution Plan ({} Tweaks)", count),
-        )
-    };
+
     let rtl = lang.is_rtl();
+
+    let count = state.selected_keys.len();
+    let title_size = if is_compact_modal { 15.0 } else { 17.0 };
+    let title = if state.confirm_mode {
+        match lang {
+            AppLang::Arabic => format!("✅ مراجعة وتأكيد التعديلات ({} تعديل)", count),
+            AppLang::English => format!("✅ Review Selected Changes ({} Tweaks)", count),
+        }
+    } else {
+        match lang {
+            AppLang::Arabic => format!("📋 معاينة خطة التعديلات ({} تعديل)", count),
+            AppLang::English => format!("📋 Preview Execution Plan ({} Tweaks)", count),
+        }
+    };
 
     let shell_resp = ModalShell::show(
         ctx,
@@ -415,191 +460,241 @@ fn render_plan_review_window(
             header_frame: Some(
                 egui::Frame::none()
                     .fill(palette.modal_header_fill)
-                    .inner_margin(egui::Margin::symmetric(16.0, 12.0)),
+                    .inner_margin(egui::Margin::symmetric(pad_x, pad_y)),
             ),
-            size: ModalSize::Constrained {
-                min_width: modal_width,
-                max_width: modal_width,
-                max_height: Some(modal_max_height),
-            },
+            viewport_bounds: modal_bounds,
         },
         |ui| {
-            localized_label_styled(ui, &title, false, |rt| {
-                rt.strong().text_style(named_text_style(TEXT_STYLE_TITLE))
+            ui.set_max_width((modal_width - pad_x * 2.0 - 44.0).max(1.0));
+            localized_wrapped_label_styled(ui, &title, |rt| {
+                rt.strong()
+                    .text_style(named_text_style(TEXT_STYLE_TITLE))
+                    .size(title_size)
             });
         },
         |ui| {
+            ui.separator();
+
+            // Compute dynamic body scroll height from remaining modal height minus footer
+            let footer_reserved = if is_compact_modal {
+                if is_admin {
+                    104.0
+                } else {
+                    140.0
+                }
+            } else if is_admin {
+                76.0
+            } else {
+                112.0
+            };
+            let header_reserved = if is_compact_modal { 48.0 } else { 56.0 };
+            let has_banner = state.plan.as_ref().is_some_and(|p| {
+                let (unsup, irrev, sens, rest) = plan_warning_summary(p);
+                !p.success || unsup > 0 || !p.errors.is_empty() || irrev > 0 || sens > 0 || rest > 0
+            });
+            let banner_reserved = if has_banner {
+                if is_compact_modal {
+                    54.0
+                } else {
+                    62.0
+                }
+            } else {
+                0.0
+            };
+            let tabs_reserved = if is_compact_modal { 46.0 } else { 54.0 };
+            let avail_body_h = (ui.available_height() - footer_reserved - 16.0).max(60.0);
+            let capped_body_h =
+                (modal_max_height - header_reserved - footer_reserved - 24.0).max(60.0);
+            let outer_body_max_h = avail_body_h.min(capped_body_h);
+            let body_scroll_budget =
+                (outer_body_max_h - banner_reserved - tabs_reserved - pad_y * 2.0 - 20.0)
+                    .clamp(72.0, 380.0);
+
             // ---- Modal Body ----
-            egui::Frame::none()
-                .inner_margin(egui::Margin::symmetric(16.0, 12.0))
-                .show(ui, |ui| {
-                    if state.loading {
-                        ui.add_space(24.0);
-                        ui.vertical_centered(|ui| {
-                            ui.spinner();
-                            ui.add_space(10.0);
-                            let loading_msg = raw_text(
-                                lang,
-                                "جارٍ تحليل خطة التنفيذ وفحص فروقات السجل (Dry-Run)...",
-                                "Analyzing execution plan and computing dry-run registry diffs...",
-                            );
-                            localized_wrapped_label_styled(ui, loading_msg, |rt| {
-                                rt.color(palette.info_fg)
-                            });
-                        });
-                        ui.add_space(24.0);
-                    } else if let Some(plan) = state.plan.as_ref() {
-                        render_plan_warning_banner(ui, plan, lang, palette);
-                        ui.add_space(10.0);
-
-                        // Segmented Tab Switcher
-                        let advisory_count = plan
-                            .items
-                            .iter()
-                            .filter(|i| {
-                                !i.supported
-                                    || !i.reversible
-                                    || i.sensitive
-                                    || i.requires_restart
-                                    || !i.advisories.is_empty()
-                                    || !i.reasons.is_empty()
-                            })
-                            .count();
-                        let diff_changes_count = state
-                            .diff
-                            .as_ref()
-                            .and_then(|r| r.as_ref().ok())
-                            .map(|d| d.changes_count)
-                            .unwrap_or(0);
-
-                        let tablist_name =
-                            raw_text(lang, "تبويبات مراجعة الخطة", "Plan Review Sections");
-                        a11y::landmark_region(
-                            ui,
-                            "a11y_plan_review_tabs",
-                            Role::TabList,
-                            tablist_name,
-                            |ui| {
-                                sub_card_frame(palette).show(ui, |ui| {
-                                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
-                                        let mut tab_ids =
-                                            [egui::Id::NULL; ReviewModalTab::ALL.len()];
-                                        let mut focused_tab_idx: Option<usize> = None;
-
-                                        let adv_tab_label = tr_text_lazy(
-                                            lang,
-                                            || {
-                                                format!(
-                                                    "⚠️ التنبيهات والتأثير ({})",
-                                                    advisory_count
-                                                )
-                                            },
-                                            || {
-                                                format!(
-                                                    "⚠️ Advisories & Impact ({})",
-                                                    advisory_count
-                                                )
-                                            },
-                                        );
-                                        let diff_tab_label = tr_text_lazy(
-                                            lang,
-                                            || {
-                                                format!(
-                                                    "🧾 فروقات السجل والنظام ({} تغيير)",
-                                                    diff_changes_count
-                                                )
-                                            },
-                                            || {
-                                                format!(
-                                                    "🧾 Registry & System Diffs ({} changes)",
-                                                    diff_changes_count
-                                                )
-                                            },
-                                        );
-
-                                        for (idx, (tab, label)) in [
-                                            (ReviewModalTab::Advisories, &adv_tab_label),
-                                            (ReviewModalTab::Diffs, &diff_tab_label),
-                                        ]
-                                        .into_iter()
-                                        .enumerate()
-                                        {
-                                            let resp = localized_inline_tab(
-                                                ui,
-                                                state.active_tab == tab,
-                                                label,
-                                            );
-                                            tab_ids[idx] = resp.id;
-                                            if resp.has_focus() {
-                                                focused_tab_idx = Some(idx);
-                                                ui.memory_mut(|mem| {
-                                                    mem.set_focus_lock_filter(
-                                                        resp.id,
-                                                        egui::EventFilter {
-                                                            horizontal_arrows: true,
-                                                            ..Default::default()
-                                                        },
-                                                    );
-                                                });
-                                            }
-                                            if resp.clicked() {
-                                                state.active_tab = tab;
-                                            }
-                                        }
-
-                                        if let Some(focused_idx) = focused_tab_idx {
-                                            let nav_key = ui.input_mut(|input| {
-                                                [
-                                                    egui::Key::ArrowLeft,
-                                                    egui::Key::ArrowRight,
-                                                    egui::Key::Home,
-                                                    egui::Key::End,
-                                                ]
-                                                .into_iter()
-                                                .find(|&key| {
-                                                    input.consume_key(egui::Modifiers::NONE, key)
-                                                })
-                                            });
-
-                                            if let Some(next_idx) = nav_key.and_then(|key| {
-                                                ReviewModalTab::navigate_index(
-                                                    focused_idx,
-                                                    key,
-                                                    lang,
-                                                )
-                                            }) {
-                                                state.active_tab = ReviewModalTab::ALL[next_idx];
-                                                ui.memory_mut(|mem| {
-                                                    mem.request_focus(tab_ids[next_idx]);
-                                                });
-                                                ui.ctx().request_discard("plan_review_tab_nav");
-                                                ui.ctx().request_repaint();
-                                            }
-                                        }
-                                    });
-                                });
-                            },
-                        );
-
-                        ui.add_space(10.0);
-
-                        match state.active_tab {
-                            ReviewModalTab::Advisories => {
-                                render_advisories_tab(ui, plan, lang, palette);
-                            }
-                            ReviewModalTab::Diffs => {
-                                render_diffs_tab(
-                                    ui,
-                                    state.diff.as_ref(),
-                                    &mut state.show_changed_only,
-                                    &mut state.diff_search,
-                                    &mut state.ops_expanded,
+            let mut render_modal_body = |ui: &mut egui::Ui| {
+                egui::Frame::none()
+                    .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
+                    .show(ui, |ui| {
+                        if state.loading {
+                            ui.add_space(if is_compact_modal { 12.0 } else { 24.0 });
+                            ui.vertical_centered(|ui| {
+                                ui.spinner();
+                                ui.add_space(8.0);
+                                let loading_msg = raw_text(
                                     lang,
-                                    palette,
+                                    "جارٍ تحليل خطة التنفيذ وفحص فروقات السجل (Dry-Run)...",
+                                    "Analyzing execution plan and computing dry-run registry diffs...",
                                 );
+                                localized_wrapped_label_styled(ui, loading_msg, |rt| {
+                                    rt.color(palette.info_fg)
+                                });
+                            });
+                            ui.add_space(if is_compact_modal { 12.0 } else { 24.0 });
+                        } else if let Some(plan) = state.plan.as_ref() {
+                            render_plan_warning_banner(ui, plan, lang, palette);
+                            ui.add_space(if is_compact_modal { 6.0 } else { 10.0 });
+
+                            // Segmented Tab Switcher
+                            let advisory_count = plan
+                                .items
+                                .iter()
+                                .filter(|i| {
+                                    !i.supported
+                                        || !i.reversible
+                                        || i.sensitive
+                                        || i.requires_restart
+                                        || !i.advisories.is_empty()
+                                        || !i.reasons.is_empty()
+                                })
+                                .count();
+                            let diff_changes_count = state
+                                .diff
+                                .as_ref()
+                                .and_then(|r| r.as_ref().ok())
+                                .map(|d| d.changes_count)
+                                .unwrap_or(0);
+
+                            let tablist_name =
+                                raw_text(lang, "تبويبات مراجعة الخطة", "Plan Review Sections");
+                            a11y::landmark_region(
+                                ui,
+                                "a11y_plan_review_tabs",
+                                Role::TabList,
+                                tablist_name,
+                                |ui| {
+                                    sub_card_frame(palette).show(ui, |ui| {
+                                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                                            let mut tab_ids =
+                                                [egui::Id::NULL; ReviewModalTab::ALL.len()];
+                                            let mut focused_tab_idx: Option<usize> = None;
+
+                                            let adv_tab_label = tr_text_lazy(
+                                                lang,
+                                                || {
+                                                    format!(
+                                                        "⚠️ التنبيهات والتأثير ({})",
+                                                        advisory_count
+                                                    )
+                                                },
+                                                || {
+                                                    format!(
+                                                        "⚠️ Advisories & Impact ({})",
+                                                        advisory_count
+                                                    )
+                                                },
+                                            );
+                                            let diff_tab_label = tr_text_lazy(
+                                                lang,
+                                                || {
+                                                    format!(
+                                                        "🧾 فروقات السجل والنظام ({} تغيير)",
+                                                        diff_changes_count
+                                                    )
+                                                },
+                                                || {
+                                                    format!(
+                                                        "🧾 Registry & System Diffs ({} changes)",
+                                                        diff_changes_count
+                                                    )
+                                                },
+                                            );
+
+                                            for (idx, (tab, label)) in [
+                                                (ReviewModalTab::Advisories, &adv_tab_label),
+                                                (ReviewModalTab::Diffs, &diff_tab_label),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            {
+                                                let resp =
+                                                    localized_inline_tab(ui, state.active_tab == tab, label);
+                                                tab_ids[idx] = resp.id;
+                                                if resp.has_focus() {
+                                                    focused_tab_idx = Some(idx);
+                                                    ui.memory_mut(|mem| {
+                                                        mem.set_focus_lock_filter(
+                                                            resp.id,
+                                                            egui::EventFilter {
+                                                                horizontal_arrows: true,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                    });
+                                                }
+                                                if resp.clicked() {
+                                                    state.active_tab = tab;
+                                                }
+                                            }
+
+                                            if let Some(focused_idx) = focused_tab_idx {
+                                                let nav_key = ui.input_mut(|input| {
+                                                    [
+                                                        egui::Key::ArrowLeft,
+                                                        egui::Key::ArrowRight,
+                                                        egui::Key::Home,
+                                                        egui::Key::End,
+                                                    ]
+                                                    .into_iter()
+                                                    .find(|&key| {
+                                                        input.consume_key(egui::Modifiers::NONE, key)
+                                                    })
+                                                });
+
+                                                if let Some(next_idx) = nav_key.and_then(|key| {
+                                                    ReviewModalTab::navigate_index(
+                                                        focused_idx,
+                                                        key,
+                                                        lang,
+                                                    )
+                                                }) {
+                                                    state.active_tab = ReviewModalTab::ALL[next_idx];
+                                                    ui.memory_mut(|mem| {
+                                                        mem.request_focus(tab_ids[next_idx]);
+                                                    });
+                                                    ui.ctx().request_discard("plan_review_tab_nav");
+                                                    ui.ctx().request_repaint();
+                                                }
+                                            }
+                                        });
+                                    });
+                                },
+                            );
+
+                            ui.add_space(10.0);
+
+                            match state.active_tab {
+                                ReviewModalTab::Advisories => {
+                                    render_advisories_tab(
+                                        ui,
+                                        plan,
+                                        lang,
+                                        palette,
+                                        body_scroll_budget,
+                                    );
+                                }
+                                ReviewModalTab::Diffs => {
+                                    render_diffs_tab(
+                                        ui,
+                                        state.diff.as_ref(),
+                                        &mut state.show_changed_only,
+                                        &mut state.diff_search,
+                                        &mut state.ops_expanded,
+                                        lang,
+                                        palette,
+                                        body_scroll_budget,
+                                    );
+                                }
                             }
                         }
-                    }
+                    });
+            };
+
+            egui::ScrollArea::vertical()
+                .id_salt("plan_review_outer_body_scroll")
+                .max_height(outer_body_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    render_modal_body(ui);
                 });
 
             ui.separator();
@@ -610,74 +705,97 @@ fn render_plan_review_window(
 
             egui::Frame::none()
                 .fill(palette.modal_header_fill)
-                .inner_margin(egui::Margin::symmetric(16.0, 10.0))
+                .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                 .show(ui, |ui| {
-                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
-                        let rp_label = tr_text(
-                            lang,
-                            "إنشاء نقطة استعادة نظام ويندوز قبل التطبيق",
-                                    "Create a Windows System Restore point before applying",
-                                );
-                                localized_checkbox_enabled(
-                                    ui,
-                                    is_admin && !is_busy && !state.loading,
-                                    &mut state.create_restore_point,
-                                    &rp_label,
-                                );
+                    let rp_label = tr_text(
+                        lang,
+                        "إنشاء نقطة استعادة نظام ويندوز قبل التطبيق",
+                        "Create a Windows System Restore point before applying",
+                    );
+                    let count = state.selected_keys.len();
+                    let confirm_label = tr_text_lazy(
+                        lang,
+                        || format!("تأكيد والتطبيق ({})", count),
+                        || format!("Confirm & Apply ({})", count),
+                    );
+                    let cancel_label = tr_text(lang, "إلغاء", "Cancel");
 
-                                layout::trailing_controls_row(ui, rtl, |ui| {
-                                    let count = state.selected_keys.len();
-                                    let confirm_label = tr_text_lazy(
-                                        lang,
-                                        || format!("تأكيد والتطبيق ({})", count),
-                                        || format!("Confirm & Apply ({})", count),
-                                    );
-                                    let confirm_resp = if can_confirm {
-                                        let btn = egui::Button::new(
-                                            egui::RichText::new(confirm_label.visual())
-                                                .strong()
-                                                .color(palette.primary_btn_fg),
-                                        )
-                                        .fill(palette.primary_btn_fill);
-                                        let r = ui.add(btn);
-                                        a11y::set_accessible_name(
-                                            ui.ctx(),
-                                            r.id,
-                                            confirm_label.logical(),
-                                        );
-                                        r
-                                    } else {
-                                        localized_button_styled(
-                                            ui,
-                                            &confirm_label,
-                                            false,
-                                            |rt| rt.strong(),
-                                        )
-                                    };
-                                    if confirm_resp.clicked() && can_confirm {
-                                        action = ModalAction::ConfirmApply {
-                                            keys: state.selected_keys.clone(),
-                                            create_restore_point: state.create_restore_point,
-                                        };
-                                    }
+                    let render_confirm_btn = |ui: &mut egui::Ui| -> egui::Response {
+                        if can_confirm {
+                            let btn = egui::Button::new(
+                                egui::RichText::new(confirm_label.visual())
+                                    .strong()
+                                    .color(palette.primary_btn_fg),
+                            )
+                            .fill(palette.primary_btn_fill);
+                            let r = ui.add(btn);
+                            a11y::set_accessible_name(
+                                ui.ctx(),
+                                r.id,
+                                confirm_label.logical(),
+                            );
+                            r
+                        } else {
+                            localized_button_styled(ui, &confirm_label, false, |rt| {
+                                rt.strong()
+                            })
+                        }
+                    };
 
-                                    let cancel_label = tr_text(lang, "إلغاء", "Cancel");
-                                    if localized_button(ui, &cancel_label).clicked() {
-                                        action = ModalAction::Close;
-                                    }
-                                });
-                            });
-
-                            if !is_admin {
-                                ui.add_space(4.0);
-                                let admin_note = tr_text(
-                                    lang,
-                                    "⚠️ صلاحيات المسؤول مطلوبة للتطبيق. يمكنك معاينة الخطة والفروقات فقط.",
-                                    "⚠️ Administrator privileges are required to apply changes. Read-only preview mode.",
-                                );
-                                localized_colored_label(ui, palette.warning_fg, &admin_note);
+                    if is_compact_modal {
+                        localized_checkbox_enabled(
+                            ui,
+                            is_admin && !is_busy && !state.loading,
+                            &mut state.create_restore_point,
+                            &rp_label,
+                        );
+                        ui.add_space(4.0);
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                            if localized_button(ui, &cancel_label).clicked() {
+                                action = ModalAction::Close;
+                            }
+                            if render_confirm_btn(ui).clicked() && can_confirm {
+                                action = ModalAction::ConfirmApply {
+                                    keys: state.selected_keys.clone(),
+                                    create_restore_point: state.create_restore_point,
+                                };
                             }
                         });
+                    } else {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                            localized_checkbox_enabled(
+                                ui,
+                                is_admin && !is_busy && !state.loading,
+                                &mut state.create_restore_point,
+                                &rp_label,
+                            );
+
+                            layout::trailing_controls_row(ui, rtl, |ui| {
+                                if render_confirm_btn(ui).clicked() && can_confirm {
+                                    action = ModalAction::ConfirmApply {
+                                        keys: state.selected_keys.clone(),
+                                        create_restore_point: state.create_restore_point,
+                                    };
+                                }
+                                if localized_button(ui, &cancel_label).clicked() {
+                                    action = ModalAction::Close;
+                                }
+                            });
+                        });
+                    }
+
+                    if !is_admin {
+                        ui.add_space(4.0);
+                        let admin_note = raw_text(
+                            lang,
+                            "⚠️ صلاحيات المسؤول مطلوبة للتطبيق. يمكنك معاينة الخطة والفروقات فقط.",
+                            "⚠️ Administrator privileges are required to apply changes. Read-only preview mode.",
+                        );
+                        localized_wrapped_label_styled(ui, admin_note, |rt| {
+                            rt.color(palette.warning_fg)
+                        });
+                    }
+                });
         },
     );
 
@@ -776,10 +894,11 @@ fn render_advisories_tab(
     plan: &TweakPlan,
     lang: AppLang,
     palette: ThemePalette,
+    scroll_max_height: f32,
 ) {
     egui::ScrollArea::vertical()
         .id_salt("plan_advisories_scroll")
-        .max_height(330.0)
+        .max_height(scroll_max_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if !plan.errors.is_empty() {
@@ -819,17 +938,21 @@ fn render_advisories_tab(
 fn render_plan_item_card(ui: &mut egui::Ui, item: &PlanItem, lang: AppLang, palette: ThemePalette) {
     let def = find_tweak(&item.key);
     sub_card_frame(palette).show(ui, |ui| {
+        let title = if let Some(d) = def {
+            raw_text(lang, d.name_ar, d.name_en)
+        } else {
+            item.key.as_str()
+        };
+        localized_wrapped_label_styled(ui, title, |rt| rt.strong());
         ui.horizontal_wrapped(|ui| {
-            let title = if let Some(d) = def {
-                tr_text(lang, d.name_ar, d.name_en)
-            } else {
-                LocalizedText::plain(&item.key)
-            };
-            localized_strong(ui, &title);
-            ui.label(
-                egui::RichText::new(format!("[{}]", item.key))
-                    .text_style(named_text_style(TEXT_STYLE_MONO_SMALL))
-                    .color(palette.info_fg),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("[{}]", item.key))
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.info_fg),
+                )
+                .extend(),
             );
 
             if let Some(d) = def {
@@ -866,15 +989,16 @@ fn render_plan_item_card(ui: &mut egui::Ui, item: &PlanItem, lang: AppLang, pale
 
         for reason in &item.reasons {
             let txt = localize_plan_notice_raw(lang, reason, def);
-            localized_wrapped_label_styled(ui, txt, |rt| rt.small().color(palette.danger_fg));
+            localized_wrapped_label_styled(ui, txt, |rt| rt.size(12.0).color(palette.danger_fg));
         }
         for adv in &item.advisories {
             let txt = localize_plan_notice_raw(lang, adv, def);
-            localized_wrapped_label_styled(ui, txt, |rt| rt.small().color(palette.text_muted));
+            localized_wrapped_label_styled(ui, txt, |rt| rt.size(12.0).color(palette.text_muted));
         }
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_diffs_tab(
     ui: &mut egui::Ui,
     diff_result: Option<&std::result::Result<ProfileDiffReport, String>>,
@@ -883,6 +1007,7 @@ fn render_diffs_tab(
     ops_expanded: &mut bool,
     lang: AppLang,
     palette: ThemePalette,
+    body_scroll_budget: f32,
 ) {
     let report = match diff_result {
         Some(Ok(r)) => r,
@@ -899,142 +1024,273 @@ fn render_diffs_tab(
         None => return,
     };
 
+    let avail_w = ui.available_width();
+    let is_narrow = avail_w < 540.0;
+    let search_w = if is_narrow {
+        (avail_w - 64.0).clamp(110.0, 320.0)
+    } else {
+        (avail_w - 84.0).clamp(110.0, 240.0)
+    };
+
     // Filter row: checkbox + labeled search bar
     let rtl = lang.is_rtl();
-    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
-        let changed_only_lbl =
-            tr_text(lang, "إظهار القيم المتغيرة فقط", "Show changed values only");
+    let changed_only_lbl = tr_text(lang, "إظهار القيم المتغيرة فقط", "Show changed values only");
+    let filter_label = tr_text(lang, "تصفية:", "Filter:");
+    let search_hint = tr_text(
+        lang,
+        "🔍 تصفية باسم التعديل أو المفتاح أو المسار...",
+        "🔍 Filter by tweak name, key, or path...",
+    );
+    if is_narrow {
         localized_checkbox(ui, show_changed_only, &changed_only_lbl);
+        ui.add_space(4.0);
+        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+            localized_labeled_text_edit_singleline(
+                ui,
+                diff_search,
+                &filter_label,
+                &search_hint,
+                search_w,
+            );
+        });
+    } else {
+        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+            localized_checkbox(ui, show_changed_only, &changed_only_lbl);
+            ui.add_space(12.0);
+            localized_labeled_text_edit_singleline(
+                ui,
+                diff_search,
+                &filter_label,
+                &search_hint,
+                search_w,
+            );
+        });
+    }
 
-        ui.add_space(12.0);
+    ui.add_space(6.0);
 
-        let filter_label = tr_text(lang, "تصفية:", "Filter:");
-        let search_hint = tr_text(
-            lang,
-            "🔍 تصفية مسارات السجل أو مفاتيح التعديلات...",
-            "🔍 Filter registry paths or tweak keys...",
-        );
-        localized_labeled_text_edit_singleline(ui, diff_search, &filter_label, &search_hint, 240.0);
-    });
-
-    ui.add_space(8.0);
+    let filter_row_h = if is_narrow { 56.0 } else { 32.0 };
+    let has_ops = !report.uncovered_operations.is_empty();
+    let usable_h = (body_scroll_budget - filter_row_h).max(72.0);
+    let (table_max_h, ops_max_h) = if has_ops && *ops_expanded {
+        let ops_h = (usable_h * 0.32).clamp(48.0, 96.0);
+        let tbl_h = (usable_h - ops_h - 44.0).max(56.0);
+        (tbl_h, ops_h)
+    } else if has_ops {
+        ((usable_h - 44.0).max(60.0), 48.0)
+    } else {
+        (usable_h.min(260.0), 48.0)
+    };
 
     let filtered = filter_diff_items(report, *show_changed_only, diff_search);
 
-    // Scrollable Monospace Diff Table
+    // Scrollable Monospace Diff Table (stacked cards on narrow viewports, 4-column grid on wide viewports)
     sub_card_frame(palette).show(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("plan_diffs_table_scroll")
-            .max_height(210.0)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if filtered.is_empty() {
-                    let empty = tr_text(
-                        lang,
-                        "لا توجد فروقات سجل مطابقة للتصفية الحالية.",
-                        "No registry diffs match the current filter.",
-                    );
-                    localized_colored_label(ui, palette.text_muted, &empty);
-                } else {
-                    egui::Grid::new("plan_registry_diffs_grid")
-                        .num_columns(4)
-                        .striped(true)
-                        .spacing([12.0, 6.0])
-                        .min_col_width(70.0)
-                        .show(ui, |ui| {
-                            let h_tweak = tr_text(lang, "التعديل", "TWEAK");
-                            let h_path =
-                                tr_text(lang, "مسار السجل والقيمة", "REGISTRY PATH & VALUE");
-                            let h_cur = tr_text(lang, "الحالي", "CURRENT");
-                            let h_prop = tr_text(lang, "المقترح", "PROPOSED");
+        if avail_w < 580.0 {
+            egui::ScrollArea::vertical()
+                .id_salt("plan_diffs_table_scroll")
+                .max_height(table_max_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if filtered.is_empty() {
+                        let empty = tr_text(
+                            lang,
+                            "لا توجد فروقات سجل مطابقة للتصفية الحالية.",
+                            "No registry diffs match the current filter.",
+                        );
+                        localized_colored_label(ui, palette.text_muted, &empty);
+                    } else {
+                        for item in filtered {
+                            let val_name = if item.name.is_empty() {
+                                "(Default)"
+                            } else {
+                                item.name.as_str()
+                            };
+                            let full_path = format!("{}\\{}", item.path, val_name);
+                            let prop_str = format_diff_value(&item.proposed_value);
+                            let prop_color = if item.will_change {
+                                palette.success_fg
+                            } else {
+                                palette.text_muted
+                            };
 
-                            localized_label_styled(ui, &h_tweak, false, |rt| {
-                                rt.strong()
-                                    .text_style(named_text_style(TEXT_STYLE_CAPTION))
-                                    .color(palette.text_muted)
-                            });
-                            localized_label_styled(ui, &h_path, false, |rt| {
-                                rt.strong()
-                                    .text_style(named_text_style(TEXT_STYLE_CAPTION))
-                                    .color(palette.text_muted)
-                            });
-                            localized_label_styled(ui, &h_cur, false, |rt| {
-                                rt.strong()
-                                    .text_style(named_text_style(TEXT_STYLE_CAPTION))
-                                    .color(palette.text_muted)
-                            });
-                            localized_label_styled(ui, &h_prop, false, |rt| {
-                                rt.strong()
-                                    .text_style(named_text_style(TEXT_STYLE_CAPTION))
-                                    .color(palette.text_muted)
-                            });
-                            ui.end_row();
-
-                            for item in filtered {
-                                ui.label(
-                                    egui::RichText::new(&item.tweak_key)
-                                        .monospace()
-                                        .color(palette.info_fg),
-                                );
-
-                                let val_name = if item.name.is_empty() {
-                                    "(Default)"
-                                } else {
-                                    item.name.as_str()
-                                };
-                                let full_path = format!("{}\\{}", item.path, val_name);
+                            ui.horizontal_wrapped(|ui| {
                                 ui.add(
-                                    egui::Label::new(egui::RichText::new(full_path).monospace())
-                                        .wrap(),
+                                    egui::Label::new(
+                                        egui::RichText::new(&item.tweak_key)
+                                            .monospace()
+                                            .strong()
+                                            .size(12.0)
+                                            .color(palette.info_fg),
+                                    )
+                                    .extend(),
                                 );
-
                                 match &item.current_value {
                                     Some(v) => {
-                                        ui.label(
-                                            egui::RichText::new(format_diff_value(v))
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "{} -> {}",
+                                                    format_diff_value(v),
+                                                    prop_str
+                                                ))
                                                 .monospace()
-                                                .color(palette.text_muted),
+                                                .size(12.0)
+                                                .color(prop_color),
+                                            )
+                                            .extend(),
                                         );
                                     }
                                     None => {
                                         let not_set = tr_text(lang, "<غير محدد>", "<Not Set>");
                                         localized_label_styled(ui, &not_set, false, |rt| {
-                                            rt.italics().small().color(palette.text_muted)
+                                            rt.italics().size(12.0).color(palette.text_muted)
                                         });
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("-> {}", prop_str))
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(prop_color),
+                                            )
+                                            .extend(),
+                                        );
                                     }
                                 }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(full_path)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(palette.text_muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.separator();
+                        }
+                    }
+                });
+        } else {
+            egui::ScrollArea::both()
+                .id_salt("plan_diffs_table_scroll")
+                .max_height(table_max_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if filtered.is_empty() {
+                        let empty = tr_text(
+                            lang,
+                            "لا توجد فروقات سجل مطابقة للتصفية الحالية.",
+                            "No registry diffs match the current filter.",
+                        );
+                        localized_colored_label(ui, palette.text_muted, &empty);
+                    } else {
+                        let min_col_w = 70.0;
+                        let col_gap = 12.0;
+                        let path_col_w = (avail_w - 310.0).clamp(150.0, 360.0);
+                        egui::Grid::new("plan_registry_diffs_grid")
+                            .num_columns(4)
+                            .striped(true)
+                            .spacing([col_gap, 6.0])
+                            .min_col_width(min_col_w)
+                            .show(ui, |ui| {
+                                let h_tweak = tr_text(lang, "التعديل", "TWEAK");
+                                let h_path =
+                                    tr_text(lang, "مسار السجل والقيمة", "REGISTRY PATH & VALUE");
+                                let h_cur = tr_text(lang, "الحالي", "CURRENT");
+                                let h_prop = tr_text(lang, "المقترح", "PROPOSED");
 
-                                let prop_str = format_diff_value(&item.proposed_value);
-                                if item.will_change {
-                                    egui::Frame::none()
-                                        .fill(palette.success_fill)
-                                        .stroke(egui::Stroke::new(1.0, palette.success_border))
-                                        .rounding(egui::Rounding::same(4.0))
-                                        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(prop_str)
-                                                    .monospace()
-                                                    .color(palette.success_fg),
-                                            );
-                                        });
-                                } else {
-                                    ui.label(
-                                        egui::RichText::new(prop_str)
-                                            .monospace()
-                                            .color(palette.text_muted),
-                                    );
-                                }
+                                localized_label_styled(ui, &h_tweak, false, |rt| {
+                                    rt.strong().size(11.5).color(palette.text_muted)
+                                });
+                                localized_label_styled(ui, &h_path, false, |rt| {
+                                    rt.strong().size(11.5).color(palette.text_muted)
+                                });
+                                localized_label_styled(ui, &h_cur, false, |rt| {
+                                    rt.strong().size(11.5).color(palette.text_muted)
+                                });
+                                localized_label_styled(ui, &h_prop, false, |rt| {
+                                    rt.strong().size(11.5).color(palette.text_muted)
+                                });
                                 ui.end_row();
-                            }
-                        });
-                }
-            });
+
+                                for item in filtered {
+                                    ui.label(
+                                        egui::RichText::new(&item.tweak_key)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(palette.info_fg),
+                                    );
+
+                                    let val_name = if item.name.is_empty() {
+                                        "(Default)"
+                                    } else {
+                                        item.name.as_str()
+                                    };
+                                    let full_path = format!("{}\\{}", item.path, val_name);
+                                    ui.scope(|ui| {
+                                        ui.set_max_width(path_col_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(full_path)
+                                                    .monospace()
+                                                    .size(12.0),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+
+                                    match &item.current_value {
+                                        Some(v) => {
+                                            ui.label(
+                                                egui::RichText::new(format_diff_value(v))
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(palette.text_muted),
+                                            );
+                                        }
+                                        None => {
+                                            let not_set = tr_text(lang, "<غير محدد>", "<Not Set>");
+                                            localized_label_styled(ui, &not_set, false, |rt| {
+                                                rt.italics().size(12.0).color(palette.text_muted)
+                                            });
+                                        }
+                                    }
+
+                                    let prop_str = format_diff_value(&item.proposed_value);
+                                    if item.will_change {
+                                        egui::Frame::none()
+                                            .fill(palette.success_fill)
+                                            .stroke(egui::Stroke::new(1.0, palette.success_border))
+                                            .rounding(egui::Rounding::same(4.0))
+                                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(prop_str)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(palette.success_fg),
+                                                );
+                                            });
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(prop_str)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(palette.text_muted),
+                                        );
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                });
+        }
     });
 
     // Collapsible Non-Registry System Operations section
     if !report.uncovered_operations.is_empty() {
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         sub_card_frame(palette).show(ui, |ui| {
             let ops_count = report.uncovered_operations.len();
             let chevron = if *ops_expanded { "▾" } else { "▸" };
@@ -1043,52 +1299,50 @@ fn render_diffs_tab(
                 || format!("{} عمليات النظام خارج السجل ({})", chevron, ops_count),
                 || format!("{} Non-Registry System Operations ({})", chevron, ops_count),
             );
-            layout::horizontal_dir(ui, rtl, |ui| {
-                if localized_button(ui, &ops_header).clicked() {
-                    *ops_expanded = !*ops_expanded;
-                }
-                layout::trailing_controls_row(ui, rtl, |ui| {
-                    let subtitle = tr_text(
-                        lang,
-                        "مهام الخدمات و PowerShell",
-                        "PowerShell & Service Tasks",
-                    );
+            let subtitle = tr_text(
+                lang,
+                "مهام الخدمات و PowerShell",
+                "PowerShell & Service Tasks",
+            );
+            if ui.available_width() < 520.0 {
+                layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                    if localized_button(ui, &ops_header).clicked() {
+                        *ops_expanded = !*ops_expanded;
+                    }
                     localized_label_styled(ui, &subtitle, false, |rt| {
-                        rt.text_style(named_text_style(TEXT_STYLE_CAPTION))
-                            .color(palette.text_muted)
+                        rt.size(11.5).color(palette.text_muted)
                     });
                 });
-            });
+            } else {
+                layout::horizontal_dir(ui, rtl, |ui| {
+                    if localized_button(ui, &ops_header).clicked() {
+                        *ops_expanded = !*ops_expanded;
+                    }
+                    layout::trailing_controls_row(ui, rtl, |ui| {
+                        localized_label_styled(ui, &subtitle, false, |rt| {
+                            rt.size(11.5).color(palette.text_muted)
+                        });
+                    });
+                });
+            }
 
             if *ops_expanded {
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt("plan_uncovered_ops_scroll")
-                    .max_height(88.0)
+                    .max_height(ops_max_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for op in &report.uncovered_operations {
-                            if let Some((key, desc)) = op.split_once(':') {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("{}:", key.trim()))
-                                            .monospace()
-                                            .strong()
-                                            .color(palette.warning_fg),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(desc.trim())
-                                            .monospace()
-                                            .color(palette.text_muted),
-                                    );
-                                });
-                            } else {
-                                ui.label(
+                            ui.add(
+                                egui::Label::new(
                                     egui::RichText::new(op)
                                         .monospace()
+                                        .size(12.0)
                                         .color(palette.text_muted),
-                                );
-                            }
+                                )
+                                .wrap(),
+                            );
                         }
                     });
             }
@@ -1096,7 +1350,6 @@ fn render_diffs_tab(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_restore_confirm_window(
     ctx: &egui::Context,
     state: &RestoreConfirmModalState,
@@ -1108,18 +1361,24 @@ fn render_restore_confirm_window(
 ) -> ModalAction {
     let mut action = ModalAction::None;
     let screen_size = ctx.screen_rect().size();
-    let modal_width = (screen_size.x - 64.0).clamp(420.0, 620.0);
+    let modal_bounds = viewport_modal_bounds(
+        screen_size,
+        egui::vec2(24.0, 24.0),
+        egui::vec2(620.0, 520.0),
+    );
+    let modal_width = modal_bounds.x;
+    let modal_max_height = modal_bounds.y;
+    let is_compact_modal = modal_width < 520.0 || modal_max_height < 420.0;
+    let pad_x = if is_compact_modal { 10.0 } else { 16.0 };
+    let pad_y = if is_compact_modal { 8.0 } else { 12.0 };
 
     let dialog_name = raw_text(
         lang,
         "تأكيد استرجاع الإعدادات الافتراضية",
         "Confirm Restore Defaults Dialog",
     );
-    let title = tr_text(
-        lang,
-        "⏮️ تأكيد استرجاع الإعدادات الافتراضية (Rollback)",
-        "⏮️ Confirm Restore Defaults (Rollback)",
-    );
+
+    let rtl = lang.is_rtl();
 
     let shell_resp = ModalShell::show(
         ctx,
@@ -1144,90 +1403,108 @@ fn render_restore_confirm_window(
             header_frame: Some(
                 egui::Frame::none()
                     .fill(palette.modal_header_fill)
-                    .inner_margin(egui::Margin::symmetric(16.0, 12.0)),
+                    .inner_margin(egui::Margin::symmetric(pad_x, pad_y)),
             ),
-            size: ModalSize::Constrained {
-                min_width: modal_width,
-                max_width: modal_width,
-                max_height: None,
-            },
+            viewport_bounds: modal_bounds,
         },
         |ui| {
-            localized_label_styled(ui, &title, false, |rt| {
+            let title_size = if is_compact_modal { 14.5 } else { 16.5 };
+            let title = raw_text(
+                lang,
+                "⏮️ تأكيد استرجاع الإعدادات الافتراضية (Rollback)",
+                "⏮️ Confirm Restore Defaults (Rollback)",
+            );
+
+            ui.set_max_width((modal_width - pad_x * 2.0 - 44.0).max(1.0));
+            localized_wrapped_label_styled(ui, title, |rt| {
                 rt.strong()
                     .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
+                    .size(title_size)
             });
         },
         |ui| {
-            // Body
+            ui.separator();
+
+            // Scrollable Body so footer actions always stay inside viewport bounds
+            let footer_reserved = if is_admin { 64.0 } else { 96.0 };
+            let header_footer_reserved = if is_admin { 132.0 } else { 164.0 };
+            let body_max_h = (ui.available_height() - footer_reserved - pad_y * 2.0 - 16.0)
+                .min(modal_max_height - header_footer_reserved - pad_y * 2.0)
+                .max(60.0);
             egui::Frame::none()
-                .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+                .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                 .show(ui, |ui| {
-                    egui::Frame::none()
-                        .fill(palette.warning_fill)
-                        .stroke(egui::Stroke::new(1.0, palette.warning_border))
-                        .rounding(egui::Rounding::same(8.0))
-                        .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                    egui::ScrollArea::vertical()
+                        .id_salt("restore_confirm_body_scroll")
+                        .max_height(body_max_h)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            let warn = raw_text(
-                                lang,
-                                "⚠️ سيتم استرجاع جميع تعديلات السجل والخدمات المسجلة إلى قيمها الأصلية المحفوظة في اللقطات.",
-                                "⚠️ All recorded registry, service, and system tweaks will be reverted to their saved snapshot values.",
-                            );
-                            localized_wrapped_label_styled(ui, warn, |rt| {
-                                rt.strong().color(palette.warning_fg)
+                            egui::Frame::none()
+                                .fill(palette.warning_fill)
+                                .stroke(egui::Stroke::new(1.0, palette.warning_border))
+                                .rounding(egui::Rounding::same(8.0))
+                                .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                                .show(ui, |ui| {
+                                    let warn = raw_text(
+                                        lang,
+                                        "⚠️ سيتم استرجاع جميع تعديلات السجل والخدمات المسجلة إلى قيمها الأصلية المحفوظة في اللقطات.",
+                                        "⚠️ All recorded registry, service, and system tweaks will be reverted to their saved snapshot values.",
+                                    );
+                                    localized_wrapped_label_styled(ui, warn, |rt| {
+                                        rt.strong().color(palette.warning_fg)
+                                    });
+                                });
+
+                            ui.add_space(10.0);
+
+                            panel_card_frame(ui, palette).show(ui, |ui| {
+                                let snap_hdr = tr_text(
+                                    lang,
+                                    "📁 مسار آخر لقطة استرجاع:",
+                                    "📁 Last Saved Snapshot Path:",
+                                );
+                                localized_strong(ui, &snap_hdr);
+                                ui.add_space(4.0);
+
+                                if let Some(path) = state.last_snapshot.as_deref() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(path)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(palette.info_fg),
+                                        )
+                                        .wrap(),
+                                    );
+                                } else {
+                                    let fallback = raw_text(
+                                        lang,
+                                        "لم تُحفظ لقطة جديدة في هذه الجلسة؛ سيستخدم الاسترجاع أحدث لقطة محفوظة في مجلد النسخ الاحتياطي.",
+                                        "No new snapshot saved in this session; rollback will use the latest recorded snapshot in your backup folder.",
+                                    );
+                                    localized_wrapped_label_styled(ui, fallback, |rt| {
+                                        rt.color(palette.text_muted)
+                                    });
+                                }
+
+                                ui.add_space(10.0);
+
+                                let daemon_notice = if state.daemon_running {
+                                    raw_text(
+                                        lang,
+                                        "🛑 المحسّن التلقائي (Auto-Boost) يعمل حالياً في الخلفية وسيتم إيقافه تلقائياً قبل بدء الاسترجاع.",
+                                        "🛑 Background Auto-Boost is currently running and will be stopped automatically before rollback begins.",
+                                    )
+                                } else {
+                                    raw_text(
+                                        lang,
+                                        "ℹ️ سيتم التأكد من إيقاف المحسّن التلقائي (Auto-Boost) في الخلفية قبل بدء عملية الاسترجاع.",
+                                        "ℹ️ Background Auto-Boost will be stopped before rollback starts.",
+                                    )
+                                };
+                                localized_wrapped_label_styled(ui, daemon_notice, |rt| rt);
                             });
                         });
-
-                    ui.add_space(10.0);
-
-                    panel_card_frame(ui, palette).show(ui, |ui| {
-                        let snap_hdr = tr_text(
-                            lang,
-                            "📁 مسار آخر لقطة استرجاع:",
-                            "📁 Last Saved Snapshot Path:",
-                        );
-                        localized_strong(ui, &snap_hdr);
-                        ui.add_space(4.0);
-
-                        if let Some(path) = state.last_snapshot.as_deref() {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(path)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(palette.info_fg),
-                                )
-                                .wrap(),
-                            );
-                        } else {
-                            let fallback = raw_text(
-                                lang,
-                                "لم تُحفظ لقطة جديدة في هذه الجلسة؛ سيستخدم الاسترجاع أحدث لقطة محفوظة في مجلد النسخ الاحتياطي.",
-                                "No new snapshot saved in this session; rollback will use the latest recorded snapshot in your backup folder.",
-                            );
-                            localized_wrapped_label_styled(ui, fallback, |rt| {
-                                rt.color(palette.text_muted)
-                            });
-                        }
-
-                        ui.add_space(10.0);
-
-                        let daemon_notice = if state.daemon_running {
-                            raw_text(
-                                lang,
-                                "🛑 المحسّن التلقائي (Auto-Boost) يعمل حالياً في الخلفية وسيتم إيقافه تلقائياً قبل بدء الاسترجاع.",
-                                "🛑 Background Auto-Boost is currently running and will be stopped automatically before rollback begins.",
-                            )
-                        } else {
-                            raw_text(
-                                lang,
-                                "ℹ️ سيتم التأكد من إيقاف المحسّن التلقائي (Auto-Boost) في الخلفية قبل بدء عملية الاسترجاع.",
-                                "ℹ️ Background Auto-Boost will be stopped before rollback starts.",
-                            )
-                        };
-                        localized_wrapped_label_styled(ui, daemon_notice, |rt| rt);
-                    });
                 });
 
             ui.separator();
@@ -1236,9 +1513,9 @@ fn render_restore_confirm_window(
             let can_restore = is_admin && !is_busy;
             egui::Frame::none()
                 .fill(palette.modal_header_fill)
-                .inner_margin(egui::Margin::symmetric(16.0, 10.0))
+                .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                 .show(ui, |ui| {
-                    layout::trailing_controls_row(ui, lang.is_rtl(), |ui| {
+                    layout::trailing_controls_row(ui, rtl, |ui| {
                         let confirm_label = tr_text(lang, "تأكيد والاسترجاع", "Confirm & Restore");
                         let confirm_resp = if can_restore {
                             let btn = egui::Button::new(
@@ -1265,12 +1542,14 @@ fn render_restore_confirm_window(
 
                     if !is_admin {
                         ui.add_space(4.0);
-                        let admin_note = tr_text(
+                        let admin_note = raw_text(
                             lang,
                             "⚠️ صلاحيات المسؤول مطلوبة لاسترجاع الإعدادات.",
                             "⚠️ Administrator privileges are required to restore settings.",
                         );
-                        localized_colored_label(ui, palette.warning_fg, &admin_note);
+                        localized_wrapped_label_styled(ui, admin_note, |rt| {
+                            rt.color(palette.warning_fg)
+                        });
                     }
                 });
         },
