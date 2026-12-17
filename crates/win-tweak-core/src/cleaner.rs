@@ -26,8 +26,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
 const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
-const STATUS_OBJECT_NAME_NOT_FOUND_RAW: i32 = 0xC000_0034_u32 as i32;
-const STATUS_OBJECT_PATH_NOT_FOUND_RAW: i32 = 0xC000_003A_u32 as i32;
+pub(crate) const STATUS_OBJECT_NAME_NOT_FOUND_RAW: i32 = 0xC000_0034_u32 as i32;
+pub(crate) const STATUS_OBJECT_PATH_NOT_FOUND_RAW: i32 = 0xC000_003A_u32 as i32;
 const MAX_CLEANUP_DEPTH: usize = 128;
 
 pub const FILE_ATTRIBUTE_REPARSE_POINT_MASK: u32 = 0x00000400;
@@ -207,7 +207,7 @@ fn child_name_to_wide_checked(child_name: &OsStr) -> Result<Vec<u16>> {
     Ok(wide)
 }
 
-fn open_child_handle_relative(
+pub(crate) fn open_child_handle_relative(
     parent_handle: HANDLE,
     child_name: &OsStr,
     desired_access: u32,
@@ -363,7 +363,7 @@ fn enumerate_dir_entries_by_handle(dir_handle: HANDLE) -> Result<Vec<DirEntryInf
     Ok(entries)
 }
 
-fn open_verified_dir_handle_relative_status(
+pub(crate) fn open_verified_dir_handle_relative_status(
     parent_handle: HANDLE,
     child_name: &OsStr,
     display_path: &Path,
