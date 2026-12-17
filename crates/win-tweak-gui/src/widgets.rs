@@ -4,6 +4,7 @@
 use eframe::egui;
 
 use crate::bidi::{needs_arabic_shaping, shape_arabic_wrapped_for_fonts, LocalizedText};
+use crate::icons::{inline_icon, paint_icon, VectorIcon};
 
 fn root_language_data_id() -> egui::Id {
     egui::Id::new("win_tweak_root_language")
@@ -32,7 +33,7 @@ pub fn set_root_language(ctx: &egui::Context, language: &str) {
     });
 }
 
-fn apply_logical_accessibility_and_copy(
+pub(crate) fn apply_logical_accessibility_and_copy(
     ui: &egui::Ui,
     response: &egui::Response,
     widget_type: egui::WidgetType,
@@ -290,6 +291,172 @@ pub fn localized_secondary_button(
         text.logical(),
     );
     response
+}
+
+#[allow(clippy::too_many_arguments)]
+fn localized_fluent_button_with_icon(
+    ui: &mut egui::Ui,
+    icon: VectorIcon,
+    is_rtl: bool,
+    text: &LocalizedText,
+    enabled: bool,
+    fill: egui::Color32,
+    stroke: egui::Stroke,
+    text_color: egui::Color32,
+    strong: bool,
+) -> egui::Response {
+    let mut rich = egui::RichText::new(text.visual()).color(text_color);
+    if strong {
+        rich = rich.strong();
+    }
+    let button_padding = ui.spacing().button_padding;
+    let icon_size = 13.5_f32;
+    let icon_gap = 6.0_f32;
+    let wrap_width =
+        (ui.available_width() - button_padding.x * 2.0 - icon_size - icon_gap).max(40.0);
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        wrap_width,
+        egui::TextStyle::Button,
+    );
+
+    let desired_size = egui::vec2(
+        galley.size().x + icon_size + icon_gap + button_padding.x * 2.0,
+        galley.size().y.max(icon_size) + button_padding.y * 2.0,
+    )
+    .max(MIN_TARGET_SIZE);
+
+    let effective_enabled = ui.is_enabled() && enabled;
+    let sense = if effective_enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(desired_size, sense);
+
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect(rect, egui::Rounding::same(6.0), fill, stroke);
+
+        let inner = rect.shrink2(button_padding);
+        let (icon_rect, text_pos) = if is_rtl {
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(inner.right() - icon_size * 0.5, inner.center().y),
+                egui::vec2(icon_size, icon_size),
+            );
+            let text_pos = egui::pos2(
+                (inner.right() - icon_size - icon_gap - galley.size().x).max(inner.left()),
+                inner.center().y - galley.size().y * 0.5,
+            );
+            (icon_rect, text_pos)
+        } else {
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(inner.left() + icon_size * 0.5, inner.center().y),
+                egui::vec2(icon_size, icon_size),
+            );
+            let text_pos = egui::pos2(
+                inner.left() + icon_size + icon_gap,
+                inner.center().y - galley.size().y * 0.5,
+            );
+            (icon_rect, text_pos)
+        };
+
+        paint_icon(ui.painter(), icon_rect, icon, text_color);
+        ui.painter().galley(text_pos, galley, text_color);
+    }
+
+    paint_action_focus(ui, &response, fill, effective_enabled);
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::Button,
+        enabled,
+        None,
+        text.logical(),
+    );
+    response
+}
+
+/// Renders a high-contrast primary Fluent accent button with a leading vector icon.
+pub fn localized_primary_button_with_icon(
+    ui: &mut egui::Ui,
+    icon: VectorIcon,
+    is_rtl: bool,
+    text: &LocalizedText,
+    enabled: bool,
+    palette: &crate::theme::ThemePalette,
+) -> egui::Response {
+    let (fill, stroke, text_color) = if enabled {
+        (
+            palette.active_bg,
+            egui::Stroke::new(1.5, palette.active_bg),
+            palette.active_fg,
+        )
+    } else {
+        (
+            palette.inactive_bg,
+            egui::Stroke::new(1.0, palette.inactive_border),
+            palette.text_muted,
+        )
+    };
+    localized_fluent_button_with_icon(
+        ui, icon, is_rtl, text, enabled, fill, stroke, text_color, true,
+    )
+}
+
+/// Renders a distinct warning-accent Fluent button with a leading vector icon.
+pub fn localized_warning_button_with_icon(
+    ui: &mut egui::Ui,
+    icon: VectorIcon,
+    is_rtl: bool,
+    text: &LocalizedText,
+    enabled: bool,
+    palette: &crate::theme::ThemePalette,
+) -> egui::Response {
+    let (fill, stroke, text_color) = if enabled {
+        (
+            palette.warning_button_fill(),
+            egui::Stroke::new(1.5, palette.warning_fg),
+            palette.warning_fg,
+        )
+    } else {
+        (
+            palette.inactive_bg,
+            egui::Stroke::new(1.0, palette.inactive_border),
+            palette.text_muted,
+        )
+    };
+    localized_fluent_button_with_icon(
+        ui, icon, is_rtl, text, enabled, fill, stroke, text_color, true,
+    )
+}
+
+/// Renders a visually secondary Fluent utility button with a leading vector icon.
+pub fn localized_secondary_button_with_icon(
+    ui: &mut egui::Ui,
+    icon: VectorIcon,
+    is_rtl: bool,
+    text: &LocalizedText,
+    enabled: bool,
+    palette: &crate::theme::ThemePalette,
+) -> egui::Response {
+    let (fill, stroke, text_color) = if enabled {
+        (
+            palette.inactive_bg,
+            egui::Stroke::new(1.0, palette.inactive_border),
+            palette.text_primary,
+        )
+    } else {
+        (
+            palette.inactive_bg,
+            egui::Stroke::new(1.0, palette.inactive_border),
+            palette.text_muted,
+        )
+    };
+    localized_fluent_button_with_icon(
+        ui, icon, is_rtl, text, enabled, fill, stroke, text_color, false,
+    )
 }
 
 /// Renders a checkbox displaying `text.visual` while exposing `text.logical`
@@ -557,6 +724,291 @@ pub fn localized_inline_tab(
         builder.set_selected(selected);
     });
     response
+}
+
+/// Renders a full-width Fluent category navigation tab with a leading vector icon, `Role::Tab`,
+/// explicit `selected` state, a leading 3px vertical accent pill on the start edge (left in LTR,
+/// right in RTL), subtle active surface fill, `text.visual` for rendering, and `text.logical` for
+/// AccessKit and clipboard copy.
+pub fn localized_tab_with_icon(
+    ui: &mut egui::Ui,
+    selected: bool,
+    icon: VectorIcon,
+    is_rtl: bool,
+    palette: &crate::theme::ThemePalette,
+    text: &LocalizedText,
+) -> egui::Response {
+    const PILL_WIDTH: f32 = 3.0;
+    const PILL_EDGE_INSET: f32 = 2.0;
+    const START_PAD: f32 = 12.0;
+    const END_PAD: f32 = 8.0;
+    const V_PAD: f32 = 6.0;
+    let icon_size = 14.0_f32;
+    let icon_gap = 6.0_f32;
+
+    let row_width = ui.available_width().max(40.0);
+    let text_max_width = (row_width - START_PAD - END_PAD - icon_size - icon_gap).max(40.0);
+    let (visual_text, wrap_mode, wrap_width) = if needs_arabic_shaping(text.logical()) {
+        let visual = if ui.wrap_mode() == egui::TextWrapMode::Wrap {
+            let font_id = egui::TextStyle::Button.resolve(ui.style());
+            ui.fonts(|fonts| {
+                shape_arabic_wrapped_for_fonts(text.logical(), fonts, &font_id, text_max_width)
+            })
+        } else {
+            text.visual().to_owned()
+        };
+        (visual, egui::TextWrapMode::Extend, f32::INFINITY)
+    } else if is_rtl {
+        (
+            text.visual().to_owned(),
+            egui::TextWrapMode::Extend,
+            f32::INFINITY,
+        )
+    } else {
+        (
+            text.visual().to_owned(),
+            egui::TextWrapMode::Wrap,
+            text_max_width,
+        )
+    };
+    let rich = if selected {
+        egui::RichText::new(visual_text)
+            .strong()
+            .color(palette.text_primary)
+    } else {
+        egui::RichText::new(visual_text).color(palette.text_primary)
+    };
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(wrap_mode),
+        wrap_width,
+        egui::TextStyle::Button,
+    );
+
+    let row_height = (galley.size().y.max(icon_size) + V_PAD * 2.0).max(MIN_TARGET_SIZE.y + 4.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(row_width, row_height), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            palette.nav_tab_active_fill()
+        } else if response.hovered() {
+            palette.hovered_bg
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let stroke = if response.has_focus() {
+            egui::Stroke::new(2.0, palette.focus_stroke)
+        } else if response.hovered() && !selected {
+            egui::Stroke::new(1.0, palette.hovered_border)
+        } else {
+            egui::Stroke::NONE
+        };
+        ui.painter()
+            .rect(rect, egui::Rounding::same(6.0), fill, stroke);
+
+        if selected {
+            let pill_v_inset = 5.0_f32.min((rect.height() - 10.0).max(2.0) * 0.5);
+            let pill_x0 = if is_rtl {
+                rect.max.x - PILL_EDGE_INSET - PILL_WIDTH
+            } else {
+                rect.min.x + PILL_EDGE_INSET
+            };
+            let pill_rect = egui::Rect::from_min_max(
+                egui::pos2(pill_x0, rect.min.y + pill_v_inset),
+                egui::pos2(pill_x0 + PILL_WIDTH, rect.max.y - pill_v_inset),
+            );
+            ui.painter()
+                .rect_filled(pill_rect, egui::Rounding::same(1.5), palette.active_bg);
+        }
+
+        let fg_color = palette.text_primary;
+        let (icon_rect, text_pos) = if is_rtl {
+            let icon_right = rect.max.x - START_PAD;
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(icon_right - icon_size * 0.5, rect.center().y),
+                egui::vec2(icon_size, icon_size),
+            );
+            let text_pos = egui::pos2(
+                (icon_right - icon_size - icon_gap - galley.size().x).max(rect.min.x + END_PAD),
+                rect.center().y - galley.size().y * 0.5,
+            );
+            (icon_rect, text_pos)
+        } else {
+            let icon_left = rect.min.x + START_PAD;
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(icon_left + icon_size * 0.5, rect.center().y),
+                egui::vec2(icon_size, icon_size),
+            );
+            let text_pos = egui::pos2(
+                icon_left + icon_size + icon_gap,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            (icon_rect, text_pos)
+        };
+
+        paint_icon(ui.painter(), icon_rect, icon, fg_color);
+        ui.painter().galley(text_pos, galley, fg_color);
+    }
+
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::SelectableLabel,
+        true,
+        Some(selected),
+        text.logical(),
+    );
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_role(egui::accesskit::Role::Tab);
+        builder.set_selected(selected);
+    });
+    response
+}
+
+/// Renders a styled, optionally enabled button with a leading vector icon while
+/// displaying `text.visual` and exposing `text.logical` to AccessKit and clipboard actions.
+pub fn localized_button_with_icon_styled(
+    ui: &mut egui::Ui,
+    icon: VectorIcon,
+    is_rtl: bool,
+    text: &LocalizedText,
+    enabled: bool,
+    style: impl FnOnce(egui::RichText) -> egui::RichText,
+) -> egui::Response {
+    let rich = style(egui::RichText::new(text.visual()));
+    let button_padding = ui.spacing().button_padding;
+    let icon_size = 13.5_f32;
+    let icon_gap = 6.0_f32;
+    let wrap_width =
+        (ui.available_width() - button_padding.x * 2.0 - icon_size - icon_gap).max(40.0);
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        wrap_width,
+        egui::TextStyle::Button,
+    );
+
+    let desired_size = egui::vec2(
+        galley.size().x + icon_size + icon_gap + button_padding.x * 2.0,
+        galley.size().y.max(icon_size) + button_padding.y * 2.0,
+    )
+    .max(MIN_TARGET_SIZE);
+
+    let effective_enabled = ui.is_enabled() && enabled;
+    let sense = if effective_enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(desired_size, sense);
+
+    if ui.is_rect_visible(rect) {
+        let visuals = if effective_enabled {
+            *ui.style().interact(&response)
+        } else {
+            ui.style().visuals.widgets.noninteractive
+        };
+        let stroke = if effective_enabled && response.has_focus() {
+            ui.visuals().selection.stroke
+        } else {
+            visuals.bg_stroke
+        };
+        ui.painter()
+            .rect(rect, visuals.rounding, visuals.weak_bg_fill, stroke);
+
+        let fallback_color = if effective_enabled {
+            visuals.text_color()
+        } else {
+            visuals.text_color().gamma_multiply(0.55)
+        };
+        let icon_color = galley
+            .job
+            .sections
+            .first()
+            .map(|s| s.format.color)
+            .filter(|c| *c != egui::Color32::PLACEHOLDER)
+            .map(|c| {
+                if effective_enabled {
+                    c
+                } else {
+                    c.gamma_multiply(0.55)
+                }
+            })
+            .unwrap_or(fallback_color);
+
+        let inner = rect.shrink2(button_padding);
+        let (icon_rect, text_pos) = if is_rtl {
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(inner.right() - icon_size * 0.5, inner.center().y),
+                egui::vec2(icon_size, icon_size),
+            );
+            let text_pos = egui::pos2(
+                (inner.right() - icon_size - icon_gap - galley.size().x).max(inner.left()),
+                inner.center().y - galley.size().y * 0.5,
+            );
+            (icon_rect, text_pos)
+        } else {
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(inner.left() + icon_size * 0.5, inner.center().y),
+                egui::vec2(icon_size, icon_size),
+            );
+            let text_pos = egui::pos2(
+                inner.left() + icon_size + icon_gap,
+                inner.center().y - galley.size().y * 0.5,
+            );
+            (icon_rect, text_pos)
+        };
+
+        paint_icon(ui.painter(), icon_rect, icon, icon_color);
+        if effective_enabled {
+            ui.painter().galley(text_pos, galley, fallback_color);
+        } else {
+            ui.painter()
+                .galley_with_override_text_color(text_pos, galley, fallback_color);
+        }
+    }
+
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::Button,
+        enabled,
+        None,
+        text.logical(),
+    );
+    response
+}
+
+/// Renders an inline row containing a vector icon and a localized styled label.
+#[allow(clippy::too_many_arguments)]
+pub fn localized_label_with_icon_styled(
+    ui: &mut egui::Ui,
+    icon: VectorIcon,
+    is_rtl: bool,
+    icon_size: f32,
+    icon_color: egui::Color32,
+    text: &LocalizedText,
+    wrap: bool,
+    style: impl Fn(egui::RichText) -> egui::RichText,
+) -> egui::Response {
+    let render_label = |ui: &mut egui::Ui| {
+        if wrap && needs_arabic_shaping(text.logical()) {
+            localized_wrapped_label_styled(ui, text.logical(), &style)
+        } else {
+            localized_label_styled(ui, text, wrap, &style)
+        }
+    };
+    ui.horizontal(|ui| {
+        if is_rtl {
+            let r = render_label(ui);
+            inline_icon(ui, icon, icon_size, icon_color);
+            r
+        } else {
+            inline_icon(ui, icon, icon_size, icon_color);
+            render_label(ui)
+        }
+    })
+    .inner
 }
 
 /// Renders a selectable label displaying `text.visual` while exposing `text.logical`
