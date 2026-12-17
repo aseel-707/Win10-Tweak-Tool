@@ -441,6 +441,35 @@ impl JournalLock {
     }
 }
 
+/// Drop guard that aborts an active journal snapshot transaction unless
+/// disarmed after `Journal::complete_snapshot` succeeds.
+#[must_use]
+pub struct SnapshotAbortGuard<'a> {
+    journal: &'a Journal,
+    armed: bool,
+}
+
+impl<'a> SnapshotAbortGuard<'a> {
+    pub fn new(journal: &'a Journal) -> Self {
+        Self {
+            journal,
+            armed: true,
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SnapshotAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.journal.abort_snapshot();
+        }
+    }
+}
+
 pub struct Journal {
     snapshot_dir: PathBuf,
     active_snapshot: Mutex<Option<ActiveSnapshot>>,
@@ -720,6 +749,21 @@ impl Journal {
         Ok(path)
     }
 
+    fn snapshot_captures_key(s: &Snapshot, key: &str) -> bool {
+        let owns = |owners: &[String]| owners.iter().any(|o| o == key);
+        s.registry.values().any(|e| owns(&e.owners))
+            || s.services.values().any(|e| owns(&e.owners))
+            || s.dns.values().any(|e| owns(&e.owners))
+            || s.doh.values().any(|e| owns(&e.owners))
+            || s.bcd.values().any(|e| owns(&e.owners))
+            || s.file_moves.values().any(|e| owns(&e.owners))
+            || s.appx.values().any(|e| owns(&e.owners))
+            || s.tcp.as_ref().is_some_and(|e| owns(&e.owners))
+            || s.power
+                .as_ref()
+                .is_some_and(|p| owns(&p.owners) || p.settings.values().any(|e| owns(&e.owners)))
+    }
+
     // A failed batch stops at the first error. Keep the applied prefix and
     // only retain the failing key if it owns a captured baseline.
     pub(crate) fn finish_batch_selection(&self, applied: usize, failed: &str) -> bool {
@@ -731,18 +775,7 @@ impl Journal {
             return false;
         };
         let s = &mut state.snapshot;
-        let owns = |owners: &[String]| owners.iter().any(|o| o == failed);
-        let captured = s.registry.values().any(|e| owns(&e.owners))
-            || s.services.values().any(|e| owns(&e.owners))
-            || s.dns.values().any(|e| owns(&e.owners))
-            || s.doh.values().any(|e| owns(&e.owners))
-            || s.bcd.values().any(|e| owns(&e.owners))
-            || s.file_moves.values().any(|e| owns(&e.owners))
-            || s.appx.values().any(|e| owns(&e.owners))
-            || s.tcp.as_ref().is_some_and(|e| owns(&e.owners))
-            || s.power
-                .as_ref()
-                .is_some_and(|p| owns(&p.owners) || p.settings.values().any(|e| owns(&e.owners)));
+        let captured = Self::snapshot_captures_key(s, failed);
         s.options.truncate(applied + usize::from(captured));
         captured
     }
@@ -778,6 +811,31 @@ impl Journal {
             remove_res?;
         }
         Ok(())
+    }
+
+    pub fn abort_snapshot(&self) {
+        if self.is_dry_run() {
+            self.set_current_key(None);
+            return;
+        }
+        let mut active = self
+            .active_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(finished) = active.take() {
+            drop(finished.wal_file);
+            *self.current_key.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            self.baseline_pending
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.applied_tcp_params
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            self.active_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+        }
     }
 
     fn should_skip_capture(&self) -> bool {
@@ -1578,7 +1636,12 @@ impl Journal {
         }
 
         for key in keys {
-            if !snapshot.options.contains(key) || snapshot.restored_keys.contains(key) {
+            if !snapshot.options.contains(key)
+                || snapshot.restored_keys.contains(key)
+                || (snapshot.version == 3
+                    && snapshot.status == "InProgress"
+                    && !Self::snapshot_captures_key(snapshot, key))
+            {
                 return Err(TweakError::Journal(format!(
                     "Option is not pending in this snapshot: {key}"
                 )));
@@ -2502,10 +2565,16 @@ impl Journal {
             if Self::is_empty_failed_v3_snapshot(&snap) {
                 continue;
             }
+            let interrupted_v3 = snap.version == 3 && snap.status == "InProgress";
             let pending: Vec<String> = snap
                 .options
                 .iter()
-                .filter(|o| !snap.restored_keys.contains(o))
+                .filter(|o| {
+                    !snap.restored_keys.contains(o)
+                        && (keys.is_empty()
+                            || !interrupted_v3
+                            || Self::snapshot_captures_key(&snap, o))
+                })
                 .cloned()
                 .collect();
 
