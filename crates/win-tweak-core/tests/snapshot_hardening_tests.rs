@@ -387,3 +387,118 @@ fn test_journal_new_sets_protected_admin_dacl_and_revert_rejects_user_writable_d
         "Journal::revert must refuse to read from a user-writable directory"
     );
 }
+
+#[test]
+fn test_dacl_verification_rejects_conditional_callback_allow_ace() {
+    if !win_tweak_core::is_elevated() {
+        // Admin-only DACL creation and enforcement requires an elevated Windows runner.
+        return;
+    }
+
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{LocalFree, BOOL, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+
+    let tmp = tempdir().unwrap();
+    let protected_dir = tmp.path().join("ProtectedBackupsConditionalAce");
+
+    // 1. Create a valid protected backup directory and snapshot
+    let journal = Journal::new(Some(protected_dir.clone()))
+        .expect("Journal::new must succeed when creating a fresh backup directory");
+    assert!(
+        verify_admin_only_directory_security(&protected_dir).is_ok(),
+        "Journal::new must apply a protected Administrators/SYSTEM-only DACL"
+    );
+
+    let snap_path = journal
+        .start_snapshot(&["telemetry".to_string()])
+        .expect("start_snapshot must succeed in protected directory");
+    journal.complete_snapshot("Completed", &[]).unwrap();
+    assert!(Journal::read_json_snapshot(&snap_path).is_ok());
+
+    // 2. Apply a protected DACL containing a Windows conditional callback allow ACE (XA)
+    //    granting write access to BUILTIN\Users.
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(XA;OICI;FW;;;BU;(Member_of {SID(BU)}))"),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .expect("Conditional ACE SDDL conversion must succeed");
+    }
+    let mut dacl_present = BOOL(0);
+    let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted = BOOL(0);
+    unsafe {
+        GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+            .expect("GetSecurityDescriptorDacl must succeed");
+    }
+    let dir_wide: Vec<u16> = protected_dir
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let set_status = unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR::from_raw(dir_wide.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(dacl_ptr),
+            None,
+        )
+    };
+    unsafe {
+        let _ = LocalFree(HLOCAL(sd.0));
+    }
+    assert!(
+        set_status.is_ok(),
+        "Failed to apply test conditional callback allow DACL: {:?}",
+        set_status
+    );
+
+    // 3. Verification, Journal::new, read_json_snapshot, and Journal::revert must all fail closed
+    //    with TweakError::Safety naming the unsupported callback allow ACE type.
+    match verify_admin_only_directory_security(&protected_dir) {
+        Err(TweakError::Safety(msg)) => {
+            assert!(
+                msg.contains("ACCESS_ALLOWED_CALLBACK_ACE_TYPE"),
+                "Expected unsupported callback allow ACE name in error: {msg}"
+            );
+        }
+        other => panic!(
+            "Conditional callback allow ACE (XA) must fail verify_admin_only_directory_security, got: {:?}",
+            other.err()
+        ),
+    }
+
+    assert!(
+        matches!(
+            Journal::new(Some(protected_dir.clone())),
+            Err(TweakError::Safety(_))
+        ),
+        "Journal::new must reject directory containing a conditional callback allow ACE (XA)"
+    );
+    assert!(
+        matches!(
+            Journal::read_json_snapshot(&snap_path),
+            Err(TweakError::Safety(_))
+        ),
+        "Journal::read_json_snapshot must reject snapshot inside directory with conditional callback allow ACE (XA)"
+    );
+    assert!(
+        matches!(journal.revert(&[]), Err(TweakError::Safety(_))),
+        "Journal::revert must refuse to read from directory with conditional callback allow ACE (XA)"
+    );
+}
