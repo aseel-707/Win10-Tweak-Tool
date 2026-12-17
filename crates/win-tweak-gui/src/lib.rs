@@ -31,8 +31,8 @@ use widgets::{
     localized_checkbox_with_description, localized_colored_label, localized_heading,
     localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box,
     localized_labeled_text_edit_singleline, localized_primary_button, localized_secondary_button,
-    localized_selectable_label, localized_strong, localized_tab, localized_text_edit_singleline,
-    localized_warning_button, localized_wrapped_label_styled, set_root_language,
+    localized_selectable_label, localized_strong, localized_tab, localized_warning_button,
+    localized_wrapped_label_styled, set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
 use win_tweak_core::get_hardware_profile;
