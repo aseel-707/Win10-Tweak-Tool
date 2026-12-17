@@ -4,6 +4,7 @@
 pub mod a11y;
 pub mod bidi;
 pub mod layout;
+mod modal_shell;
 mod review_modal;
 pub mod theme;
 pub mod widgets;
@@ -13,21 +14,23 @@ pub use theme::{AppTheme, ThemePalette};
 use bidi::{shape_arabic, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
+use modal_shell::{
+    ModalFocusController, ModalKind, ModalShell, ModalShellConfig, ModalSize,
+};
 use review_modal::{
     render_active_modal, render_pending_restart_banner, ActiveModal, ModalAction,
     PlanReviewModalState, RestoreConfirmModalState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use sysinfo::System;
 use widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_checkbox_with_description, localized_colored_label, localized_heading,
-    localized_icon_button, localized_label, localized_label_styled,
-    localized_labeled_combo_box_text, localized_labeled_text_edit_singleline,
-    localized_selectable_label, localized_selectable_value, localized_strong, localized_tab,
-    localized_text_edit_singleline, localized_wrapped_label_styled, set_root_language,
+    localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box_text,
+    localized_labeled_text_edit_singleline, localized_selectable_label, localized_selectable_value,
+    localized_strong, localized_tab, localized_wrapped_label_styled, set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
 use win_tweak_core::get_hardware_profile;
@@ -55,8 +58,8 @@ use win_tweak_core::{
     run_daemon_single_cycle, set_startup_program_state, trim_all_background_working_sets,
     AntiCheatComplianceReport, ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState,
     DaemonStopSignal, DpcLatencyReport, HardwareProfile, LiveStateReport, PresetRecommendation,
-    SnapshotSummary, StartupProgram, TimerResolutionInfo, TweakLiveState, TweakLiveStatus,
-    WriteBlockCause,
+    SnapshotSummary, StartupProgram, SystemTelemetrySampler, TimerResolutionInfo, TweakLiveState,
+    TweakLiveStatus, WriteBlockCause,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
@@ -390,6 +393,7 @@ fn apply_daemon_cycle_events(
 
 pub struct DaemonController {
     stop_signal: Arc<DaemonStopSignal>,
+    gaming_panel_visible: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     snapshot: Arc<Mutex<DaemonUiSnapshot>>,
     pub config: DaemonConfig,
@@ -399,6 +403,7 @@ impl Default for DaemonController {
     fn default() -> Self {
         Self {
             stop_signal: Arc::new(DaemonStopSignal::new()),
+            gaming_panel_visible: Arc::new(AtomicBool::new(false)),
             thread: None,
             snapshot: Arc::new(Mutex::new(DaemonUiSnapshot::default())),
             config: DaemonConfig::default(),
@@ -407,6 +412,14 @@ impl Default for DaemonController {
 }
 
 impl DaemonController {
+    pub fn set_gaming_panel_visible(&self, visible: bool) {
+        self.gaming_panel_visible.store(visible, Ordering::Relaxed);
+    }
+
+    pub fn is_gaming_panel_visible(&self) -> bool {
+        self.gaming_panel_visible.load(Ordering::Relaxed)
+    }
+
     pub fn is_running(&self) -> bool {
         self.thread.as_ref().is_some_and(|h| !h.is_finished())
     }
@@ -442,6 +455,7 @@ impl DaemonController {
                 Some("Auto-Boost daemon started and monitoring games...".to_string());
         }
 
+        let gaming_panel_visible = Arc::clone(&self.gaming_panel_visible);
         let snapshot = Arc::clone(&self.snapshot);
         let config = self.config.clone();
 
@@ -459,7 +473,7 @@ impl DaemonController {
                         apply_daemon_cycle_events(&mut snap, &state, events)
                     };
 
-                    if should_repaint {
+                    if should_repaint && gaming_panel_visible.load(Ordering::Relaxed) {
                         if let Some(ref c) = ctx {
                             c.request_repaint();
                         }
@@ -482,8 +496,10 @@ impl DaemonController {
                     snap.last_event_en =
                         Some("Auto-Boost stopped and process/timer state restored.".to_string());
                 }
-                if let Some(ref c) = ctx {
-                    c.request_repaint();
+                if gaming_panel_visible.load(Ordering::Relaxed) {
+                    if let Some(ref c) = ctx {
+                        c.request_repaint();
+                    }
                 }
             })
             .map_err(|e| {
@@ -933,7 +949,7 @@ pub struct TweakToolApp {
     selected_keys: HashSet<String>,
     search_query: String,
     risk_filter: RiskFilter,
-    system: System,
+    telemetry: SystemTelemetrySampler,
     status_message: String,
     status_bilingual: Option<(String, String)>,
     status_is_error: bool,
@@ -943,6 +959,8 @@ pub struct TweakToolApp {
     show_batch_results_modal: bool,
     batch_report_copied_at: Option<std::time::Instant>,
     last_telemetry_refresh: std::time::Instant,
+    was_minimized: bool,
+    was_unfocused: bool,
     cpu_banner: String,
     recommendation: PresetRecommendation,
     dpc_report: Option<DpcLatencyReport>,
@@ -976,6 +994,7 @@ pub struct TweakToolApp {
     next_plan_request_id: u64,
     pending_restart_keys: Vec<String>,
     profile_diff_modal: Option<ProfileDiffModalState>,
+    modal_focus: ModalFocusController,
     worker_tx: mpsc::Sender<WorkerMessage>,
     worker_rx: mpsc::Receiver<WorkerMessage>,
     lang_pref_writer: Option<LangPrefWriter>,
@@ -1264,12 +1283,6 @@ fn format_cpu_banner(hw: &HardwareProfile) -> String {
     }
 }
 
-impl Default for TweakToolApp {
-    fn default() -> Self {
-        Self::new(None)
-    }
-}
-
 impl TweakToolApp {
     pub fn new(ctx: Option<egui::Context>) -> Self {
         Self::with_journal_and_ctx(Arc::new(Journal::default()), ctx)
@@ -1283,9 +1296,8 @@ impl TweakToolApp {
 
     fn with_journal_and_ctx(journal: Arc<Journal>, ctx: Option<egui::Context>) -> Self {
         let is_admin = is_elevated();
-        let mut sys = System::new();
-        sys.refresh_cpu_usage();
-        sys.refresh_memory();
+        let mut telemetry = SystemTelemetrySampler::new();
+        telemetry.refresh();
 
         let hardware_profile = get_hardware_profile();
         let cpu_banner = format_cpu_banner(&hardware_profile);
@@ -1343,7 +1355,7 @@ impl TweakToolApp {
             selected_keys: default_keys,
             search_query: String::new(),
             risk_filter: RiskFilter::All,
-            system: sys,
+            telemetry,
             status_message: default_ar.clone(),
             status_bilingual: Some((default_ar.clone(), default_en)),
             status_is_error: false,
@@ -1353,6 +1365,8 @@ impl TweakToolApp {
             show_batch_results_modal: false,
             batch_report_copied_at: None,
             last_telemetry_refresh: std::time::Instant::now(),
+            was_minimized: false,
+            was_unfocused: false,
             cpu_banner,
             recommendation,
             dpc_report: None,
@@ -1386,10 +1400,17 @@ impl TweakToolApp {
             next_plan_request_id: 0,
             pending_restart_keys: Vec::new(),
             profile_diff_modal: None,
+            modal_focus: ModalFocusController::default(),
             worker_tx,
             worker_rx,
             lang_pref_writer: None,
         }
+    }
+}
+
+impl Default for TweakToolApp {
+    fn default() -> Self {
+        Self::new(None)
     }
 }
 
@@ -1511,6 +1532,61 @@ impl TweakToolApp {
     /// Returns true while the pre-apply plan review modal is open.
     pub fn is_plan_modal_open(&self) -> bool {
         matches!(self.active_modal, Some(ActiveModal::PlanReview(_)))
+    }
+
+    fn active_modal_kind(&self) -> Option<ModalKind> {
+        if self.profile_diff_modal.is_some() {
+            Some(ModalKind::ProfileDiff)
+        } else if self.show_batch_results_modal && self.last_batch_result.is_some() {
+            Some(ModalKind::BatchResults)
+        } else {
+            match self.active_modal {
+                Some(ActiveModal::PlanReview(_)) => Some(ModalKind::PlanReview),
+                Some(ActiveModal::RestoreConfirm(_)) => Some(ModalKind::RestoreConfirm),
+                None => None,
+            }
+        }
+    }
+
+    /// Returns true while any modal dialog is open.
+    pub fn has_active_modal(&self) -> bool {
+        self.active_modal_kind().is_some()
+    }
+
+    /// Opens the rollback confirmation modal.
+    pub fn open_restore_confirm_modal(&mut self) {
+        self.open_restore_confirm();
+    }
+
+    /// Populates a batch execution result and opens the BatchResults modal.
+    pub fn open_batch_results_modal(&mut self, result: BatchResult) {
+        self.last_batch_result = Some(result);
+        self.show_batch_results_modal = true;
+    }
+
+    /// Opens the ProfileDiff preview modal with the supplied report and validated keys.
+    pub fn open_profile_diff_modal(
+        &mut self,
+        report: ProfileDiffReport,
+        validated_keys: Vec<String>,
+        profile_version: u32,
+    ) {
+        self.profile_diff_modal = Some(ProfileDiffModalState {
+            payload: ProfileDiffPayload {
+                report,
+                validated_keys,
+                profile_version,
+            },
+            changes_only: false,
+            filter_query: String::new(),
+        });
+    }
+
+    /// Closes all active modal dialogs.
+    pub fn close_active_modals(&mut self) {
+        self.active_modal = None;
+        self.show_batch_results_modal = false;
+        self.profile_diff_modal = None;
     }
 
     /// Sets whether a background worker operation is currently marked busy.
@@ -3655,37 +3731,74 @@ impl TweakToolApp {
         }
     }
 
+    fn refresh_telemetry(&mut self, force_timer: bool) {
+        self.telemetry.refresh();
+        self.process_memory_mb = get_current_process_memory_mb();
+        if force_timer
+            || self.active_tab == ActiveTab::Security
+            || self.active_tab == ActiveTab::Gaming
+        {
+            self.timer_info = Some(query_timer_resolution());
+        }
+        self.last_telemetry_refresh = std::time::Instant::now();
+    }
+
+    /// Returns `true` only when one of the 5 `ui.spinner()` call sites is actively visible.
+    fn has_visible_spinner(&self) -> bool {
+        let in_search = !self.search_query.trim().is_empty();
+        // 1. Bottom status bar busy spinner (a11y.rs)
+        self.is_busy
+            // 2. Plan Review dry-run loading modal spinner (review_modal.rs)
+            || self.is_plan_review_loading()
+            // 3. Initial live-state scan spinner (render_live_state_toolbar; hidden on Restore tab or cached refresh)
+            || (self.active_tab != ActiveTab::Restore
+                && self.live_state_probing
+                && self.live_states.is_empty())
+            // 4. Initial anti-cheat compliance audit spinner (render_anticheat_widget on Security/Gaming)
+            || (!in_search
+                && matches!(self.active_tab, ActiveTab::Security | ActiveTab::Gaming)
+                && self.anticheat_probing
+                && self.anticheat_report.is_none())
+            // 5. Initial snapshots list loading spinner (render_snapshots_view on Restore tab)
+            || (!in_search
+                && self.active_tab == ActiveTab::Restore
+                && self.snapshots_loading
+                && self.snapshots.is_none())
+    }
+
     pub fn render_ui(&mut self, ctx: &egui::Context) {
+        const TELEMETRY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+        const SPINNER_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
         self.poll_worker_results(Some(ctx));
         self.apply_theme(ctx);
         set_root_language(ctx, self.lang.bcp47_code());
-        if self.last_telemetry_refresh.elapsed() >= std::time::Duration::from_secs(3) {
-            self.system.refresh_cpu_usage();
-            self.system.refresh_memory();
-            self.process_memory_mb = get_current_process_memory_mb();
-            if self.active_tab == ActiveTab::Security || self.active_tab == ActiveTab::Gaming {
-                self.timer_info = Some(query_timer_resolution());
-            }
-            self.last_telemetry_refresh = std::time::Instant::now();
-        }
-        if self.is_busy
-            || self.anticheat_probing
-            || self.live_state_probing
-            || self.pending_live_state_probe.is_some()
-            || self.winget_probing
-            || self.startup_loading
-            || self.snapshots_loading
-            || self.pending_snapshots_load.is_some()
-            || self.daemon_stopping
-            || self.is_plan_review_loading()
+        let (is_minimized, is_focused) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
+        });
+        let just_restored_or_focused =
+            !is_minimized && (self.was_minimized || (is_focused && self.was_unfocused));
+        self.was_minimized = is_minimized;
+        self.was_unfocused = !is_focused;
+
+        if !is_minimized
+            && (just_restored_or_focused
+                || (is_focused
+                    && self.last_telemetry_refresh.elapsed() >= TELEMETRY_REFRESH_INTERVAL))
         {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_secs(3));
+            self.refresh_telemetry(just_restored_or_focused);
         }
+
+        self.modal_focus
+            .sync_before_frame(ctx, self.active_modal_kind());
+        let any_modal_open = self.has_active_modal();
 
         // ---------------- TOP PANEL: Header, Controls & Telemetry ----------------
         egui::TopBottomPanel::top("top_header").show(ctx, |ui| {
+            if any_modal_open {
+                ui.disable();
+            }
             let banner_name = raw_text(
                 self.lang,
                 "رأس التطبيق وأدوات التحكم والقياس",
@@ -3801,14 +3914,15 @@ impl TweakToolApp {
 
                     // Telemetry & Quick Presets Bar
                     let total_ram_gb =
-                        self.system.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
-                    let used_ram_gb = self.system.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                        self.telemetry.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                    let used_ram_gb =
+                        self.telemetry.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
                     let ram_percent = if total_ram_gb > 0.0 {
                         (used_ram_gb / total_ram_gb) * 100.0
                     } else {
                         0.0
                     };
-                    let cpu_usage = self.system.global_cpu_usage();
+                    let cpu_usage = self.telemetry.cpu_usage();
 
                     let ram_str = self.tr_lazy(
                         || {
@@ -3978,6 +4092,9 @@ impl TweakToolApp {
 
         // ---------------- BOTTOM PANEL: Action Bar & Live Status ----------------
         egui::TopBottomPanel::bottom("bottom_actions").show(ctx, |ui| {
+            if any_modal_open {
+                ui.disable();
+            }
             let toolbar_name = raw_text(
                 self.lang,
                 "شريط الإجراءات والحالة",
@@ -4138,6 +4255,9 @@ impl TweakToolApp {
             .default_width(235.0)
             .width_range(180.0..=360.0)
             .show(ctx, |ui| {
+                if any_modal_open {
+                    ui.disable();
+                }
                 let nav_name = raw_text(self.lang, "التنقل بين الفئات", "Category Navigation");
                 let tablist_name = raw_text(self.lang, "قائمة فئات التعديلات", "Tweak Categories");
                 a11y::landmark_region(
@@ -4270,6 +4390,9 @@ impl TweakToolApp {
 
         // ---------------- CENTRAL PANEL: Search & Tweak Cards ----------------
         egui::CentralPanel::default().show(ctx, |ui| {
+            if any_modal_open {
+                ui.disable();
+            }
             let main_name = raw_text(self.lang, "المحتوى الرئيسي والتعديلات", "Main Tweak Content");
             a11y::landmark_region(ui, "a11y_landmark_main", Role::Main, main_name, |ui| {
                 render_pending_restart_banner(
@@ -4371,41 +4494,63 @@ impl TweakToolApp {
 
         // ---------------- MODAL OVERLAYS: Plan Review, Rollback Confirm & Profile Diff ----------------
         let modal_palette = self.palette();
-        let modal_action = if let Some(ref mut modal) = self.active_modal {
-            render_active_modal(
-                ctx,
-                modal,
-                self.lang,
-                modal_palette,
-                self.is_admin,
-                self.is_busy || self.daemon_stopping,
-            )
-        } else {
-            ModalAction::None
-        };
+        // Render the top dialog once. If it closes, the dialog underneath
+        // receives input starting on the next frame.
+        match self.active_modal_kind() {
+            Some(ModalKind::ProfileDiff) => self.render_profile_diff_modal(ctx),
+            Some(ModalKind::BatchResults) => self.render_batch_results_modal(ctx),
+            Some(ModalKind::PlanReview | ModalKind::RestoreConfirm) => {
+                let modal_action = if let Some(ref mut modal) = self.active_modal {
+                    render_active_modal(
+                        ctx,
+                        modal,
+                        &mut self.modal_focus,
+                        self.lang,
+                        modal_palette,
+                        self.is_admin,
+                        self.is_busy || self.daemon_stopping,
+                    )
+                } else {
+                    ModalAction::None
+                };
 
-        match modal_action {
-            ModalAction::None => {}
-            ModalAction::Close => {
-                self.active_modal = None;
+                match modal_action {
+                    ModalAction::None => {}
+                    ModalAction::Close => {
+                        self.active_modal = None;
+                    }
+                    ModalAction::ConfirmApply {
+                        keys,
+                        create_restore_point,
+                    } => {
+                        self.active_modal = None;
+                        self.apply_selected_keys(ctx, keys, create_restore_point);
+                    }
+                    ModalAction::ConfirmRestore => {
+                        self.active_modal = None;
+                        self.restore_defaults(ctx);
+                    }
+                }
             }
-            ModalAction::ConfirmApply {
-                keys,
-                create_restore_point,
-            } => {
-                self.active_modal = None;
-                self.apply_selected_keys(ctx, keys, create_restore_point);
-            }
-            ModalAction::ConfirmRestore => {
-                self.active_modal = None;
-                self.restore_defaults(ctx);
+            None => {}
+        }
+
+        self.modal_focus
+            .sync_after_frame(ctx, self.active_modal_kind());
+
+        // Update daemon visibility flag and schedule next repaint only when visible
+        let gaming_panel_visible = !is_minimized
+            && self.active_tab == ActiveTab::Gaming
+            && self.search_query.trim().is_empty();
+        self.daemon.set_gaming_panel_visible(gaming_panel_visible);
+
+        if !is_minimized {
+            if self.has_visible_spinner() {
+                ctx.request_repaint_after(SPINNER_REPAINT_INTERVAL);
+            } else if is_focused {
+                ctx.request_repaint_after(TELEMETRY_REFRESH_INTERVAL);
             }
         }
-        // Floating Batch Execution Results Modal
-        self.render_batch_results_modal(ctx);
-
-        // Floating Profile Diff Preview Modal
-        self.render_profile_diff_modal(ctx);
     }
 
     fn format_batch_diagnostic_report(res: &BatchResult, lang: AppLang) -> String {
@@ -4488,26 +4633,9 @@ impl TweakToolApp {
             return;
         };
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_batch_results_modal = false;
-            return;
-        }
-
         let lang = self.lang;
         let palette = self.palette();
         let screen_rect = ctx.screen_rect();
-
-        // Dimmed themed backdrop behind the modal
-        egui::Area::new(egui::Id::new("batch_results_modal_backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen_rect.min)
-            .interactable(true)
-            .show(ctx, |ui| {
-                let (rect, _response) =
-                    ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
-                ui.painter().rect_filled(rect, 0.0, palette.modal_backdrop);
-            });
-
         let applied_count = res.applied_count();
         let failed_count = res.failed_count();
         let skipped_count = res.skipped_count();
@@ -4528,7 +4656,6 @@ impl TweakToolApp {
             .rounding(egui::Rounding::same(8.0))
             .inner_margin(egui::Margin::same(0.0));
 
-        let mut close_clicked = false;
         let mut copy_clicked = false;
         let mut rollback_clicked = false;
         let mut retry_clicked = false;
@@ -4537,45 +4664,41 @@ impl TweakToolApp {
             .batch_report_copied_at
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
 
-        egui::Window::new("Batch Execution Results")
-            .id(egui::Id::new("batch_execution_results_modal"))
-            .order(egui::Order::Foreground)
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .min_width(modal_width)
-            .max_width(modal_width)
-            .frame(modal_frame)
-            .show(ctx, |ui| {
-                // Header bar
-                let rtl = lang.is_rtl();
-                egui::Frame::none()
-                    .fill(palette.modal_header_fill)
-                    .inner_margin(egui::Margin::symmetric(16.0, 12.0))
-                    .show(ui, |ui| {
-                        layout::horizontal_dir(ui, rtl, |ui| {
-                            let title =
-                                tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
-                            localized_label_styled(ui, &title, false, |rt| {
-                                rt.strong().size(16.0).color(palette.text_primary)
-                            });
-                            layout::trailing_controls_row(ui, rtl, |ui| {
-                                let close_text =
-                                    LocalizedText::new("✕", raw_text(lang, "إغلاق", "Close"));
-                                if localized_button_styled(ui, &close_text, true, |rt| {
-                                    rt.color(palette.text_muted)
-                                })
-                                .clicked()
-                                {
-                                    close_clicked = true;
-                                }
-                            });
-                        });
-                    });
+        let dialog_name = raw_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
+        let title = tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
+        let rtl = lang.is_rtl();
 
-                ui.separator();
-
+        let shell_resp = ModalShell::show(
+            ctx,
+            &mut self.modal_focus,
+            ModalShellConfig {
+                kind: ModalKind::BatchResults,
+                window_id: egui::Id::new("batch_execution_results_modal"),
+                window_name: "Batch Execution Results",
+                backdrop_id: egui::Id::new("batch_results_modal_backdrop"),
+                a11y_id_salt: "a11y_batch_results_dialog",
+                header_id_salt: "batch_results_modal_header",
+                dialog_name: dialog_name.to_owned(),
+                close_label: ModalShellConfig::default_close_label(lang),
+                backdrop_color: palette.modal_backdrop,
+                window_frame: Some(modal_frame),
+                header_frame: Some(
+                    egui::Frame::none()
+                        .fill(palette.modal_header_fill)
+                        .inner_margin(egui::Margin::symmetric(16.0, 12.0)),
+                ),
+                size: ModalSize::Constrained {
+                    min_width: modal_width,
+                    max_width: modal_width,
+                    max_height: None,
+                },
+            },
+            |ui| {
+                localized_label_styled(ui, &title, false, |rt| {
+                    rt.strong().size(16.0).color(palette.text_primary)
+                });
+            },
+            |ui| {
                 // Summary bar
                 egui::Frame::none()
                     .fill(palette.modal_surface)
@@ -4825,9 +4948,10 @@ impl TweakToolApp {
                             });
                         });
                     });
-            });
+            },
+        );
 
-        if close_clicked {
+        if shell_resp.closed {
             self.show_batch_results_modal = false;
         }
         if copy_clicked {
@@ -4847,10 +4971,6 @@ impl TweakToolApp {
         if self.profile_diff_modal.is_none() {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.profile_diff_modal = None;
-            return;
-        }
 
         let lang = self.lang;
         let palette = self.palette();
@@ -4863,355 +4983,331 @@ impl TweakToolApp {
 
         if let Some(state) = self.profile_diff_modal.as_mut() {
             let dialog_name = raw_text(lang, "معاينة فروق ملف التعديلات", "Profile Diff Preview");
-            egui::Window::new("profile_diff_preview_window")
-                .id(egui::Id::new("profile_diff_preview_modal"))
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size(egui::vec2(modal_w, modal_h))
-                .show(ctx, |ui| {
-                    a11y::landmark_region(
-                        ui,
-                        "a11y_profile_diff_dialog",
-                        Role::Dialog,
-                        dialog_name,
-                        |ui| {
-                            // Header row: title + close button in active reading direction
-                            layout::split_header_row(
-                                ui,
-                                "profile_diff_modal_header",
-                                lang.is_rtl(),
-                                |ui| {
-                                    let title = tr_text(
-                                        lang,
-                                        "معاينة فروق ملف التعديلات",
-                                        "Profile Diff Preview",
-                                    );
-                                    localized_heading(ui, &title);
-                                },
-                                |ui| {
-                                    let close_icon = LocalizedText::new(
-                                        "✖",
-                                        raw_text(lang, "إغلاق النافذة", "Close modal"),
-                                    );
-                                    if localized_icon_button(ui, &close_icon).clicked() {
-                                        close_requested = true;
-                                    }
-                                },
-                            );
+            let title = tr_text(lang, "معاينة فروق ملف التعديلات", "Profile Diff Preview");
 
-                            ui.add_space(4.0);
+            let shell_resp = ModalShell::show(
+                ctx,
+                &mut self.modal_focus,
+                ModalShellConfig {
+                    kind: ModalKind::ProfileDiff,
+                    window_id: egui::Id::new("profile_diff_preview_modal"),
+                    window_name: "profile_diff_preview_window",
+                    backdrop_id: egui::Id::new("profile_diff_modal_backdrop"),
+                    a11y_id_salt: "a11y_profile_diff_dialog",
+                    header_id_salt: "profile_diff_modal_header",
+                    dialog_name: dialog_name.to_owned(),
+                    close_label: ModalShellConfig::default_close_label(lang),
+                    backdrop_color: palette.modal_backdrop,
+                    window_frame: Some(
+                        egui::Frame::window(&ctx.style())
+                            .fill(palette.modal_surface)
+                            .stroke(egui::Stroke::new(1.0, palette.modal_border)),
+                    ),
+                    header_frame: Some(
+                        egui::Frame::none()
+                            .fill(palette.modal_header_fill)
+                            .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+                    ),
+                    size: ModalSize::Fixed(egui::vec2(modal_w, modal_h)),
+                },
+                |ui| {
+                    localized_heading(ui, &title);
+                },
+                |ui| {
+                    ui.add_space(4.0);
 
-                            // Profile path + SHA-256 verification badge + summary stats
-                            let report = &state.payload.report;
-                            let path_str = report
-                                .profile_path
-                                .as_deref()
-                                .unwrap_or("<in-memory profile>");
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(path_str)
-                                            .monospace()
-                                            .color(palette.info_fg),
-                                    )
-                                    .wrap(),
-                                );
+                    // Profile path + SHA-256 verification badge + summary stats
+                    let report = &state.payload.report;
+                    let path_str = report
+                        .profile_path
+                        .as_deref()
+                        .unwrap_or("<in-memory profile>");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(path_str)
+                                    .monospace()
+                                    .color(palette.info_fg),
+                            )
+                            .wrap(),
+                        );
 
-                                let (badge_text, badge_color) = match report.checksum_verified {
-                                    Some(true) => (
-                                        tr_text(
-                                            lang,
-                                            "✓ تم التحقق من SHA-256",
-                                            "✓ SHA-256 Verified",
-                                        ),
-                                        palette.success_fg,
-                                    ),
-                                    None => (
-                                        tr_text_lazy(
-                                            lang,
-                                            || {
-                                                format!(
-                                                    "⚠ ملف قديم غير موقّع (v{})",
-                                                    state.payload.profile_version
-                                                )
-                                            },
-                                            || {
-                                                format!(
-                                                    "⚠ Unsigned Legacy Profile (v{})",
-                                                    state.payload.profile_version
-                                                )
-                                            },
-                                        ),
-                                        palette.warning_fg,
-                                    ),
-                                    Some(false) => (
-                                        tr_text(
-                                            lang,
-                                            "✖ فشل التحقق من SHA-256",
-                                            "✖ SHA-256 Verification Failed",
-                                        ),
-                                        palette.danger_fg,
-                                    ),
-                                };
-                                localized_colored_label(ui, badge_color, &badge_text);
-                            });
-
-                            ui.add_space(2.0);
-                            let summary = tr_text_lazy(
-                                lang,
-                                || {
-                                    format!(
-                                        "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
-                                        report.total_options,
-                                        report.changes_count,
-                                        report.unchanged_count
-                                    )
-                                },
-                                || {
-                                    format!(
-                                        "{} options | {} registry changes | {} already match",
-                                        report.total_options,
-                                        report.changes_count,
-                                        report.unchanged_count
-                                    )
-                                },
-                            );
-                            localized_colored_label(ui, palette.text_muted, &summary);
-
-                            let retired_count = state
-                                .payload
-                                .validated_keys
-                                .iter()
-                                .filter(|k| Self::is_retired_key(k))
-                                .count();
-                            if retired_count > 0 {
-                                let notice_ar = format!(
-                                    "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
-                                    retired_count
-                                );
-                                let notice_en = format!(
-                                    "Note: {} retired option(s) will be skipped when loading into selection.",
-                                    retired_count
-                                );
-                                localized_wrapped_label_styled(
-                                    ui,
-                                    raw_text(lang, &notice_ar, &notice_en),
-                                    |rt| rt.color(palette.warning_fg),
-                                );
-                            }
-
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-
-                            // Compact filter toolbar: Changes Only / All toggle + search input
-                            ui.horizontal_wrapped(|ui| {
-                                let changes_only_lbl =
-                                    tr_text(lang, "التغييرات فقط", "Changes Only");
-                                if localized_selectable_label(
-                                    ui,
-                                    state.changes_only,
-                                    &changes_only_lbl,
-                                )
-                                .clicked()
-                                {
-                                    state.changes_only = true;
-                                }
-
-                                let all_lbl = tr_text(lang, "الكل", "All");
-                                if localized_selectable_label(ui, !state.changes_only, &all_lbl)
-                                    .clicked()
-                                {
-                                    state.changes_only = false;
-                                }
-
-                                ui.add_space(8.0);
-
-                                let filter_hint = tr_text(
+                        let (badge_text, badge_color) = match report.checksum_verified {
+                            Some(true) => (
+                                tr_text(lang, "✓ تم التحقق من SHA-256", "✓ SHA-256 Verified"),
+                                palette.success_fg,
+                            ),
+                            None => (
+                                tr_text_lazy(
                                     lang,
-                                    "تصفية حسب المفتاح أو مسار السجل...",
-                                    "Filter by key or registry path...",
-                                );
-                                let search_w = (modal_w - 280.0).clamp(160.0, 280.0);
-                                localized_text_edit_singleline(
-                                    ui,
-                                    &mut state.filter_query,
-                                    &filter_hint,
-                                    search_w,
-                                );
-                                if !state.filter_query.is_empty() {
-                                    let clear_lbl = LocalizedText::new(
-                                        "✖",
-                                        raw_text(lang, "مسح التصفية", "Clear filter"),
-                                    );
-                                    if localized_icon_button(ui, &clear_lbl).clicked() {
-                                        state.filter_query.clear();
-                                    }
-                                }
-                            });
+                                    || {
+                                        format!(
+                                            "⚠ ملف قديم غير موقّع (v{})",
+                                            state.payload.profile_version
+                                        )
+                                    },
+                                    || {
+                                        format!(
+                                            "⚠ Unsigned Legacy Profile (v{})",
+                                            state.payload.profile_version
+                                        )
+                                    },
+                                ),
+                                palette.warning_fg,
+                            ),
+                            Some(false) => (
+                                tr_text(
+                                    lang,
+                                    "✖ فشل التحقق من SHA-256",
+                                    "✖ SHA-256 Verification Failed",
+                                ),
+                                palette.danger_fg,
+                            ),
+                        };
+                        localized_colored_label(ui, badge_color, &badge_text);
+                    });
 
-                            ui.add_space(6.0);
-
-                            // Scrollable diff rows + Non-Registry Operations
-                            let scroll_max_h = (modal_h - 240.0).max(110.0);
-                            let query_lower = state.filter_query.trim().to_ascii_lowercase();
-                            egui::ScrollArea::vertical()
-                                .id_salt("profile_diff_scroll")
-                                .max_height(scroll_max_h)
-                                .show(ui, |ui| {
-                                    let mut shown_rows = 0usize;
-                                    for item in &report.items {
-                                        if state.changes_only && !item.will_change {
-                                            continue;
-                                        }
-                                        if !query_lower.is_empty() {
-                                            let matches = item
-                                                .tweak_key
-                                                .to_ascii_lowercase()
-                                                .contains(&query_lower)
-                                                || item
-                                                    .path
-                                                    .to_ascii_lowercase()
-                                                    .contains(&query_lower)
-                                                || item
-                                                    .name
-                                                    .to_ascii_lowercase()
-                                                    .contains(&query_lower);
-                                            if !matches {
-                                                continue;
-                                            }
-                                        }
-                                        shown_rows += 1;
-                                        let cur_str = match &item.current_value {
-                                            Some(v) => v.to_string(),
-                                            None => "<Not Set>".to_string(),
-                                        };
-                                        let val_name = if item.name.is_empty() {
-                                            "(Default)"
-                                        } else {
-                                            item.name.as_str()
-                                        };
-                                        let (tag, accent) = if item.will_change {
-                                            ("[CHANGE]", palette.warning_fg)
-                                        } else {
-                                            ("[OK]", palette.success_fg)
-                                        };
-
-                                        sub_card_frame(&palette).show(ui, |ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(tag)
-                                                        .monospace()
-                                                        .strong()
-                                                        .color(accent),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(&item.tweak_key)
-                                                        .monospace()
-                                                        .strong(),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} -> {}",
-                                                        cur_str, item.proposed_value
-                                                    ))
-                                                    .monospace()
-                                                    .color(accent),
-                                                );
-                                            });
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&item.path)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(val_name)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.info_fg),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            });
-                                        });
-                                        ui.add_space(4.0);
-                                    }
-
-                                    if shown_rows == 0 {
-                                        let empty_lbl = raw_text(
-                                            lang,
-                                            "لا توجد تغييرات سجل تطابق التصفية الحالية.",
-                                            "No registry entries match the current filter.",
-                                        );
-                                        localized_wrapped_label_styled(ui, empty_lbl, |rt| {
-                                            rt.color(palette.text_muted)
-                                        });
-                                    }
-
-                                    if !report.uncovered_operations.is_empty() {
-                                        ui.add_space(6.0);
-                                        panel_card_frame(ui, &palette).show(ui, |ui| {
-                                            let ops_count = report.uncovered_operations.len();
-                                            let non_reg_title = tr_text_lazy(
-                                                lang,
-                                                || format!("عمليات غير متعلقة بالسجل ({})", ops_count),
-                                                || format!("Non-Registry Operations ({})", ops_count),
-                                            );
-                                            localized_strong(ui, &non_reg_title);
-                                            ui.add_space(4.0);
-                                            for op in &report.uncovered_operations {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!("• {}", op))
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            }
-                                        });
-                                    }
-                                });
-
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-
-                            // Footer actions: Close + Load Into Selection in active reading direction
-                            layout::split_header_row(
-                                ui,
-                                "profile_diff_modal_footer",
-                                lang.is_rtl(),
-                                |_| {},
-                                |ui| {
-                                    let close_lbl = tr_text(lang, "إغلاق", "Close");
-                                    if localized_button(ui, &close_lbl).clicked() {
-                                        close_requested = true;
-                                    }
-
-                                    let load_lbl =
-                                        tr_text(lang, "تحميل إلى التحديد", "Load Into Selection");
-                                    if localized_button_styled(ui, &load_lbl, true, |rt| {
-                                        rt.color(palette.success_fg).strong()
-                                    })
-                                    .clicked()
-                                    {
-                                        load_requested = true;
-                                    }
-                                },
-                            );
+                    ui.add_space(2.0);
+                    let summary = tr_text_lazy(
+                        lang,
+                        || {
+                            format!(
+                                "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
+                                report.total_options, report.changes_count, report.unchanged_count
+                            )
+                        },
+                        || {
+                            format!(
+                                "{} options | {} registry changes | {} already match",
+                                report.total_options, report.changes_count, report.unchanged_count
+                            )
                         },
                     );
-                });
+                    localized_colored_label(ui, palette.text_muted, &summary);
+
+                    let retired_count = state
+                        .payload
+                        .validated_keys
+                        .iter()
+                        .filter(|k| Self::is_retired_key(k))
+                        .count();
+                    if retired_count > 0 {
+                        let notice_ar = format!(
+                            "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
+                            retired_count
+                        );
+                        let notice_en = format!(
+                            "Note: {} retired option(s) will be skipped when loading into selection.",
+                            retired_count
+                        );
+                        localized_wrapped_label_styled(
+                            ui,
+                            raw_text(lang, &notice_ar, &notice_en),
+                            |rt| rt.color(palette.warning_fg),
+                        );
+                    }
+
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // Compact filter toolbar: Changes Only / All toggle + search input
+                    ui.horizontal_wrapped(|ui| {
+                        let changes_only_lbl = tr_text(lang, "التغييرات فقط", "Changes Only");
+                        if localized_selectable_label(ui, state.changes_only, &changes_only_lbl)
+                            .clicked()
+                        {
+                            state.changes_only = true;
+                        }
+
+                        let all_lbl = tr_text(lang, "الكل", "All");
+                        if localized_selectable_label(ui, !state.changes_only, &all_lbl).clicked() {
+                            state.changes_only = false;
+                        }
+
+                        ui.add_space(8.0);
+
+                        let filter_label = tr_text(lang, "تصفية:", "Filter:");
+                        let filter_hint = tr_text(
+                            lang,
+                            "تصفية حسب المفتاح أو مسار السجل...",
+                            "Filter by key or registry path...",
+                        );
+                        let search_w = (modal_w - 320.0).clamp(160.0, 260.0);
+                        localized_labeled_text_edit_singleline(
+                            ui,
+                            &mut state.filter_query,
+                            &filter_label,
+                            &filter_hint,
+                            search_w,
+                        );
+                        if !state.filter_query.is_empty() {
+                            let clear_lbl = LocalizedText::new(
+                                "✖",
+                                raw_text(lang, "مسح التصفية", "Clear filter"),
+                            );
+                            if localized_icon_button(ui, &clear_lbl).clicked() {
+                                state.filter_query.clear();
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    // Scrollable diff rows + Non-Registry Operations
+                    let scroll_max_h = (modal_h - 240.0).max(110.0);
+                    let query_lower = state.filter_query.trim().to_ascii_lowercase();
+                    egui::ScrollArea::vertical()
+                        .id_salt("profile_diff_scroll")
+                        .max_height(scroll_max_h)
+                        .show(ui, |ui| {
+                            let mut shown_rows = 0usize;
+                            for item in &report.items {
+                                if state.changes_only && !item.will_change {
+                                    continue;
+                                }
+                                if !query_lower.is_empty() {
+                                    let matches = item
+                                        .tweak_key
+                                        .to_ascii_lowercase()
+                                        .contains(&query_lower)
+                                        || item.path.to_ascii_lowercase().contains(&query_lower)
+                                        || item.name.to_ascii_lowercase().contains(&query_lower);
+                                    if !matches {
+                                        continue;
+                                    }
+                                }
+                                shown_rows += 1;
+                                let cur_str = match &item.current_value {
+                                    Some(v) => v.to_string(),
+                                    None => "<Not Set>".to_string(),
+                                };
+                                let val_name = if item.name.is_empty() {
+                                    "(Default)"
+                                } else {
+                                    item.name.as_str()
+                                };
+                                let (tag, accent) = if item.will_change {
+                                    ("[CHANGE]", palette.warning_fg)
+                                } else {
+                                    ("[OK]", palette.success_fg)
+                                };
+
+                                sub_card_frame(&palette).show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(tag)
+                                                .monospace()
+                                                .strong()
+                                                .color(accent),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&item.tweak_key)
+                                                .monospace()
+                                                .strong(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} -> {}",
+                                                cur_str, item.proposed_value
+                                            ))
+                                            .monospace()
+                                            .color(accent),
+                                        );
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&item.path)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(val_name)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.info_fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
+
+                            if shown_rows == 0 {
+                                let empty_lbl = raw_text(
+                                    lang,
+                                    "لا توجد تغييرات سجل تطابق التصفية الحالية.",
+                                    "No registry entries match the current filter.",
+                                );
+                                localized_wrapped_label_styled(ui, empty_lbl, |rt| {
+                                    rt.color(palette.text_muted)
+                                });
+                            }
+
+                            if !report.uncovered_operations.is_empty() {
+                                ui.add_space(6.0);
+                                panel_card_frame(ui, &palette).show(ui, |ui| {
+                                    let ops_count = report.uncovered_operations.len();
+                                    let non_reg_title = tr_text_lazy(
+                                        lang,
+                                        || format!("عمليات غير متعلقة بالسجل ({})", ops_count),
+                                        || format!("Non-Registry Operations ({})", ops_count),
+                                    );
+                                    localized_strong(ui, &non_reg_title);
+                                    ui.add_space(4.0);
+                                    for op in &report.uncovered_operations {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("• {}", op))
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Footer actions: Close + Load Into Selection in active reading direction
+                    layout::split_header_row(
+                        ui,
+                        "profile_diff_modal_footer",
+                        lang.is_rtl(),
+                        |_| {},
+                        |ui| {
+                            let close_lbl = tr_text(lang, "إغلاق", "Close");
+                            if localized_button(ui, &close_lbl).clicked() {
+                                close_requested = true;
+                            }
+
+                            let load_lbl =
+                                tr_text(lang, "تحميل إلى التحديد", "Load Into Selection");
+                            if localized_button_styled(ui, &load_lbl, true, |rt| {
+                                rt.color(palette.success_fg).strong()
+                            })
+                            .clicked()
+                            {
+                                load_requested = true;
+                            }
+                        },
+                    );
+                },
+            );
+            if shell_resp.closed {
+                close_requested = true;
+            }
         }
 
         if load_requested {
@@ -10568,7 +10664,7 @@ mod tests {
             let p = theme.palette();
 
             // Primary action button ("Confirm & Apply") >= 4.5:1
-            let apply_ratio = theme::contrast_ratio(p.active_fg, p.active_bg);
+            let apply_ratio = theme::contrast_ratio(p.primary_btn_fg, p.primary_btn_fill);
             assert!(
                 apply_ratio >= 4.5,
                 "{:?}: Confirm & Apply button contrast {:.2} < 4.5",
@@ -10577,7 +10673,7 @@ mod tests {
             );
 
             // Warning confirmation button ("Confirm & Restore") >= 4.5:1
-            let restore_ratio = theme::contrast_ratio(p.active_fg, p.warning_border);
+            let restore_ratio = theme::contrast_ratio(p.warn_btn_fg, p.warn_btn_fill);
             assert!(
                 restore_ratio >= 4.5,
                 "{:?}: Confirm & Restore button contrast {:.2} < 4.5",
@@ -12017,6 +12113,304 @@ mod tests {
         assert!(app.status_message.contains("cancelled"));
     }
 
+    fn viewport_raw_input(
+        time: f64,
+        minimized: Option<bool>,
+        focused: Option<bool>,
+    ) -> egui::RawInput {
+        let mut input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        if let Some(vp) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            vp.minimized = minimized;
+            vp.focused = focused;
+        }
+        input
+    }
+
+    fn settle_idle_app_for_repaint_test(app: &mut TweakToolApp) {
+        // Ensure no startup probes or spinners are active so we test repaint gating deterministically.
+        app.is_busy = false;
+        app.anticheat_probing = false;
+        app.anticheat_report = Some(AntiCheatComplianceReport {
+            is_safe_to_play: true,
+            is_fully_compliant: true,
+            compliance_score: 100,
+            supported_anticheats: Vec::new(),
+            checks: Vec::new(),
+            summary_ar: String::new(),
+            summary_en: String::new(),
+            disclaimer_en: String::new(),
+            disclaimer_ar: String::new(),
+        });
+        app.live_state_probing = false;
+        app.live_states.insert(
+            "telemetry".to_string(),
+            TweakLiveState {
+                key: "telemetry".to_string(),
+                status: TweakLiveStatus::Active,
+                scope: win_tweak_core::TweakScope::Hklm,
+                total_checks: 1,
+                matched_checks: 1,
+                mismatched_checks: 0,
+                block_cause: None,
+                detail: None,
+                entries: Vec::new(),
+            },
+        );
+        app.snapshots_loading = false;
+        app.snapshots = Some(Vec::new());
+        app.active_modal = None;
+        app.active_tab = ActiveTab::Security;
+    }
+
+    #[test]
+    fn test_render_ui_gates_telemetry_and_repaints_by_viewport_visibility() {
+        let ctx = egui::Context::default();
+        let mut app = TweakToolApp::default();
+        settle_idle_app_for_repaint_test(&mut app);
+
+        // Warmup frames so egui layout and initial animations settle
+        for step in 0..4 {
+            let _ = ctx.run(
+                viewport_raw_input(step as f64, Some(false), Some(true)),
+                |ctx| {
+                    app.render_ui(ctx);
+                },
+            );
+        }
+
+        // 1. Focused & visible: schedules 3s periodic repaint
+        let out_focused = ctx.run(viewport_raw_input(10.0, Some(false), Some(true)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_focused = out_focused
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert!(
+            delay_focused >= std::time::Duration::from_secs(2)
+                && delay_focused <= std::time::Duration::from_secs(3),
+            "focused idle window should schedule ~3s repaint, got {:?} (causes: {:?})",
+            delay_focused,
+            ctx.repaint_causes()
+        );
+
+        // 2. Minimized: skips telemetry refresh even if >3s elapsed, schedules zero timers
+        let stale_ts = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        app.last_telemetry_refresh = stale_ts;
+        app.timer_info = None;
+        let out_min = ctx.run(viewport_raw_input(11.0, Some(true), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_min = out_min
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert_eq!(
+            delay_min,
+            std::time::Duration::MAX,
+            "minimized window must schedule zero periodic timers (causes: {:?})",
+            ctx.repaint_causes()
+        );
+        assert_eq!(
+            app.last_telemetry_refresh, stale_ts,
+            "minimized window must skip telemetry refreshes"
+        );
+        assert!(app.timer_info.is_none());
+
+        // 3. Restored (even before focus returns): immediately refreshes telemetry & timer resolution
+        let _ = ctx.run(viewport_raw_input(12.0, Some(false), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        assert!(
+            app.last_telemetry_refresh > stale_ts,
+            "restoring window must immediately refresh telemetry"
+        );
+        assert!(
+            app.timer_info.is_some(),
+            "restoring window must refresh timer resolution"
+        );
+
+        // 4. Unfocused & visible: pauses periodic 3s timer
+        let stale_unfocused = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        app.last_telemetry_refresh = stale_unfocused;
+        let out_unfocused = ctx.run(viewport_raw_input(13.0, Some(false), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_unfocused = out_unfocused
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert_eq!(
+            delay_unfocused,
+            std::time::Duration::MAX,
+            "unfocused window without spinner must pause periodic telemetry timer (causes: {:?})",
+            ctx.repaint_causes()
+        );
+        assert_eq!(app.last_telemetry_refresh, stale_unfocused);
+
+        // 5. Regaining focus: immediately refreshes telemetry and resumes 3s timer
+        app.timer_info = None;
+        let out_refocused = ctx.run(viewport_raw_input(14.0, Some(false), Some(true)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_refocused = out_refocused
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert!(app.last_telemetry_refresh > stale_unfocused);
+        assert!(app.timer_info.is_some());
+        assert!(
+            delay_refocused >= std::time::Duration::from_secs(2)
+                && delay_refocused <= std::time::Duration::from_secs(3),
+            "refocused window should resume ~3s repaint, got {:?}",
+            delay_refocused
+        );
+    }
+
+    #[test]
+    fn test_has_visible_spinner_and_repaint_gating() {
+        let ctx = egui::Context::default();
+        let mut app = TweakToolApp::default();
+        settle_idle_app_for_repaint_test(&mut app);
+
+        // Warmup frames so layout measurement and animations settle
+        for step in 0..4 {
+            let _ = ctx.run(
+                viewport_raw_input(step as f64, Some(false), Some(true)),
+                |ctx| {
+                    app.render_ui(ctx);
+                },
+            );
+        }
+
+        // Idle: no visible spinner
+        assert!(!app.has_visible_spinner());
+
+        // Non-spinner background flags must NOT trigger 50ms polling
+        app.winget_probing = true;
+        app.startup_loading = true;
+        app.daemon_stopping = true;
+        assert!(!app.has_visible_spinner());
+        let out_non_spinner = ctx.run(viewport_raw_input(10.0, Some(false), Some(true)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_non_spinner = out_non_spinner
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .unwrap()
+            .repaint_delay;
+        assert!(
+            delay_non_spinner >= std::time::Duration::from_secs(2)
+                && delay_non_spinner <= std::time::Duration::from_secs(3),
+            "winget_probing / startup_loading / daemon_stopping must not trigger 50ms polling, got {:?} (causes: {:?})",
+            delay_non_spinner,
+            ctx.repaint_causes()
+        );
+        app.winget_probing = false;
+        app.startup_loading = false;
+        app.daemon_stopping = false;
+
+        // Cached refreshes (data already present) must NOT trigger 50ms polling
+        app.live_state_probing = true; // live_states is non-empty
+        app.anticheat_probing = true; // anticheat_report is Some(...)
+        app.active_tab = ActiveTab::Restore;
+        app.snapshots_loading = true; // snapshots is Some(...)
+        assert!(!app.has_visible_spinner());
+        app.live_state_probing = false;
+        app.anticheat_probing = false;
+        app.snapshots_loading = false;
+
+        // Spinner 1: status bar busy spinner
+        app.is_busy = true;
+        assert!(app.has_visible_spinner());
+        app.is_busy = false;
+
+        // Spinner 2: Plan Review loading modal
+        app.active_modal = Some(ActiveModal::PlanReview(Box::new(
+            PlanReviewModalState::loading(1, false, vec!["telemetry".to_string()]),
+        )));
+        assert!(app.has_visible_spinner());
+        app.active_modal = None;
+
+        // Spinner 3: initial live-state scan (empty live_states, non-Restore tab)
+        app.active_tab = ActiveTab::Security;
+        app.live_states.clear();
+        app.live_state_probing = true;
+        assert!(app.has_visible_spinner());
+        app.active_tab = ActiveTab::Restore;
+        assert!(!app.has_visible_spinner());
+        app.live_state_probing = false;
+
+        // Spinner 4: initial anti-cheat audit (Security or Gaming, not searching)
+        app.anticheat_report = None;
+        app.anticheat_probing = true;
+        app.active_tab = ActiveTab::Security;
+        assert!(app.has_visible_spinner());
+        app.active_tab = ActiveTab::Gaming;
+        assert!(app.has_visible_spinner());
+        app.active_tab = ActiveTab::Network;
+        assert!(!app.has_visible_spinner());
+        app.active_tab = ActiveTab::Security;
+        app.search_query = "telemetry".to_string();
+        assert!(!app.has_visible_spinner());
+        app.search_query.clear();
+        app.anticheat_probing = false;
+
+        // Spinner 5: initial snapshots load (Restore tab, not searching)
+        app.snapshots = None;
+        app.snapshots_loading = true;
+        app.active_tab = ActiveTab::Restore;
+        assert!(app.has_visible_spinner());
+        app.search_query = "test".to_string();
+        assert!(!app.has_visible_spinner());
+        app.search_query.clear();
+        app.active_tab = ActiveTab::Gaming;
+        assert!(!app.has_visible_spinner());
+    }
+
+    #[test]
+    fn test_startup_init_threads_request_repaint_when_ctx_provided() {
+        use std::sync::atomic::AtomicUsize;
+
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        ctx.set_request_repaint_callback(move |_info| {
+            repaints_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut app = TweakToolApp::new(Some(ctx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while (app.anticheat_probing || app.live_state_probing)
+            && std::time::Instant::now() < deadline
+        {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(
+            !app.anticheat_probing && !app.live_state_probing,
+            "startup init threads should complete"
+        );
+        // egui::Context coalesces concurrent request_repaint() calls before a frame is rendered,
+        // so >= 1 confirms the startup init threads woke the GUI context.
+        assert!(
+            repaints.load(Ordering::SeqCst) >= 1,
+            "startup init threads should call request_repaint() on completion"
+        );
+    }
+
     #[test]
     fn test_mutations_blocked_while_daemon_stopping_and_stop_blocked_while_busy() {
         use std::path::PathBuf;
@@ -12158,6 +12552,74 @@ mod tests {
         assert_eq!(
             app.timer_info.as_ref().unwrap().current_resolution_ms,
             15.625
+        );
+    }
+
+    #[test]
+    fn test_daemon_controller_gates_repaints_by_gaming_panel_visibility() {
+        use std::sync::atomic::AtomicUsize;
+
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        ctx.set_request_repaint_callback(move |_info| {
+            repaints_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut daemon = DaemonController::default();
+        daemon.config = DaemonConfig {
+            known_games: vec!["__nonexistent_test_game_12345.exe".to_string()],
+            boost_priority: false,
+            trim_working_sets: false,
+            lock_timer_resolution: false,
+            poll_interval_ms: 500,
+            ..DaemonConfig::default()
+        };
+
+        // Start with Gaming panel hidden (off Gaming tab or minimized)
+        daemon.set_gaming_panel_visible(false);
+        daemon
+            .start(Some(ctx.clone()))
+            .expect("daemon should start");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while daemon.snapshot().cycles_completed == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            daemon.snapshot().cycles_completed >= 1,
+            "daemon should still update cycles_completed while hidden"
+        );
+        daemon.stop();
+        assert_eq!(
+            repaints.load(Ordering::SeqCst),
+            0,
+            "daemon must not call request_repaint() while Gaming panel is hidden (including stop)"
+        );
+
+        // Now mark Gaming panel visible, start again, verify idle cycle stays silent, then stop repaints
+        daemon.set_gaming_panel_visible(true);
+        daemon
+            .start(Some(ctx.clone()))
+            .expect("daemon should restart");
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while daemon.snapshot().cycles_completed == 0 && std::time::Instant::now() < deadline2 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            daemon.snapshot().cycles_completed >= 1,
+            "daemon should complete at least one cycle while visible"
+        );
+        assert_eq!(
+            repaints.load(Ordering::SeqCst),
+            0,
+            "idle CycleCompleted should not request a repaint even when Gaming panel is visible"
+        );
+
+        daemon.stop();
+        assert!(
+            repaints.load(Ordering::SeqCst) >= 1,
+            "daemon should call request_repaint() on state change/stop when Gaming panel is visible"
         );
     }
 
