@@ -320,6 +320,7 @@ fn dry_run_restore_does_not_write_snapshot_or_create_a_lock() {
     journal.set_dry_run(true);
     let path = snap_dir.join("snapshot_preview.json");
     let snapshot = Snapshot {
+        status: "Completed".into(),
         options: vec!["preview".into()],
         ..Default::default()
     };
@@ -549,4 +550,183 @@ fn malformed_registry_baselines_are_rejected_before_restore() {
         );
         assert!(Journal::validate_snapshot_for_restore(&snapshot, &[]).is_err());
     }
+}
+
+#[test]
+fn failed_apply_completion_aborts_transaction_and_preserves_wal_for_restore() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::PathBuf;
+    use win_tweak_core::journal::JournalLock;
+    use win_tweak_core::operations::invoke_tweak_batch_with_applier;
+
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let startup_dir = tmp.path().join("Startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+
+    let src = startup_dir.join("ApplyDemo.lnk");
+    let dst = startup_dir.join("ApplyDemo.lnk.disabled");
+    fs::write(&src, b"apply demo payload").unwrap();
+
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+
+    let mut snap_path: Option<PathBuf> = None;
+    let mut reader_lock: Option<fs::File> = None;
+    let keys = ["startup".into(), "storage_latency".into()];
+    let res = invoke_tweak_batch_with_applier(&keys, false, &journal, |def, j| {
+        if def.key == "storage_latency" {
+            return Err(TweakError::Journal(
+                "injected failure before capture".into(),
+            ));
+        }
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
+        fs::rename(&src, &dst).unwrap();
+        let path = j.active_snapshot_path().expect("active snapshot path");
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        snap_path = Some(path);
+        reader_lock = Some(reader);
+        Ok(())
+    });
+
+    assert!(
+        res.is_err(),
+        "apply must propagate complete_snapshot error when snapshot file is locked"
+    );
+    assert!(
+        !journal.is_active(),
+        "journal must not remain active after failed apply completion"
+    );
+    assert!(
+        JournalLock::acquire(&snap_dir).is_ok(),
+        ".journal.lock must be free after failed apply completion"
+    );
+
+    let snap_path = snap_path.expect("snapshot path recorded");
+    let wal_path = PathBuf::from(format!("{}.wal", snap_path.display()));
+    assert!(
+        wal_path.exists(),
+        "WAL sidecar must remain on disk so rollback can replay baselines"
+    );
+    assert!(!src.exists() && dst.exists());
+
+    drop(reader_lock);
+
+    let replayed = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(replayed.status, "InProgress");
+    assert_eq!(replayed.file_moves.len(), 1);
+
+    let err = journal
+        .restore_snapshot_with_startup_dir(&snap_path, &["storage_latency".into()], &startup_dir)
+        .expect_err("ownerless key must not be restored from an interrupted batch");
+    assert!(err.to_string().contains("storage_latency"));
+    assert!(!src.exists() && dst.exists());
+    assert!(wal_path.exists());
+
+    journal
+        .restore_snapshot_with_startup_dir(&snap_path, &[], &startup_dir)
+        .unwrap();
+    assert!(src.exists() && !dst.exists());
+    assert_eq!(fs::read(&src).unwrap(), b"apply demo payload");
+    assert!(!wal_path.exists());
+    assert_eq!(
+        Journal::read_json_snapshot(&snap_path).unwrap().status,
+        "Restored"
+    );
+}
+
+#[test]
+fn abort_snapshot_guard_releases_lock_and_preserves_wal_for_restore() {
+    use std::path::PathBuf;
+    use win_tweak_core::journal::{JournalLock, SnapshotAbortGuard};
+
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let startup_dir = tmp.path().join("Startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+
+    let src = startup_dir.join("GuardDemo.lnk");
+    let dst = startup_dir.join("GuardDemo.lnk.disabled");
+    fs::write(&src, b"guard demo payload").unwrap();
+
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let snap_path = {
+        let path = journal.start_snapshot(&["startup".into()]).unwrap();
+        let _guard = SnapshotAbortGuard::new(&journal);
+        journal.set_current_key(Some("startup".into()));
+        journal
+            .record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())
+            .unwrap();
+        fs::rename(&src, &dst).unwrap();
+        path
+    };
+
+    assert!(
+        !journal.is_active(),
+        "dropping armed SnapshotAbortGuard must clear active snapshot"
+    );
+    assert!(
+        JournalLock::acquire(&snap_dir).is_ok(),
+        "dropping armed SnapshotAbortGuard must release .journal.lock"
+    );
+
+    let wal_path = PathBuf::from(format!("{}.wal", snap_path.display()));
+    assert!(wal_path.exists(), "WAL sidecar must remain on disk");
+
+    journal
+        .restore_snapshot_with_startup_dir(&snap_path, &[], &startup_dir)
+        .unwrap();
+    assert!(src.exists() && !dst.exists());
+    assert_eq!(fs::read(&src).unwrap(), b"guard demo payload");
+    assert!(!wal_path.exists());
+}
+
+#[test]
+fn selective_restore_leaves_ownerless_baseline_pending_for_full_revert() {
+    use win_tweak_core::journal::SnapshotAbortGuard;
+
+    let tmp = tempdir().unwrap();
+    let startup_dir = tmp.path().join("Startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+    let owned = startup_dir.join("Owned.lnk");
+    let ownerless = startup_dir.join("Ownerless.lnk");
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let keys = ["startup".into()];
+    let path = journal.start_snapshot(&keys).unwrap();
+    let guard = SnapshotAbortGuard::new(&journal);
+
+    journal.set_current_key(Some("startup".into()));
+    for source in [&owned, &ownerless] {
+        let target = source.with_extension("lnk.disabled");
+        fs::write(source, b"startup payload").unwrap();
+        journal
+            .record_file_move(source.to_str().unwrap(), target.to_str().unwrap())
+            .unwrap();
+        fs::rename(source, target).unwrap();
+        journal.set_current_key(None);
+    }
+    drop(guard);
+
+    journal
+        .restore_snapshot_with_startup_dir(&path, &keys, &startup_dir)
+        .unwrap();
+    assert!(owned.exists());
+    assert!(!ownerless.exists());
+    assert_eq!(
+        Journal::read_json_snapshot(&path).unwrap().status,
+        "PartiallyRestored"
+    );
+
+    assert_eq!(
+        journal.revert_with_startup_dir(&[], &startup_dir).unwrap(),
+        1
+    );
+    assert_eq!(fs::read(ownerless).unwrap(), b"startup payload");
+    assert_eq!(
+        Journal::read_json_snapshot(&path).unwrap().status,
+        "Restored"
+    );
 }

@@ -357,6 +357,350 @@ fn full_revert_continues_to_non_overlapping_older_snapshots_and_blocks_overlappi
 }
 
 #[test]
+fn revert_skips_unapplied_in_progress_key_and_restores_older_snapshot() {
+    let t = tempdir().unwrap();
+    let snap_dir = t.path().join("snapshots");
+
+    // Older completed snapshot applies opt_b.
+    let older_src = t.path().join("opt_b.lnk");
+    let older_dst = t.path().join("opt_b.lnk.disabled");
+    fs::write(&older_dst, b"older-b").unwrap();
+    {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let older_path = j.start_snapshot(&["opt_b".into()]).unwrap();
+        j.set_current_key(Some("opt_b".into()));
+        j.record_file_move(older_src.to_str().unwrap(), older_dst.to_str().unwrap())
+            .unwrap();
+        j.complete_snapshot("Completed", &[]).unwrap();
+        fs::rename(older_path, snap_dir.join("snapshot_000_old.json")).unwrap();
+    }
+
+    // Newer crashed v3 InProgress snapshot declares [opt_a, opt_b] but crashes after opt_a.
+    let newer_src = t.path().join("opt_a.lnk");
+    let newer_dst = t.path().join("opt_a.lnk.disabled");
+    fs::write(&newer_dst, b"newer-a").unwrap();
+    let newer_path = {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let p = j.start_snapshot(&["opt_a".into(), "opt_b".into()]).unwrap();
+        j.set_current_key(Some("opt_a".into()));
+        j.record_file_move(newer_src.to_str().unwrap(), newer_dst.to_str().unwrap())
+            .unwrap();
+        // Drop without complete_snapshot to simulate a mid-batch crash.
+        p
+    };
+
+    let recovery = Journal::new(Some(snap_dir)).unwrap();
+    let restored = recovery
+        .revert_with_startup_dir(&["opt_b".into()], t.path())
+        .unwrap();
+    assert_eq!(restored, 1);
+    assert_eq!(fs::read(&older_src).unwrap(), b"older-b");
+    assert!(
+        newer_dst.exists() && !newer_src.exists(),
+        "opt_a in the newer InProgress snapshot must remain untouched"
+    );
+    let newer_snap = Journal::read_json_snapshot(&newer_path).unwrap();
+    assert_eq!(newer_snap.status, "InProgress");
+    assert!(newer_snap.restored_keys.is_empty());
+}
+
+#[test]
+fn revert_all_after_mid_batch_crash_restores_only_captured_keys_and_cleans_wal() {
+    let t = tempdir().unwrap();
+    let snap_dir = t.path().join("snapshots");
+
+    let src = t.path().join("opt_a.lnk");
+    let dst = t.path().join("opt_a.lnk.disabled");
+    fs::write(&dst, b"captured-a").unwrap();
+
+    let snap_path = {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let p = j.start_snapshot(&["opt_a".into(), "opt_b".into()]).unwrap();
+        j.set_current_key(Some("opt_a".into()));
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())
+            .unwrap();
+        p
+    };
+
+    let wal_path = std::path::PathBuf::from(format!("{}.wal", snap_path.display()));
+    assert!(wal_path.exists(), "WAL sidecar should exist after crash");
+
+    let recovery = Journal::new(Some(snap_dir)).unwrap();
+    let restored = recovery.revert_with_startup_dir(&[], t.path()).unwrap();
+    assert_eq!(restored, 1);
+    assert_eq!(fs::read(&src).unwrap(), b"captured-a");
+    assert!(
+        !wal_path.exists(),
+        "WAL sidecar must be deleted after restore"
+    );
+
+    let final_snap = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(final_snap.status, "Restored");
+    assert_eq!(final_snap.options, vec!["opt_a".to_string()]);
+    assert_eq!(final_snap.restored_keys, vec!["opt_a".to_string()]);
+}
+
+#[test]
+fn restore_older_snapshot_exempts_empty_in_progress_but_blocks_non_empty() {
+    let t = tempdir().unwrap();
+    let snap_dir = t.path().join("snapshots");
+
+    let older_src = t.path().join("older.lnk");
+    let older_dst = t.path().join("older.lnk.disabled");
+    fs::write(&older_dst, b"older").unwrap();
+    let older_path = snap_dir.join("snapshot_000_old.json");
+    {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let p = j.start_snapshot(&["startup".into()]).unwrap();
+        j.set_current_key(Some("startup".into()));
+        j.record_file_move(older_src.to_str().unwrap(), older_dst.to_str().unwrap())
+            .unwrap();
+        j.complete_snapshot("Completed", &[]).unwrap();
+        fs::rename(p, &older_path).unwrap();
+    }
+
+    // Newer v3 InProgress snapshot with captured entries must still block full restore of older.
+    let newer_src = t.path().join("newer.lnk");
+    let newer_dst = t.path().join("newer.lnk.disabled");
+    fs::write(&newer_dst, b"newer").unwrap();
+    let non_empty_in_progress = {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let p = j.start_snapshot(&["opt_a".into(), "opt_b".into()]).unwrap();
+        j.set_current_key(Some("opt_a".into()));
+        j.record_file_move(newer_src.to_str().unwrap(), newer_dst.to_str().unwrap())
+            .unwrap();
+        p
+    };
+
+    let recovery = Journal::new(Some(snap_dir.clone())).unwrap();
+    let blocked = recovery.restore_snapshot_with_startup_dir(&older_path, &[], t.path());
+    assert!(
+        blocked.is_err(),
+        "non-empty newer InProgress snapshot must block full restore of older snapshot"
+    );
+
+    // Replace non-empty InProgress snapshot with an empty v3 InProgress snapshot (zero captured entries).
+    fs::remove_file(&non_empty_in_progress).unwrap();
+    let _ = fs::remove_file(format!("{}.wal", non_empty_in_progress.display()));
+    {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let _empty_in_progress = j.start_snapshot(&["opt_a".into(), "opt_b".into()]).unwrap();
+        // Drop without capturing any baseline or calling complete_snapshot.
+    }
+
+    let recovery2 = Journal::new(Some(snap_dir)).unwrap();
+    recovery2
+        .restore_snapshot_with_startup_dir(&older_path, &[], t.path())
+        .unwrap();
+    assert_eq!(fs::read(&older_src).unwrap(), b"older");
+}
+
+#[test]
+fn list_snapshots_in_dir_filters_in_progress_pending_keys_to_captured_baselines() {
+    let t = tempdir().unwrap();
+    let snap_dir = t.path().join("snapshots");
+
+    let src = t.path().join("opt_a.lnk");
+    let dst = t.path().join("opt_a.lnk.disabled");
+    fs::write(&dst, b"captured-a").unwrap();
+
+    // Crash after capturing opt_a, leaving opt_b unapplied.
+    let partial_path = {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let p = j.start_snapshot(&["opt_a".into(), "opt_b".into()]).unwrap();
+        j.set_current_key(Some("opt_a".into()));
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())
+            .unwrap();
+        p
+    };
+
+    // Also create an empty v3 InProgress snapshot with zero captured baselines.
+    let empty_path = {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        j.start_snapshot(&["opt_c".into(), "opt_d".into()]).unwrap()
+    };
+
+    let summaries = Journal::list_snapshots_in_dir(&snap_dir).unwrap();
+    let partial_summary = summaries
+        .iter()
+        .find(|s| s.path == partial_path)
+        .expect("partial InProgress snapshot must be listed");
+    assert_eq!(partial_summary.status, "InProgress");
+    assert_eq!(partial_summary.pending_keys, vec!["opt_a".to_string()]);
+
+    let empty_summary = summaries
+        .iter()
+        .find(|s| s.path == empty_path)
+        .expect("empty InProgress snapshot must be listed");
+    assert_eq!(empty_summary.status, "InProgress");
+    assert!(empty_summary.pending_keys.is_empty());
+}
+
+#[test]
+fn snapshot_baseline_helpers_cover_all_nine_collections() {
+    use indexmap::IndexMap;
+    use win_tweak_core::models::{
+        AppxSnapshotEntry, BcdSnapshotEntry, DnsSnapshotEntry, DohSnapshotEntry,
+        FileMoveSnapshotEntry, PowerSettingEntry, PowerSnapshot, RegistrySnapshotEntry,
+        ServiceSnapshotEntry, Snapshot, TcpGlobalSnapshotEntry,
+    };
+
+    let empty = Snapshot::default();
+    assert!(!empty.has_captured_entries());
+    assert!(!empty.key_has_captured_entries("k"));
+
+    // 1. registry
+    let mut s = Snapshot::default();
+    s.registry.insert(
+        "r".into(),
+        RegistrySnapshotEntry {
+            path: "HKCU:\\Software\\Test".into(),
+            name: "V".into(),
+            key_existed: true,
+            exists: false,
+            kind: None,
+            value: None,
+            owners: vec!["k_reg".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_reg"));
+    assert!(!s.key_has_captured_entries("other"));
+
+    // 2. services
+    let mut s = Snapshot::default();
+    s.services.insert(
+        "svc".into(),
+        ServiceSnapshotEntry {
+            name: "DiagTrack".into(),
+            start_mode: "Auto".into(),
+            status: "Running".into(),
+            has_delayed_auto_start: false,
+            delayed_auto_start: 0,
+            owners: vec!["k_svc".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_svc"));
+
+    // 3. dns
+    let mut s = Snapshot::default();
+    s.dns.insert(
+        "dns".into(),
+        DnsSnapshotEntry {
+            interface_alias: "Ethernet".into(),
+            interface_guid: "{0000}".into(),
+            address_family: "IPv4".into(),
+            automatic: true,
+            server_addresses: vec![],
+            owners: vec!["k_dns".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_dns"));
+
+    // 4. doh
+    let mut s = Snapshot::default();
+    s.doh.insert(
+        "doh".into(),
+        DohSnapshotEntry {
+            server_address: "1.1.1.1".into(),
+            doh_template: "https://cloudflare-dns.com/dns-query".into(),
+            auto_upgrade: true,
+            allow_fallback_to_udp: false,
+            exists: false,
+            owners: vec!["k_doh".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_doh"));
+
+    // 5. bcd
+    let mut s = Snapshot::default();
+    s.bcd.insert(
+        "bcd".into(),
+        BcdSnapshotEntry {
+            name: "useplatformclock".into(),
+            exists: false,
+            value: None,
+            owners: vec!["k_bcd".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_bcd"));
+
+    // 6. file_moves
+    let mut s = Snapshot::default();
+    s.file_moves.insert(
+        "fm".into(),
+        FileMoveSnapshotEntry {
+            source: "a.lnk".into(),
+            destination: "a.lnk.disabled".into(),
+            owners: vec!["k_fm".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_fm"));
+
+    // 7. appx
+    let mut s = Snapshot::default();
+    s.appx.insert(
+        "appx".into(),
+        AppxSnapshotEntry {
+            package_name: "Pkg".into(),
+            package_family_name: "Pkg_fam".into(),
+            is_provisioned: false,
+            manifest_path: None,
+            owners: vec!["k_appx".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_appx"));
+
+    // 8. tcp
+    let s = Snapshot {
+        tcp: Some(TcpGlobalSnapshotEntry {
+            autotuninglevel: "normal".into(),
+            ecncapability: "disabled".into(),
+            rss: "enabled".into(),
+            congestionprovider: "default".into(),
+            owners: vec!["k_tcp".into()],
+        }),
+        ..Default::default()
+    };
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_tcp"));
+
+    // 9. power (both scheme owners and setting owners)
+    let mut settings = IndexMap::new();
+    settings.insert(
+        "ps".into(),
+        PowerSettingEntry {
+            scheme_guid: "s".into(),
+            subgroup_guid: "sg".into(),
+            setting_guid: "st".into(),
+            ac_value_index: Some(1),
+            dc_value_index: Some(1),
+            exists: true,
+            owners: vec!["k_power_setting".into()],
+        },
+    );
+    let s = Snapshot {
+        power: Some(PowerSnapshot {
+            scheme: "381b4222-f694-41f0-9685-ff5bb260df2e".into(),
+            created_schemes: vec![],
+            settings,
+            owners: vec!["k_power_scheme".into()],
+        }),
+        ..Default::default()
+    };
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_power_scheme"));
+    assert!(s.key_has_captured_entries("k_power_setting"));
+    assert!(!s.key_has_captured_entries("other"));
+}
+
+#[test]
 fn failed_standalone_startup_toggle_prunes_key_and_does_not_block_older_restore() {
     let t = tempdir().unwrap();
     let j = Journal::new(Some(t.path().join("journal"))).unwrap();
@@ -563,4 +907,97 @@ fn historical_empty_error_snapshot_with_lingering_key_does_not_block_targeted_or
         assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"demo");
         assert!(!t.path().join("demo.lnk.disabled").exists());
     }
+}
+
+#[test]
+fn storage_latency_is_reversible_and_trim_registry_is_allowlisted() {
+    let def = win_tweak_core::catalog::find_tweak("storage_latency").unwrap();
+    assert!(def.reversible);
+    assert!(win_tweak_core::allowlist::is_allowed_registry_target(
+        r"HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem",
+        "NtfsMemoryUsage",
+    ));
+    assert!(win_tweak_core::allowlist::is_allowed_registry_target(
+        r"HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem",
+        "DisableDeleteNotification",
+    ));
+
+    let dry = Journal::new_dry_run();
+    dry.set_current_key(Some("storage_latency".into()));
+    (def.apply)(&dry).unwrap();
+    let diffs = dry.get_recorded_diffs();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].name, "NtfsMemoryUsage");
+}
+
+#[test]
+fn storage_latency_batch_rollback_marks_snapshot_restored_and_unblocks_older_restore() {
+    let (t, j, p) = fixture();
+    fs::write(t.path().join("demo.lnk.disabled"), b"older").unwrap();
+    let older = j.snapshot_dir().join("snapshot_000_old.json");
+    fs::rename(p, &older).unwrap();
+
+    let src = t.path().join("storage_latency.lnk");
+    let dst = t.path().join("storage_latency.lnk.disabled");
+    fs::write(&src, b"storage").unwrap();
+
+    let batch = invoke_tweak_batch_with_applier(&["storage_latency".into()], false, &j, |_, j| {
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
+        fs::rename(&src, &dst).unwrap();
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(batch.success);
+    let undo = batch.rollback_applied_keys();
+    assert_eq!(undo, vec!["storage_latency".to_string()]);
+
+    let snap_path = batch.snapshot_path.as_ref().unwrap();
+    j.restore_snapshot_with_startup_dir(snap_path, &undo, t.path())
+        .unwrap();
+    assert!(src.exists());
+
+    let snap = Journal::read_json_snapshot(snap_path).unwrap();
+    assert_eq!(snap.status, "Restored");
+    assert_eq!(snap.restored_keys, vec!["storage_latency".to_string()]);
+
+    assert_eq!(j.revert_with_startup_dir(&[], t.path()).unwrap(), 1);
+    assert!(t.path().join("demo.lnk").exists());
+}
+
+#[test]
+fn storage_latency_mid_tweak_fsutil_failure_rolls_back_and_unblocks_older_restore() {
+    let (t, j, p) = fixture();
+    fs::write(t.path().join("demo.lnk.disabled"), b"older").unwrap();
+    let older = j.snapshot_dir().join("snapshot_000_old.json");
+    fs::rename(p, &older).unwrap();
+
+    let src = t.path().join("storage_latency_partial.lnk");
+    let dst = t.path().join("storage_latency_partial.lnk.disabled");
+    fs::write(&src, b"partial").unwrap();
+
+    let batch = invoke_tweak_batch_with_applier(&["storage_latency".into()], false, &j, |_, j| {
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
+        fs::rename(&src, &dst).unwrap();
+        Err(TweakError::System(
+            "fsutil behavior set DisableDeleteNotify failed".to_string(),
+        ))
+    })
+    .unwrap();
+
+    assert!(!batch.success);
+    let undo = batch.rollback_applied_keys();
+    assert_eq!(undo, vec!["storage_latency".to_string()]);
+
+    let snap_path = batch.snapshot_path.as_ref().unwrap();
+    j.restore_snapshot_with_startup_dir(snap_path, &undo, t.path())
+        .unwrap();
+    assert!(src.exists());
+
+    let snap = Journal::read_json_snapshot(snap_path).unwrap();
+    assert_eq!(snap.status, "Restored");
+    assert_eq!(snap.restored_keys, vec!["storage_latency".to_string()]);
+
+    assert_eq!(j.revert_with_startup_dir(&[], t.path()).unwrap(), 1);
+    assert!(t.path().join("demo.lnk").exists());
 }
