@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
 
+use ar_reshaper::config::{Language, LigaturesFlags, ReshaperConfig};
 use ar_reshaper::ArabicReshaper;
-use unicode_bidi::{BidiInfo, Level};
+use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 
 const MAX_SHAPE_CACHE_ENTRIES: usize = 2048;
 const MAX_WRAPPED_CACHE_ENTRIES: usize = 1024;
@@ -127,11 +128,22 @@ impl<'a> Borrow<dyn WrappedKeyRef + 'a> for WrappedCacheKey {
 }
 
 static RESHAPER: OnceLock<ArabicReshaper> = OnceLock::new();
+static TEXT_EDIT_RESHAPER: OnceLock<ArabicReshaper> = OnceLock::new();
 static SHAPE_CACHE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
 static WRAPPED_SHAPE_CACHE: OnceLock<RwLock<HashMap<WrappedCacheKey, String>>> = OnceLock::new();
 
 fn get_reshaper() -> &'static ArabicReshaper {
     RESHAPER.get_or_init(ArabicReshaper::default)
+}
+
+fn get_text_edit_reshaper() -> &'static ArabicReshaper {
+    TEXT_EDIT_RESHAPER.get_or_init(|| {
+        let mut config = ReshaperConfig::new(Language::Arabic, LigaturesFlags::none());
+        config.support_ligatures = false;
+        config.delete_harakat = false;
+        config.delete_tatweel = false;
+        ArabicReshaper::new(config)
+    })
 }
 
 fn get_cache() -> &'static RwLock<HashMap<String, String>> {
@@ -422,6 +434,134 @@ pub fn shape_arabic_wrapped(text: &str, max_chars_per_line: usize) -> String {
     shaped
 }
 
+/// Normalizes Arabic and Latin text for case-insensitive, diacritic-insensitive search matching.
+///
+/// - Trims leading and trailing whitespace
+/// - Strips Arabic diacritics (tashkeel / Quranic marks) and tatweel (U+0640)
+/// - Folds Alef variants (`آ`, `أ`, `إ`, `ٱ`) to plain Alef (`ا`)
+/// - Folds Ta Marbuta (`ة`) to Ha (`ه`)
+/// - Folds Alif Maqsura (`ى`) to Ya (`ي`)
+/// - Lowercases Latin and other Unicode characters
+pub fn normalize_search_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        match ch {
+            // Arabic diacritics (tashkeel), superscript alef, Quranic marks, and tatweel
+            '\u{0610}'..='\u{061A}'
+            | '\u{0640}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}' => continue,
+            // Fold Alef variants to plain Alef
+            '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0671}' => out.push('\u{0627}'),
+            // Fold Ta Marbuta to Ha
+            '\u{0629}' => out.push('\u{0647}'),
+            // Fold Alif Maqsura to Ya
+            '\u{0649}' => out.push('\u{064A}'),
+            // Fast path for ASCII letters
+            'A'..='Z' => out.push(ch.to_ascii_lowercase()),
+            other if other.is_ascii() => out.push(other),
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when the first strong directional character (UAX #9 P2/P3) is RTL.
+///
+/// Skips neutral and weak characters such as spaces, digits, punctuation, and emoji
+/// (e.g. `"🔍 ابحث..."` returns `true`, `"🔍 Search..."` returns `false`).
+pub fn starts_with_rtl(text: &str) -> bool {
+    for ch in text.chars() {
+        match bidi_class(ch) {
+            BidiClass::R | BidiClass::AL | BidiClass::RLE | BidiClass::RLO | BidiClass::RLI => {
+                return true;
+            }
+            BidiClass::L | BidiClass::LRE | BidiClass::LRO | BidiClass::LRI => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn contains_arabic_presentation_forms(text: &str) -> bool {
+    text.chars().any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c))
+}
+
+/// Shapes and BiDi-reorders single-line `egui::TextEdit` text for visual display while
+/// preserving a strict 1-to-1 `char` count with the logical Unicode buffer.
+///
+/// - Pure ASCII / English strings bypass Arabic reshaping completely.
+/// - Strings already containing Arabic Presentation Forms are returned unchanged to avoid double-shaping.
+/// - Disables ligature collapsing (`لا`) and harakat deletion so `egui` `CCursor` indices remain
+///   synchronized with the logical `String` buffer during typing, caret movement, backspace, and copy-paste.
+pub fn shape_arabic_for_text_edit(text: &str) -> String {
+    if text.is_empty() || text.is_ascii() {
+        return text.to_string();
+    }
+    if contains_arabic_presentation_forms(text) {
+        return text.to_string();
+    }
+
+    let reshaper = get_text_edit_reshaper();
+    if !reshaper.need_reshape(text) {
+        return text.to_string();
+    }
+
+    let expected_chars = text.chars().count();
+    let reshaped = reshaper.reshape(text);
+    let default_level = if starts_with_rtl(text) {
+        Some(Level::rtl())
+    } else {
+        None
+    };
+
+    let mut out = String::with_capacity(reshaped.len());
+    let bidi_info = BidiInfo::new(&reshaped, default_level);
+    if let Some(para) = bidi_info.paragraphs.first() {
+        let r = para.range.clone();
+        if r.is_empty() {
+            out.push_str(&reshaped);
+        } else {
+            let (levels, runs) = bidi_info.visual_runs(para, r);
+            for run in runs {
+                let slice = &reshaped[run.clone()];
+                if levels[run.start].is_rtl() {
+                    for cluster in split_clusters(slice).into_iter().rev() {
+                        let mut chars = cluster.chars();
+                        if let (Some(first), None) = (chars.next(), chars.next()) {
+                            out.push(mirror_bidi_char(first));
+                        } else {
+                            out.push_str(cluster);
+                        }
+                    }
+                } else {
+                    out.push_str(slice);
+                }
+            }
+        }
+    } else {
+        out.push_str(&reshaped);
+    }
+
+    // Defensive invariant: never desynchronize egui CCursor char count from the logical buffer
+    if out.chars().count() != expected_chars {
+        return text.to_string();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,5 +750,78 @@ mod tests {
         let en = LocalizedText::plain("Apply Selected");
         assert_eq!(en.visual(), "Apply Selected");
         assert_eq!(en.logical(), "Apply Selected");
+    }
+
+    #[test]
+    fn test_normalize_search_text_arabic_and_latin() {
+        // Diacritics (shadda, fathatan, damma) and tatweel stripped
+        assert_eq!(normalize_search_text("يسرّع"), "يسرع");
+        assert_eq!(normalize_search_text("تلقائياً"), "تلقائيا");
+        assert_eq!(normalize_search_text("حالياً"), "حاليا");
+        assert_eq!(normalize_search_text("المساعدة عن بُعد"), "المساعده عن بعد");
+        assert_eq!(normalize_search_text("المسرّعة بالعتاد"), "المسرعه بالعتاد");
+        assert_eq!(normalize_search_text("تـسـريـع"), "تسريع");
+
+        // Alef variants folded to plain Alef
+        assert_eq!(normalize_search_text("الألعاب"), "الالعاب");
+        assert_eq!(
+            normalize_search_text("إعدادات آمنة ٱلنظام"),
+            "اعدادات امنه النظام"
+        );
+
+        // Ta Marbuta -> Ha, Alif Maqsura -> Ya
+        assert_eq!(
+            normalize_search_text("الخصوصية"),
+            normalize_search_text("الخصوصيه")
+        );
+        assert_eq!(normalize_search_text("أعلى مستوى"), "اعلي مستوي");
+
+        // Latin lowercasing and whitespace trimming
+        assert_eq!(normalize_search_text("  Game Mode DNS  "), "game mode dns");
+        assert_eq!(normalize_search_text("   "), "");
+    }
+
+    #[test]
+    fn test_starts_with_rtl_detection() {
+        assert!(starts_with_rtl("يسرع"));
+        assert!(starts_with_rtl("🔍 ابحث في التعديلات..."));
+        assert!(starts_with_rtl("  123 الألعاب"));
+        assert!(!starts_with_rtl("🔍 Search tweaks..."));
+        assert!(!starts_with_rtl("Game Mode الألعاب"));
+        assert!(!starts_with_rtl(""));
+        assert!(!starts_with_rtl("12345"));
+    }
+
+    #[test]
+    fn test_shape_arabic_for_text_edit_preserves_char_count_and_avoids_double_shaping() {
+        // Pure ASCII bypasses reshaping completely
+        assert_eq!(shape_arabic_for_text_edit(""), "");
+        assert_eq!(shape_arabic_for_text_edit("telemetry 123"), "telemetry 123");
+
+        // Pure Arabic, Lam-Alef, vocalized, and mixed Arabic-English preserve 1-to-1 char count
+        for sample in [
+            "يسرع",
+            "وضع الألعاب",
+            "لا توجد",
+            "يفعّل وضع الألعاب",
+            "وضع Game Mode",
+            "Game Mode الألعاب",
+            "حظر (غير الموثوقة)",
+        ] {
+            let shaped = shape_arabic_for_text_edit(sample);
+            assert_eq!(
+                shaped.chars().count(),
+                sample.chars().count(),
+                "1-to-1 char count must hold for {:?}",
+                sample
+            );
+            assert!(
+                contains_arabic_presentation_forms(&shaped),
+                "Expected shaped presentation forms for {:?}",
+                sample
+            );
+            // Calling again must not double-shape or flip
+            assert_eq!(shape_arabic_for_text_edit(&shaped), shaped);
+        }
     }
 }
