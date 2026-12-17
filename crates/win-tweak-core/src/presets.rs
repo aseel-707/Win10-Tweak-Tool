@@ -616,6 +616,17 @@ pub fn diff_keys(keys: &[String], gui: bool) -> Result<crate::models::ProfileDif
     let catalog = crate::catalog::catalog_slice();
     let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
     validate_keys(keys, &catalog_keys, gui)?;
+    // The GUI explicitly labels retired options and filters them on import.
+    if !gui {
+        let plan = crate::plan::get_tweak_plan(keys, &catalog_keys, false);
+        if let Some(item) = plan.items.iter().find(|i| !i.supported) {
+            return Err(TweakError::Catalog(format!(
+                "{}: {}",
+                item.key,
+                item.reasons.join(" ")
+            )));
+        }
+    }
 
     let journal = crate::journal::Journal::new_dry_run();
     journal.clear_recorded_diffs();

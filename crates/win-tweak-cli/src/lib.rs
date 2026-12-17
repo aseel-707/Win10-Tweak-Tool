@@ -229,7 +229,19 @@ pub fn run_cli() -> i32 {
 
 pub fn run_cli_with_args(args: CliArgs) -> i32 {
     if args.plan
-        && (args.restore_defaults
+        && (args.list_snapshots
+            || args.check
+            || args.recommend
+            || args.hardware_diag
+            || args.startup
+            || args.disk_health
+            || args.dpc
+            || args.dns_bench
+            || args.debloat_list
+            || args.anticheat_check
+            || args.diff_profile.is_some()
+            || args.gui
+            || args.restore_defaults
             || args.snapshot.is_some()
             || args.restore_point
             || args.daemon
@@ -241,7 +253,8 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             || args.flush_ram
             || args.export_report.is_some())
     {
-        let msg = "--plan cannot be combined with mutator actions (--restore-defaults, --snapshot, --restore-point, --daemon, --repair, --upgrade-apps, --clean-caches, --flush-ram, --export-report, or --export-profile)";
+        let msg =
+            "--plan accepts presets, tweak keys and --profile only. Run other actions separately.";
         if args.json {
             println!(
                 "{}",
