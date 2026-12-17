@@ -683,3 +683,50 @@ fn abort_snapshot_guard_releases_lock_and_preserves_wal_for_restore() {
     assert_eq!(fs::read(&src).unwrap(), b"guard demo payload");
     assert!(!wal_path.exists());
 }
+
+#[test]
+fn selective_restore_leaves_ownerless_baseline_pending_for_full_revert() {
+    use win_tweak_core::journal::SnapshotAbortGuard;
+
+    let tmp = tempdir().unwrap();
+    let startup_dir = tmp.path().join("Startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+    let owned = startup_dir.join("Owned.lnk");
+    let ownerless = startup_dir.join("Ownerless.lnk");
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let keys = ["startup".into()];
+    let path = journal.start_snapshot(&keys).unwrap();
+    let guard = SnapshotAbortGuard::new(&journal);
+
+    journal.set_current_key(Some("startup".into()));
+    for source in [&owned, &ownerless] {
+        let target = source.with_extension("lnk.disabled");
+        fs::write(source, b"startup payload").unwrap();
+        journal
+            .record_file_move(source.to_str().unwrap(), target.to_str().unwrap())
+            .unwrap();
+        fs::rename(source, target).unwrap();
+        journal.set_current_key(None);
+    }
+    drop(guard);
+
+    journal
+        .restore_snapshot_with_startup_dir(&path, &keys, &startup_dir)
+        .unwrap();
+    assert!(owned.exists());
+    assert!(!ownerless.exists());
+    assert_eq!(
+        Journal::read_json_snapshot(&path).unwrap().status,
+        "PartiallyRestored"
+    );
+
+    assert_eq!(
+        journal.revert_with_startup_dir(&[], &startup_dir).unwrap(),
+        1
+    );
+    assert_eq!(fs::read(ownerless).unwrap(), b"startup payload");
+    assert_eq!(
+        Journal::read_json_snapshot(&path).unwrap().status,
+        "Restored"
+    );
+}

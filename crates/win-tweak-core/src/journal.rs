@@ -2446,10 +2446,15 @@ impl Journal {
             }
         }
 
-        if snapshot
-            .options
-            .iter()
-            .all(|o| snapshot.restored_keys.contains(o))
+        // Selective restores do not visit ownerless baselines. Keep those
+        // snapshots pending until a successful full restore.
+        let ownerless_pending = snapshot.has_ownerless_entries()
+            && (!keys.is_empty() || !errors.is_empty());
+        if !ownerless_pending
+            && snapshot
+                .options
+                .iter()
+                .all(|o| snapshot.restored_keys.contains(o))
         {
             snapshot.status = "Restored".to_string();
         } else if !snapshot.restored_keys.is_empty() {
@@ -2584,7 +2589,11 @@ impl Journal {
                 pending
             };
 
-            if selected.is_empty() {
+            let full_ownerless_restore = keys.is_empty()
+                && snap.version == 3
+                && snap.status != "Restored"
+                && snap.has_ownerless_entries();
+            if selected.is_empty() && !full_ownerless_restore {
                 if snap.status != "Restored" {
                     newer_snapshots.push(TrackedNewerSnapshot::Loaded {
                         filename: name,
@@ -2609,7 +2618,7 @@ impl Journal {
                     snapshot: Box::new(updated_snap),
                 });
             }
-            restored_count += selected.len();
+            restored_count += selected.len().max(usize::from(full_ownerless_restore));
 
             remaining.retain(|k| !selected.contains(k));
             if !keys.is_empty() && remaining.is_empty() {

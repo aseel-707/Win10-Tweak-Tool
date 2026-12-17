@@ -595,6 +595,20 @@ impl Snapshot {
             || self.power.is_some()
     }
 
+    pub(crate) fn has_ownerless_entries(&self) -> bool {
+        self.registry.values().any(|e| e.owners.is_empty())
+            || self.services.values().any(|e| e.owners.is_empty())
+            || self.dns.values().any(|e| e.owners.is_empty())
+            || self.doh.values().any(|e| e.owners.is_empty())
+            || self.bcd.values().any(|e| e.owners.is_empty())
+            || self.file_moves.values().any(|e| e.owners.is_empty())
+            || self.appx.values().any(|e| e.owners.is_empty())
+            || self.tcp.as_ref().is_some_and(|e| e.owners.is_empty())
+            || self.power.as_ref().is_some_and(|p| {
+                p.owners.is_empty() || p.settings.values().any(|e| e.owners.is_empty())
+            })
+    }
+
     pub fn key_has_captured_entries(&self, key: &str) -> bool {
         let owns = |owners: &[String]| owners.iter().any(|o| o == key);
         self.registry.values().any(|e| owns(&e.owners))
