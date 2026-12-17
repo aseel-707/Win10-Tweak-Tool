@@ -3607,7 +3607,8 @@ mod power_rollback_tests {
         let first = record(r"HKCU:\Software\Demo", 1, "first");
         let second = record(r"Registry::HKCU:/software/demo", 1, "second");
         let conflicting = record(r"Registry::HKCU:/software/demo", 2, "third");
-        let full_line = |record: WalRecord| format!("{}\n", serde_json::to_string(&record).unwrap());
+        let full_line =
+            |record: WalRecord| format!("{}\n", serde_json::to_string(&record).unwrap());
         let mut snapshot = Snapshot::default();
         Journal::replay_wal_bytes(
             &mut snapshot,
@@ -3620,11 +3621,9 @@ mod power_rollback_tests {
             before.values().next().unwrap().owners,
             vec!["first", "second"]
         );
-        assert!(Journal::replay_wal_bytes(
-            &mut snapshot,
-            full_line(conflicting).as_bytes()
-        )
-        .is_err());
+        assert!(
+            Journal::replay_wal_bytes(&mut snapshot, full_line(conflicting).as_bytes()).is_err()
+        );
         assert_eq!(snapshot.registry, before);
     }
 

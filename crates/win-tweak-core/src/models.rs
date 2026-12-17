@@ -399,7 +399,6 @@ pub fn canonical_registry_id(path: &str, name: &str) -> String {
     out
 }
 
-
 pub(crate) fn merge_registry_baseline(
     registry: &mut IndexMap<String, RegistrySnapshotEntry>,
     incoming: RegistrySnapshotEntry,
