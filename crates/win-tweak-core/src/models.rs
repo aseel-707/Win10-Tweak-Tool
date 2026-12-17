@@ -582,4 +582,32 @@ impl Snapshot {
             None
         }
     }
+
+    pub fn has_captured_entries(&self) -> bool {
+        !self.registry.is_empty()
+            || !self.services.is_empty()
+            || !self.dns.is_empty()
+            || !self.doh.is_empty()
+            || !self.bcd.is_empty()
+            || !self.file_moves.is_empty()
+            || !self.appx.is_empty()
+            || self.tcp.is_some()
+            || self.power.is_some()
+    }
+
+    pub fn key_has_captured_entries(&self, key: &str) -> bool {
+        let owns = |owners: &[String]| owners.iter().any(|o| o == key);
+        self.registry.values().any(|e| owns(&e.owners))
+            || self.services.values().any(|e| owns(&e.owners))
+            || self.dns.values().any(|e| owns(&e.owners))
+            || self.doh.values().any(|e| owns(&e.owners))
+            || self.bcd.values().any(|e| owns(&e.owners))
+            || self.file_moves.values().any(|e| owns(&e.owners))
+            || self.appx.values().any(|e| owns(&e.owners))
+            || self.tcp.as_ref().is_some_and(|e| owns(&e.owners))
+            || self
+                .power
+                .as_ref()
+                .is_some_and(|p| owns(&p.owners) || p.settings.values().any(|e| owns(&e.owners)))
+    }
 }

@@ -599,10 +599,14 @@ impl Journal {
         for (filename, path) in files {
             match Self::read_json_snapshot(&path) {
                 Ok(snap) => {
+                    let is_v3_in_progress = snap.version == 3 && snap.status == "InProgress";
                     let pending_keys: Vec<String> = snap
                         .options
                         .iter()
-                        .filter(|o| !snap.restored_keys.contains(o))
+                        .filter(|o| {
+                            !snap.restored_keys.contains(o)
+                                && (!is_v3_in_progress || snap.key_has_captured_entries(o))
+                        })
                         .cloned()
                         .collect();
                     summaries.push(SnapshotSummary {
@@ -731,18 +735,7 @@ impl Journal {
             return false;
         };
         let s = &mut state.snapshot;
-        let owns = |owners: &[String]| owners.iter().any(|o| o == failed);
-        let captured = s.registry.values().any(|e| owns(&e.owners))
-            || s.services.values().any(|e| owns(&e.owners))
-            || s.dns.values().any(|e| owns(&e.owners))
-            || s.doh.values().any(|e| owns(&e.owners))
-            || s.bcd.values().any(|e| owns(&e.owners))
-            || s.file_moves.values().any(|e| owns(&e.owners))
-            || s.appx.values().any(|e| owns(&e.owners))
-            || s.tcp.as_ref().is_some_and(|e| owns(&e.owners))
-            || s.power
-                .as_ref()
-                .is_some_and(|p| owns(&p.owners) || p.settings.values().any(|e| owns(&e.owners)));
+        let captured = s.key_has_captured_entries(failed);
         s.options.truncate(applied + usize::from(captured));
         captured
     }
@@ -1895,21 +1888,14 @@ impl Journal {
         keys: &[String],
         selected_keys: &HashSet<&str>,
     ) -> Result<()> {
-        // An empty failed batch has no baseline to undo. It must not block
-        // a full restore of the preceding transaction.
+        // An empty failed or interrupted batch has no baseline to undo. It must
+        // not block a full restore of the preceding transaction.
         if newer_snap.status == "Restored"
             || (newer_snap.version == 3
-                && newer_snap.status == "CompletedWithErrors"
-                && newer_snap.options.is_empty()
-                && newer_snap.registry.is_empty()
-                && newer_snap.services.is_empty()
-                && newer_snap.dns.is_empty()
-                && newer_snap.doh.is_empty()
-                && newer_snap.file_moves.is_empty()
-                && newer_snap.bcd.is_empty()
-                && newer_snap.appx.is_empty()
-                && newer_snap.power.is_none()
-                && newer_snap.tcp.is_none())
+                && !newer_snap.has_captured_entries()
+                && (newer_snap.status == "InProgress"
+                    || (newer_snap.status == "CompletedWithErrors"
+                        && newer_snap.options.is_empty())))
         {
             return Ok(());
         }
@@ -2408,11 +2394,24 @@ impl Journal {
             );
         }
 
+        if snapshot.version == 3 && snapshot.status == "InProgress" {
+            let captured_options: Vec<String> = snapshot
+                .options
+                .iter()
+                .filter(|k| snapshot.key_has_captured_entries(k))
+                .cloned()
+                .collect();
+            snapshot.options = captured_options;
+        }
+
         // Mark restored keys
         let candidate_keys = if keys.is_empty() {
             snapshot.options.clone()
         } else {
-            keys.to_vec()
+            keys.iter()
+                .filter(|k| snapshot.options.contains(k))
+                .cloned()
+                .collect()
         };
 
         if !errors.is_empty() && (failed_keys.is_empty() || snapshot.version < 3) {
@@ -2539,10 +2538,14 @@ impl Journal {
                 }
                 continue;
             }
+            let is_v3_in_progress = snap.version == 3 && snap.status == "InProgress";
             let pending: Vec<String> = snap
                 .options
                 .iter()
-                .filter(|o| !snap.restored_keys.contains(o))
+                .filter(|o| {
+                    !snap.restored_keys.contains(o)
+                        && (!is_v3_in_progress || snap.key_has_captured_entries(o))
+                })
                 .cloned()
                 .collect();
 

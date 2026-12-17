@@ -153,8 +153,6 @@ where
         return Err(TweakError::Catalog(msg));
     }
 
-    let snapshot_path = journal.start_snapshot(keys)?;
-
     let restore_point_note = if !journal.is_dry_run()
         && crate::is_elevated()
         && plan.items.iter().any(|i| i.sensitive)
@@ -170,6 +168,8 @@ where
     } else {
         None
     };
+
+    let snapshot_path = journal.start_snapshot(keys)?;
 
     let mut results = Vec::with_capacity(keys.len());
     let mut has_failure = false;
