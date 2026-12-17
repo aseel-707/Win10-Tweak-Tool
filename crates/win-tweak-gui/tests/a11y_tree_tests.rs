@@ -629,3 +629,155 @@ fn test_tweak_card_descriptions_risk_filter_and_plan_review_modal() {
         }
     }
 }
+
+#[test]
+fn test_dpi_matrix_and_compact_sidebar_preserve_landmarks_and_logical_arabic() {
+    use win_tweak_gui::{is_compact_viewport, AppTheme};
+
+    let mut app = TweakToolApp::default();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+
+    let resolutions = [
+        (1024.0_f32, 768.0_f32),
+        (1280.0, 720.0),
+        (1366.0, 768.0),
+        (1920.0, 1080.0),
+        (2560.0, 1440.0),
+    ];
+    let scales = [1.0_f32, 1.25, 1.5, 2.0];
+    let themes = [
+        AppTheme::DarkObsidian,
+        AppTheme::MidnightOled,
+        AppTheme::CyberNeon,
+    ];
+
+    for (phys_w, phys_h) in resolutions {
+        for scale in scales {
+            let logical_size = egui::vec2(phys_w / scale, phys_h / scale);
+            ctx.set_pixels_per_point(scale);
+            let mut raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical_size)),
+                ..Default::default()
+            };
+            raw_input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(scale);
+
+            for theme in themes {
+                app.set_theme(theme);
+                for lang in [AppLang::English, AppLang::Arabic] {
+                    app.set_lang(lang);
+                    app.set_active_tab(ActiveTab::Gaming);
+
+                    // Warmup frame then assertion frame
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+
+                    let expect_compact = is_compact_viewport(logical_size);
+                    if expect_compact {
+                        assert!(
+                            !app.is_sidebar_open(),
+                            "Sidebar should auto-collapse on compact viewport {}x{}@{}% ({:?})",
+                            phys_w,
+                            phys_h,
+                            (scale * 100.0) as u32,
+                            lang
+                        );
+                    }
+
+                    let update = out
+                        .platform_output
+                        .accesskit_update
+                        .as_ref()
+                        .expect("AccessKit TreeUpdate must be generated");
+                    let nodes = node_map(update);
+                    let root_id = update
+                        .tree
+                        .as_ref()
+                        .map(|t| t.root)
+                        .expect("AccessKit update must include tree root");
+                    let mut reachable = HashSet::new();
+                    collect_descendants(root_id, &nodes, &mut reachable);
+
+                    let find_by_role = |role: Role| -> Vec<(NodeId, &Node)> {
+                        update
+                            .nodes
+                            .iter()
+                            .filter(|(_, n)| n.role() == role)
+                            .map(|(id, n)| (*id, n))
+                            .collect()
+                    };
+
+                    let banners = find_by_role(Role::Banner);
+                    let navs = find_by_role(Role::Navigation);
+                    let tablists = find_by_role(Role::TabList);
+                    let mains = find_by_role(Role::Main);
+                    let toolbars = find_by_role(Role::Toolbar);
+
+                    assert_eq!(banners.len(), 1);
+                    assert_eq!(navs.len(), 1);
+                    assert_eq!(tablists.len(), 1);
+                    assert_eq!(mains.len(), 1);
+                    assert_eq!(toolbars.len(), 1);
+                    assert!(reachable.contains(&banners[0].0));
+                    assert!(reachable.contains(&navs[0].0));
+                    assert!(navs[0].1.children().contains(&tablists[0].0));
+                    assert!(reachable.contains(&mains[0].0));
+                    assert!(reachable.contains(&toolbars[0].0));
+
+                    if lang == AppLang::Arabic {
+                        for (id, node) in &update.nodes {
+                            if let Some(name) = node.name() {
+                                assert!(
+                                    !contains_arabic_presentation_forms(name),
+                                    "AccessKit node {:?} leaked presentation forms in name {:?} at {}x{}@{}%",
+                                    id,
+                                    name,
+                                    phys_w,
+                                    phys_h,
+                                    (scale * 100.0) as u32
+                                );
+                            }
+                            if let Some(desc) = node.description() {
+                                assert!(
+                                    !contains_arabic_presentation_forms(desc),
+                                    "AccessKit node {:?} leaked presentation forms in desc {:?} at {}x{}@{}%",
+                                    id,
+                                    desc,
+                                    phys_w,
+                                    phys_h,
+                                    (scale * 100.0) as u32
+                                );
+                            }
+                        }
+                    }
+
+                    // In compact mode, verify toggling sidebar open restores all 12 Role::Tab nodes inside TabList
+                    if expect_compact && theme == AppTheme::DarkObsidian {
+                        app.set_sidebar_open(true);
+                        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                        let open_out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                        let open_update = open_out
+                            .platform_output
+                            .accesskit_update
+                            .as_ref()
+                            .expect("AccessKit update expected when compact sidebar is opened");
+                        let tab_count = open_update
+                            .nodes
+                            .iter()
+                            .filter(|(_, n)| n.role() == Role::Tab)
+                            .count();
+                        assert_eq!(
+                            tab_count, 12,
+                            "Opening compact sidebar must expose all 12 Role::Tab nodes"
+                        );
+                        app.set_sidebar_open(false);
+                    }
+                }
+            }
+        }
+    }
+}
