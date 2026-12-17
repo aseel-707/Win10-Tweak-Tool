@@ -13,9 +13,9 @@ use crate::layout;
 use crate::widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_colored_label, localized_label_styled, localized_strong, localized_tab,
-    localized_text_edit_singleline, localized_wrapped_label,
+    localized_text_edit_singleline, localized_wrapped_label_styled,
 };
-use crate::{raw_text, tr_text, tr_text_lazy, tr_text_wrapped, AppLang, AppTheme};
+use crate::{raw_text, tr_text, tr_text_lazy, AppLang, AppTheme, ThemePalette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReviewModalTab {
@@ -129,6 +129,8 @@ pub(crate) struct ModalPalette {
     pub(crate) proposed_border: egui::Color32,
     pub(crate) primary_btn_fill: egui::Color32,
     pub(crate) primary_btn_text: egui::Color32,
+    pub(crate) warn_btn_fill: egui::Color32,
+    pub(crate) warn_btn_text: egui::Color32,
     pub(crate) card_fill: egui::Color32,
     pub(crate) inner_card_fill: egui::Color32,
 }
@@ -150,28 +152,25 @@ fn sub_card_frame(palette: ModalPalette) -> egui::Frame {
 
 pub(crate) fn modal_palette(theme: AppTheme) -> ModalPalette {
     let p = theme.palette();
-    let backdrop_alpha = match theme {
-        AppTheme::DarkObsidian => 195,
-        AppTheme::MidnightOled => 215,
-        AppTheme::CyberNeon => 205,
-    };
     ModalPalette {
-        backdrop: crate::theme::ThemePalette::tint(p.panel_fill, backdrop_alpha),
-        header_fill: p.panel_fill,
-        border: p.inactive_border,
+        backdrop: p.modal_backdrop,
+        header_fill: p.modal_header_fill,
+        border: p.modal_border,
         accent_primary: p.success_fg,
         accent_secondary: p.info_fg,
         muted_text: p.text_muted,
         warn_text: p.warning_fg,
-        warn_fill: crate::theme::ThemePalette::tint(p.warning_fg, 28),
+        warn_fill: ThemePalette::tint(p.warning_fg, 28),
         warn_border: p.warning_fg,
         error_text: p.danger_fg,
-        error_fill: crate::theme::ThemePalette::tint(p.danger_fg, 30),
+        error_fill: ThemePalette::tint(p.danger_fg, 30),
         error_border: p.danger_fg,
-        proposed_fill: crate::theme::ThemePalette::tint(p.success_fg, 32),
+        proposed_fill: ThemePalette::tint(p.success_fg, 32),
         proposed_border: p.success_fg,
-        primary_btn_fill: p.active_bg,
-        primary_btn_text: p.active_fg,
+        primary_btn_fill: p.primary_btn_fill,
+        primary_btn_text: p.primary_btn_fg,
+        warn_btn_fill: p.warn_btn_fill,
+        warn_btn_text: p.warn_btn_fg,
         card_fill: p.card_fill,
         inner_card_fill: p.inner_card_fill,
     }
@@ -191,14 +190,13 @@ fn format_diff_value(value: &impl std::fmt::Display) -> String {
     }
 }
 
-fn localize_plan_notice(
+fn localize_plan_notice_raw<'a>(
     lang: AppLang,
-    raw: &str,
-    def: Option<&TweakDefinition>,
-    max_chars: usize,
-) -> LocalizedText {
+    raw: &'a str,
+    def: Option<&'a TweakDefinition>,
+) -> &'a str {
     if lang == AppLang::English {
-        return LocalizedText::plain(raw);
+        return raw;
     }
     if let Some(ar) = def.and_then(|d| {
         if d.advisory_en == Some(raw) {
@@ -207,9 +205,9 @@ fn localize_plan_notice(
             None
         }
     }) {
-        return tr_text_wrapped(lang, ar, raw, max_chars);
+        return ar;
     }
-    let translated = match raw {
+    match raw {
         "This action cannot be fully undone by a configuration snapshot." => {
             "لا يمكن التراجع عن هذا الإجراء بالكامل عبر لقطة الإعدادات."
         }
@@ -231,8 +229,7 @@ fn localize_plan_notice(
         }
         "Requires a running GUI session." => "يتطلب تشغيل الواجهة الرسومية للعمل.",
         _ => raw,
-    };
-    tr_text_wrapped(lang, translated, raw, max_chars)
+    }
 }
 
 pub(crate) fn plan_warning_summary(plan: &TweakPlan) -> (usize, usize, usize, usize) {
@@ -297,23 +294,22 @@ pub(crate) fn render_pending_restart_banner(
                 .show(ui, |ui| {
                     let rtl = lang.is_rtl();
                     layout::horizontal_dir(ui, rtl, |ui| {
-                        let heading = tr_text_lazy(
-                            lang,
-                            || {
-                                format!(
-                                    "🔄 إعادة التشغيل مطلوبة: {} تعديل(ات) مطبّقة تحتاج إلى إعادة تشغيل ويندوز لتفعيلها بالكامل.",
-                                    count
-                                )
-                            },
-                            || {
-                                format!(
-                                    "🔄 Restart Required: {} applied tweak(s) require a Windows reboot to take full effect.",
-                                    count
-                                )
-                            },
-                        );
-                        localized_label_styled(ui, &heading, true, |rt| {
-                            rt.strong().color(palette.warn_text)
+                        let heading_max_w = (ui.available_width() - 96.0).max(120.0);
+                        let heading = match lang {
+                            AppLang::Arabic => format!(
+                                "🔄 إعادة التشغيل مطلوبة: {} تعديل(ات) مطبّقة تحتاج إلى إعادة تشغيل ويندوز لتفعيلها بالكامل.",
+                                count
+                            ),
+                            AppLang::English => format!(
+                                "🔄 Restart Required: {} applied tweak(s) require a Windows reboot to take full effect.",
+                                count
+                            ),
+                        };
+                        ui.scope(|ui| {
+                            ui.set_max_width(heading_max_w);
+                            localized_wrapped_label_styled(ui, &heading, |rt| {
+                                rt.strong().color(palette.warn_text)
+                            });
                         });
 
                         layout::trailing_controls_row(ui, rtl, |ui| {
@@ -339,9 +335,7 @@ pub(crate) fn render_pending_restart_banner(
                         })
                         .collect();
                     let list_str = names.join(" • ");
-                    let max_chars = ((ui.available_width() - 24.0) / 7.5).max(36.0) as usize;
-                    let list_text = tr_text_wrapped(lang, &list_str, &list_str, max_chars);
-                    localized_label_styled(ui, &list_text, true, |rt| {
+                    localized_wrapped_label_styled(ui, &list_str, |rt| {
                         rt.size(12.0).color(palette.muted_text)
                     });
                 });
@@ -478,12 +472,12 @@ fn render_plan_review_window(
                                 ui.vertical_centered(|ui| {
                                     ui.spinner();
                                     ui.add_space(10.0);
-                                    let loading_msg = tr_text(
+                                    let loading_msg = raw_text(
                                         lang,
                                         "جارٍ تحليل خطة التنفيذ وفحص فروقات السجل (Dry-Run)...",
                                         "Analyzing execution plan and computing dry-run registry diffs...",
                                     );
-                                    localized_label_styled(ui, &loading_msg, true, |rt| {
+                                    localized_wrapped_label_styled(ui, loading_msg, |rt| {
                                         rt.color(palette.accent_secondary)
                                     });
                                 });
@@ -696,22 +690,17 @@ fn render_plan_warning_banner(
     if !has_warnings {
         if restart > 0 {
             sub_card_frame(palette).show(ui, |ui| {
-                let info = tr_text_lazy(
-                    lang,
-                    || {
-                        format!(
-                            "ℹ️ الخطة جاهزة للتطبيق. {} تعديل(ات) تتطلب إعادة تشغيل ويندوز.",
-                            restart
-                        )
-                    },
-                    || {
-                        format!(
-                            "ℹ️ Plan ready to apply. {} tweak(s) require a Windows restart.",
-                            restart
-                        )
-                    },
-                );
-                localized_colored_label(ui, palette.accent_secondary, &info);
+                let info = match lang {
+                    AppLang::Arabic => format!(
+                        "ℹ️ الخطة جاهزة للتطبيق. {} تعديل(ات) تتطلب إعادة تشغيل ويندوز.",
+                        restart
+                    ),
+                    AppLang::English => format!(
+                        "ℹ️ Plan ready to apply. {} tweak(s) require a Windows restart.",
+                        restart
+                    ),
+                };
+                localized_wrapped_label_styled(ui, &info, |rt| rt.color(palette.accent_secondary));
             });
         }
         return;
@@ -724,43 +713,33 @@ fn render_plan_warning_banner(
     };
 
     let banner_msg = if has_errors {
-        tr_text_lazy(
-            lang,
-            || {
-                format!(
-                    "⚠️ تحذير: تم رصد {} خيار غير مدعوم أو متعارض ({} غير قابل للتراجع، {} حساس، {} يتطلب إعادة تشغيل).",
-                    unsupported.max(plan.errors.len()),
-                    irreversible,
-                    sensitive,
-                    restart
-                )
-            },
-            || {
-                format!(
-                    "⚠️ Warning: {} unsupported or conflicting option(s) detected ({} irreversible, {} sensitive, {} require restart).",
-                    unsupported.max(plan.errors.len()),
-                    irreversible,
-                    sensitive,
-                    restart
-                )
-            },
-        )
+        match lang {
+            AppLang::Arabic => format!(
+                "⚠️ تحذير: تم رصد {} خيار غير مدعوم أو متعارض ({} غير قابل للتراجع، {} حساس، {} يتطلب إعادة تشغيل).",
+                unsupported.max(plan.errors.len()),
+                irreversible,
+                sensitive,
+                restart
+            ),
+            AppLang::English => format!(
+                "⚠️ Warning: {} unsupported or conflicting option(s) detected ({} irreversible, {} sensitive, {} require restart).",
+                unsupported.max(plan.errors.len()),
+                irreversible,
+                sensitive,
+                restart
+            ),
+        }
     } else {
-        tr_text_lazy(
-            lang,
-            || {
-                format!(
-                    "⚠️ تم تحديد {} تعديل(ات) غير قابلة للتراجع و {} تعديل(ات) حساسة. {} تعديل(ات) تتطلب إعادة تشغيل ويندوز.",
-                    irreversible, sensitive, restart
-                )
-            },
-            || {
-                format!(
-                    "⚠️ {} irreversible tweak(s) and {} sensitive tweak(s) selected. {} tweak(s) require a Windows restart.",
-                    irreversible, sensitive, restart
-                )
-            },
-        )
+        match lang {
+            AppLang::Arabic => format!(
+                "⚠️ تم تحديد {} تعديل(ات) غير قابلة للتراجع و {} تعديل(ات) حساسة. {} تعديل(ات) تتطلب إعادة تشغيل ويندوز.",
+                irreversible, sensitive, restart
+            ),
+            AppLang::English => format!(
+                "⚠️ {} irreversible tweak(s) and {} sensitive tweak(s) selected. {} tweak(s) require a Windows restart.",
+                irreversible, sensitive, restart
+            ),
+        }
     };
 
     egui::Frame::none()
@@ -769,7 +748,7 @@ fn render_plan_warning_banner(
         .rounding(egui::Rounding::same(8.0))
         .inner_margin(egui::Margin::symmetric(12.0, 9.0))
         .show(ui, |ui| {
-            localized_label_styled(ui, &banner_msg, true, |rt| rt.strong().color(text_color));
+            localized_wrapped_label_styled(ui, &banner_msg, |rt| rt.strong().color(text_color));
         });
 }
 
@@ -779,8 +758,6 @@ fn render_advisories_tab(
     lang: AppLang,
     palette: ModalPalette,
 ) {
-    let max_chars = ((ui.available_width() - 48.0) / 7.5).max(36.0) as usize;
-
     egui::ScrollArea::vertical()
         .id_salt("plan_advisories_scroll")
         .max_height(330.0)
@@ -796,8 +773,8 @@ fn render_advisories_tab(
                     localized_colored_label(ui, palette.error_text, &err_hdr);
                     ui.add_space(4.0);
                     for err in &plan.errors {
-                        let line = localize_plan_notice(lang, err, None, max_chars);
-                        localized_label_styled(ui, &line, true, |rt| rt.color(palette.error_text));
+                        let line = localize_plan_notice_raw(lang, err, None);
+                        localized_wrapped_label_styled(ui, line, |rt| rt.color(palette.error_text));
                     }
                 });
                 ui.add_space(8.0);
@@ -814,19 +791,13 @@ fn render_advisories_tab(
             }
 
             for item in &plan.items {
-                render_plan_item_card(ui, item, lang, palette, max_chars);
+                render_plan_item_card(ui, item, lang, palette);
                 ui.add_space(6.0);
             }
         });
 }
 
-fn render_plan_item_card(
-    ui: &mut egui::Ui,
-    item: &PlanItem,
-    lang: AppLang,
-    palette: ModalPalette,
-    max_chars: usize,
-) {
+fn render_plan_item_card(ui: &mut egui::Ui, item: &PlanItem, lang: AppLang, palette: ModalPalette) {
     let def = find_tweak(&item.key);
     sub_card_frame(palette).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -876,12 +847,12 @@ fn render_plan_item_card(
         });
 
         for reason in &item.reasons {
-            let txt = localize_plan_notice(lang, reason, def, max_chars);
-            localized_label_styled(ui, &txt, true, |rt| rt.size(12.0).color(palette.error_text));
+            let txt = localize_plan_notice_raw(lang, reason, def);
+            localized_wrapped_label_styled(ui, txt, |rt| rt.size(12.0).color(palette.error_text));
         }
         for adv in &item.advisories {
-            let txt = localize_plan_notice(lang, adv, def, max_chars);
-            localized_label_styled(ui, &txt, true, |rt| rt.size(12.0).color(palette.muted_text));
+            let txt = localize_plan_notice_raw(lang, adv, def);
+            localized_wrapped_label_styled(ui, txt, |rt| rt.size(12.0).color(palette.muted_text));
         }
     });
 }
@@ -899,12 +870,11 @@ fn render_diffs_tab(
         Some(Ok(r)) => r,
         Some(Err(err)) => {
             panel_card_frame(ui, palette).show(ui, |ui| {
-                let msg = tr_text_lazy(
-                    lang,
-                    || format!("تعذر حساب فروقات السجل: {}", err),
-                    || format!("Unable to compute registry diffs: {}", err),
-                );
-                localized_label_styled(ui, &msg, true, |rt| rt.color(palette.error_text));
+                let msg = match lang {
+                    AppLang::Arabic => format!("تعذر حساب فروقات السجل: {}", err),
+                    AppLang::English => format!("Unable to compute registry diffs: {}", err),
+                };
+                localized_wrapped_label_styled(ui, &msg, |rt| rt.color(palette.error_text));
             });
             return;
         }
@@ -1181,21 +1151,18 @@ fn render_restore_confirm_window(
                     egui::Frame::none()
                         .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                         .show(ui, |ui| {
-                            let max_chars = ((modal_width - 56.0) / 7.5).max(32.0) as usize;
-
                             egui::Frame::none()
                                 .fill(palette.warn_fill)
                                 .stroke(egui::Stroke::new(1.0, palette.warn_border))
                                 .rounding(egui::Rounding::same(8.0))
                                 .inner_margin(egui::Margin::symmetric(12.0, 9.0))
                                 .show(ui, |ui| {
-                                    let warn = tr_text_wrapped(
+                                    let warn = raw_text(
                                         lang,
                                         "⚠️ سيتم استرجاع جميع تعديلات السجل والخدمات المسجلة إلى قيمها الأصلية المحفوظة في اللقطات.",
                                         "⚠️ All recorded registry, service, and system tweaks will be reverted to their saved snapshot values.",
-                                        max_chars,
                                     );
-                                    localized_label_styled(ui, &warn, true, |rt| {
+                                    localized_wrapped_label_styled(ui, warn, |rt| {
                                         rt.strong().color(palette.warn_text)
                                     });
                                 });
@@ -1222,13 +1189,12 @@ fn render_restore_confirm_window(
                                         .wrap(),
                                     );
                                 } else {
-                                    let fallback = tr_text_wrapped(
+                                    let fallback = raw_text(
                                         lang,
                                         "لم تُحفظ لقطة جديدة في هذه الجلسة؛ سيستخدم الاسترجاع أحدث لقطة محفوظة في مجلد النسخ الاحتياطي.",
                                         "No new snapshot saved in this session; rollback will use the latest recorded snapshot in your backup folder.",
-                                        max_chars,
                                     );
-                                    localized_label_styled(ui, &fallback, true, |rt| {
+                                    localized_wrapped_label_styled(ui, fallback, |rt| {
                                         rt.color(palette.muted_text)
                                     });
                                 }
@@ -1236,21 +1202,19 @@ fn render_restore_confirm_window(
                                 ui.add_space(10.0);
 
                                 let daemon_notice = if state.daemon_running {
-                                    tr_text_wrapped(
+                                    raw_text(
                                         lang,
                                         "🛑 المحسّن التلقائي (Auto-Boost) يعمل حالياً في الخلفية وسيتم إيقافه تلقائياً قبل بدء الاسترجاع.",
                                         "🛑 Background Auto-Boost is currently running and will be stopped automatically before rollback begins.",
-                                        max_chars,
                                     )
                                 } else {
-                                    tr_text_wrapped(
+                                    raw_text(
                                         lang,
                                         "ℹ️ سيتم التأكد من إيقاف المحسّن التلقائي (Auto-Boost) في الخلفية قبل بدء عملية الاسترجاع.",
                                         "ℹ️ Background Auto-Boost will be stopped before rollback starts.",
-                                        max_chars,
                                     )
                                 };
-                                localized_wrapped_label(ui, &daemon_notice);
+                                localized_wrapped_label_styled(ui, daemon_notice, |rt| rt);
                             });
                         });
 
@@ -1269,9 +1233,9 @@ fn render_restore_confirm_window(
                                     let btn = egui::Button::new(
                                         egui::RichText::new(confirm_label.visual())
                                             .strong()
-                                            .color(palette.primary_btn_text),
+                                            .color(palette.warn_btn_text),
                                     )
-                                    .fill(palette.warn_border);
+                                    .fill(palette.warn_btn_fill);
                                     let r = ui.add(btn);
                                     a11y::set_accessible_name(
                                         ui.ctx(),

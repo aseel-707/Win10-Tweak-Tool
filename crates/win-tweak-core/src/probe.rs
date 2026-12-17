@@ -377,11 +377,10 @@ fn probe_power_tweak(
 fn probe_bcd_timerres(cache: &mut ProbeCache) -> TweakLiveState {
     match cache.bcd_dynamic_tick() {
         Ok(val_opt) => {
-            let matched = val_opt.as_deref().is_some_and(|v| {
-                v.eq_ignore_ascii_case("yes")
-                    || v.eq_ignore_ascii_case("true")
-                    || v.eq_ignore_ascii_case("on")
-            });
+            let matched = val_opt
+                .as_deref()
+                .and_then(crate::bcd::normalize_bcd_boolean)
+                == Some("yes");
             let entries = vec![TweakProbeEntry {
                 scope: "BCD".to_string(),
                 target: "disabledynamictick".to_string(),
