@@ -350,6 +350,8 @@ pub struct SnapshotSummary {
     pub options: Vec<String>,
     pub restored_keys: Vec<String>,
     pub pending_keys: Vec<String>,
+    #[serde(default)]
+    pub has_pending_ownerless: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -361,6 +363,16 @@ impl SnapshotSummary {
 
     pub fn supports_selective_restore(&self) -> bool {
         !self.is_corrupt() && self.version == Some(3)
+    }
+
+    pub fn can_restore_full(&self) -> bool {
+        !self.is_corrupt()
+            && self.status != "Restored"
+            && match self.version {
+                Some(2) => true,
+                Some(3) => self.has_pending_ownerless || !self.pending_keys.is_empty(),
+                _ => false,
+            }
     }
 }
 
@@ -605,7 +617,8 @@ impl Snapshot {
             || self.appx.values().any(|e| e.owners.is_empty())
             || self.tcp.as_ref().is_some_and(|e| e.owners.is_empty())
             || self.power.as_ref().is_some_and(|p| {
-                p.owners.is_empty() || p.settings.values().any(|e| e.owners.is_empty())
+                ((!p.scheme.is_empty() || !p.created_schemes.is_empty()) && p.owners.is_empty())
+                    || p.settings.values().any(|e| e.owners.is_empty())
             })
     }
 

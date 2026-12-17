@@ -638,6 +638,8 @@ impl Journal {
                         })
                         .cloned()
                         .collect();
+                    let has_pending_ownerless =
+                        snap.version == 3 && snap.status != "Restored" && snap.has_ownerless_entries();
                     summaries.push(SnapshotSummary {
                         filename,
                         path,
@@ -647,6 +649,7 @@ impl Journal {
                         options: snap.options,
                         restored_keys: snap.restored_keys,
                         pending_keys,
+                        has_pending_ownerless,
                         error: None,
                     });
                 }
@@ -660,6 +663,7 @@ impl Journal {
                         options: Vec::new(),
                         restored_keys: Vec::new(),
                         pending_keys: Vec::new(),
+                        has_pending_ownerless: false,
                         error: Some(e.to_string()),
                     });
                 }
