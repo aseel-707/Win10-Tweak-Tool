@@ -2013,6 +2013,53 @@ impl Journal {
         )
     }
 
+    // Only a known overlap may be skipped while restoring other options.
+    // A corrupt newer snapshot leaves the affected targets unknown.
+    fn check_tracked_restore_overlap(
+        snapshot: &Snapshot,
+        filename: &str,
+        keys: &[String],
+        tracked_newer: &[TrackedNewerSnapshot],
+    ) -> Result<Option<String>> {
+        for newer in tracked_newer {
+            if let TrackedNewerSnapshot::Corrupt {
+                filename: newer_name,
+                error,
+            } = newer
+            {
+                if newer_name.as_str() > filename {
+                    return Err(TweakError::Journal(format!(
+                        "Cannot evaluate rollback safety because newer snapshot {newer_name} is corrupt: {error}"
+                    )));
+                }
+            }
+        }
+
+        let selected = keys.iter().map(String::as_str).collect();
+        for newer in tracked_newer {
+            if let TrackedNewerSnapshot::Loaded {
+                filename: newer_name,
+                snapshot: newer_snapshot,
+            } = newer
+            {
+                if newer_name.as_str() > filename {
+                    match Self::check_newer_snapshot_overlap(
+                        snapshot,
+                        newer_snapshot,
+                        newer_name,
+                        keys,
+                        &selected,
+                    ) {
+                        Ok(()) => {}
+                        Err(TweakError::Journal(blocked)) => return Ok(Some(blocked)),
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn restore_snapshot_unlocked(
         &self,
         snapshot_path: &Path,
@@ -2044,34 +2091,10 @@ impl Journal {
         let selected_keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
 
         if let Some(tracked_newer) = newer_snapshots {
-            for newer in tracked_newer {
-                match newer {
-                    TrackedNewerSnapshot::Corrupt {
-                        filename: f_name,
-                        error,
-                    } => {
-                        if f_name.as_str() > filename {
-                            return Err(TweakError::Journal(format!(
-                                "Cannot evaluate rollback safety because newer snapshot {} is corrupt: {}",
-                                f_name, error
-                            )));
-                        }
-                    }
-                    TrackedNewerSnapshot::Loaded {
-                        filename: f_name,
-                        snapshot: newer_snap,
-                    } => {
-                        if f_name.as_str() > filename {
-                            Self::check_newer_snapshot_overlap(
-                                &snapshot,
-                                newer_snap,
-                                f_name,
-                                keys,
-                                &selected_keys,
-                            )?;
-                        }
-                    }
-                }
+            if let Some(blocked) =
+                Self::check_tracked_restore_overlap(&snapshot, filename, keys, tracked_newer)?
+            {
+                return Err(TweakError::Journal(blocked));
             }
         } else {
             for item in fs::read_dir(&self.snapshot_dir)? {
@@ -2615,7 +2638,7 @@ impl Journal {
                 .cloned()
                 .collect();
 
-            let selected: Vec<String> = if !keys.is_empty() {
+            let mut selected: Vec<String> = if !keys.is_empty() {
                 pending
                     .into_iter()
                     .filter(|o| remaining.contains(o))
@@ -2638,49 +2661,70 @@ impl Journal {
                 continue;
             }
 
-            let restore_keys: &[String] = if keys.is_empty()
-                && (snap.version != 3 || newer_snapshots.is_empty() || full_ownerless_restore)
-            {
+            let needs_full_restore = keys.is_empty()
+                && (snap.version != 3 || newer_snapshots.is_empty() || full_ownerless_restore);
+            if !newer_snapshots.is_empty() {
+                if needs_full_restore {
+                    if let Some(blocked) =
+                        Self::check_tracked_restore_overlap(&snap, &name, &[], &newer_snapshots)?
+                    {
+                        revert_errors.push(blocked);
+                        newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                            filename: name,
+                            snapshot: Box::new(snap),
+                        });
+                        continue;
+                    }
+                } else {
+                    let mut disjoint = Vec::with_capacity(selected.len());
+                    for key in selected {
+                        match Self::check_tracked_restore_overlap(
+                            &snap,
+                            &name,
+                            std::slice::from_ref(&key),
+                            &newer_snapshots,
+                        )? {
+                            Some(blocked) => revert_errors.push(format!("{key}: {blocked}")),
+                            None => disjoint.push(key),
+                        }
+                    }
+                    selected = disjoint;
+                    if selected.is_empty() {
+                        newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                            filename: name,
+                            snapshot: Box::new(snap),
+                        });
+                        continue;
+                    }
+                }
+            }
+
+            let restore_keys: &[String] = if needs_full_restore {
                 &[]
             } else {
                 &selected
             };
 
-            match self.restore_snapshot_unlocked(
+            let outcome = self.restore_snapshot_unlocked(
                 &path,
-                Some(snap.clone()),
+                Some(snap),
                 restore_keys,
                 startup_dir_override,
                 Some(&newer_snapshots),
-            ) {
-                Ok(outcome) => {
-                    if outcome.snapshot.status != "Restored" {
-                        newer_snapshots.push(TrackedNewerSnapshot::Loaded {
-                            filename: name,
-                            snapshot: Box::new(outcome.snapshot),
-                        });
-                    }
-                    let ownerless_restored =
-                        usize::from(full_ownerless_restore && outcome.errors.is_empty());
-                    restored_count += outcome.newly_restored_keys.len().max(ownerless_restored);
-                    remaining.retain(|k| !outcome.newly_restored_keys.contains(k));
-                    if !outcome.errors.is_empty() {
-                        revert_errors.extend(outcome.errors);
-                    }
-                    if !keys.is_empty() && remaining.is_empty() {
-                        break;
-                    }
-                }
-                Err(TweakError::Journal(msg)) => {
-                    if snap.status != "Restored" {
-                        newer_snapshots.push(TrackedNewerSnapshot::Loaded {
-                            filename: name,
-                            snapshot: Box::new(snap),
-                        });
-                    }
-                    revert_errors.push(msg);
-                }
-                Err(e) => return Err(e),
+            )?;
+            if outcome.snapshot.status != "Restored" {
+                newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                    filename: name,
+                    snapshot: Box::new(outcome.snapshot),
+                });
+            }
+            let ownerless_restored =
+                usize::from(full_ownerless_restore && outcome.errors.is_empty());
+            restored_count += outcome.newly_restored_keys.len().max(ownerless_restored);
+            remaining.retain(|k| !outcome.newly_restored_keys.contains(k));
+            revert_errors.extend(outcome.errors);
+            if !keys.is_empty() && remaining.is_empty() {
+                break;
             }
         }
 
@@ -3524,6 +3568,65 @@ mod power_rollback_tests {
             !wal_contents.trim().is_empty(),
             "WAL should contain the valid registry baseline record"
         );
+    }
+
+    #[test]
+    fn test_known_newer_dns_overlap_does_not_hide_disjoint_older_options() {
+        let dns = |owner: &str| crate::models::DnsSnapshotEntry {
+            interface_alias: "Test adapter".to_string(),
+            interface_guid: "11111111-1111-1111-1111-111111111111".to_string(),
+            address_family: "IPv4".to_string(),
+            automatic: true,
+            server_addresses: Vec::new(),
+            owners: vec![owner.to_string()],
+        };
+        let mut older = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["dns_old".to_string(), "unrelated".to_string()],
+            ..Default::default()
+        };
+        older.dns.insert("adapter".to_string(), dns("dns_old"));
+        let mut newer = Snapshot {
+            version: 3,
+            status: "PartiallyRestored".to_string(),
+            options: vec!["dns_new".to_string()],
+            ..Default::default()
+        };
+        newer.dns.insert("adapter".to_string(), dns("dns_new"));
+        let mut tracked = vec![TrackedNewerSnapshot::Loaded {
+            filename: "snapshot_002.json".to_string(),
+            snapshot: Box::new(newer),
+        }];
+        let filename = "snapshot_001.json";
+        assert!(Journal::check_tracked_restore_overlap(
+            &older,
+            filename,
+            &["dns_old".to_string()],
+            &tracked
+        )
+        .unwrap()
+        .is_some());
+        assert!(Journal::check_tracked_restore_overlap(
+            &older,
+            filename,
+            &["unrelated".to_string()],
+            &tracked
+        )
+        .unwrap()
+        .is_none());
+
+        tracked.push(TrackedNewerSnapshot::Corrupt {
+            filename: "snapshot_003.json".to_string(),
+            error: "unreadable fixture".to_string(),
+        });
+        assert!(Journal::check_tracked_restore_overlap(
+            &older,
+            filename,
+            &["dns_old".to_string()],
+            &tracked
+        )
+        .is_err());
     }
 
     #[test]
