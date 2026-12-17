@@ -880,14 +880,15 @@ mod tests {
 
         let _ = ctx.run(raw_input(vec![]), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let mut edit =
-                    render_localized_text_edit_singleline(ui, &mut value, &hint, 240.0);
+                let mut edit = render_localized_text_edit_singleline(ui, &mut value, &hint, 240.0);
                 assert_eq!(edit.galley.text(), original);
                 edit.response.request_focus();
-                edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(2),
-                )));
+                edit.state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(2),
+                    )));
                 edit.state.store(ctx, edit.response.id);
             });
         });
