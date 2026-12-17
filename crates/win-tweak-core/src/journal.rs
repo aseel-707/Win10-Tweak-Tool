@@ -969,14 +969,9 @@ impl Journal {
     }
 
     pub fn save_service_original_state(&self, name: &str) -> Result<()> {
+        crate::services::validate_service_write_target(name)?;
         if self.should_skip_capture() {
             return Ok(());
-        }
-        if !crate::is_valid_service_name(name) {
-            return Err(TweakError::Safety(format!(
-                "Invalid Windows service name: {:?}",
-                name
-            )));
         }
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
@@ -1048,6 +1043,13 @@ impl Journal {
     }
 
     pub fn set_service_startup(&self, name: &str, startup_type: u32) -> Result<()> {
+        crate::services::validate_service_write_target(name)?;
+        if !matches!(startup_type, 2..=4) {
+            return Err(TweakError::Safety(format!(
+                "Invalid service startup type {} for '{}' (expected 2=Auto, 3=Manual, or 4=Disabled)",
+                startup_type, name
+            )));
+        }
         if self.is_dry_run() {
             return Ok(());
         }

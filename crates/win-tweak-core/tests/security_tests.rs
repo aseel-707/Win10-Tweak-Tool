@@ -274,15 +274,94 @@ fn test_elevation_check_integrity() {
 
 #[test]
 fn test_services_handle_safety_on_invalid_service() {
-    // Non-existent service name
+    // Non-existent service name (also outside catalog allowlist)
     let non_existent_svc = "ThisServiceDoesNotExist_WinTweakSecurityAudit_99999";
 
-    // Attempting to configure or stop a non-existent service must return Err without leaking handles
+    // Attempting to configure a non-allowlisted service must fail with Safety before opening SCM
     let res_cfg = ServiceManager::set_service_startup(non_existent_svc, 4); // 4 = SERVICE_DISABLED
-    assert!(res_cfg.is_err());
+    assert!(
+        matches!(res_cfg, Err(TweakError::Safety(_))),
+        "Expected TweakError::Safety for non-allowlisted service, got: {res_cfg:?}"
+    );
 
+    // Attempting to stop a non-existent service must still return Err without leaking handles
     let res_stop = ServiceManager::stop_service(non_existent_svc);
     assert!(res_stop.is_err());
+}
+
+#[test]
+fn test_service_write_boundaries_reject_non_allowlisted_services() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let snap_path = journal.start_snapshot(&["services".to_string()]).unwrap();
+    journal.set_current_key(Some("services".to_string()));
+
+    let dry_journal = Journal::new(Some(tmp.path().join("dry_snapshots"))).unwrap();
+    dry_journal.set_dry_run(true);
+
+    for blocked in ["WinDefend", "EventLog", "LanmanServer", "Spooler"] {
+        assert!(
+            matches!(
+                ServiceManager::set_service_startup(blocked, 4),
+                Err(TweakError::Safety(_))
+            ),
+            "ServiceManager::set_service_startup must reject '{blocked}' with TweakError::Safety"
+        );
+        assert!(
+            matches!(
+                journal.save_service_original_state(blocked),
+                Err(TweakError::Safety(_))
+            ),
+            "Journal::save_service_original_state must reject '{blocked}' with TweakError::Safety"
+        );
+        assert!(
+            matches!(
+                journal.set_service_startup(blocked, 4),
+                Err(TweakError::Safety(_))
+            ),
+            "Journal::set_service_startup must reject '{blocked}' with TweakError::Safety"
+        );
+        assert!(
+            matches!(
+                dry_journal.set_service_startup(blocked, 4),
+                Err(TweakError::Safety(_))
+            ),
+            "Journal::set_service_startup (dry-run) must reject '{blocked}' with TweakError::Safety"
+        );
+    }
+
+    journal.complete_snapshot("Completed", &[]).unwrap();
+    let snap = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert!(
+        snap.services.is_empty(),
+        "Rejected non-allowlisted services must not be recorded in the snapshot"
+    );
+}
+
+#[test]
+fn test_journal_set_service_startup_dry_run_accepts_allowlisted_case_insensitively() {
+    let tmp = tempdir().unwrap();
+    let dry_journal = Journal::new(Some(tmp.path().join("dry_snapshots"))).unwrap();
+    dry_journal.set_dry_run(true);
+
+    for &svc in win_tweak_core::allowlist::ALLOWED_SERVICE_NAMES {
+        assert!(
+            dry_journal.set_service_startup(svc, 4).is_ok(),
+            "Allowlisted service '{svc}' must pass validation in dry-run mode"
+        );
+        assert!(
+            dry_journal
+                .set_service_startup(&svc.to_ascii_lowercase(), 3)
+                .is_ok(),
+            "Lowercase allowlisted service '{svc}' must pass validation in dry-run mode"
+        );
+        assert!(
+            dry_journal
+                .set_service_startup(&svc.to_ascii_uppercase(), 2)
+                .is_ok(),
+            "Uppercase allowlisted service '{svc}' must pass validation in dry-run mode"
+        );
+    }
 }
 
 // =========================================================================

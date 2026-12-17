@@ -428,7 +428,7 @@ fn test_journal_mutations_without_active_snapshot_rejected() {
     assert!(matches!(move_err, TweakError::Journal(_)));
 
     let svc_err = journal
-        .save_service_original_state("LanmanServer")
+        .save_service_original_state("DiagTrack")
         .unwrap_err();
     assert!(matches!(svc_err, TweakError::Journal(_)));
 
@@ -510,17 +510,18 @@ fn test_journal_save_service_original_state_nonexistent_service() {
 
     let snap_path = journal.start_snapshot(&["svc_test".to_string()]).unwrap();
     journal.set_current_key(Some("svc_test".to_string()));
-    journal.save_service_original_state(fake_svc).unwrap();
+    let err = journal.save_service_original_state(fake_svc).unwrap_err();
+    assert!(
+        matches!(err, TweakError::Safety(_)),
+        "Non-allowlisted service must be rejected with TweakError::Safety, got: {err:?}"
+    );
     journal.complete_snapshot("Completed", &[]).unwrap();
 
     let snap = Journal::read_json_snapshot(&snap_path).unwrap();
-    let entry = snap
-        .find_service_entry(fake_svc)
-        .expect("Non-existent service entry must be recorded");
-    assert_eq!(entry.start_mode, "Unknown");
-    assert_eq!(entry.status, "NotFound");
-    assert!(!entry.has_delayed_auto_start);
-    assert_eq!(entry.owners, vec!["svc_test"]);
+    assert!(
+        snap.find_service_entry(fake_svc).is_none(),
+        "Rejected non-allowlisted service must not be recorded in snapshot"
+    );
 }
 
 // =========================================================================
