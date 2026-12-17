@@ -3,7 +3,7 @@ mod tests {
     use eframe::egui;
     use std::time::{Duration, Instant};
     use win_tweak_gui::bidi::{shape_arabic, shape_arabic_wrapped};
-    use win_tweak_gui::{ActiveTab, AppLang, TweakToolApp};
+    use win_tweak_gui::{is_compact_viewport, ActiveTab, AppLang, TweakToolApp};
 
     #[test]
     fn test_arabic_reshaping_and_bidi() {
@@ -348,12 +348,14 @@ mod tests {
         ];
         let scales = [1.0_f32, 1.25_f32, 1.5_f32, 2.0_f32];
         let ar_gaming = shape_arabic("الألعاب");
+        let mut was_compact = false;
 
         for (w, h) in viewports {
             for scale in scales {
                 let ctx = egui::Context::default();
                 ctx.set_pixels_per_point(scale);
                 let logical_size = egui::vec2(w / scale, h / scale);
+                let is_compact = is_compact_viewport(logical_size);
                 let raw_input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical_size)),
                     ..Default::default()
@@ -362,6 +364,21 @@ mod tests {
                 // Arabic RTL: sidebar sits on right edge
                 app.set_lang(AppLang::Arabic);
                 let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                if is_compact {
+                    if !was_compact {
+                        assert!(
+                            !app.is_sidebar_open(),
+                            "Compact viewport must auto-collapse sidebar on entry at {}x{} @ {}x",
+                            w,
+                            h,
+                            scale
+                        );
+                    }
+                    // Explicitly open the sidebar in compact mode to verify RTL/LTR edge docking
+                    app.set_sidebar_open(true);
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                }
+                was_compact = is_compact;
                 let out_ar = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
                 assert!(!out_ar.shapes.is_empty());
                 if logical_size.x >= 500.0 {
