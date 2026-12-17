@@ -3588,6 +3588,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "unicode-bidi",
+ "unicode-segmentation",
  "win-tweak-core",
 ]
 

@@ -15,9 +15,9 @@ use crate::widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_colored_label, localized_label_styled, localized_label_with_icon_styled,
     localized_strong, localized_tab_with_icon, localized_text_edit_singleline,
-    localized_wrapped_label,
+    localized_wrapped_label, localized_wrapped_label_styled,
 };
-use crate::{raw_text, tr_text, tr_text_lazy, tr_text_wrapped, AppLang, AppTheme};
+use crate::{raw_text, tr_text, tr_text_lazy, AppLang, AppTheme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReviewModalTab {
@@ -232,14 +232,13 @@ fn format_diff_value(value: &impl std::fmt::Display) -> String {
     }
 }
 
-fn localize_plan_notice(
+fn localize_plan_notice_raw<'a>(
     lang: AppLang,
-    raw: &str,
-    def: Option<&TweakDefinition>,
-    max_chars: usize,
-) -> LocalizedText {
+    raw: &'a str,
+    def: Option<&'a TweakDefinition>,
+) -> &'a str {
     if lang == AppLang::English {
-        return LocalizedText::plain(raw);
+        return raw;
     }
     if let Some(ar) = def.and_then(|d| {
         if d.advisory_en == Some(raw) {
@@ -248,9 +247,9 @@ fn localize_plan_notice(
             None
         }
     }) {
-        return tr_text_wrapped(lang, ar, raw, max_chars);
+        return ar;
     }
-    let translated = match raw {
+    match raw {
         "This action cannot be fully undone by a configuration snapshot." => {
             "لا يمكن التراجع عن هذا الإجراء بالكامل عبر لقطة الإعدادات."
         }
@@ -272,8 +271,7 @@ fn localize_plan_notice(
         }
         "Requires a running GUI session." => "يتطلب تشغيل الواجهة الرسومية للعمل.",
         _ => raw,
-    };
-    tr_text_wrapped(lang, translated, raw, max_chars)
+    }
 }
 
 pub(crate) fn plan_warning_summary(plan: &TweakPlan) -> (usize, usize, usize, usize) {
@@ -338,6 +336,7 @@ pub(crate) fn render_pending_restart_banner(
                 .show(ui, |ui| {
                     let rtl = lang.is_rtl();
                     layout::horizontal_dir(ui, rtl, |ui| {
+                        let heading_max_w = (ui.available_width() - 96.0).max(120.0);
                         let heading = tr_text_lazy(
                             lang,
                             || {
@@ -353,16 +352,19 @@ pub(crate) fn render_pending_restart_banner(
                                 )
                             },
                         );
-                        localized_label_with_icon_styled(
-                            ui,
-                            VectorIcon::Refresh,
-                            rtl,
-                            14.0,
-                            palette.warn_text,
-                            &heading,
-                            true,
-                            |rt| rt.strong().color(palette.warn_text),
-                        );
+                        ui.scope(|ui| {
+                            ui.set_max_width(heading_max_w);
+                            localized_label_with_icon_styled(
+                                ui,
+                                VectorIcon::Refresh,
+                                rtl,
+                                14.0,
+                                palette.warn_text,
+                                &heading,
+                                true,
+                                |rt| rt.strong().color(palette.warn_text),
+                            );
+                        });
 
                         layout::trailing_controls_row(ui, rtl, |ui| {
                             let dismiss_label = tr_text(lang, "تجاهل", "Dismiss");
@@ -387,9 +389,7 @@ pub(crate) fn render_pending_restart_banner(
                         })
                         .collect();
                     let list_str = names.join(" • ");
-                    let max_chars = ((ui.available_width() - 24.0) / 7.5).max(36.0) as usize;
-                    let list_text = tr_text_wrapped(lang, &list_str, &list_str, max_chars);
-                    localized_label_styled(ui, &list_text, true, |rt| {
+                    localized_wrapped_label_styled(ui, &list_str, |rt| {
                         rt.size(12.0).color(palette.muted_text)
                     });
                 });
@@ -543,12 +543,12 @@ fn render_plan_review_window(
                                 ui.vertical_centered(|ui| {
                                     ui.spinner();
                                     ui.add_space(10.0);
-                                    let loading_msg = tr_text(
+                                    let loading_msg = raw_text(
                                         lang,
                                         "جارٍ تحليل خطة التنفيذ وفحص فروقات السجل (Dry-Run)...",
                                         "Analyzing execution plan and computing dry-run registry diffs...",
                                     );
-                                    localized_label_styled(ui, &loading_msg, true, |rt| {
+                                    localized_wrapped_label_styled(ui, loading_msg, |rt| {
                                         rt.color(palette.accent_secondary)
                                     });
                                 });
@@ -876,8 +876,6 @@ fn render_advisories_tab(
     lang: AppLang,
     palette: ModalPalette,
 ) {
-    let max_chars = ((ui.available_width() - 48.0) / 7.5).max(36.0) as usize;
-
     egui::ScrollArea::vertical()
         .id_salt("plan_advisories_scroll")
         .max_height(330.0)
@@ -898,8 +896,8 @@ fn render_advisories_tab(
                     );
                     ui.add_space(4.0);
                     for err in &plan.errors {
-                        let line = localize_plan_notice(lang, err, None, max_chars);
-                        localized_label_styled(ui, &line, true, |rt| rt.color(palette.error_text));
+                        let line = localize_plan_notice_raw(lang, err, None);
+                        localized_wrapped_label_styled(ui, line, |rt| rt.color(palette.error_text));
                     }
                 });
                 ui.add_space(8.0);
@@ -916,19 +914,13 @@ fn render_advisories_tab(
             }
 
             for item in &plan.items {
-                render_plan_item_card(ui, item, lang, palette, max_chars);
+                render_plan_item_card(ui, item, lang, palette);
                 ui.add_space(6.0);
             }
         });
 }
 
-fn render_plan_item_card(
-    ui: &mut egui::Ui,
-    item: &PlanItem,
-    lang: AppLang,
-    palette: ModalPalette,
-    max_chars: usize,
-) {
+fn render_plan_item_card(ui: &mut egui::Ui, item: &PlanItem, lang: AppLang, palette: ModalPalette) {
     let def = find_tweak(&item.key);
     sub_card_frame(palette).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -983,12 +975,12 @@ fn render_plan_item_card(
         });
 
         for reason in &item.reasons {
-            let txt = localize_plan_notice(lang, reason, def, max_chars);
-            localized_label_styled(ui, &txt, true, |rt| rt.size(12.0).color(palette.error_text));
+            let txt = localize_plan_notice_raw(lang, reason, def);
+            localized_wrapped_label_styled(ui, txt, |rt| rt.size(12.0).color(palette.error_text));
         }
         for adv in &item.advisories {
-            let txt = localize_plan_notice(lang, adv, def, max_chars);
-            localized_label_styled(ui, &txt, true, |rt| rt.size(12.0).color(palette.muted_text));
+            let txt = localize_plan_notice_raw(lang, adv, def);
+            localized_wrapped_label_styled(ui, txt, |rt| rt.size(12.0).color(palette.muted_text));
         }
     });
 }
@@ -1006,12 +998,11 @@ fn render_diffs_tab(
         Some(Ok(r)) => r,
         Some(Err(err)) => {
             panel_card_frame(ui, palette).show(ui, |ui| {
-                let msg = tr_text_lazy(
-                    lang,
-                    || format!("تعذر حساب فروقات السجل: {}", err),
-                    || format!("Unable to compute registry diffs: {}", err),
-                );
-                localized_label_styled(ui, &msg, true, |rt| rt.color(palette.error_text));
+                let msg = match lang {
+                    AppLang::Arabic => format!("تعذر حساب فروقات السجل: {}", err),
+                    AppLang::English => format!("Unable to compute registry diffs: {}", err),
+                };
+                localized_wrapped_label_styled(ui, &msg, |rt| rt.color(palette.error_text));
             });
             return;
         }
@@ -1385,15 +1376,13 @@ fn render_action_confirm_window(
                     egui::Frame::none()
                         .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                         .show(ui, |ui| {
-                            let max_chars = ((modal_width - 56.0) / 7.5).max(32.0) as usize;
-
                             egui::Frame::none()
                                 .fill(palette.warn_fill)
                                 .stroke(egui::Stroke::new(1.0, palette.warn_border))
                                 .rounding(egui::Rounding::same(8.0))
                                 .inner_margin(egui::Margin::symmetric(12.0, 9.0))
                                 .show(ui, |ui| {
-                                    let warn = tr_text_wrapped(lang, warn_ar, warn_en, max_chars);
+                                    let warn = tr_text(lang, warn_ar, warn_en);
                                     localized_label_with_icon_styled(
                                         ui,
                                         VectorIcon::Warning,
@@ -1439,13 +1428,12 @@ fn render_action_confirm_window(
                                                 .wrap(),
                                             );
                                         } else {
-                                            let fallback = tr_text_wrapped(
+                                            let fallback = raw_text(
                                                 lang,
                                                 "لم تُحفظ لقطة جديدة في هذه الجلسة؛ سيستخدم الاسترجاع أحدث لقطة محفوظة في مجلد النسخ الاحتياطي.",
                                                 "No new snapshot saved in this session; rollback will use the latest recorded snapshot in your backup folder.",
-                                                max_chars,
                                             );
-                                            localized_label_styled(ui, &fallback, true, |rt| {
+                                            localized_wrapped_label_styled(ui, fallback, |rt| {
                                                 rt.color(palette.muted_text)
                                             });
                                         }
@@ -1546,13 +1534,12 @@ fn render_action_confirm_window(
                                         );
                                         localized_strong(ui, &scope_hdr);
                                         ui.add_space(4.0);
-                                        let scope_desc = tr_text_wrapped(
+                                        let scope_desc = raw_text(
                                             lang,
                                             "سيتم تنفيذ أمر WinGet لترقية كافة الحزم والتطبيقات المثبتة التي يتوفر لها إصدار أحدث.",
                                             "Executes WinGet upgrade across all installed packages that have newer official versions available.",
-                                            max_chars,
                                         );
-                                        localized_label_styled(ui, &scope_desc, true, |rt| {
+                                        localized_wrapped_label_styled(ui, scope_desc, |rt| {
                                             rt.color(palette.muted_text)
                                         });
                                     }
@@ -1586,8 +1573,8 @@ fn render_action_confirm_window(
                                                 "Protected Windows system files and OS image via trusted System32 sfc.exe and dism.exe.",
                                             ),
                                         };
-                                        let scope_desc = tr_text_wrapped(lang, ar, en, max_chars);
-                                        localized_label_styled(ui, &scope_desc, true, |rt| {
+                                        let scope_desc = raw_text(lang, ar, en);
+                                        localized_wrapped_label_styled(ui, scope_desc, |rt| {
                                             rt.color(palette.muted_text)
                                         });
                                     }
@@ -1600,22 +1587,20 @@ fn render_action_confirm_window(
                                             (
                                                 VectorIcon::Stop,
                                                 palette.warn_text,
-                                                tr_text_wrapped(
+                                                tr_text(
                                                     lang,
                                                     "المحسّن التلقائي (Auto-Boost) يعمل حالياً في الخلفية وسيتم إيقافه تلقائياً قبل بدء الاسترجاع.",
                                                     "Background Auto-Boost is currently running and will be stopped automatically before rollback begins.",
-                                                    max_chars,
                                                 ),
                                             )
                                         } else {
                                             (
                                                 VectorIcon::Info,
                                                 palette.accent_secondary,
-                                                tr_text_wrapped(
+                                                tr_text(
                                                     lang,
                                                     "سيتم التأكد من إيقاف المحسّن التلقائي (Auto-Boost) في الخلفية قبل بدء عملية الاسترجاع.",
                                                     "Background Auto-Boost will be stopped before rollback starts.",
-                                                    max_chars,
                                                 ),
                                             )
                                         };

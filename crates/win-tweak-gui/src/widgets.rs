@@ -3,7 +3,7 @@
 
 use eframe::egui;
 
-use crate::bidi::LocalizedText;
+use crate::bidi::{needs_arabic_shaping, shape_arabic_wrapped_for_fonts, LocalizedText};
 use crate::icons::{inline_icon, paint_icon, VectorIcon};
 
 /// Sets the BCP-47 language tag (e.g. `"ar"` or `"en"`) on the root AccessKit node
@@ -65,10 +65,14 @@ pub fn localized_button_styled(
     style: impl FnOnce(egui::RichText) -> egui::RichText,
 ) -> egui::Response {
     let rich = style(egui::RichText::new(text.visual()));
+    let mut button = egui::Button::new(rich);
+    if needs_arabic_shaping(text.logical()) {
+        button = button.wrap_mode(egui::TextWrapMode::Extend);
+    }
     let response = if enabled {
-        ui.add(egui::Button::new(rich))
+        ui.add(button)
     } else {
-        ui.add_enabled(false, egui::Button::new(rich))
+        ui.add_enabled(false, button)
     };
     apply_logical_accessibility_and_copy(
         ui,
@@ -112,7 +116,25 @@ pub fn localized_checkbox_with_description(
     description: Option<&str>,
 ) -> egui::Response {
     let rtl = crate::layout::is_rtl(ui.ctx());
-    let response = crate::layout::directional_checkbox(ui, enabled, checked, text.visual(), rtl);
+    let response = if needs_arabic_shaping(text.logical()) {
+        let prev_wrap_mode = ui.style().wrap_mode;
+        let visual = if ui.wrap_mode() == egui::TextWrapMode::Wrap {
+            let font_id = egui::TextStyle::Button.resolve(ui.style());
+            let wrap_width =
+                ui.available_width() - (ui.spacing().icon_width + ui.spacing().icon_spacing);
+            ui.fonts(|fonts| {
+                shape_arabic_wrapped_for_fonts(text.logical(), fonts, &font_id, wrap_width)
+            })
+        } else {
+            text.visual().to_owned()
+        };
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        let resp = crate::layout::directional_checkbox(ui, enabled, checked, &visual, rtl);
+        ui.style_mut().wrap_mode = prev_wrap_mode;
+        resp
+    } else {
+        crate::layout::directional_checkbox(ui, enabled, checked, text.visual(), rtl)
+    };
     apply_logical_accessibility_and_copy(
         ui,
         &response,
@@ -131,10 +153,39 @@ pub fn localized_checkbox_with_description(
     response
 }
 
+fn selectable_label_localized(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: &LocalizedText,
+) -> egui::Response {
+    if needs_arabic_shaping(text.logical()) {
+        let prev_wrap_mode = ui.style().wrap_mode;
+        let visual = if ui.wrap_mode() == egui::TextWrapMode::Wrap {
+            let font_id = egui::TextStyle::Button.resolve(ui.style());
+            let wrap_width = ui.available_width() - 2.0 * ui.spacing().button_padding.x;
+            ui.fonts(|fonts| {
+                shape_arabic_wrapped_for_fonts(text.logical(), fonts, &font_id, wrap_width)
+            })
+        } else {
+            text.visual().to_owned()
+        };
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        let response = ui.selectable_label(selected, visual);
+        ui.style_mut().wrap_mode = prev_wrap_mode;
+        response
+    } else {
+        ui.selectable_label(selected, text.visual())
+    }
+}
+
 /// Renders a category navigation tab with `Role::Tab`, explicit `selected` state,
 /// `text.visual` for rendering, and `text.logical` for AccessKit and clipboard copy.
+///
+/// For Arabic text in wrapping containers (such as the resizable sidebar), measures and wraps
+/// logical lines with `egui::Fonts` and disables `egui` LTR re-wrapping so shaped Arabic
+/// never inverts or splits unexpectedly across font metrics.
 pub fn localized_tab(ui: &mut egui::Ui, selected: bool, text: &LocalizedText) -> egui::Response {
-    let response = ui.selectable_label(selected, text.visual());
+    let response = selectable_label_localized(ui, selected, text);
     apply_logical_accessibility_and_copy(
         ui,
         &response,
@@ -164,10 +215,18 @@ pub fn localized_tab_with_icon(
     let icon_gap = 6.0_f32;
     let wrap_width =
         (ui.available_width() - button_padding.x * 2.0 - icon_size - icon_gap).max(40.0);
-    let widget_text = egui::WidgetText::from(text.visual());
-    let galley = widget_text.into_galley(
+    let (visual_text, wrap_mode) = if needs_arabic_shaping(text.logical()) {
+        let font_id = egui::TextStyle::Button.resolve(ui.style());
+        let wrapped = ui.fonts(|fonts| {
+            shape_arabic_wrapped_for_fonts(text.logical(), fonts, &font_id, wrap_width)
+        });
+        (wrapped, egui::TextWrapMode::Extend)
+    } else {
+        (text.visual().to_owned(), egui::TextWrapMode::Wrap)
+    };
+    let galley = egui::WidgetText::from(visual_text).into_galley(
         ui,
-        Some(egui::TextWrapMode::Wrap),
+        Some(wrap_mode),
         wrap_width,
         egui::TextStyle::Button,
     );
@@ -362,16 +421,23 @@ pub fn localized_label_with_icon_styled(
     icon_color: egui::Color32,
     text: &LocalizedText,
     wrap: bool,
-    style: impl FnOnce(egui::RichText) -> egui::RichText,
+    style: impl Fn(egui::RichText) -> egui::RichText,
 ) -> egui::Response {
+    let render_label = |ui: &mut egui::Ui| {
+        if wrap && needs_arabic_shaping(text.logical()) {
+            localized_wrapped_label_styled(ui, text.logical(), &style)
+        } else {
+            localized_label_styled(ui, text, wrap, &style)
+        }
+    };
     ui.horizontal(|ui| {
         if is_rtl {
-            let r = localized_label_styled(ui, text, wrap, style);
+            let r = render_label(ui);
             inline_icon(ui, icon, icon_size, icon_color);
             r
         } else {
             inline_icon(ui, icon, icon_size, icon_color);
-            localized_label_styled(ui, text, wrap, style)
+            render_label(ui)
         }
     })
     .inner
@@ -384,7 +450,7 @@ pub fn localized_selectable_label(
     selected: bool,
     text: &LocalizedText,
 ) -> egui::Response {
-    let response = ui.selectable_label(selected, text.visual());
+    let response = selectable_label_localized(ui, selected, text);
     apply_logical_accessibility_and_copy(
         ui,
         &response,
@@ -448,9 +514,61 @@ pub fn localized_colored_label(
     localized_label_styled(ui, text, false, |rt| rt.color(color))
 }
 
+fn resolve_rich_text_font_id(
+    ui: &egui::Ui,
+    style: &impl Fn(egui::RichText) -> egui::RichText,
+) -> egui::FontId {
+    let galley = egui::WidgetText::from(style(egui::RichText::new(" "))).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    galley
+        .job
+        .sections
+        .first()
+        .map(|s| s.format.font_id.clone())
+        .unwrap_or_else(|| egui::TextStyle::Body.resolve(ui.style()))
+}
+
+/// Renders a styled multi-line label from raw logical Unicode text.
+///
+/// For Arabic text, measures and wraps logical lines against `ui.available_width()` using
+/// `egui::Fonts` for the resolved `FontId`, runs single-pass shaping, and disables `egui`
+/// LTR re-wrapping (`wrap = false` / `label.extend()`) so lines never invert.
+/// For English and other non-Arabic text, preserves native `egui` word wrapping (`wrap = true`).
+/// Always exposes unshaped logical Unicode to AccessKit and clipboard copy actions.
+pub fn localized_wrapped_label_styled(
+    ui: &mut egui::Ui,
+    logical_text: &str,
+    style: impl Fn(egui::RichText) -> egui::RichText,
+) -> egui::Response {
+    if needs_arabic_shaping(logical_text) {
+        let font_id = resolve_rich_text_font_id(ui, &style);
+        let available_width = ui.available_width();
+        let visual = ui.fonts(|fonts| {
+            shape_arabic_wrapped_for_fonts(logical_text, fonts, &font_id, available_width)
+        });
+        let localized = LocalizedText::new(visual, logical_text);
+        localized_label_styled(ui, &localized, false, style)
+    } else {
+        let localized = LocalizedText::plain(logical_text);
+        localized_label_styled(ui, &localized, true, style)
+    }
+}
+
 /// Renders a wrapped label displaying `text.visual` with logical AccessKit/clipboard text.
+///
+/// When `text.logical()` contains Arabic text requiring shaping, re-wraps from logical Unicode
+/// using `egui::Fonts` metrics and disables `egui` LTR re-wrapping to prevent line-order inversion
+/// and double shaping. Non-Arabic text keeps native `egui` wrapping.
 pub fn localized_wrapped_label(ui: &mut egui::Ui, text: &LocalizedText) -> egui::Response {
-    localized_label_styled(ui, text, true, |rt| rt)
+    if needs_arabic_shaping(text.logical()) {
+        localized_wrapped_label_styled(ui, text.logical(), |rt| rt)
+    } else {
+        localized_label_styled(ui, text, true, |rt| rt)
+    }
 }
 
 /// Minimum hit-target size required by WCAG 2.2 SC 2.5.8 Target Size (Minimum).
@@ -459,7 +577,11 @@ pub const MIN_TARGET_SIZE: egui::Vec2 = egui::vec2(24.0, 24.0);
 /// Renders an icon button enforcing at least a 24x24 logical pixel hit target
 /// (`MIN_TARGET_SIZE`) while exposing `text.logical` to AccessKit and clipboard actions.
 pub fn localized_icon_button(ui: &mut egui::Ui, text: &LocalizedText) -> egui::Response {
-    let response = ui.add(egui::Button::new(text.visual()).min_size(MIN_TARGET_SIZE));
+    let mut button = egui::Button::new(text.visual()).min_size(MIN_TARGET_SIZE);
+    if needs_arabic_shaping(text.logical()) {
+        button = button.wrap_mode(egui::TextWrapMode::Extend);
+    }
+    let response = ui.add(button);
     apply_logical_accessibility_and_copy(
         ui,
         &response,
@@ -843,6 +965,245 @@ mod tests {
                 .intersects(badge_shape.visual_bounding_rect().shrink(1.0)),
             "Wrapped badge must not overlap controls on the preceding row"
         );
+    }
+
+    #[test]
+    fn test_localized_wrapped_label_styled_disables_arabic_ltr_rewrap_and_preserves_a11y_copy() {
+        let ar_banner = "⚠️ تحذير: تم رصد 2 خيار غير مدعوم أو متعارض (Testsigning) و 3 تعديلات حساسة (EAC, Vanguard) تتطلب إعادة تشغيل ويندوز.";
+        let en_banner = "⚠️ Warning: 2 unsupported or conflicting options detected (Testsigning) and 3 sensitive tweaks (EAC, Vanguard) require a Windows restart.";
+
+        let resolutions = [
+            (1024.0_f32, 768.0_f32),
+            (1280.0, 720.0),
+            (1366.0, 768.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+        ];
+        let scales = [1.0_f32, 1.25, 1.5, 2.0];
+
+        fn collect_text_shapes<'a>(
+            shape: &'a egui::Shape,
+            out: &mut Vec<&'a egui::epaint::TextShape>,
+        ) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_text_shapes(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for &(phys_w, phys_h) in &resolutions {
+            for &scale in &scales {
+                let logical_w = phys_w / scale;
+                let logical_h = phys_h / scale;
+                let card_w = (logical_w * 0.45).clamp(240.0, 520.0);
+
+                for (lang, text, is_arabic) in [("ar", ar_banner, true), ("en", en_banner, false)] {
+                    let ctx = egui::Context::default();
+                    ctx.enable_accesskit();
+
+                    let mut raw_input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(logical_w, logical_h),
+                        )),
+                        ..Default::default()
+                    };
+                    raw_input
+                        .viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default()
+                        .native_pixels_per_point = Some(scale);
+
+                    let mut label_rect = egui::Rect::NOTHING;
+                    let out = ctx.run(raw_input.clone(), |ctx| {
+                        set_root_language(ctx, lang);
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.allocate_ui(egui::vec2(card_w, logical_h - 32.0), |ui| {
+                                let resp = localized_wrapped_label_styled(ui, text, |rt| {
+                                    rt.strong().color(egui::Color32::YELLOW)
+                                });
+                                label_rect = resp.rect;
+                            });
+                        });
+                    });
+
+                    let mut text_shapes = Vec::new();
+                    for clipped in &out.shapes {
+                        collect_text_shapes(&clipped.shape, &mut text_shapes);
+                    }
+                    let ts = text_shapes
+                        .first()
+                        .expect("Wrapped label must emit a TextShape");
+
+                    // Must not overflow container width
+                    assert!(
+                        ts.galley.size().x <= card_w + 2.0,
+                        "lang={} {}x{}@{}x card_w={:.1}: galley width {:.1} exceeded container",
+                        lang,
+                        phys_w,
+                        phys_h,
+                        scale,
+                        card_w,
+                        ts.galley.size().x
+                    );
+
+                    if is_arabic {
+                        // Crucial invariant: egui must NOT re-wrap shaped Arabic lines!
+                        let explicit_lines = ts.galley.text().split('\n').count();
+                        assert_eq!(
+                            ts.galley.rows.len(),
+                            explicit_lines,
+                            "lang=ar {}x{}@{}x: egui re-wrapped shaped Arabic ({} rows vs {} explicit lines)",
+                            phys_w,
+                            phys_h,
+                            scale,
+                            ts.galley.rows.len(),
+                            explicit_lines
+                        );
+
+                        // Top-to-bottom logical reading order: Testsigning must appear before or on same line as EAC, Vanguard
+                        let rendered_lines: Vec<&str> = ts.galley.text().lines().collect();
+                        let ts_idx = rendered_lines
+                            .iter()
+                            .position(|l| l.contains("Testsigning"))
+                            .expect("Testsigning must appear in rendered Arabic lines");
+                        let eac_idx = rendered_lines
+                            .iter()
+                            .position(|l| l.contains("EAC, Vanguard"))
+                            .expect("EAC, Vanguard must appear in rendered Arabic lines");
+                        assert!(
+                            ts_idx <= eac_idx,
+                            "Arabic lines inverted at {}x{}@{}x: Testsigning on line {}, EAC on line {}",
+                            phys_w,
+                            phys_h,
+                            scale,
+                            ts_idx,
+                            eac_idx
+                        );
+                    }
+
+                    // AccessKit node must expose clean logical Unicode without Presentation Forms
+                    let update = out
+                        .platform_output
+                        .accesskit_update
+                        .expect("AccessKit update must be emitted");
+                    let has_logical = update.nodes.iter().any(|(_, n)| n.name() == Some(text));
+                    assert!(
+                        has_logical,
+                        "AccessKit must expose logical Unicode for lang={}",
+                        lang
+                    );
+                    for (_, node) in &update.nodes {
+                        if let Some(name) = node.name() {
+                            assert!(
+                                !crate::a11y::contains_arabic_presentation_forms(name),
+                                "AccessKit node leaked presentation forms: {:?}",
+                                name
+                            );
+                        }
+                    }
+
+                    // Clipboard copy on hover must return logical Unicode without Presentation Forms
+                    let mut copy_input = raw_input;
+                    copy_input.events = vec![
+                        egui::Event::PointerMoved(label_rect.center()),
+                        egui::Event::Copy,
+                    ];
+                    let copy_out = ctx.run(copy_input, |ctx| {
+                        set_root_language(ctx, lang);
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.allocate_ui(egui::vec2(card_w, logical_h - 32.0), |ui| {
+                                localized_wrapped_label_styled(ui, text, |rt| {
+                                    rt.strong().color(egui::Color32::YELLOW)
+                                });
+                            });
+                        });
+                    });
+                    assert_eq!(copy_out.platform_output.copied_text, text);
+                    assert!(!crate::a11y::contains_arabic_presentation_forms(
+                        &copy_out.platform_output.copied_text
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_localized_tab_wraps_arabic_with_fonts_and_disables_ltr_rewrap() {
+        let logical_tab = "🛡️ الأمان والخصوصية (2)";
+        let tab_text = LocalizedText::shaped(logical_tab);
+
+        fn collect_text_shapes<'a>(
+            shape: &'a egui::Shape,
+            out: &mut Vec<&'a egui::epaint::TextShape>,
+        ) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_text_shapes(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for sidebar_w in [96.0_f32, 130.0, 180.0, 235.0] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 768.0),
+                )),
+                ..Default::default()
+            };
+
+            let out = ctx.run(raw_input, |ctx| {
+                set_root_language(ctx, "ar");
+                egui::SidePanel::left("test_tabs_panel")
+                    .exact_width(sidebar_w)
+                    .show(ctx, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                        localized_tab(ui, true, &tab_text);
+                    });
+            });
+
+            let mut text_shapes = Vec::new();
+            for clipped in &out.shapes {
+                collect_text_shapes(&clipped.shape, &mut text_shapes);
+            }
+            let ts = text_shapes
+                .first()
+                .expect("localized_tab must emit a TextShape");
+            let explicit_lines = ts.galley.text().split('\n').count();
+            assert_eq!(
+                ts.galley.rows.len(),
+                explicit_lines,
+                "sidebar_w={:.1}: egui LTR re-wrapped shaped Arabic tab ({} rows vs {} explicit lines): {:?}",
+                sidebar_w,
+                ts.galley.rows.len(),
+                explicit_lines,
+                ts.galley.text()
+            );
+
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit update must be emitted");
+            assert!(
+                update.nodes.iter().any(|(_, n)| {
+                    n.role() == egui::accesskit::Role::Tab && n.name() == Some(logical_tab)
+                }),
+                "sidebar_w={:.1}: AccessKit tab node must expose logical Arabic",
+                sidebar_w
+            );
+        }
     }
 
     #[test]
