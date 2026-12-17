@@ -320,6 +320,7 @@ fn dry_run_restore_does_not_write_snapshot_or_create_a_lock() {
     journal.set_dry_run(true);
     let path = snap_dir.join("snapshot_preview.json");
     let snapshot = Snapshot {
+        status: "Completed".into(),
         options: vec!["preview".into()],
         ..Default::default()
     };
