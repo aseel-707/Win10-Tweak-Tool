@@ -2,7 +2,6 @@ use crate::error::{Result, TweakError};
 use crate::journal::Journal;
 use crate::models::AppxSnapshotEntry;
 use serde::{Deserialize, Serialize};
-use std::process::Command;
 
 pub const SAFE_DEBLOAT_PATTERNS: &[&str] = &[
     "Microsoft.BingNews",
@@ -123,7 +122,7 @@ fn provisioned_packages_checked() -> Result<Vec<ProvisionedPackageInfo>> {
 
 fn query_packages<T: serde::de::DeserializeOwned>(query: &str) -> Result<Vec<T>> {
     let script = format!("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @({query}); ConvertTo-Json -Compress -InputObject $items");
-    let output = Command::new(crate::get_system32_exe("powershell.exe")?)
+    let output = crate::system32_command("powershell.exe")?
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()?;
     if !output.status.success() {
@@ -197,9 +196,8 @@ pub fn remove_uwp_bloatware(journal: &Journal) -> Result<Vec<String>> {
         .map(|p| p.package_full_name.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let ps = crate::get_system32_exe("powershell.exe")?;
     let ps_script = "$pkgs = $env:WTT_APPX_LIST -split \"`n\" | Where-Object { $_ -ne '' }; foreach ($p in $pkgs) { try { Remove-AppxPackage -Package $p -ErrorAction Stop; Write-Output \"OK:$p\" } catch { Write-Output \"ERR:$p|$($_.Exception.Message)\" } }";
-    let output = Command::new(ps)
+    let output = crate::system32_command("powershell.exe")?
         .env("WTT_APPX_LIST", &pkg_list)
         .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
         .output()
@@ -389,8 +387,8 @@ pub fn purge_provisioned_bloatware(journal: &Journal) -> Result<Vec<String>> {
         journal,
         provisioned_packages_checked,
         |pkg_list| {
-            let ps_exec = match crate::get_system32_exe("powershell.exe") {
-                Ok(ps) => Command::new(ps)
+            let ps_exec = match crate::system32_command("powershell.exe") {
+                Ok(mut cmd) => cmd
                     .env("WTT_PROVISIONED_LIST", pkg_list)
                     .args([
                         "-NoProfile",
@@ -414,8 +412,8 @@ pub fn purge_provisioned_bloatware(journal: &Journal) -> Result<Vec<String>> {
             }
         },
         |package_name| {
-            let dism_res = match crate::get_system32_exe("dism.exe") {
-                Ok(dism) => Command::new(dism)
+            let dism_res = match crate::system32_command("dism.exe") {
+                Ok(mut cmd) => cmd
                     .args([
                         "/Online",
                         "/NoRestart",
@@ -592,8 +590,8 @@ pub fn restore_appx_packages(entries: &[AppxSnapshotEntry]) -> Vec<Result<()>> {
         }
     };
 
-    let ps = match crate::get_system32_exe("powershell.exe") {
-        Ok(ps) => ps,
+    let mut ps_cmd = match crate::system32_command("powershell.exe") {
+        Ok(cmd) => cmd,
         Err(e) => {
             let msg = e.to_string();
             return resolve_appx_restore_results(
@@ -606,7 +604,7 @@ pub fn restore_appx_packages(entries: &[AppxSnapshotEntry]) -> Vec<Result<()>> {
         }
     };
 
-    let output = match Command::new(ps)
+    let output = match ps_cmd
         .env("WTT_APPX_RESTORE_JSON", &json_payload)
         .args([
             "-NoProfile",

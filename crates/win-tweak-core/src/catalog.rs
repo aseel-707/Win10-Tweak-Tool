@@ -877,8 +877,7 @@ static CATALOG: &[TweakDefinition] = &[
                     "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
                     "DisableDeleteNotification",
                 )?;
-                let fsutil = crate::get_system32_exe("fsutil.exe")?;
-                let status = std::process::Command::new(fsutil)
+                let status = crate::system32_command("fsutil.exe")?
                     .args(["behavior", "set", "DisableDeleteNotify", "0"])
                     .status()
                     .map_err(|e| {
@@ -1109,8 +1108,7 @@ static CATALOG: &[TweakDefinition] = &[
             if j.is_dry_run() {
                 return Ok(());
             }
-            let dism = crate::get_system32_exe("dism.exe")?;
-            let status = std::process::Command::new(dism)
+            let status = crate::system32_command("dism.exe")?
                 .args(["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
                 .status()
                 .map_err(|e| {

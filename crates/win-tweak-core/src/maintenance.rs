@@ -3,7 +3,6 @@ use crate::hardware::get_hardware_diagnostics;
 use crate::services::{query_service_status, start_service, stop_service};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskHealthInfo {
@@ -64,7 +63,7 @@ pub fn test_winget_available() -> bool {
     let Ok(winget) = get_winget_exe() else {
         return false;
     };
-    let mut cmd = Command::new(winget);
+    let mut cmd = crate::hidden_command(winget);
     cmd.arg("--version");
     match cmd.output() {
         Ok(out) => out.status.success(),
@@ -140,7 +139,7 @@ fn install_winget_apps(app_ids: &[String], source: Option<&str>) -> Result<Strin
     let winget = get_winget_exe()?;
     let mut failures = Vec::new();
     for id in app_ids {
-        let status = Command::new(&winget)
+        let status = crate::hidden_command(&winget)
             .args(winget_install_args(id, source))
             .output();
         if let Err(err) = winget_outcome(status) {
@@ -188,7 +187,7 @@ fn check_output(label: &str, output: &std::process::Output) -> Result<()> {
 }
 
 pub fn upgrade_all_winget_apps() -> Result<String> {
-    let output = Command::new(get_winget_exe()?)
+    let output = crate::hidden_command(get_winget_exe()?)
         .args([
             "upgrade",
             "--all",
@@ -208,13 +207,14 @@ pub fn upgrade_all_winget_apps() -> Result<String> {
 }
 
 pub fn repair_microsoft_store() -> Result<String> {
-    let wsreset = crate::get_system32_exe("wsreset.exe")?;
-    let ps = crate::get_system32_exe("powershell.exe")?;
-    check_output("wsreset", &Command::new(wsreset).arg("-i").output()?)?;
+    check_output(
+        "wsreset",
+        &crate::system32_command("wsreset.exe")?.arg("-i").output()?,
+    )?;
     let script = r#"$ErrorActionPreference = 'Stop'; $packages = @(Get-AppxPackage -AllUsers -Name Microsoft.WindowsStore); if (!$packages.Count) { throw 'Windows Store package not found' }; foreach ($pkg in $packages) { Add-AppxPackage -DisableDevelopmentMode -Register (Join-Path $pkg.InstallLocation AppXManifest.xml) }"#;
     check_output(
         "Store registration",
-        &Command::new(ps)
+        &crate::system32_command("powershell.exe")?
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .output()?,
     )?;
@@ -283,15 +283,19 @@ pub fn repair_audio_and_network() -> Result<String> {
         || {
             check_output(
                 "netsh int ip reset",
-                &Command::new(&netsh).args(["int", "ip", "reset"]).output()?,
+                &crate::hidden_command(&netsh)
+                    .args(["int", "ip", "reset"])
+                    .output()?,
             )?;
             check_output(
                 "netsh winsock reset",
-                &Command::new(&netsh).args(["winsock", "reset"]).output()?,
+                &crate::hidden_command(&netsh)
+                    .args(["winsock", "reset"])
+                    .output()?,
             )?;
             check_output(
                 "ipconfig /flushdns",
-                &Command::new(ipconfig).arg("/flushdns").output()?,
+                &crate::hidden_command(&ipconfig).arg("/flushdns").output()?,
             )
         },
     )?;
@@ -411,10 +415,7 @@ pub fn repair_spooler() -> Result<String> {
 }
 
 pub fn repair_system_files() -> Result<String> {
-    let dism = crate::get_system32_exe("dism.exe")?;
-    let sfc = crate::get_system32_exe("sfc.exe")?;
-
-    let dism_output = Command::new(&dism)
+    let dism_output = crate::system32_command("dism.exe")?
         .args(["/online", "/cleanup-image", "/restorehealth"])
         .output()
         .map_err(|e| TweakError::System(format!("Failed to execute DISM: {}", e)))?;
@@ -434,7 +435,7 @@ pub fn repair_system_files() -> Result<String> {
         )));
     }
 
-    let sfc_output = Command::new(&sfc)
+    let sfc_output = crate::system32_command("sfc.exe")?
         .arg("/scannow")
         .output()
         .map_err(|e| TweakError::System(format!("Failed to execute SFC: {}", e)))?;
@@ -458,9 +459,8 @@ pub fn repair_system_files() -> Result<String> {
 }
 
 pub fn test_disk_health() -> Result<Vec<DiskHealthInfo>> {
-    let ps = crate::get_system32_exe("powershell.exe")?;
     let cmd = r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $disks = @(Get-PhysicalDisk | Select-Object FriendlyName, @{n='HealthStatus';e={[string]$_.HealthStatus}}, @{n='OperationalStatus';e={$_.OperationalStatus -join ', '}}); ConvertTo-Json -InputObject $disks -Compress"#;
-    let output = Command::new(ps)
+    let output = crate::system32_command("powershell.exe")?
         .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
         .output()?;
     check_output("Get-PhysicalDisk", &output)?;

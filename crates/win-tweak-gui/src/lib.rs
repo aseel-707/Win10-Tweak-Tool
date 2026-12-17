@@ -1508,12 +1508,15 @@ impl TweakToolApp {
         let anticheat_generation = 0u64;
         let live_state_generation = 0u64;
         let (anticheat_probing, live_state_probing) = if spawn_init_workers {
+            let shared_bcd = Arc::new(win_tweak_core::SharedBcdSnapshot::new());
+            let anticheat_bcd = Arc::clone(&shared_bcd);
             let anticheat_probing = spawn_worker(
                 &worker_tx,
                 ctx.as_ref(),
                 WorkerSpec::new("win-tweak-init-anticheat", WorkerKind::AntiCheat, false),
                 move |tx| {
-                    let report = audit_anticheat_compliance();
+                    let report =
+                        win_tweak_core::audit_anticheat_compliance_with_bcd(&anticheat_bcd);
                     let timer = query_timer_resolution();
                     let _ = tx.send(WorkerMessage::AntiCheatAudit {
                         generation: anticheat_generation,
@@ -1530,7 +1533,7 @@ impl TweakToolApp {
                 ctx.as_ref(),
                 WorkerSpec::new("win-tweak-init-live-state", WorkerKind::LiveState, false),
                 move |tx| {
-                    let report = probe_all_tweaks();
+                    let report = win_tweak_core::probe_all_tweaks_with_bcd(&shared_bcd);
                     let _ = tx.send(WorkerMessage::LiveStateProbed {
                         generation: live_state_generation,
                         report,
