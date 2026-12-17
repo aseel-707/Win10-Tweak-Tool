@@ -3176,4 +3176,110 @@ mod power_rollback_tests {
         assert!(errors[0].contains("DNS restore error for Wi-Fi"));
         assert!(errors[0].contains("Wi-Fi adapter disconnected"));
     }
+
+    #[test]
+    fn test_check_newer_snapshot_overlap_exemption_matrix() {
+        use crate::models::FileMoveSnapshotEntry;
+
+        let older = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["older_opt".to_string()],
+            ..Default::default()
+        };
+        let empty_keys: Vec<String> = Vec::new();
+        let empty_selected: HashSet<&str> = HashSet::new();
+
+        // Exempt: Restored, empty v3 CompletedWithErrors, and empty v3 InProgress.
+        for (label, newer) in [
+            (
+                "v3 Restored",
+                Snapshot {
+                    version: 3,
+                    status: "Restored".to_string(),
+                    options: vec!["startup_item:Demo".to_string()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "empty v3 CompletedWithErrors",
+                Snapshot {
+                    version: 3,
+                    status: "CompletedWithErrors".to_string(),
+                    options: vec!["startup_item:Demo".to_string()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "empty v3 InProgress",
+                Snapshot {
+                    version: 3,
+                    status: "InProgress".to_string(),
+                    options: vec!["startup_item:Demo".to_string()],
+                    ..Default::default()
+                },
+            ),
+        ] {
+            Journal::check_newer_snapshot_overlap(
+                &older,
+                &newer,
+                "snapshot_20260102_000001.json",
+                &empty_keys,
+                &empty_selected,
+            )
+            .unwrap_or_else(|e| panic!("Expected {label} to be exempt, got error: {e}"));
+        }
+
+        // Non-exempt: v2 CompletedWithErrors, non-empty v3 InProgress, and v3 Completed.
+        let mut non_empty_in_progress = Snapshot {
+            version: 3,
+            status: "InProgress".to_string(),
+            options: vec!["startup_item:Demo".to_string()],
+            ..Default::default()
+        };
+        non_empty_in_progress.file_moves.insert(
+            "demo".to_string(),
+            FileMoveSnapshotEntry {
+                source: "demo.lnk".to_string(),
+                destination: "demo.lnk.disabled".to_string(),
+                owners: vec!["startup_item:Demo".to_string()],
+            },
+        );
+
+        for (label, newer) in [
+            (
+                "v2 CompletedWithErrors",
+                Snapshot {
+                    version: 2,
+                    status: "CompletedWithErrors".to_string(),
+                    options: vec!["startup_item:Demo".to_string()],
+                    ..Default::default()
+                },
+            ),
+            ("non-empty v3 InProgress", non_empty_in_progress),
+            (
+                "v3 Completed",
+                Snapshot {
+                    version: 3,
+                    status: "Completed".to_string(),
+                    options: vec!["startup_item:Demo".to_string()],
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let err = Journal::check_newer_snapshot_overlap(
+                &older,
+                &newer,
+                "snapshot_20260102_000001.json",
+                &empty_keys,
+                &empty_selected,
+            )
+            .expect_err(&format!("Expected {label} to block older full restore"))
+            .to_string();
+            assert!(
+                err.contains("Restore newer snapshot first"),
+                "Expected {label} error message, got: {err}"
+            );
+        }
+    }
 }
