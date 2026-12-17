@@ -5429,6 +5429,8 @@ impl TweakToolApp {
                 LiveStateFilter::Active => ("مطبّق", "Active"),
                 LiveStateFilter::Inactive => ("غير مطبّق", "Inactive"),
                 LiveStateFilter::Blocked => ("محظور/خطأ", "Blocked"),
+                LiveStateFilter::ActionOnly => ("إجراء فقط", "Action Only"),
+                LiveStateFilter::Unscanned => ("غير مفحوص", "Unscanned"),
             };
             parts_ar.push(format!("الحالة: {}", ar));
             parts_en.push(format!("Status: {}", en));
