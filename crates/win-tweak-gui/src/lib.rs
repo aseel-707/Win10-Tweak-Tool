@@ -3,6 +3,7 @@
 
 pub mod a11y;
 pub mod bidi;
+pub mod layout;
 mod review_modal;
 pub mod theme;
 pub mod widgets;
@@ -92,6 +93,11 @@ impl AppLang {
             AppLang::Arabic => "ar",
             AppLang::English => "en",
         }
+    }
+
+    /// Returns `true` when this language uses right-to-left (RTL) layout.
+    pub fn is_rtl(self) -> bool {
+        matches!(self, AppLang::Arabic)
     }
 }
 
@@ -753,11 +759,21 @@ fn format_snapshot_timestamp(raw: Option<&str>) -> String {
     let Some(s) = raw else {
         return "--".to_string();
     };
+    if s.is_empty() {
+        return "--".to_string();
+    }
     let bytes = s.as_bytes();
-    if bytes.len() >= 16 && bytes[4] == b'-' && bytes[7] == b'-' && bytes[10] == b'T' {
+    let has_valid_iso_prefix = bytes.len() >= 16
+        && s.is_char_boundary(16)
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
+            .into_iter()
+            .all(|i| bytes[i].is_ascii_digit());
+    if has_valid_iso_prefix {
         format!("{} {} UTC", &s[0..10], &s[11..16])
-    } else if s.is_empty() {
-        "--".to_string()
     } else {
         s.to_string()
     }
@@ -1026,8 +1042,15 @@ pub fn format_cpu_banner(hw: &HardwareProfile, lang: AppLang) -> String {
 
 impl Default for TweakToolApp {
     fn default() -> Self {
+        Self::with_journal(Arc::new(Journal::default()))
+    }
+}
+
+impl TweakToolApp {
+    /// Creates a `TweakToolApp` backed by a caller-supplied `Journal`
+    /// (e.g., an isolated temporary snapshot directory for headless tests and benchmarks).
+    pub fn with_journal(journal: Arc<Journal>) -> Self {
         let is_admin = is_elevated();
-        let journal = Arc::new(Journal::default());
         let mut sys = System::new();
         sys.refresh_cpu_usage();
         sys.refresh_memory();
@@ -1202,6 +1225,16 @@ impl TweakToolApp {
     /// Returns the active category tab.
     pub fn active_tab(&self) -> ActiveTab {
         self.active_tab
+    }
+
+    /// Returns the snapshot directory used by this app's restore journal.
+    pub fn journal_dir(&self) -> &std::path::Path {
+        self.journal.snapshot_dir()
+    }
+
+    /// Returns the loaded snapshot summaries for the Restore tab, if loaded.
+    pub fn loaded_snapshots(&self) -> Option<&[SnapshotSummary]> {
+        self.snapshots.as_deref()
     }
 
     /// Sets the search query filter text.
@@ -3260,16 +3293,18 @@ impl TweakToolApp {
                         }
                     };
 
+                    let rtl = self.lang.is_rtl();
                     if ui.available_width() < 920.0 {
                         localized_heading(ui, &header_title);
                         ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             render_header_controls(ui, self);
                         });
                     } else {
-                        split_header_row(
+                        layout::split_header_row(
                             ui,
                             "top_header_row",
+                            rtl,
                             |ui| {
                                 localized_heading(ui, &header_title);
                             },
@@ -3390,14 +3425,21 @@ impl TweakToolApp {
                         render_profile_buttons(ui, this);
                     };
 
+                    let rtl = self.lang.is_rtl();
                     if ui.available_width() < 1180.0 {
-                        ui.horizontal_wrapped(render_telemetry);
+                        layout::horizontal_wrapped_dir(ui, rtl, render_telemetry);
                         ui.add_space(2.0);
-                        ui.horizontal_wrapped(|ui| render_presets(ui, self));
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| render_presets(ui, self));
                     } else {
-                        split_header_row(ui, "telemetry_presets_row", render_telemetry, |ui| {
-                            render_presets(ui, self);
-                        });
+                        layout::split_header_row(
+                            ui,
+                            "telemetry_presets_row",
+                            rtl,
+                            render_telemetry,
+                            |ui| {
+                                render_presets(ui, self);
+                            },
+                        );
                     }
 
                     ui.add_space(4.0);
@@ -3406,7 +3448,7 @@ impl TweakToolApp {
 
                     // Hardware Architecture & Auto-Tuning Banner
                     let palette = self.palette();
-                    ui.horizontal_wrapped(|ui| {
+                    layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
                         let hw_label = self.tr_lazy(
                             || format!("🖥️ العتاد: {}", self.cpu_banner_ar),
                             || format!("🖥️ CPU: {}", self.cpu_banner_en),
@@ -3466,7 +3508,8 @@ impl TweakToolApp {
                 toolbar_name,
                 |ui| {
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
+                    let rtl = self.lang.is_rtl();
+                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         // Apply Button
                         let sel_len = self.selected_keys.len();
                         let apply_label = self.tr_lazy(
@@ -3585,7 +3628,7 @@ impl TweakToolApp {
                             shape_arabic_wrapped(&self.status_message, status_max_chars);
                         let view_btn_label =
                             self.tr_fmt("📋 عرض نتائج الدفعة", "📋 View Batch Results");
-                        ui.horizontal_wrapped(|ui| {
+                        layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
                             a11y::accessible_status_region(
                                 ui,
                                 "a11y_status_region",
@@ -3625,8 +3668,8 @@ impl TweakToolApp {
             );
         });
 
-        // ---------------- LEFT SIDEBAR: 12 Category Tabs ----------------
-        egui::SidePanel::left("tabs_panel")
+        // ---------------- CATEGORY SIDEBAR: 12 Category Tabs (Right in Arabic, Left in English) ----------------
+        layout::side_panel("tabs_panel", self.lang.is_rtl())
             .resizable(true)
             .default_width(235.0)
             .width_range(180.0..=360.0)
@@ -4027,11 +4070,12 @@ impl TweakToolApp {
             .frame(modal_frame)
             .show(ctx, |ui| {
                 // Header bar
+                let rtl = lang.is_rtl();
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(26, 28, 31))
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        layout::horizontal_dir(ui, rtl, |ui| {
                             let title =
                                 tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
                             localized_label_styled(ui, &title, false, |rt| {
@@ -4039,20 +4083,17 @@ impl TweakToolApp {
                                     .size(16.0)
                                     .color(egui::Color32::from_rgb(226, 226, 230))
                             });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let close_text =
-                                        LocalizedText::new("✕", raw_text(lang, "إغلاق", "Close"));
-                                    if localized_button_styled(ui, &close_text, true, |rt| {
-                                        rt.color(egui::Color32::from_rgb(187, 202, 191))
-                                    })
-                                    .clicked()
-                                    {
-                                        close_clicked = true;
-                                    }
-                                },
-                            );
+                            layout::trailing_controls_row(ui, rtl, |ui| {
+                                let close_text =
+                                    LocalizedText::new("✕", raw_text(lang, "إغلاق", "Close"));
+                                if localized_button_styled(ui, &close_text, true, |rt| {
+                                    rt.color(egui::Color32::from_rgb(187, 202, 191))
+                                })
+                                .clicked()
+                                {
+                                    close_clicked = true;
+                                }
+                            });
                         });
                     });
 
@@ -4063,7 +4104,7 @@ impl TweakToolApp {
                     .fill(egui::Color32::from_rgb(30, 32, 35))
                     .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             let applied_lbl = tr_text_lazy(
                                 lang,
                                 || format!("{} تم تطبيقها", applied_count),
@@ -4101,14 +4142,11 @@ impl TweakToolApp {
                                     || format!("تم حفظ اللقطة: {}", filename),
                                     || format!("Snapshot saved: {}", filename),
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        localized_label_styled(ui, &snap_lbl, false, |rt| {
-                                            rt.small().color(egui::Color32::from_rgb(187, 202, 191))
-                                        });
-                                    },
-                                );
+                                layout::trailing_controls_row(ui, rtl, |ui| {
+                                    localized_label_styled(ui, &snap_lbl, false, |rt| {
+                                        rt.small().color(egui::Color32::from_rgb(187, 202, 191))
+                                    });
+                                });
                             }
                         });
                     });
@@ -4303,7 +4341,7 @@ impl TweakToolApp {
                     .fill(egui::Color32::from_rgb(26, 28, 31))
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             let copy_label = if recently_copied {
                                 tr_text(lang, "✓ تم النسخ إلى الحافظة", "✓ Copied to Clipboard")
                             } else {
@@ -4317,41 +4355,38 @@ impl TweakToolApp {
                                 copy_clicked = true;
                             }
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let retry_count = remaining_keys.len();
-                                    let retry_label = tr_text_lazy(
-                                        lang,
-                                        || format!("إعادة محاولة المتبقي ({})", retry_count),
-                                        || format!("Retry Remaining ({})", retry_count),
-                                    );
-                                    if localized_button_styled(ui, &retry_label, can_retry, |rt| {
-                                        rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
-                                    })
-                                    .clicked()
-                                    {
-                                        retry_clicked = true;
-                                    }
+                            layout::trailing_controls_row(ui, rtl, |ui| {
+                                let retry_count = remaining_keys.len();
+                                let retry_label = tr_text_lazy(
+                                    lang,
+                                    || format!("إعادة محاولة المتبقي ({})", retry_count),
+                                    || format!("Retry Remaining ({})", retry_count),
+                                );
+                                if localized_button_styled(ui, &retry_label, can_retry, |rt| {
+                                    rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
+                                })
+                                .clicked()
+                                {
+                                    retry_clicked = true;
+                                }
 
-                                    let rollback_count = rollback_keys.len();
-                                    let rollback_label = tr_text_lazy(
-                                        lang,
-                                        || format!("التراجع عن التغييرات ({})", rollback_count),
-                                        || format!("Undo Changes ({})", rollback_count),
-                                    );
-                                    if localized_button_styled(
-                                        ui,
-                                        &rollback_label,
-                                        can_rollback,
-                                        |rt| rt.color(egui::Color32::from_rgb(255, 179, 173)),
-                                    )
-                                    .clicked()
-                                    {
-                                        rollback_clicked = true;
-                                    }
-                                },
-                            );
+                                let rollback_count = rollback_keys.len();
+                                let rollback_label = tr_text_lazy(
+                                    lang,
+                                    || format!("التراجع عن التغييرات ({})", rollback_count),
+                                    || format!("Undo Changes ({})", rollback_count),
+                                );
+                                if localized_button_styled(
+                                    ui,
+                                    &rollback_label,
+                                    can_rollback,
+                                    |rt| rt.color(egui::Color32::from_rgb(255, 179, 173)),
+                                )
+                                .clicked()
+                                {
+                                    rollback_clicked = true;
+                                }
+                            });
                         });
                     });
             });
@@ -4406,10 +4441,11 @@ impl TweakToolApp {
                         Role::Dialog,
                         dialog_name,
                         |ui| {
-                            // Header row: title + close button in LTR order
-                            split_header_row(
+                            // Header row: title + close button in active reading direction
+                            layout::split_header_row(
                                 ui,
                                 "profile_diff_modal_header",
+                                lang.is_rtl(),
                                 |ui| {
                                     let title = tr_text(
                                         lang,
@@ -4726,10 +4762,11 @@ impl TweakToolApp {
                             ui.separator();
                             ui.add_space(6.0);
 
-                            // Footer actions: Close + Load Into Selection in LTR order
-                            split_header_row(
+                            // Footer actions: Close + Load Into Selection in active reading direction
+                            layout::split_header_row(
                                 ui,
                                 "profile_diff_modal_footer",
+                                lang.is_rtl(),
                                 |_| {},
                                 |ui| {
                                     let close_lbl = tr_text(lang, "إغلاق", "Close");
@@ -4922,7 +4959,8 @@ impl TweakToolApp {
             Role::Region,
             toolbar_name,
             |ui| {
-                ui.horizontal(|ui| {
+                let rtl = self.lang.is_rtl();
+                layout::horizontal_dir(ui, rtl, |ui| {
                     if self.live_state_probing && self.live_states.is_empty() {
                         ui.spinner();
                         let scanning =
@@ -4954,7 +4992,7 @@ impl TweakToolApp {
                         );
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    layout::trailing_controls_row(ui, rtl, |ui| {
                         let refresh_lbl = if self.live_state_probing {
                             self.tr_fmt("⏳ جارٍ التحديث...", "⏳ Scanning...")
                         } else {
@@ -4972,7 +5010,7 @@ impl TweakToolApp {
 
                 ui.add_space(4.0);
 
-                ui.horizontal_wrapped(|ui| {
+                layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                     let all_lbl = self.tr_lazy(
                         || format!("الكل ({})", total_cnt),
                         || format!("All ({})", total_cnt),
@@ -5110,9 +5148,10 @@ impl TweakToolApp {
                     }
                 });
             } else {
-                split_header_row(
+                layout::split_header_row(
                     ui,
                     "anticheat_header_row",
+                    lang.is_rtl(),
                     |ui| {
                         localized_strong(ui, &title);
                     },
@@ -5234,21 +5273,19 @@ impl TweakToolApp {
                             rt.small().monospace().color(badge_color)
                         });
                     } else {
-                        ui.horizontal(|ui| {
+                        let rtl = lang.is_rtl();
+                        layout::horizontal_dir(ui, rtl, |ui| {
                             ui.colored_label(
                                 badge_color,
                                 egui::RichText::new(badge_str).monospace().strong(),
                             );
                             localized_strong(ui, &check_title);
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    localized_label_styled(ui, &current_value_text, false, |rt| {
-                                        rt.small().monospace().color(badge_color)
-                                    });
-                                },
-                            );
+                            layout::trailing_controls_row(ui, rtl, |ui| {
+                                localized_label_styled(ui, &current_value_text, false, |rt| {
+                                    rt.small().monospace().color(badge_color)
+                                });
+                            });
                         });
                     }
 
@@ -5351,9 +5388,10 @@ impl TweakToolApp {
                     }
                 });
             } else {
-                split_header_row(
+                layout::split_header_row(
                     ui,
                     "auto_boost_header_row",
+                    self.lang.is_rtl(),
                     |ui| {
                         localized_strong(ui, &title);
                     },
@@ -5518,9 +5556,10 @@ impl TweakToolApp {
                     run_clicked = true;
                 }
             } else {
-                split_header_row(
+                layout::split_header_row(
                     ui,
                     "dpc_latency_header_row",
+                    lang.is_rtl(),
                     |ui| {
                         localized_strong(ui, &title);
                     },
@@ -5624,9 +5663,10 @@ impl TweakToolApp {
                     bench_clicked = true;
                 }
             } else {
-                split_header_row(
+                layout::split_header_row(
                     ui,
                     "dns_bench_header_row",
+                    lang.is_rtl(),
                     |ui| {
                         localized_strong(ui, &title);
                     },
@@ -5865,8 +5905,9 @@ impl TweakToolApp {
             };
 
             let palette = self.palette();
+            let rtl = lang.is_rtl();
             // Row 1: Checkbox + Title (full card width to avoid overlap/clipping at narrow widths)
-            ui.horizontal(|ui| {
+            layout::horizontal_dir(ui, rtl, |ui| {
                 if is_unsupported {
                     localized_checkbox_with_description(
                         ui,
@@ -5896,14 +5937,9 @@ impl TweakToolApp {
             ui.add_space(3.0);
             let wrap_label = lang != AppLang::Arabic;
             egui::Frame::none()
-                .inner_margin(egui::Margin {
-                    left: 22.0,
-                    right: 0.0,
-                    top: 0.0,
-                    bottom: 0.0,
-                })
+                .inner_margin(layout::start_indent_margin(22.0, rtl))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         ui.spacing_mut().item_spacing.y = 3.0;
 
@@ -6359,7 +6395,8 @@ impl TweakToolApp {
                     let (badge_text, badge_color) = snapshot_status_badge(lang, snap, &palette);
 
                     // Detail Header
-                    ui.horizontal_wrapped(|ui| {
+                    let rtl = lang.is_rtl();
+                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         ui.label(
                             egui::RichText::new(&snap.filename)
                                 .monospace()
@@ -6503,7 +6540,7 @@ impl TweakToolApp {
                                             is_active && checked_keys.contains(key);
 
                                         ui.push_id((idx, key.as_str()), |ui| {
-                                            ui.horizontal_wrapped(|ui| {
+                                            layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                                                 let resp = localized_checkbox_enabled(
                                                     ui,
                                                     checkbox_enabled,
@@ -6562,7 +6599,7 @@ impl TweakToolApp {
                         && (!snap.pending_keys.is_empty()
                             || (snap.version == Some(2) && snap.status != "Restored"));
 
-                    ui.horizontal_wrapped(|ui| {
+                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         let restore_sel_text = tr_text_lazy(
                             lang,
                             || format!("استرجاع التعديلات المحددة ({})", checked_count),
@@ -6643,28 +6680,24 @@ impl TweakToolApp {
         if avail_w >= 680.0 {
             let left_w = (avail_w * 0.38).clamp(240.0, 380.0);
             let right_w = (avail_w - left_w - 12.0).max(260.0);
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(left_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        render_left_pane(ui, &mut newly_selected_path);
-                    },
-                );
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(right_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        render_right_pane(
-                            ui,
-                            &mut self.snapshot_checked_keys,
-                            &mut restore_snapshot_action,
-                            &mut restore_all_clicked,
-                        );
-                    },
-                );
-            });
+            layout::master_detail_panes(
+                ui,
+                lang.is_rtl(),
+                left_w,
+                right_w,
+                8.0,
+                |ui| {
+                    render_left_pane(ui, &mut newly_selected_path);
+                },
+                |ui| {
+                    render_right_pane(
+                        ui,
+                        &mut self.snapshot_checked_keys,
+                        &mut restore_snapshot_action,
+                        &mut restore_all_clicked,
+                    );
+                },
+            );
         } else {
             render_left_pane(ui, &mut newly_selected_path);
             ui.add_space(10.0);
@@ -7389,48 +7422,102 @@ pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
     )
 }
 
-/// Aligns left content and right-side interactive controls on a single row while
-/// submitting all widgets strictly left-to-right (WCAG 2.2 SC 2.4.3 / Technique G59).
+/// Aligns primary content and trailing controls on a single row in the requested
+/// reading direction, preserving LTR focus order in English and RTL focus order in Arabic.
+#[cfg(test)]
 fn split_header_row(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
     add_left: impl FnOnce(&mut egui::Ui),
     add_right: impl FnOnce(&mut egui::Ui),
 ) {
-    let width_id = ui
-        .make_persistent_id(id_salt)
-        .with("split_header_row_right_w");
-    let prev_right_width: Option<f32> = ui.ctx().data(|d| d.get_temp(width_id));
-
-    ui.horizontal(|ui| {
-        add_left(ui);
-
-        if let Some(right_w) = prev_right_width {
-            let gap = (ui.available_width() - right_w).max(0.0);
-            if gap > 0.0 {
-                ui.add_space(gap);
-            }
-        }
-
-        let right_resp = ui.horizontal(|ui| {
-            add_right(ui);
-        });
-        let measured_w = right_resp.response.rect.width();
-        if prev_right_width.is_none() {
-            ui.ctx().data_mut(|d| d.insert_temp(width_id, measured_w));
-            ui.ctx()
-                .request_discard("split_header_row initial measurement");
-        } else if prev_right_width.is_some_and(|prev| (prev - measured_w).abs() > 0.5) {
-            ui.ctx().data_mut(|d| d.insert_temp(width_id, measured_w));
-            ui.ctx().request_repaint();
-        }
-    });
+    layout::split_header_row(ui, id_salt, false, add_left, add_right);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use eframe::App;
+
+    #[test]
+    fn format_snapshot_timestamp_handles_valid_and_invalid_inputs() {
+        // Valid RFC3339 / ISO-8601 timestamps
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:30:00Z")),
+            "2026-04-12 14:30 UTC"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:30:45.123456Z")),
+            "2026-04-12 14:30 UTC"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:30")),
+            "2026-04-12 14:30 UTC"
+        );
+
+        // None and empty strings
+        assert_eq!(format_snapshot_timestamp(None), "--");
+        assert_eq!(format_snapshot_timestamp(Some("")), "--");
+
+        // Short strings
+        assert_eq!(format_snapshot_timestamp(Some("2026-04-12")), "2026-04-12");
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:3")),
+            "2026-04-12T14:3"
+        );
+
+        // Malformed ASCII strings (missing ':', non-digits, wrong separators)
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14-30:00Z")),
+            "2026-04-12T14-30:00Z"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("abcd-ef-ghTij:klZ")),
+            "abcd-ef-ghTij:klZ"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026/04/12T14:30:00Z")),
+            "2026/04/12T14:30:00Z"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12 14:30:00Z")),
+            "2026-04-12 14:30:00Z"
+        );
+    }
+
+    #[test]
+    fn format_snapshot_timestamp_handles_multibyte_utf8_without_panicking() {
+        // Arabic-Indic digits after 'T' where byte 16 lands inside a multi-byte char
+        let arabic_mid_char = "2026-04-12T١٢٣";
+        assert!(!arabic_mid_char.is_char_boundary(16));
+        assert_eq!(
+            format_snapshot_timestamp(Some(arabic_mid_char)),
+            arabic_mid_char
+        );
+
+        let arabic_mixed = "2026-04-12T1١:٣٠";
+        assert!(!arabic_mixed.is_char_boundary(16));
+        assert_eq!(format_snapshot_timestamp(Some(arabic_mixed)), arabic_mixed);
+
+        // Arabic-Indic digits after 'T' where byte 16 happens to be a char boundary
+        let arabic_boundary = "2026-04-12T١٤:٣٠Z";
+        assert_eq!(
+            format_snapshot_timestamp(Some(arabic_boundary)),
+            arabic_boundary
+        );
+
+        // Multi-byte emoji after 'T' where byte 16 lands inside a 4-byte char
+        let emoji_mid_char = "2026-04-12T😀😀";
+        assert!(!emoji_mid_char.is_char_boundary(16));
+        assert_eq!(
+            format_snapshot_timestamp(Some(emoji_mid_char)),
+            emoji_mid_char
+        );
+
+        // Multi-byte UTF-8 in date slots where '-', '-', 'T' still align with offsets 4, 7, 10
+        let arabic_date = "٢٢-04-12T14:30Z";
+        assert_eq!(format_snapshot_timestamp(Some(arabic_date)), arabic_date);
+    }
 
     #[test]
     fn lang_pref_parses_saved_codes_only() {
@@ -9782,6 +9869,44 @@ mod tests {
                 width,
                 left_rect,
                 right_rect
+            );
+        }
+    }
+
+    #[test]
+    fn test_split_header_row_mirrors_rtl_focus_order_across_viewports() {
+        let ctx = egui::Context::default();
+        for width in [640.0_f32, 1040.0_f32] {
+            let mut primary_rect = egui::Rect::NOTHING;
+            let mut secondary_rect = egui::Rect::NOTHING;
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    layout::split_header_row(
+                        ui,
+                        egui::Id::new("test_split_header_rtl"),
+                        true,
+                        |ui| {
+                            primary_rect = ui.button("Primary Action").rect;
+                        },
+                        |ui| {
+                            secondary_rect = ui.button("Secondary Action").rect;
+                        },
+                    );
+                });
+            });
+            assert!(
+                primary_rect.min.x >= secondary_rect.max.x,
+                "width {}: primary control ({:?}) must sit to the right of secondary control ({:?}) in RTL order",
+                width,
+                primary_rect,
+                secondary_rect
             );
         }
     }
