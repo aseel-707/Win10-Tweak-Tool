@@ -3044,6 +3044,14 @@ impl TweakToolApp {
         }
     }
 
+    fn refresh_snapshots_on_restore_entry(&mut self, ctx: &egui::Context) {
+        // An in-flight refresh already covers this tab. Do not invalidate its
+        // generation or suppress the completion notice for a manual refresh.
+        if !self.snapshots_loading {
+            self.start_snapshots_load(ctx, false);
+        }
+    }
+
     fn start_snapshots_load(&mut self, ctx: &egui::Context, announce: bool) {
         self.start_snapshots_load_opt(Some(ctx), announce);
     }
@@ -3800,7 +3808,7 @@ impl TweakToolApp {
                                                 self.active_tab = tab;
                                                 self.search_query.clear();
                                                 if entering_restore {
-                                                    self.start_snapshots_load(ctx, false);
+                                                    self.refresh_snapshots_on_restore_entry(ctx);
                                                 }
                                             }
                                             ui.add_space(2.0);
@@ -3830,7 +3838,7 @@ impl TweakToolApp {
                                                 self.active_tab = next_tab;
                                                 self.search_query.clear();
                                                 if entering_restore {
-                                                    self.start_snapshots_load(ctx, false);
+                                                    self.refresh_snapshots_on_restore_entry(ctx);
                                                 }
                                                 ui.memory_mut(|mem| {
                                                     mem.request_focus(tab_ids[next_idx]);
@@ -10141,6 +10149,37 @@ mod tests {
         // 4. Arabic mode renders without panicking
         app.set_lang(AppLang::Arabic);
         let _ = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+    }
+
+    #[test]
+    fn reentering_restore_keeps_manual_refresh_completion() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.snapshots_loading = true;
+        app.is_busy = true;
+        app.set_status_raw("Refreshing saved snapshots...", false);
+        let generation = app.snapshots_generation;
+        let ctx = egui::Context::default();
+
+        app.refresh_snapshots_on_restore_entry(&ctx);
+        assert_eq!(app.snapshots_generation, generation);
+        assert!(app.pending_snapshots_load.is_none());
+
+        app.worker_tx
+            .send(WorkerMessage::SnapshotsLoaded {
+                generation,
+                result: Ok(Vec::new()),
+                announce: true,
+                clears_busy: true,
+            })
+            .unwrap();
+        app.poll_worker_results(Some(&ctx));
+
+        assert!(!app.snapshots_loading);
+        assert!(!app.is_busy);
+        assert!(app.snapshots.as_ref().is_some_and(Vec::is_empty));
+        assert!(app.status_message.contains("Snapshot timeline refreshed"));
     }
 
     #[test]
