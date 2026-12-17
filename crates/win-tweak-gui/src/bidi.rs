@@ -551,12 +551,35 @@ fn push_wrapped_line(buf: &mut String, has_lines: &mut bool, line: &str) {
     *has_lines = true;
 }
 
+fn split_oversized_token<'a>(
+    token: &'a str,
+    mut fits: impl FnMut(&str) -> bool,
+    mut emit: impl FnMut(&str),
+) -> &'a str {
+    use unicode_segmentation::UnicodeSegmentation as _;
+
+    let mut start = 0;
+    let mut previous_end = 0;
+    for (end, _) in token
+        .grapheme_indices(true)
+        .skip(1)
+        .chain(std::iter::once((token.len(), "")))
+    {
+        if previous_end > start && !fits(&token[start..end]) {
+            emit(&token[start..previous_end]);
+            start = previous_end;
+        }
+        previous_end = end;
+    }
+    &token[start..]
+}
+
 /// Wraps raw logical Arabic text at word boundaries using actual `egui::Fonts` glyph
 /// measurements for `font_id` and `max_width_px`, then runs `shape_arabic_core` once on the
 /// pre-wrapped logical lines.
 ///
 /// - Parenthesized groups and mixed Arabic-English tokens stay intact when they fit on one line,
-///   falling back to whitespace splitting if a single group exceeds `max_width_px`.
+///   falling back to whitespace or grapheme boundaries when needed.
 /// - Pure Latin/ASCII or non-Arabic text is returned unchanged so `egui` wraps it natively.
 /// - Non-finite, zero, or very narrow widths are clamped to `MIN_WRAP_WIDTH_PX` to avoid panics
 ///   or infinite loops.
@@ -625,45 +648,46 @@ pub fn shape_arabic_wrapped_for_fonts(
 
         current.clear();
 
-        for tok in split_preserving_parens(line) {
-            let tok_width = measure_shaped_line_width(fonts, font_id, tok, reshaper);
-            if tok_width > effective_width && tok.contains(char::is_whitespace) {
-                for sub in tok.split_whitespace() {
-                    if current.is_empty() {
-                        current.push_str(sub);
-                    } else {
-                        candidate.clear();
-                        candidate.push_str(&current);
-                        candidate.push(' ');
-                        candidate.push_str(sub);
-                        if measure_shaped_line_width(fonts, font_id, &candidate, reshaper)
-                            <= effective_width
-                        {
-                            current.push(' ');
-                            current.push_str(sub);
-                        } else {
-                            push_wrapped_line(&mut wrapped_buf, &mut has_lines, &current);
-                            current.clear();
-                            current.push_str(sub);
-                        }
+        for group in split_preserving_parens(line) {
+            let split_group = group.contains(char::is_whitespace)
+                && measure_shaped_line_width(fonts, font_id, group, reshaper) > effective_width;
+            let words = std::iter::once(group)
+                .filter(|_| !split_group)
+                .chain(group.split_whitespace().filter(|_| split_group));
+            for word in words {
+                if measure_shaped_line_width(fonts, font_id, word, reshaper) > effective_width {
+                    if !current.is_empty() {
+                        push_wrapped_line(&mut wrapped_buf, &mut has_lines, &current);
+                        current.clear();
                     }
+                    let tail = split_oversized_token(
+                        word,
+                        |part| {
+                            measure_shaped_line_width(fonts, font_id, part, reshaper)
+                                <= effective_width
+                        },
+                        |part| push_wrapped_line(&mut wrapped_buf, &mut has_lines, part),
+                    );
+                    current.push_str(tail);
+                    continue;
                 }
-            } else if current.is_empty() {
-                current.push_str(tok);
-            } else {
-                candidate.clear();
-                candidate.push_str(&current);
-                candidate.push(' ');
-                candidate.push_str(tok);
-                if measure_shaped_line_width(fonts, font_id, &candidate, reshaper)
-                    <= effective_width
-                {
-                    current.push(' ');
-                    current.push_str(tok);
+                if current.is_empty() {
+                    current.push_str(word);
                 } else {
-                    push_wrapped_line(&mut wrapped_buf, &mut has_lines, &current);
-                    current.clear();
-                    current.push_str(tok);
+                    candidate.clear();
+                    candidate.push_str(&current);
+                    candidate.push(' ');
+                    candidate.push_str(word);
+                    if measure_shaped_line_width(fonts, font_id, &candidate, reshaper)
+                        <= effective_width
+                    {
+                        current.push(' ');
+                        current.push_str(word);
+                    } else {
+                        push_wrapped_line(&mut wrapped_buf, &mut has_lines, &current);
+                        current.clear();
+                        current.push_str(word);
+                    }
                 }
             }
         }
@@ -897,6 +921,38 @@ mod tests {
             }
         });
         result.expect("font closure must run")
+    }
+
+    #[test]
+    fn measured_wrapping_splits_oversized_arabic_words() {
+        let raw = "تَجْرِبَة".repeat(24);
+        let font_id = egui::FontId::proportional(14.0);
+        with_test_fonts(1.0, |fonts| {
+            let wrapped = shape_arabic_wrapped_for_fonts(&raw, fonts, &font_id, 120.0);
+            assert!(wrapped.lines().count() > 1);
+            for line in wrapped.lines() {
+                let galley = fonts.layout_no_wrap(
+                    line.to_owned(),
+                    font_id.clone(),
+                    egui::Color32::WHITE,
+                );
+                assert!(galley.size().x <= 121.0);
+            }
+        });
+    }
+
+    #[test]
+    fn oversized_words_split_only_between_graphemes() {
+        use unicode_segmentation::UnicodeSegmentation as _;
+
+        let mut emitted = Vec::new();
+        let tail = split_oversized_token(
+            "بَتُثِ",
+            |part| part.graphemes(true).count() <= 1,
+            |part| emitted.push(part.to_owned()),
+        );
+        assert_eq!(emitted, ["بَ", "تُ"]);
+        assert_eq!(tail, "ثِ");
     }
 
     #[test]
