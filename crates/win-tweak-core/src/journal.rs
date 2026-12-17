@@ -1227,30 +1227,15 @@ impl Journal {
                     None
                 }
             } else {
-                let bcd = crate::get_system32_exe("bcdedit.exe")?;
-                let output = std::process::Command::new(bcd)
-                    .args(["/enum", "{current}"])
-                    .output()
-                    .map_err(|e| TweakError::Bcd(format!("Failed to execute bcdedit: {}", e)))?;
-
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(TweakError::Bcd(format!(
-                        "bcdedit /enum {{current}} failed: {}",
-                        stderr
-                    )));
-                }
-
-                let text = String::from_utf8_lossy(&output.stdout);
-                let parsed = crate::bcd::parse_bcd_enum_value(&text, name);
+                let parsed = crate::bcd::query_bcd_value(name)?;
                 let exists = parsed.is_some();
                 let value = match parsed.filter(|v| !v.is_empty()) {
                     None => None,
                     Some(raw) => match crate::bcd::normalize_bcd_boolean(&raw) {
                         Some(canonical) => Some(canonical.to_string()),
                         None => {
-                            // A localized value (e.g. not "Yes"/"No") could not be passed back
-                            // to `bcdedit /set` on rollback, so refuse before changing anything.
+                            // Refuse to record any non-canonical value that could not be passed
+                            // back to `bcdedit /set` on rollback.
                             return Err(TweakError::Bcd(format!(
                                 "Cannot record the current value of BCD element {name} ('{raw}'); \
                                  refusing to change it because it could not be restored"
