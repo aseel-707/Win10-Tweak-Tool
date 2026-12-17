@@ -3406,28 +3406,34 @@ mod power_rollback_tests {
     fn test_dns_overlap_uses_adapter_identity_and_all_pending_records() {
         let a = "11111111-1111-1111-1111-111111111111";
         let b = "22222222-2222-2222-2222-222222222222";
-        let entry = |alias: &str, guid: &str, owner: Option<&str>| {
-            crate::models::DnsSnapshotEntry {
+        let entry =
+            |alias: &str, guid: &str, owner: Option<&str>| crate::models::DnsSnapshotEntry {
                 interface_alias: alias.to_string(),
                 interface_guid: guid.to_string(),
                 address_family: "IPv4".to_string(),
                 automatic: true,
                 server_addresses: Vec::new(),
                 owners: owner.into_iter().map(str::to_owned).collect(),
-            }
-        };
+            };
         let mut older = Snapshot::default();
-        older.dns.insert("older".to_string(), entry("Wi-Fi", a, Some("older")));
+        older
+            .dns
+            .insert("older".to_string(), entry("Wi-Fi", a, Some("older")));
         let mut newer = Snapshot::default();
         let selected = HashSet::from(["older"]);
         let restored = HashSet::from(["restored"]);
-        let check = |snapshot| {
+        let check = |snapshot: &Snapshot| {
             check_newer_snapshot_overlaps(&older, snapshot, &selected, &restored, "newer.json")
         };
-        newer.dns.insert("reused_name".to_string(), entry("Wi-Fi", b, Some("pending")));
+        newer.dns.insert(
+            "reused_name".to_string(),
+            entry("Wi-Fi", b, Some("pending")),
+        );
         assert!(check(&newer).is_ok());
 
-        newer.dns.insert("done".to_string(), entry("Renamed", a, Some("restored")));
+        newer
+            .dns
+            .insert("done".to_string(), entry("Renamed", a, Some("restored")));
         assert!(check(&newer).is_ok());
         newer.dns.insert(
             "same_adapter".to_string(),
