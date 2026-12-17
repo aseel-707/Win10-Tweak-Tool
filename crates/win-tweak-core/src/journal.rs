@@ -3042,12 +3042,7 @@ impl Journal {
 
         // Mark restored keys
         let candidate_keys = if keys.is_empty() {
-            snapshot
-                .options
-                .iter()
-                .filter(|k| snapshot.version != 3 || snapshot.key_has_captured_entries(k))
-                .cloned()
-                .collect::<Vec<_>>()
+            snapshot.options.clone()
         } else {
             keys.iter()
                 .filter(|k| snapshot.options.contains(k))
@@ -3065,7 +3060,9 @@ impl Journal {
                 && !snapshot.restored_keys.contains(&k)
             {
                 snapshot.restored_keys.push(k.clone());
-                newly_restored_keys.push(k);
+                if snapshot.version != 3 || snapshot.key_has_captured_entries(&k) {
+                    newly_restored_keys.push(k);
+                }
             }
         }
 
