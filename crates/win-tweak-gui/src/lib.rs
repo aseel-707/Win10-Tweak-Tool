@@ -7981,7 +7981,12 @@ impl TweakToolApp {
 
             // Section 2: Popular WinGet Apps Checklist
             let apps_header = self.tr_lazy(
-                || format!("تطبيقات ويندوز الشائعة (المصدر: {}):", CURATED_WINGET_SOURCE),
+                || {
+                    format!(
+                        "تطبيقات ويندوز الشائعة (المصدر: {}):",
+                        CURATED_WINGET_SOURCE
+                    )
+                },
                 || format!("Popular Windows Apps (Source: {}):", CURATED_WINGET_SOURCE),
             );
             localized_label_with_icon_styled(
