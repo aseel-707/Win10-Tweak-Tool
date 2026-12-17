@@ -1,5 +1,5 @@
 use crate::error::{Result, TweakError};
-use crate::journal::Journal;
+use crate::journal::{Journal, SnapshotAbortGuard};
 use crate::registry::reg_enum_values;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -141,30 +141,51 @@ fn set_startup_program_state_inner(
     journal: &Journal,
     startup_dir_override: Option<&Path>,
 ) -> Result<()> {
+    set_startup_program_state_with_op(item, enable, journal, |item, enable, journal| {
+        apply_startup_program_state(item, enable, journal, startup_dir_override)
+    })
+}
+
+fn set_startup_program_state_with_op<F>(
+    item: &StartupProgram,
+    enable: bool,
+    journal: &Journal,
+    op: F,
+) -> Result<()>
+where
+    F: FnOnce(&StartupProgram, bool, &Journal) -> Result<()>,
+{
     if item.enabled == enable {
         return Ok(());
     }
 
-    let started_tx_key = if !journal.is_active() && !journal.is_dry_run() {
+    let mut started_tx = if !journal.is_active() && !journal.is_dry_run() {
         let tx_key = format!("startup_item:{}", item.name);
         journal.start_snapshot(std::slice::from_ref(&tx_key))?;
+        let guard = SnapshotAbortGuard::new(journal);
         journal.set_current_key(Some(tx_key.clone()));
-        Some(tx_key)
+        Some((tx_key, guard))
     } else {
         None
     };
 
-    let op_res = apply_startup_program_state(item, enable, journal, startup_dir_override);
+    let op_res = op(item, enable, journal);
 
-    if let Some(tx_key) = started_tx_key {
+    if let Some((tx_key, mut guard)) = started_tx.take() {
         journal.set_current_key(None);
         match &op_res {
             Ok(()) => {
                 journal.complete_snapshot("Completed", &[])?;
+                guard.disarm();
             }
             Err(e) => {
                 journal.finish_batch_selection(0, Some(&tx_key));
-                let _ = journal.complete_snapshot("CompletedWithErrors", &[e.to_string()]);
+                if journal
+                    .complete_snapshot("CompletedWithErrors", &[e.to_string()])
+                    .is_ok()
+                {
+                    guard.disarm();
+                }
             }
         }
     }
@@ -615,5 +636,144 @@ mod tests {
         assert!(!dst.exists());
 
         drop(guard);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_startup_completion_on_success_aborts_and_preserves_wal() {
+        use crate::journal::JournalLock;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = tempdir().unwrap();
+        let snap_dir = tmp.path().join("snapshots");
+        let startup_dir = tmp.path().join("Startup");
+        fs::create_dir_all(&startup_dir).unwrap();
+
+        let src = startup_dir.join("Demo.lnk");
+        let dst = startup_dir.join("Demo.lnk.disabled");
+        fs::write(&src, b"startup payload").unwrap();
+
+        let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+        let item = StartupProgram {
+            name: "Demo.lnk".to_string(),
+            command: src.to_string_lossy().to_string(),
+            command_kind: "File".to_string(),
+            location: "Startup Folder".to_string(),
+            reg_path: src.to_string_lossy().to_string(),
+            enabled: true,
+        };
+
+        let mut snap_path: Option<PathBuf> = None;
+        let mut reader_lock: Option<fs::File> = None;
+        let res = set_startup_program_state_with_op(&item, false, &journal, |it, en, j| {
+            apply_startup_program_state(it, en, j, Some(&startup_dir))?;
+            let path = j.active_snapshot_path().expect("active snapshot path");
+            let reader = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap();
+            snap_path = Some(path);
+            reader_lock = Some(reader);
+            Ok(())
+        });
+
+        assert!(
+            res.is_err(),
+            "complete_snapshot error must be returned on startup success path"
+        );
+        assert!(
+            !journal.is_active(),
+            "journal must not stay active after failed startup completion"
+        );
+        assert!(
+            JournalLock::acquire(&snap_dir).is_ok(),
+            ".journal.lock must be released after failed startup completion"
+        );
+
+        let snap_path = snap_path.expect("snapshot path recorded");
+        let wal_path = PathBuf::from(format!("{}.wal", snap_path.display()));
+        assert!(wal_path.exists(), "WAL sidecar must remain on disk");
+        assert!(!src.exists() && dst.exists());
+
+        drop(reader_lock);
+
+        let replayed = Journal::read_json_snapshot(&snap_path).unwrap();
+        assert_eq!(replayed.status, "InProgress");
+        assert_eq!(replayed.file_moves.len(), 1);
+
+        journal
+            .restore_snapshot_with_startup_dir(&snap_path, &[], &startup_dir)
+            .unwrap();
+        assert!(src.exists() && !dst.exists());
+        assert_eq!(fs::read(&src).unwrap(), b"startup payload");
+        assert!(!wal_path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_startup_completion_on_error_aborts_and_returns_op_err() {
+        use crate::journal::JournalLock;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = tempdir().unwrap();
+        let snap_dir = tmp.path().join("snapshots");
+        let startup_dir = tmp.path().join("Startup");
+        fs::create_dir_all(&startup_dir).unwrap();
+
+        let src = startup_dir.join("DemoErr.lnk");
+        let dst = startup_dir.join("DemoErr.lnk.disabled");
+        fs::write(&src, b"startup err payload").unwrap();
+
+        let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+        let item = StartupProgram {
+            name: "DemoErr.lnk".to_string(),
+            command: src.to_string_lossy().to_string(),
+            command_kind: "File".to_string(),
+            location: "Startup Folder".to_string(),
+            reg_path: src.to_string_lossy().to_string(),
+            enabled: true,
+        };
+
+        let mut snap_path: Option<PathBuf> = None;
+        let mut reader_lock: Option<fs::File> = None;
+        let res = set_startup_program_state_with_op(&item, false, &journal, |it, en, j| {
+            apply_startup_program_state(it, en, j, Some(&startup_dir))?;
+            let path = j.active_snapshot_path().expect("active snapshot path");
+            let reader = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap();
+            snap_path = Some(path);
+            reader_lock = Some(reader);
+            Err(TweakError::AccessDenied)
+        });
+
+        assert!(
+            matches!(res, Err(TweakError::AccessDenied)),
+            "startup error path must continue returning original op_res"
+        );
+        assert!(
+            !journal.is_active(),
+            "journal must not stay active after failed startup error-branch completion"
+        );
+        assert!(
+            JournalLock::acquire(&snap_dir).is_ok(),
+            ".journal.lock must be released after failed startup error-branch completion"
+        );
+
+        let snap_path = snap_path.expect("snapshot path recorded");
+        let wal_path = PathBuf::from(format!("{}.wal", snap_path.display()));
+        assert!(wal_path.exists(), "WAL sidecar must remain on disk");
+
+        drop(reader_lock);
+
+        journal
+            .restore_snapshot_with_startup_dir(&snap_path, &[], &startup_dir)
+            .unwrap();
+        assert!(src.exists() && !dst.exists());
+        assert_eq!(fs::read(&src).unwrap(), b"startup err payload");
+        assert!(!wal_path.exists());
     }
 }
