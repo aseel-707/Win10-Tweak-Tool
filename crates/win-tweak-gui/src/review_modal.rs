@@ -8,7 +8,6 @@ use win_tweak_core::models::{ProfileDiffReport, RegistryDiffItem};
 use win_tweak_core::plan::{PlanItem, TweakPlan};
 
 use crate::a11y;
-use crate::bidi::LocalizedText;
 use crate::layout;
 use crate::modal_shell::{ModalFocusController, ModalKind, ModalShell, ModalShellConfig};
 use crate::widgets::{
