@@ -12,8 +12,8 @@ use crate::layout;
 use crate::modal_shell::{ModalFocusController, ModalKind, ModalShell, ModalShellConfig};
 use crate::widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
-    localized_colored_label, localized_label_styled, localized_strong, localized_tab,
-    localized_text_edit_singleline, localized_wrapped_label_styled,
+    localized_colored_label, localized_label_styled, localized_labeled_text_edit_singleline,
+    localized_strong, localized_tab, localized_wrapped_label_styled,
 };
 use crate::{raw_text, tr_text, tr_text_lazy, AppLang, AppTheme, ThemePalette};
 
@@ -1049,11 +1049,12 @@ fn render_diffs_tab(
 
     let avail_w = ui.available_width();
     let is_narrow = avail_w < 540.0;
-    let search_w = (avail_w - 24.0).clamp(120.0, 260.0);
+    let search_w = (avail_w - 84.0).clamp(110.0, 240.0);
 
-    // Filter row: checkbox + search bar
+    // Filter row: checkbox + labeled search bar
     let rtl = lang.is_rtl();
     let changed_only_lbl = tr_text(lang, "إظهار القيم المتغيرة فقط", "Show changed values only");
+    let filter_label = tr_text(lang, "تصفية:", "Filter:");
     let search_hint = tr_text(
         lang,
         "🔍 تصفية مسارات السجل أو مفاتيح التعديلات...",
@@ -1062,14 +1063,26 @@ fn render_diffs_tab(
     if is_narrow {
         localized_checkbox(ui, show_changed_only, &changed_only_lbl);
         ui.add_space(4.0);
-        localized_text_edit_singleline(ui, diff_search, &search_hint, search_w);
+        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+            localized_labeled_text_edit_singleline(
+                ui,
+                diff_search,
+                &filter_label,
+                &search_hint,
+                search_w,
+            );
+        });
     } else {
         layout::horizontal_wrapped_dir(ui, rtl, |ui| {
             localized_checkbox(ui, show_changed_only, &changed_only_lbl);
-
-            layout::trailing_controls_row(ui, rtl, |ui| {
-                localized_text_edit_singleline(ui, diff_search, &search_hint, search_w);
-            });
+            ui.add_space(12.0);
+            localized_labeled_text_edit_singleline(
+                ui,
+                diff_search,
+                &filter_label,
+                &search_hint,
+                search_w,
+            );
         });
     }
 

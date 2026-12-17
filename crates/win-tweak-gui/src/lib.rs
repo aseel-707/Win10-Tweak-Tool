@@ -28,8 +28,7 @@ use widgets::{
     localized_checkbox_with_description, localized_colored_label, localized_heading,
     localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box,
     localized_labeled_text_edit_singleline, localized_selectable_label, localized_strong,
-    localized_tab, localized_text_edit_singleline, localized_wrapped_label_styled,
-    set_root_language,
+    localized_tab, localized_wrapped_label_styled, set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
 use win_tweak_core::get_hardware_profile;
@@ -5457,15 +5456,17 @@ impl TweakToolApp {
 
                             ui.add_space(8.0);
 
+                            let filter_label = tr_text(lang, "تصفية:", "Filter:");
                             let filter_hint = tr_text(
                                 lang,
                                 "تصفية حسب المفتاح أو مسار السجل...",
                                 "Filter by key or registry path...",
                             );
-                            let search_w = (modal_w - 220.0).clamp(110.0, 280.0);
-                            localized_text_edit_singleline(
+                            let search_w = (modal_w - 260.0).clamp(110.0, 260.0);
+                            localized_labeled_text_edit_singleline(
                                 ui,
                                 &mut state.filter_query,
+                                &filter_label,
                                 &filter_hint,
                                 search_w,
                             );
