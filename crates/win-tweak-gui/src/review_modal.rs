@@ -270,24 +270,40 @@ pub(crate) fn plan_warning_summary(plan: &TweakPlan) -> (usize, usize, usize, us
     (unsupported, irreversible, sensitive, restart)
 }
 
+pub(crate) fn diff_item_matches_normalized_query(
+    item: &RegistryDiffItem,
+    normalized_query: &str,
+) -> bool {
+    if normalized_query.is_empty() {
+        return true;
+    }
+    if crate::bidi::normalize_search_text(&item.tweak_key).contains(normalized_query)
+        || crate::bidi::normalize_search_text(&item.path).contains(normalized_query)
+        || crate::bidi::normalize_search_text(&item.name).contains(normalized_query)
+    {
+        return true;
+    }
+    if let Some(def) = find_tweak(&item.tweak_key) {
+        if crate::bidi::normalize_search_text(def.name_ar).contains(normalized_query)
+            || crate::bidi::normalize_search_text(def.name_en).contains(normalized_query)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn filter_diff_items<'a>(
     report: &'a ProfileDiffReport,
     show_changed_only: bool,
     query: &str,
 ) -> Vec<&'a RegistryDiffItem> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = crate::bidi::normalize_search_text(query);
     report
         .items
         .iter()
         .filter(|item| !show_changed_only || item.will_change)
-        .filter(|item| {
-            if q.is_empty() {
-                return true;
-            }
-            item.tweak_key.to_ascii_lowercase().contains(&q)
-                || item.path.to_ascii_lowercase().contains(&q)
-                || item.name.to_ascii_lowercase().contains(&q)
-        })
+        .filter(|item| diff_item_matches_normalized_query(item, &q))
         .collect()
 }
 
@@ -954,8 +970,8 @@ fn render_diffs_tab(
         let filter_label = tr_text(lang, "تصفية:", "Filter:");
         let search_hint = tr_text(
             lang,
-            "🔍 تصفية مسارات السجل أو مفاتيح التعديلات...",
-            "🔍 Filter registry paths or tweak keys...",
+            "🔍 تصفية باسم التعديل أو المفتاح أو المسار...",
+            "🔍 Filter by tweak name, key, or path...",
         );
         localized_labeled_text_edit_singleline(ui, diff_search, &filter_label, &search_hint, 240.0);
     });
