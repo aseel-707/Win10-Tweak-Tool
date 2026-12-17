@@ -145,24 +145,25 @@ fn set_startup_program_state_inner(
         return Ok(());
     }
 
-    let started_tx = if !journal.is_active() && !journal.is_dry_run() {
+    let started_tx_key = if !journal.is_active() && !journal.is_dry_run() {
         let tx_key = format!("startup_item:{}", item.name);
         journal.start_snapshot(std::slice::from_ref(&tx_key))?;
-        journal.set_current_key(Some(tx_key));
-        true
+        journal.set_current_key(Some(tx_key.clone()));
+        Some(tx_key)
     } else {
-        false
+        None
     };
 
     let op_res = apply_startup_program_state(item, enable, journal, startup_dir_override);
 
-    if started_tx {
+    if let Some(tx_key) = started_tx_key {
         journal.set_current_key(None);
         match &op_res {
             Ok(()) => {
                 journal.complete_snapshot("Completed", &[])?;
             }
             Err(e) => {
+                journal.finish_batch_selection(0, Some(&tx_key));
                 let _ = journal.complete_snapshot("CompletedWithErrors", &[e.to_string()]);
             }
         }
