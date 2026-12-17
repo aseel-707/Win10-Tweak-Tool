@@ -248,11 +248,11 @@ fn initial_owners(current_key: Option<&str>) -> Vec<String> {
 }
 
 fn normalize_windows_path(path: &str) -> String {
-    let trimmed = path.trim();
-    let stripped = trimmed
+    // Whitespace can be part of a filename; do not collapse distinct journal entries.
+    let stripped = path
         .strip_prefix(r"\\?\")
-        .or_else(|| trimmed.strip_prefix("//?/"))
-        .unwrap_or(trimmed);
+        .or_else(|| path.strip_prefix("//?/"))
+        .unwrap_or(path);
     stripped
         .replace('/', "\\")
         .trim_end_matches('\\')
@@ -3381,6 +3381,16 @@ mod power_rollback_tests {
             "snapshot_newer.json",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn test_file_move_paths_preserve_filename_whitespace() {
+        let plain = r"C:\Startup\example";
+        let with_nbsp = "C:\\Startup\\example\u{00a0}";
+        let normalized_plain = normalize_windows_path(plain);
+        let normalized_nbsp = normalize_windows_path(with_nbsp);
+        assert_ne!(normalized_plain, normalized_nbsp);
+        assert!(!file_move_paths_overlap(&normalized_plain, "", &normalized_nbsp, ""));
     }
 
     #[test]
