@@ -9659,7 +9659,22 @@ mod tests {
                 active_ratio
             );
 
-            // WCAG 2.2 AA 1.4.11 / 2.4.11: Selection & active widget focus strokes on active_bg >= 3.0:1
+            // egui uses the selection stroke for the focused text input frame as well.
+            let input_bg = visuals.extreme_bg_color;
+            let text = visuals.widgets.inactive.fg_stroke.color;
+            let selection = visuals.selection.bg_fill;
+            assert!(
+                theme::contrast_ratio(text, selection) >= 4.5,
+                "{theme:?} selected text"
+            );
+            assert!(
+                theme::contrast_ratio(selection, input_bg) >= 3.0,
+                "{theme:?} selection highlight"
+            );
+            assert!(
+                theme::contrast_ratio(visuals.selection.stroke.color, input_bg) >= 3.0,
+                "{theme:?} focused input frame"
+            );
             let selection_stroke_ratio =
                 theme::contrast_ratio(visuals.selection.stroke.color, visuals.selection.bg_fill);
             assert!(
@@ -10117,11 +10132,11 @@ mod tests {
             assert_eq!(visuals.widgets.active.bg_fill, p.active_bg);
             assert_eq!(visuals.widgets.active.fg_stroke.color, p.active_fg);
             assert_eq!(visuals.widgets.active.bg_stroke.width, 2.0_f32);
-            assert_eq!(visuals.widgets.active.bg_stroke.color, p.selection_stroke);
+            assert_eq!(visuals.widgets.active.bg_stroke.color, p.active_stroke);
             assert_eq!(visuals.widgets.open.bg_stroke.color, p.focus_stroke);
-            assert_eq!(visuals.selection.bg_fill, p.active_bg);
+            assert_eq!(visuals.selection.bg_fill, p.selection_fill);
             assert_eq!(visuals.selection.stroke.width, 2.0_f32);
-            assert_eq!(visuals.selection.stroke.color, p.selection_stroke);
+            assert_eq!(visuals.selection.stroke.color, p.text_primary);
         }
     }
 
