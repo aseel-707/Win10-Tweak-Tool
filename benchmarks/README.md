@@ -33,7 +33,7 @@ python scripts\compare-perf-baseline.py `
 Every metric in `perf-results.json` records:
 - `measurement_kind`:
   - `actual_app`: launching the compiled release `win-tweak-tool.exe` executable.
-  - `synthetic_harness`: isolated release test harness (e.g., headless `egui::Context`, isolated temporary journal directory + disposable startup file-move fixture, read-only daemon cycle).
+  - `synthetic_harness`: isolated release test harness (e.g., headless `egui::Context` backed by an isolated temporary restore journal directory that never reads or creates the normal backup store, isolated temporary journal directory + disposable startup file-move fixture, read-only daemon cycle).
 - `cold_warm`: `cold`, `warm`, or `steady`.
 - `status`: `measured` (with `sample_count`, `median`, `p95`, `min`, `max`, `mean`) or `unavailable` (with an explicit `reason`, e.g., windowed GPU swapchain metrics on headless `windows-latest` runners).
 

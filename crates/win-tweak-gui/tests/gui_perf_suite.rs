@@ -2,9 +2,12 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use win_tweak_core::journal::Journal;
 use win_tweak_gui::{ActiveTab, AppLang, TweakToolApp};
 
 const ALL_TABS: [ActiveTab; 12] = [
@@ -109,7 +112,7 @@ fn sample_process_cpu_time_100ns() -> Option<u64> {
     }
 }
 
-fn sample_process_memory_mb() -> (f64, f64, f64) {
+fn sample_process_memory_mb() -> Option<(f64, f64, f64)> {
     // SAFETY: `counters` is zero-initialized with `cb` set to its exact struct size.
     unsafe {
         let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
@@ -117,13 +120,13 @@ fn sample_process_memory_mb() -> (f64, f64, f64) {
         let ok = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb);
         if ok != 0 {
             let to_mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
-            (
+            Some((
                 to_mb(counters.WorkingSetSize),
                 to_mb(counters.PeakWorkingSetSize),
                 to_mb(counters.PrivateUsage),
-            )
+            ))
         } else {
-            (0.0, 0.0, 0.0)
+            None
         }
     }
 }
@@ -300,6 +303,57 @@ fn duration_ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
+struct TempBenchDir {
+    path: PathBuf,
+}
+
+impl TempBenchDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = env::temp_dir().join(format!("win_tweak_{prefix}_{pid}_{seq}_{nanos}"));
+        fs::create_dir_all(&path).expect("create isolated temporary benchmark directory");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempBenchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn new_isolated_gui_app(snapshot_dir: PathBuf) -> TweakToolApp {
+    let journal = Journal::new(Some(snapshot_dir))
+        .expect("create isolated temporary restore journal for headless GUI harness");
+    TweakToolApp::with_journal(Arc::new(journal))
+}
+
+fn render_restore_tab_until_loaded(app: &mut TweakToolApp, ctx: &egui::Context) {
+    app.set_active_tab(ActiveTab::Restore);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let out = ctx.run(bench_raw_input(), |ctx| {
+            app.render_ui(ctx);
+        });
+        assert!(!out.shapes.is_empty());
+        if app.loaded_snapshots().is_some() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for Restore tab snapshots to finish loading");
+}
+
 #[test]
 fn test_gui_perf_stats_calculation() {
     let stats = compute_stats(&[12.0, 4.0, 8.0, 16.0, 20.0]);
@@ -312,16 +366,98 @@ fn test_gui_perf_stats_calculation() {
 }
 
 #[test]
+fn test_headless_gui_harness_isolates_restore_journal() {
+    let default_dir = Journal::default_dir();
+    let default_dir_existed_before = default_dir.exists();
+    let temp_root = TempBenchDir::new("gui_restore_isolation_test");
+
+    // Populate a separate store outside the harness's isolated directory to simulate normal backups.
+    let other_store_dir = temp_root.path().join("simulated_normal_store");
+    let other_journal =
+        Journal::new(Some(other_store_dir.clone())).expect("create simulated normal store journal");
+    other_journal
+        .start_snapshot(&["safe".to_string()])
+        .expect("start simulated normal store snapshot");
+    other_journal
+        .complete_snapshot("SimulatedNormalStoreSnapshot", &[])
+        .expect("complete simulated normal store snapshot");
+
+    // 1. Empty isolated directory: must not read normal backups or create the default backup folder.
+    let empty_isolated_dir = temp_root.path().join("empty_isolated_snapshots");
+    let mut app = new_isolated_gui_app(empty_isolated_dir.clone());
+    assert_eq!(app.journal_dir(), empty_isolated_dir.as_path());
+    assert_ne!(app.journal_dir(), default_dir.as_path());
+
+    let ctx = egui::Context::default();
+    render_restore_tab_until_loaded(&mut app, &ctx);
+    assert_eq!(
+        app.loaded_snapshots().map(<[_]>::len),
+        Some(0),
+        "headless GUI harness with empty temp journal must not read normal restore backups"
+    );
+    if !default_dir_existed_before {
+        assert!(
+            !default_dir.exists(),
+            "headless GUI harness must not create the default backup directory ({})",
+            default_dir.display()
+        );
+    }
+
+    // 2. Populated isolated directory: Restore tab must read only snapshots from the isolated dir.
+    let populated_isolated_dir = temp_root.path().join("populated_isolated_snapshots");
+    let fixture_journal = Journal::new(Some(populated_isolated_dir.clone()))
+        .expect("create populated isolated fixture journal");
+    fixture_journal
+        .start_snapshot(&["telemetry".to_string()])
+        .expect("start isolated fixture snapshot");
+    fixture_journal
+        .complete_snapshot("IsolatedGuiHarnessSnapshot", &[])
+        .expect("complete isolated fixture snapshot");
+
+    let mut app_with_fixture = new_isolated_gui_app(populated_isolated_dir.clone());
+    assert_eq!(
+        app_with_fixture.journal_dir(),
+        populated_isolated_dir.as_path()
+    );
+    render_restore_tab_until_loaded(&mut app_with_fixture, &ctx);
+
+    let loaded = app_with_fixture
+        .loaded_snapshots()
+        .expect("isolated fixture snapshots must be loaded");
+    assert_eq!(
+        loaded.len(),
+        1,
+        "Restore tab must load only the isolated temp fixture snapshot"
+    );
+    assert_eq!(
+        loaded[0].path.parent(),
+        Some(populated_isolated_dir.as_path())
+    );
+    assert_eq!(loaded[0].options, vec!["telemetry".to_string()]);
+    if !default_dir_existed_before {
+        assert!(
+            !default_dir.exists(),
+            "headless GUI harness must not create the default backup directory ({})",
+            default_dir.display()
+        );
+    }
+}
+
+#[test]
 #[ignore = "run via release perf-benchmarks CI job"]
 fn run_gui_perf_suite() {
     let mut metrics: Vec<MetricRecord> = Vec::new();
+    let default_dir = Journal::default_dir();
+    let default_dir_existed_before = default_dir.exists();
+    let bench_dir = TempBenchDir::new("gui_perf_suite");
     let logical_cores = std::thread::available_parallelism()
         .map(|p| p.get() as f64)
         .unwrap_or(1.0);
 
-    // 1. Cold headless TweakToolApp::default() initialization + cold first rendered frame
+    // 1. Cold headless isolated TweakToolApp initialization + cold first rendered frame
+    let cold_snapshot_dir = bench_dir.path().join("cold_snapshots");
     let cold_init_start = Instant::now();
-    let mut app = TweakToolApp::default();
+    let mut app = new_isolated_gui_app(cold_snapshot_dir);
     let cold_init_ms = duration_ms(cold_init_start.elapsed());
 
     let ctx = egui::Context::default();
@@ -338,12 +474,12 @@ fn run_gui_perf_suite() {
     metrics.push(measured_metric(
         "gui_harness_cold_init_ms",
         "startup",
-        "GUI headless cold init (TweakToolApp::default)",
+        "GUI headless cold init (isolated temp journal)",
         "ms",
         "synthetic_harness",
         "cold",
         &[cold_init_ms],
-    ).with_notes("First TweakToolApp::default() call in process; excludes OS window and wgpu initialization."));
+    ).with_notes("First isolated TweakToolApp::with_journal() call in process using a temporary snapshot dir; excludes OS window and wgpu initialization."));
     metrics.push(measured_metric(
         "gui_harness_cold_first_frame_ms",
         "rendering",
@@ -402,30 +538,55 @@ fn run_gui_perf_suite() {
         ));
     }
 
-    let (idle_ws_mb, _, idle_priv_mb) = sample_process_memory_mb();
+    let idle_memory = sample_process_memory_mb();
     let idle_handles = sample_process_handle_count();
     let idle_threads = sample_process_thread_count();
 
-    metrics.push(measured_metric(
-        "gui_harness_idle_ram_working_set_mb",
-        "memory",
-        "GUI harness idle RAM (WorkingSetSize)",
-        "mb",
-        "synthetic_harness",
-        "steady",
-        &[idle_ws_mb],
-    ).with_notes("K32GetProcessMemoryInfo WorkingSetSize after TweakToolApp init, first frame, and idle settle."));
-    metrics.push(measured_metric(
-        "gui_harness_idle_ram_private_usage_mb",
-        "memory",
-        "GUI harness idle RAM (PrivateUsage)",
-        "mb",
-        "synthetic_harness",
-        "steady",
-        &[idle_priv_mb],
-    ).with_notes("K32GetProcessMemoryInfo PrivateUsage after TweakToolApp init, first frame, and idle settle."));
-    if let Some(h) = idle_handles {
-        metrics.push(
+    match idle_memory {
+        Some((idle_ws_mb, _, idle_priv_mb)) => {
+            metrics.push(measured_metric(
+                "gui_harness_idle_ram_working_set_mb",
+                "memory",
+                "GUI harness idle RAM (WorkingSetSize)",
+                "mb",
+                "synthetic_harness",
+                "steady",
+                &[idle_ws_mb],
+            ).with_notes("K32GetProcessMemoryInfo WorkingSetSize after TweakToolApp init, first frame, and idle settle."));
+            metrics.push(measured_metric(
+                "gui_harness_idle_ram_private_usage_mb",
+                "memory",
+                "GUI harness idle RAM (PrivateUsage)",
+                "mb",
+                "synthetic_harness",
+                "steady",
+                &[idle_priv_mb],
+            ).with_notes("K32GetProcessMemoryInfo PrivateUsage after TweakToolApp init, first frame, and idle settle."));
+        }
+        None => {
+            let reason = "Win32 K32GetProcessMemoryInfo returned 0 during idle sampling";
+            metrics.push(unavailable_metric(
+                "gui_harness_idle_ram_working_set_mb",
+                "memory",
+                "GUI harness idle RAM (WorkingSetSize)",
+                "mb",
+                "synthetic_harness",
+                "steady",
+                reason,
+            ));
+            metrics.push(unavailable_metric(
+                "gui_harness_idle_ram_private_usage_mb",
+                "memory",
+                "GUI harness idle RAM (PrivateUsage)",
+                "mb",
+                "synthetic_harness",
+                "steady",
+                reason,
+            ));
+        }
+    }
+    match idle_handles {
+        Some(h) => metrics.push(
             measured_metric(
                 "gui_process_handle_count_idle",
                 "resources",
@@ -436,10 +597,19 @@ fn run_gui_perf_suite() {
                 &[h as f64],
             )
             .with_notes("Win32 GetProcessHandleCount after init and idle settle."),
-        );
+        ),
+        None => metrics.push(unavailable_metric(
+            "gui_process_handle_count_idle",
+            "resources",
+            "GUI harness process handle count (idle)",
+            "count",
+            "synthetic_harness",
+            "steady",
+            "Win32 GetProcessHandleCount returned 0",
+        )),
     }
-    if let Some(t) = idle_threads {
-        metrics.push(measured_metric(
+    match idle_threads {
+        Some(t) => metrics.push(measured_metric(
             "gui_process_thread_count_idle",
             "resources",
             "GUI harness process thread count (idle)",
@@ -447,7 +617,16 @@ fn run_gui_perf_suite() {
             "synthetic_harness",
             "steady",
             &[t as f64],
-        ).with_notes("Win32 CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) thread count after init and idle settle."));
+        ).with_notes("Win32 CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) thread count after init and idle settle.")),
+        None => metrics.push(unavailable_metric(
+            "gui_process_thread_count_idle",
+            "resources",
+            "GUI harness process thread count (idle)",
+            "count",
+            "synthetic_harness",
+            "steady",
+            "Win32 CreateToolhelp32Snapshot failed to enumerate threads",
+        )),
     }
 
     // 3. Warm headless init & warm first rendered frame (2 warmup + 10 measured)
@@ -457,8 +636,9 @@ fn run_gui_perf_suite() {
     let mut warm_first_frame_samples = Vec::with_capacity(INIT_ITERS);
 
     for i in 0..(INIT_WARMUP + INIT_ITERS) {
+        let iter_snapshot_dir = bench_dir.path().join(format!("warm_snapshots_{i}"));
         let t_init = Instant::now();
-        let mut fresh_app = TweakToolApp::default();
+        let mut fresh_app = new_isolated_gui_app(iter_snapshot_dir);
         let init_ms = duration_ms(t_init.elapsed());
 
         let fresh_ctx = egui::Context::default();
@@ -479,13 +659,15 @@ fn run_gui_perf_suite() {
         measured_metric(
             "gui_harness_warm_init_ms",
             "startup",
-            "GUI headless warm init (TweakToolApp::default)",
+            "GUI headless warm init (isolated temp journal)",
             "ms",
             "synthetic_harness",
             "warm",
             &warm_init_samples,
         )
-        .with_notes("Fresh TweakToolApp::default() after warmup (2 warmup + 10 measured)."),
+        .with_notes(
+            "Fresh isolated TweakToolApp::with_journal() using a temporary snapshot dir after warmup (2 warmup + 10 measured).",
+        ),
     );
     metrics.push(measured_metric(
         "gui_harness_warm_first_frame_ms",
@@ -578,21 +760,32 @@ fn run_gui_perf_suite() {
     ).with_notes("set_active_tab + full headless egui render frame across all 12 tabs x 5 cycles (60 switches)."));
 
     // 6. Post-workload peak memory, handles, and threads
-    let (_, peak_ws_mb, _) = sample_process_memory_mb();
+    let post_memory = sample_process_memory_mb();
     let post_handles = sample_process_handle_count();
     let post_threads = sample_process_thread_count();
 
-    metrics.push(measured_metric(
-        "gui_peak_working_set_mb",
-        "memory",
-        "GUI harness peak memory (PeakWorkingSetSize)",
-        "mb",
-        "synthetic_harness",
-        "steady",
-        &[peak_ws_mb],
-    ).with_notes("K32GetProcessMemoryInfo PeakWorkingSetSize after all 12-tab rendering and tab-switching workloads."));
-    if let Some(h) = post_handles {
-        metrics.push(
+    match post_memory {
+        Some((_, peak_ws_mb, _)) => metrics.push(measured_metric(
+            "gui_peak_working_set_mb",
+            "memory",
+            "GUI harness peak memory (PeakWorkingSetSize)",
+            "mb",
+            "synthetic_harness",
+            "steady",
+            &[peak_ws_mb],
+        ).with_notes("K32GetProcessMemoryInfo PeakWorkingSetSize after all 12-tab rendering and tab-switching workloads.")),
+        None => metrics.push(unavailable_metric(
+            "gui_peak_working_set_mb",
+            "memory",
+            "GUI harness peak memory (PeakWorkingSetSize)",
+            "mb",
+            "synthetic_harness",
+            "steady",
+            "Win32 K32GetProcessMemoryInfo returned 0 after GUI workloads",
+        )),
+    }
+    match post_handles {
+        Some(h) => metrics.push(
             measured_metric(
                 "gui_process_handle_count_post_workload",
                 "resources",
@@ -603,10 +796,19 @@ fn run_gui_perf_suite() {
                 &[h as f64],
             )
             .with_notes("Win32 GetProcessHandleCount after GUI benchmark workloads."),
-        );
+        ),
+        None => metrics.push(unavailable_metric(
+            "gui_process_handle_count_post_workload",
+            "resources",
+            "GUI harness process handle count (post-workload)",
+            "count",
+            "synthetic_harness",
+            "steady",
+            "Win32 GetProcessHandleCount returned 0",
+        )),
     }
-    if let Some(t) = post_threads {
-        metrics.push(measured_metric(
+    match post_threads {
+        Some(t) => metrics.push(measured_metric(
             "gui_process_thread_count_post_workload",
             "resources",
             "GUI harness process thread count (post-workload)",
@@ -614,7 +816,24 @@ fn run_gui_perf_suite() {
             "synthetic_harness",
             "steady",
             &[t as f64],
-        ).with_notes("Win32 CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) thread count after GUI workloads."));
+        ).with_notes("Win32 CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) thread count after GUI workloads.")),
+        None => metrics.push(unavailable_metric(
+            "gui_process_thread_count_post_workload",
+            "resources",
+            "GUI harness process thread count (post-workload)",
+            "count",
+            "synthetic_harness",
+            "steady",
+            "Win32 CreateToolhelp32Snapshot failed to enumerate threads",
+        )),
+    }
+
+    if !default_dir_existed_before {
+        assert!(
+            !default_dir.exists(),
+            "headless GUI perf suite must not create the default backup directory ({})",
+            default_dir.display()
+        );
     }
 
     // 7. Honest unavailable markers for real windowed GPU metrics on headless windows-latest

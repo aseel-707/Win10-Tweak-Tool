@@ -966,8 +966,15 @@ fn format_cpu_banner(hw: &HardwareProfile) -> String {
 
 impl Default for TweakToolApp {
     fn default() -> Self {
+        Self::with_journal(Arc::new(Journal::default()))
+    }
+}
+
+impl TweakToolApp {
+    /// Creates a `TweakToolApp` backed by a caller-supplied `Journal`
+    /// (e.g., an isolated temporary snapshot directory for headless tests and benchmarks).
+    pub fn with_journal(journal: Arc<Journal>) -> Self {
         let is_admin = is_elevated();
-        let journal = Arc::new(Journal::default());
         let mut sys = System::new();
         sys.refresh_cpu_usage();
         sys.refresh_memory();
@@ -1140,6 +1147,16 @@ impl TweakToolApp {
     /// Returns the active category tab.
     pub fn active_tab(&self) -> ActiveTab {
         self.active_tab
+    }
+
+    /// Returns the snapshot directory used by this app's restore journal.
+    pub fn journal_dir(&self) -> &std::path::Path {
+        self.journal.snapshot_dir()
+    }
+
+    /// Returns the loaded snapshot summaries for the Restore tab, if loaded.
+    pub fn loaded_snapshots(&self) -> Option<&[SnapshotSummary]> {
+        self.snapshots.as_deref()
     }
 
     /// Sets the search query filter text.

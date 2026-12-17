@@ -58,27 +58,23 @@ extern "system" {
 
 #[derive(Debug, Clone, Copy)]
 struct ProcessTelemetry {
-    working_set_mb: f64,
-    peak_working_set_mb: f64,
-    private_usage_mb: f64,
+    memory_mb: Option<(f64, f64, f64)>,
     handle_count: Option<u32>,
     thread_count: Option<u32>,
 }
 
 fn sample_process_telemetry() -> ProcessTelemetry {
-    let (working_set_mb, peak_working_set_mb, private_usage_mb) = sample_process_memory_mb();
+    let memory_mb = sample_process_memory_mb();
     let handle_count = sample_process_handle_count();
     let thread_count = sample_process_thread_count();
     ProcessTelemetry {
-        working_set_mb,
-        peak_working_set_mb,
-        private_usage_mb,
+        memory_mb,
         handle_count,
         thread_count,
     }
 }
 
-fn sample_process_memory_mb() -> (f64, f64, f64) {
+fn sample_process_memory_mb() -> Option<(f64, f64, f64)> {
     // SAFETY: `counters` is zero-initialized with `cb` set to its exact struct size and passed
     // with the pseudo-handle returned by `GetCurrentProcess()`.
     unsafe {
@@ -88,13 +84,13 @@ fn sample_process_memory_mb() -> (f64, f64, f64) {
         let ok = K32GetProcessMemoryInfo(proc, &mut counters, counters.cb);
         if ok != 0 {
             let to_mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
-            (
+            Some((
                 to_mb(counters.WorkingSetSize),
                 to_mb(counters.PeakWorkingSetSize),
                 to_mb(counters.PrivateUsage),
-            )
+            ))
         } else {
-            (0.0, 0.0, 0.0)
+            None
         }
     }
 }
@@ -332,15 +328,15 @@ fn test_stats_percentiles_and_edge_cases() {
 #[test]
 fn test_win32_process_telemetry_snapshot_is_valid() {
     let snap = sample_process_telemetry();
-    assert!(snap.working_set_mb > 0.0, "working set must be positive");
+    let (working_set_mb, peak_working_set_mb, private_usage_mb) = snap
+        .memory_mb
+        .expect("K32GetProcessMemoryInfo must succeed on Windows");
+    assert!(working_set_mb > 0.0, "working set must be positive");
     assert!(
-        snap.peak_working_set_mb >= snap.working_set_mb,
+        peak_working_set_mb >= working_set_mb,
         "peak working set must be >= current working set"
     );
-    assert!(
-        snap.private_usage_mb > 0.0,
-        "private usage must be positive"
-    );
+    assert!(private_usage_mb > 0.0, "private usage must be positive");
     assert!(
         snap.handle_count.unwrap_or(0) > 0,
         "process handle count must be positive"
@@ -461,24 +457,49 @@ fn run_core_perf_suite() {
 
     // 2. Idle resource snapshot before heavy workloads
     let idle_telemetry = sample_process_telemetry();
-    metrics.push(measured_metric(
-        "core_idle_ram_working_set_mb",
-        "memory",
-        "Core harness idle RAM (WorkingSetSize)",
-        "mb",
-        "synthetic_harness",
-        "steady",
-        &[idle_telemetry.working_set_mb],
-    ).with_notes("K32GetProcessMemoryInfo WorkingSetSize after hardware init, before journal/daemon workloads."));
-    metrics.push(measured_metric(
-        "core_idle_ram_private_usage_mb",
-        "memory",
-        "Core harness idle RAM (PrivateUsage)",
-        "mb",
-        "synthetic_harness",
-        "steady",
-        &[idle_telemetry.private_usage_mb],
-    ).with_notes("K32GetProcessMemoryInfo PrivateUsage after hardware init, before journal/daemon workloads."));
+    match idle_telemetry.memory_mb {
+        Some((working_set_mb, _, private_usage_mb)) => {
+            metrics.push(measured_metric(
+                "core_idle_ram_working_set_mb",
+                "memory",
+                "Core harness idle RAM (WorkingSetSize)",
+                "mb",
+                "synthetic_harness",
+                "steady",
+                &[working_set_mb],
+            ).with_notes("K32GetProcessMemoryInfo WorkingSetSize after hardware init, before journal/daemon workloads."));
+            metrics.push(measured_metric(
+                "core_idle_ram_private_usage_mb",
+                "memory",
+                "Core harness idle RAM (PrivateUsage)",
+                "mb",
+                "synthetic_harness",
+                "steady",
+                &[private_usage_mb],
+            ).with_notes("K32GetProcessMemoryInfo PrivateUsage after hardware init, before journal/daemon workloads."));
+        }
+        None => {
+            let reason = "Win32 K32GetProcessMemoryInfo returned 0 before workloads";
+            metrics.push(unavailable_metric(
+                "core_idle_ram_working_set_mb",
+                "memory",
+                "Core harness idle RAM (WorkingSetSize)",
+                "mb",
+                "synthetic_harness",
+                "steady",
+                reason,
+            ));
+            metrics.push(unavailable_metric(
+                "core_idle_ram_private_usage_mb",
+                "memory",
+                "Core harness idle RAM (PrivateUsage)",
+                "mb",
+                "synthetic_harness",
+                "steady",
+                reason,
+            ));
+        }
+    }
     match idle_telemetry.handle_count {
         Some(h) => metrics.push(
             measured_metric(
@@ -611,17 +632,28 @@ fn run_core_perf_suite() {
 
     // 5. Post-workload peak memory, handles, and threads
     let post_telemetry = sample_process_telemetry();
-    metrics.push(measured_metric(
-        "core_peak_working_set_mb",
-        "memory",
-        "Core harness peak memory (PeakWorkingSetSize)",
-        "mb",
-        "synthetic_harness",
-        "steady",
-        &[post_telemetry.peak_working_set_mb],
-    ).with_notes("K32GetProcessMemoryInfo PeakWorkingSetSize after hardware, journal, and daemon workloads."));
-    if let Some(h) = post_telemetry.handle_count {
-        metrics.push(
+    match post_telemetry.memory_mb {
+        Some((_, peak_working_set_mb, _)) => metrics.push(measured_metric(
+            "core_peak_working_set_mb",
+            "memory",
+            "Core harness peak memory (PeakWorkingSetSize)",
+            "mb",
+            "synthetic_harness",
+            "steady",
+            &[peak_working_set_mb],
+        ).with_notes("K32GetProcessMemoryInfo PeakWorkingSetSize after hardware, journal, and daemon workloads.")),
+        None => metrics.push(unavailable_metric(
+            "core_peak_working_set_mb",
+            "memory",
+            "Core harness peak memory (PeakWorkingSetSize)",
+            "mb",
+            "synthetic_harness",
+            "steady",
+            "Win32 K32GetProcessMemoryInfo returned 0 after workloads",
+        )),
+    }
+    match post_telemetry.handle_count {
+        Some(h) => metrics.push(
             measured_metric(
                 "core_process_handle_count_post_workload",
                 "resources",
@@ -632,10 +664,19 @@ fn run_core_perf_suite() {
                 &[h as f64],
             )
             .with_notes("Win32 GetProcessHandleCount after benchmark cycles."),
-        );
+        ),
+        None => metrics.push(unavailable_metric(
+            "core_process_handle_count_post_workload",
+            "resources",
+            "Core harness process handle count (post-workload)",
+            "count",
+            "synthetic_harness",
+            "steady",
+            "Win32 GetProcessHandleCount returned 0",
+        )),
     }
-    if let Some(t) = post_telemetry.thread_count {
-        metrics.push(measured_metric(
+    match post_telemetry.thread_count {
+        Some(t) => metrics.push(measured_metric(
             "core_process_thread_count_post_workload",
             "resources",
             "Core harness process thread count (post-workload)",
@@ -643,7 +684,16 @@ fn run_core_perf_suite() {
             "synthetic_harness",
             "steady",
             &[t as f64],
-        ).with_notes("Win32 CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) thread count after benchmark cycles."));
+        ).with_notes("Win32 CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) thread count after benchmark cycles.")),
+        None => metrics.push(unavailable_metric(
+            "core_process_thread_count_post_workload",
+            "resources",
+            "Core harness process thread count (post-workload)",
+            "count",
+            "synthetic_harness",
+            "steady",
+            "Win32 CreateToolhelp32Snapshot failed to enumerate threads",
+        )),
     }
 
     println!("\n=== CORE RELEASE PERF SUITE SUMMARY ===");
