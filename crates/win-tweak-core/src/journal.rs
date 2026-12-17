@@ -483,7 +483,6 @@ pub struct Journal {
     applied_tcp_params: Mutex<HashMap<String, String>>,
     tweak_verified_reg_writes: std::sync::atomic::AtomicUsize,
     tweak_other_writes: std::sync::atomic::AtomicUsize,
-    tweak_tcp_mutated: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Journal {
@@ -526,7 +525,6 @@ impl Journal {
             applied_tcp_params: Mutex::new(HashMap::new()),
             tweak_verified_reg_writes: std::sync::atomic::AtomicUsize::new(0),
             tweak_other_writes: std::sync::atomic::AtomicUsize::new(0),
-            tweak_tcp_mutated: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -535,8 +533,6 @@ impl Journal {
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.tweak_other_writes
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        self.tweak_tcp_mutated
-            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn completed_only_verified_reg_writes(&self) -> bool {
@@ -547,11 +543,6 @@ impl Journal {
                 .tweak_other_writes
                 .load(std::sync::atomic::Ordering::Relaxed)
                 == 0
-    }
-
-    pub(crate) fn did_mutate_tcp(&self) -> bool {
-        self.tweak_tcp_mutated
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[doc(hidden)]
@@ -1391,8 +1382,6 @@ impl Journal {
         if !params.is_empty() {
             self.tweak_other_writes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.tweak_tcp_mutated
-                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let mut applied = self
             .applied_tcp_params
@@ -3433,14 +3422,11 @@ mod power_rollback_tests {
         let journal = Journal::new_dry_run();
         journal.reset_tweak_write_tracking();
         assert!(!journal.completed_only_verified_reg_writes());
-        assert!(!journal.did_mutate_tcp());
 
         journal.record_applied_tcp_params(&[("rss", "enabled")]);
-        assert!(journal.did_mutate_tcp());
         assert!(!journal.completed_only_verified_reg_writes());
 
         journal.reset_tweak_write_tracking();
-        assert!(!journal.did_mutate_tcp());
         assert!(!journal.completed_only_verified_reg_writes());
     }
 }

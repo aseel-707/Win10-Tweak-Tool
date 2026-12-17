@@ -218,7 +218,7 @@ where
                         block_cause: None,
                     });
                 } else {
-                    probe_cache.invalidate_for_tweak(key, journal.did_mutate_tcp());
+                    probe_cache.invalidate_for_tweak(key);
                     let probe = crate::probe::probe_tweak_with_cache(key, &mut probe_cache);
                     match probe.status {
                         TweakLiveStatus::Active | TweakLiveStatus::ActionOnly => {

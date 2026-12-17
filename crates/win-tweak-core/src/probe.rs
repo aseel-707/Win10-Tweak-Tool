@@ -243,15 +243,10 @@ impl ProbeCache {
     }
 
     /// Invalidates only the cached subsystem slots affected by `key`.
-    /// For TCP tweaks (`network`, `tcp_latency`, `gaming_nic`), the TCP slot is only
-    /// invalidated when the tweak actually mutated TCP global settings in this batch.
-    pub(crate) fn invalidate_for_tweak(&mut self, key: &str, tcp_mutated: bool) {
+    /// TCP verification reads fresh state even if this process made no TCP write.
+    pub(crate) fn invalidate_for_tweak(&mut self, key: &str) {
         match key {
-            "network" | "tcp_latency" | "gaming_nic" => {
-                if tcp_mutated {
-                    self.invalidate_tcp();
-                }
-            }
+            "network" | "tcp_latency" | "gaming_nic" => self.invalidate_tcp(),
             "timerres" => self.invalidate_bcd(),
             "cpu_unpark" | "cpu_pcores" => self.invalidate_power_scheme(),
             k if k.starts_with("dns_") => self.invalidate_adapter_dns(),
@@ -1090,24 +1085,18 @@ mod tests {
             )
         };
 
-        // TCP tweak that did NOT mutate TCP globals keeps TCP cache warm
-        let mut cache = make_prewarmed();
-        cache.invalidate_for_tweak("gaming_nic", false);
-        assert!(cache.tcp.is_some());
-        assert!(cache.power_scheme.is_some());
-        assert!(cache.adapter_dns.is_some());
-        assert!(cache.bcd_dynamic_tick.is_some());
-
-        // TCP tweak that DID mutate TCP globals invalidates only TCP
-        cache.invalidate_for_tweak("network", true);
-        assert!(cache.tcp.is_none());
-        assert!(cache.power_scheme.is_some());
-        assert!(cache.adapter_dns.is_some());
-        assert!(cache.bcd_dynamic_tick.is_some());
+        for key in ["network", "tcp_latency", "gaming_nic"] {
+            let mut cache = make_prewarmed();
+            cache.invalidate_for_tweak(key);
+            assert!(cache.tcp.is_none());
+            assert!(cache.power_scheme.is_some());
+            assert!(cache.adapter_dns.is_some());
+            assert!(cache.bcd_dynamic_tick.is_some());
+        }
 
         // BCD tweak invalidates only BCD
         let mut cache = make_prewarmed();
-        cache.invalidate_for_tweak("timerres", false);
+        cache.invalidate_for_tweak("timerres");
         assert!(cache.tcp.is_some());
         assert!(cache.power_scheme.is_some());
         assert!(cache.adapter_dns.is_some());
@@ -1115,7 +1104,7 @@ mod tests {
 
         // Power tweak invalidates only power_scheme
         let mut cache = make_prewarmed();
-        cache.invalidate_for_tweak("cpu_unpark", false);
+        cache.invalidate_for_tweak("cpu_unpark");
         assert!(cache.tcp.is_some());
         assert!(cache.power_scheme.is_none());
         assert!(cache.adapter_dns.is_some());
@@ -1123,7 +1112,7 @@ mod tests {
 
         // DNS tweak invalidates only adapter_dns
         let mut cache = make_prewarmed();
-        cache.invalidate_for_tweak("dns_cf", false);
+        cache.invalidate_for_tweak("dns_cf");
         assert!(cache.tcp.is_some());
         assert!(cache.power_scheme.is_some());
         assert!(cache.adapter_dns.is_none());
@@ -1131,7 +1120,7 @@ mod tests {
 
         // Pure registry tweak invalidates no external cache slots
         let mut cache = make_prewarmed();
-        cache.invalidate_for_tweak("telemetry", false);
+        cache.invalidate_for_tweak("telemetry");
         assert!(cache.tcp.is_some());
         assert!(cache.power_scheme.is_some());
         assert!(cache.adapter_dns.is_some());
