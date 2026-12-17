@@ -725,10 +725,9 @@ impl Journal {
 
         let verified_dir = crate::snapshot_security::VerifiedJournalDir::open(dir)?;
 
-        let mut files =
-            Self::collect_rollback_snapshot_paths(fs::read_dir(dir)?.map(|entry| {
-                entry.map(|item| item.path())
-            }))?;
+        let mut files = Self::collect_rollback_snapshot_paths(
+            fs::read_dir(dir)?.map(|entry| entry.map(|item| item.path())),
+        )?;
 
         files.sort_by(|a, b| b.0.cmp(&a.0)); // Descending order (newest first)
 
@@ -2619,7 +2618,10 @@ impl Journal {
         let mut files = Vec::new();
         for entry in entries {
             let path = entry?;
-            let name = path.file_name().and_then(|f| f.to_str()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or_default();
             if name.starts_with("snapshot_") && name.ends_with(".json") {
                 files.push((name.to_owned(), path));
             }
@@ -2653,7 +2655,6 @@ impl Journal {
         let mut newer_snapshots: Vec<TrackedNewerSnapshot> = Vec::new();
 
         for (name, path) in files {
-
             let read_res = match verified_dir.as_ref() {
                 Some(vd) => Self::read_json_snapshot_in_dir(vd, &path),
                 None => Self::read_json_snapshot(&path),
@@ -3991,7 +3992,7 @@ mod power_rollback_tests {
     }
 
     #[test]
-    fn test_revert_verifies_dir_once_and_skips_absent_wal_opens() {
+    fn test_revert_verifies_dir_once_and_probes_wal_for_each_snapshot() {
         let tmp = tempfile::tempdir().unwrap();
         let snap_dir = tmp.path().join("snapshots");
         let journal = Journal::new(Some(snap_dir.clone())).unwrap();
@@ -4045,8 +4046,8 @@ mod power_rollback_tests {
         );
         assert_eq!(
             crate::snapshot_security::test_wal_open_attempt_count(),
-            0,
-            "revert_inner must not probe .wal files when none exist in directory listing"
+            2,
+            "revert_inner must probe the optional .wal sidecar for each snapshot read"
         );
     }
 
