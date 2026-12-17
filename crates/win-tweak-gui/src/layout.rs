@@ -122,9 +122,10 @@ pub fn split_header_row(
     add_primary: impl FnOnce(&mut egui::Ui),
     add_secondary: impl FnOnce(&mut egui::Ui),
 ) {
-    let width_id = ui
-        .make_persistent_id(id_salt)
-        .with(("split_header_row_secondary_w", rtl));
+    let scale_pct = (ui.ctx().pixels_per_point() * 100.0).round() as u32;
+    let width_id =
+        ui.make_persistent_id(id_salt)
+            .with(("split_header_row_secondary_w", rtl, scale_pct));
     let prev_secondary_width: Option<f32> = ui.ctx().data(|d| d.get_temp(width_id));
 
     horizontal_dir(ui, rtl, |ui| {
@@ -137,15 +138,18 @@ pub fn split_header_row(
             }
         }
 
-        let secondary_resp = horizontal_dir(ui, rtl, add_secondary);
-        let measured_w = secondary_resp.response.rect.width();
+        let secondary_resp = horizontal_dir(ui, rtl, |ui| {
+            add_secondary(ui);
+            ui.min_rect().width()
+        });
+        let measured_w = secondary_resp.inner.max(0.0);
         if prev_secondary_width.is_none() {
             ui.ctx().data_mut(|d| d.insert_temp(width_id, measured_w));
             ui.ctx()
                 .request_discard("split_header_row initial measurement");
         } else if prev_secondary_width.is_some_and(|prev| (prev - measured_w).abs() > 0.5) {
             ui.ctx().data_mut(|d| d.insert_temp(width_id, measured_w));
-            ui.ctx().request_repaint();
+            ui.ctx().request_discard("split_header_row width changed");
         }
     });
 }

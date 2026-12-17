@@ -886,6 +886,192 @@ fn test_revert_blocked_by_corrupt_newer_snapshot() {
 }
 
 #[test]
+fn test_full_revert_skips_provisioned_appx_in_mixed_snapshot_and_restores_older_snapshot() {
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir)).unwrap();
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let older_val = "WinTweakTest_ProvMixed_OlderVal";
+    let newer_val = "WinTweakTest_ProvMixed_NewerVal";
+
+    reg_set_raw(test_key, older_val, &json!(10), "DWord").unwrap();
+    reg_set_raw(test_key, newer_val, &json!(20), "DWord").unwrap();
+
+    // Older reversible snapshot
+    let older_path = journal.start_snapshot(&["older_opt".to_string()]).unwrap();
+    journal.set_current_key(Some("older_opt".to_string()));
+    journal
+        .set_reg(test_key, older_val, &json!(11), "DWord")
+        .unwrap();
+    journal.complete_snapshot("Completed", &[]).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+
+    // Newer mixed snapshot: reversible tweak + irreversible provisioned package removal
+    let newer_path = journal
+        .start_snapshot(&["newer_opt".to_string(), "provisioned_app".to_string()])
+        .unwrap();
+    journal.set_current_key(Some("newer_opt".to_string()));
+    journal
+        .set_reg(test_key, newer_val, &json!(22), "DWord")
+        .unwrap();
+    journal.set_current_key(Some("provisioned_app".to_string()));
+    journal
+        .save_appx_original_state(
+            "Microsoft.BingNews_4.55.0_neutral_~_8wekyb3d8bbwe",
+            "Microsoft.BingNews",
+            true,
+            None,
+        )
+        .unwrap();
+    journal.complete_snapshot("Completed", &[]).unwrap();
+
+    // Full rollback must restore both reversible tweaks and return Ok(2)
+    let restored = journal.revert(&[]).unwrap();
+    assert_eq!(restored, 2);
+
+    let (_, final_older) = reg_get_raw(test_key, older_val).unwrap().unwrap();
+    let (_, final_newer) = reg_get_raw(test_key, newer_val).unwrap().unwrap();
+    assert_eq!(final_older, json!(10));
+    assert_eq!(final_newer, json!(20));
+
+    let older_snap: win_tweak_core::models::Snapshot =
+        serde_json::from_str(&std::fs::read_to_string(&older_path).unwrap()).unwrap();
+    assert_eq!(older_snap.status, "Restored");
+
+    let newer_snap: win_tweak_core::models::Snapshot =
+        serde_json::from_str(&std::fs::read_to_string(&newer_path).unwrap()).unwrap();
+    assert_eq!(newer_snap.status, "PartiallyRestored");
+    assert!(newer_snap.restored_keys.contains(&"newer_opt".to_string()));
+    assert!(
+        !newer_snap
+            .restored_keys
+            .contains(&"provisioned_app".to_string()),
+        "provisioned_app must not be marked as restored"
+    );
+    assert!(
+        newer_snap
+            .notes
+            .iter()
+            .any(|n| n.contains("Skipped irreversible provisioned AppX package")),
+        "Expected clear skip notice in snapshot notes, got: {:?}",
+        newer_snap.notes
+    );
+
+    // Repeated full rollback must not loop or fail with an AppX restore error
+    let repeat_err = journal.revert(&[]).unwrap_err().to_string();
+    assert!(
+        repeat_err.contains("No unrestored journal found")
+            && !repeat_err.contains("AppX restore error"),
+        "Expected clean no-reversible-entries message on repeated full revert, got: {repeat_err}"
+    );
+
+    let _ = reg_remove_value(test_key, older_val);
+    let _ = reg_remove_value(test_key, newer_val);
+}
+
+#[test]
+fn test_full_revert_skips_preexisting_provisioned_only_snapshot_and_restores_older() {
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let test_key = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let older_val = "WinTweakTest_ProvOnly_OlderVal";
+
+    reg_set_raw(test_key, older_val, &json!(100), "DWord").unwrap();
+
+    // Older reversible snapshot
+    let older_path = journal.start_snapshot(&["older_opt".to_string()]).unwrap();
+    journal.set_current_key(Some("older_opt".to_string()));
+    journal
+        .set_reg(test_key, older_val, &json!(200), "DWord")
+        .unwrap();
+    journal.complete_snapshot("Completed", &[]).unwrap();
+
+    // Pre-existing on-disk newer snapshot containing ONLY is_provisioned entries
+    let newer_path = snap_dir.join("snapshot_20991231_235959.json");
+    let mut poisoned = win_tweak_core::models::Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["provisioned_app".to_string()],
+        ..win_tweak_core::models::Snapshot::default()
+    };
+    poisoned.appx.insert(
+        "Microsoft.BingWeather_4.55.0_neutral_~_8wekyb3d8bbwe".to_string(),
+        win_tweak_core::models::AppxSnapshotEntry {
+            package_name: "Microsoft.BingWeather_4.55.0_neutral_~_8wekyb3d8bbwe".to_string(),
+            package_family_name: "Microsoft.BingWeather".to_string(),
+            is_provisioned: true,
+            manifest_path: None,
+            owners: vec!["provisioned_app".to_string()],
+        },
+    );
+    std::fs::write(
+        &newer_path,
+        serde_json::to_string_pretty(&poisoned).unwrap(),
+    )
+    .unwrap();
+
+    let restored = journal.revert(&[]).unwrap();
+    assert_eq!(restored, 1);
+
+    let (_, final_val) = reg_get_raw(test_key, older_val).unwrap().unwrap();
+    assert_eq!(final_val, json!(100));
+
+    let older_snap: win_tweak_core::models::Snapshot =
+        serde_json::from_str(&std::fs::read_to_string(&older_path).unwrap()).unwrap();
+    assert_eq!(older_snap.status, "Restored");
+
+    let newer_snap: win_tweak_core::models::Snapshot =
+        serde_json::from_str(&std::fs::read_to_string(&newer_path).unwrap()).unwrap();
+    assert!(
+        !newer_snap
+            .restored_keys
+            .contains(&"provisioned_app".to_string()),
+        "provisioned_app must remain unrestored in poisoned snapshot"
+    );
+
+    let _ = reg_remove_value(test_key, older_val);
+}
+
+#[test]
+fn test_targeted_revert_of_provisioned_app_returns_explicit_irreversible_error() {
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir)).unwrap();
+
+    let snap_path = journal
+        .start_snapshot(&["provisioned_app".to_string()])
+        .unwrap();
+    journal.set_current_key(Some("provisioned_app".to_string()));
+    journal
+        .save_appx_original_state(
+            "Microsoft.BingNews_4.55.0_neutral_~_8wekyb3d8bbwe",
+            "Microsoft.BingNews",
+            true,
+            None,
+        )
+        .unwrap();
+    journal.complete_snapshot("Completed", &[]).unwrap();
+
+    let err = journal
+        .revert(&["provisioned_app".to_string()])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("irreversible"),
+        "Expected explicit irreversible error for targeted rollback, got: {err}"
+    );
+
+    let snap: win_tweak_core::models::Snapshot =
+        serde_json::from_str(&std::fs::read_to_string(&snap_path).unwrap()).unwrap();
+    assert!(
+        !snap.restored_keys.contains(&"provisioned_app".to_string()),
+        "Targeted revert must not mark provisioned_app as restored"
+    );
+    assert_ne!(snap.status, "Restored");
+}
+
+#[test]
 fn test_revert_skips_historical_empty_error_v3_snapshot_with_lingering_key() {
     let tmp = tempdir().unwrap();
     let snap_dir = tmp.path().join("snapshots");
