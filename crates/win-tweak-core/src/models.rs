@@ -364,30 +364,75 @@ impl SnapshotSummary {
     }
 }
 
-pub fn canonical_registry_id(path: &str, name: &str) -> String {
-    let trimmed = if path.len() >= "microsoft.powershell.core\\registry::".len()
-        && path.as_bytes()[.."microsoft.powershell.core\\registry::".len()]
-            .iter()
-            .zip(b"microsoft.powershell.core\\registry::")
-            .all(|(&a, &b)| {
-                let norm = if a == b'/' {
-                    b'\\'
-                } else {
-                    a.to_ascii_lowercase()
-                };
-                norm == b
-            }) {
-        &path["microsoft.powershell.core\\registry::".len()..]
-    } else if path.len() >= "registry::".len()
-        && path.as_bytes()[.."registry::".len()].eq_ignore_ascii_case(b"registry::")
-    {
-        &path["registry::".len()..]
+fn strip_prefix_ci_slashes<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    let matches = s.as_bytes()[..prefix.len()]
+        .iter()
+        .zip(prefix.as_bytes())
+        .all(|(&a, &b)| {
+            let norm = if a == b'/' {
+                b'\\'
+            } else {
+                a.to_ascii_lowercase()
+            };
+            norm == b
+        });
+    if matches {
+        Some(&s[prefix.len()..])
     } else {
-        path
+        None
+    }
+}
+
+pub fn canonical_registry_id(path: &str, name: &str) -> String {
+    let trimmed = strip_prefix_ci_slashes(path, "microsoft.powershell.core\\registry::")
+        .or_else(|| strip_prefix_ci_slashes(path, "registry::"))
+        .unwrap_or(path);
+
+    let (canonical_hive, rest) = if let Some(s) = strip_prefix_ci_slashes(trimmed, "hkcu:\\")
+        .or_else(|| strip_prefix_ci_slashes(trimmed, "hkcu\\"))
+        .or_else(|| strip_prefix_ci_slashes(trimmed, "hkey_current_user\\"))
+    {
+        (Some("hkcu:"), s)
+    } else if let Some(s) = strip_prefix_ci_slashes(trimmed, "hklm:\\")
+        .or_else(|| strip_prefix_ci_slashes(trimmed, "hklm\\"))
+        .or_else(|| strip_prefix_ci_slashes(trimmed, "hkey_local_machine\\"))
+    {
+        (Some("hklm:"), s)
+    } else if trimmed.eq_ignore_ascii_case("hkcu:")
+        || trimmed.eq_ignore_ascii_case("hkcu")
+        || trimmed.eq_ignore_ascii_case("hkey_current_user")
+    {
+        (Some("hkcu:"), "")
+    } else if trimmed.eq_ignore_ascii_case("hklm:")
+        || trimmed.eq_ignore_ascii_case("hklm")
+        || trimmed.eq_ignore_ascii_case("hkey_local_machine")
+    {
+        (Some("hklm:"), "")
+    } else {
+        (None, trimmed)
     };
 
-    let mut out = String::with_capacity(trimmed.len() + 1 + name.len());
-    for ch in trimmed.chars() {
+    let clean_rest = if canonical_hive.is_some() {
+        rest.trim_matches(['\\', '/'])
+    } else {
+        rest.trim_end_matches(['\\', '/'])
+    };
+
+    let capacity = canonical_hive.map_or(0, |h| h.len() + usize::from(!clean_rest.is_empty()))
+        + clean_rest.len()
+        + 1
+        + name.len();
+    let mut out = String::with_capacity(capacity);
+    if let Some(hive) = canonical_hive {
+        out.push_str(hive);
+        if !clean_rest.is_empty() {
+            out.push('\\');
+        }
+    }
+    for ch in clean_rest.chars() {
         if ch == '/' {
             out.push('\\');
         } else {
@@ -581,5 +626,75 @@ impl Snapshot {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_registry_id;
+
+    #[test]
+    fn test_canonical_registry_id_normalizes_hives_and_separators() {
+        let expected_hkcu = "hkcu:\\software\\testkey|myval";
+        assert_eq!(
+            canonical_registry_id("HKCU:\\Software\\TestKey", "MyVal"),
+            expected_hkcu
+        );
+        assert_eq!(
+            canonical_registry_id("hkcu\\SOFTWARE\\TESTKEY", "myval"),
+            expected_hkcu
+        );
+        assert_eq!(
+            canonical_registry_id("HKEY_CURRENT_USER/software/testkey/", "MYVAL"),
+            expected_hkcu
+        );
+        assert_eq!(
+            canonical_registry_id(
+                "Microsoft.PowerShell.Core\\Registry::HKEY_CURRENT_USER\\Software\\TestKey\\",
+                "MyVal"
+            ),
+            expected_hkcu
+        );
+        assert_eq!(
+            canonical_registry_id("Registry::HKCU:/Software//TestKey/", "MyVal"),
+            "hkcu:\\software\\\\testkey|myval"
+        );
+
+        let expected_hklm = "hklm:\\system\\currentcontrolset\\control|waittokill";
+        assert_eq!(
+            canonical_registry_id("HKLM:\\SYSTEM\\CurrentControlSet\\Control", "WaitToKill"),
+            expected_hklm
+        );
+        assert_eq!(
+            canonical_registry_id(
+                "HKEY_LOCAL_MACHINE/system/currentcontrolset/control/",
+                "waittokill"
+            ),
+            expected_hklm
+        );
+        assert_eq!(
+            canonical_registry_id("hklm\\System\\CurrentControlSet\\Control", "WAITTOKILL"),
+            expected_hklm
+        );
+
+        // Root-only hive spellings
+        assert_eq!(canonical_registry_id("HKCU:", "Val"), "hkcu:|val");
+        assert_eq!(canonical_registry_id("HKCU", "Val"), "hkcu:|val");
+        assert_eq!(canonical_registry_id("HKCU:\\", "Val"), "hkcu:|val");
+        assert_eq!(
+            canonical_registry_id("HKEY_CURRENT_USER/", "Val"),
+            "hkcu:|val"
+        );
+        assert_eq!(canonical_registry_id("HKLM:", "Val"), "hklm:|val");
+        assert_eq!(
+            canonical_registry_id("HKEY_LOCAL_MACHINE", "Val"),
+            "hklm:|val"
+        );
+
+        // Unrecognized hive preserves lowercase backslash form
+        assert_eq!(
+            canonical_registry_id("HKCR:\\.exe", "Bad"),
+            "hkcr:\\.exe|bad"
+        );
     }
 }
