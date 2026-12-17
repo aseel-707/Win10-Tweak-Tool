@@ -456,6 +456,17 @@ fn snapshot_has_unrestored_baseline(snapshot: &Snapshot) -> bool {
         })
 }
 
+fn pending_keys_for_snapshot(snap: &Snapshot) -> Vec<String> {
+    snap.options
+        .iter()
+        .filter(|o| {
+            !snap.restored_keys.contains(o)
+                && (snap.version != 3 || snap.key_has_captured_entries(o))
+        })
+        .cloned()
+        .collect()
+}
+
 fn pending_provisioned_owner_keys(snapshot: &Snapshot) -> HashSet<&str> {
     let restored: HashSet<&str> = snapshot.restored_keys.iter().map(String::as_str).collect();
     let mut keys = HashSet::new();
@@ -1024,15 +1035,7 @@ impl Journal {
         for (filename, path) in files {
             match Self::read_json_snapshot(&path) {
                 Ok(snap) => {
-                    let pending_keys: Vec<String> = snap
-                        .options
-                        .iter()
-                        .filter(|o| {
-                            !snap.restored_keys.contains(o)
-                                && (snap.version != 3 || snap.key_has_captured_entries(o))
-                        })
-                        .cloned()
-                        .collect();
+                    let pending_keys = pending_keys_for_snapshot(&snap);
                     let has_pending_ownerless =
                         snap.version == 3 && snap.has_pending_ownerless_reversible();
                     summaries.push(SnapshotSummary {
@@ -3858,7 +3861,7 @@ mod power_rollback_tests {
             options: vec!["telemetry".to_string()],
             ..Default::default()
         };
-        let mid = Snapshot {
+        let mut mid = Snapshot {
             version: 3,
             created_at: "2026-12-09T21:15:04Z".to_string(),
             status: "PartiallyRestored".to_string(),
@@ -3866,6 +3869,21 @@ mod power_rollback_tests {
             restored_keys: vec!["gamemode".to_string()],
             ..Default::default()
         };
+        mid.registry.insert(
+            canonical_registry_id(
+                r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled",
+                "WinTweakTest_ListSnapshots",
+            ),
+            RegistrySnapshotEntry {
+                path: r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled".to_string(),
+                name: "WinTweakTest_ListSnapshots".to_string(),
+                key_existed: false,
+                exists: false,
+                kind: None,
+                value: None,
+                owners: vec!["timerres".to_string()],
+            },
+        );
 
         fs::write(
             snap_dir.join("snapshot_20261208_140522.json"),
@@ -3911,6 +3929,46 @@ mod power_rollback_tests {
         assert!(!list[2].supports_selective_restore());
         assert_eq!(list[2].version, Some(2));
         assert_eq!(list[2].pending_keys, vec!["telemetry"]);
+    }
+
+    #[test]
+    fn test_pending_keys_for_snapshot_filters_v3_without_captured_entries() {
+        let mut v3 = Snapshot {
+            version: 3,
+            status: "PartiallyRestored".to_string(),
+            options: vec!["timerres".to_string(), "gamemode".to_string()],
+            restored_keys: vec!["gamemode".to_string()],
+            ..Default::default()
+        };
+        assert!(pending_keys_for_snapshot(&v3).is_empty());
+
+        v3.registry.insert(
+            canonical_registry_id(
+                r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled",
+                "WinTweakTest_PendingKeys",
+            ),
+            RegistrySnapshotEntry {
+                path: r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled".to_string(),
+                name: "WinTweakTest_PendingKeys".to_string(),
+                key_existed: false,
+                exists: false,
+                kind: None,
+                value: None,
+                owners: vec!["timerres".to_string()],
+            },
+        );
+        assert_eq!(pending_keys_for_snapshot(&v3), vec!["timerres".to_string()]);
+
+        let v2 = Snapshot {
+            version: 2,
+            status: "Applied".to_string(),
+            options: vec!["telemetry".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            pending_keys_for_snapshot(&v2),
+            vec!["telemetry".to_string()]
+        );
     }
 
     #[test]
