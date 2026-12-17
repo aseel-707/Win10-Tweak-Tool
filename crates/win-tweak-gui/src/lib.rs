@@ -52,9 +52,10 @@ use win_tweak_core::{
     audit_anticheat_compliance, get_current_process_memory_mb, get_startup_programs,
     probe_all_tweaks, query_timer_resolution, restore_daemon_boosted_processes,
     run_daemon_single_cycle, set_startup_program_state, trim_all_background_working_sets,
-    AntiCheatComplianceReport, ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState,
-    DpcLatencyReport, HardwareProfile, LiveStateReport, PresetRecommendation, SnapshotSummary,
-    StartupProgram, TimerResolutionInfo, TweakLiveState, TweakLiveStatus, WriteBlockCause,
+    AntiCheatComplianceReport, ComplianceStatus, CpuVendor, DaemonConfig, DaemonEvent, DaemonState,
+    DpcLatencyReport, HardwareProfile, LatencyRating, LiveStateReport, PresetRecommendation,
+    SnapshotSummary, StartupProgram, TimerResolutionInfo, TweakLiveState, TweakLiveStatus,
+    WriteBlockCause,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
@@ -679,8 +680,45 @@ fn raw_text<'a>(lang: AppLang, ar: &'a str, en: &'a str) -> &'a str {
     }
 }
 
-fn inline_requirement_note(ui: &mut egui::Ui, palette: &ThemePalette, text: &str) {
-    let note = LocalizedText::plain(text);
+pub fn theme_display_name(lang: AppLang, theme: AppTheme) -> LocalizedText {
+    match theme {
+        AppTheme::DarkObsidian => tr_text(lang, "داكن أوبسيديان", "Dark Obsidian"),
+        AppTheme::MidnightOled => tr_text(lang, "أسود منتصف الليل OLED", "Midnight OLED"),
+        AppTheme::CyberNeon => tr_text(lang, "سايبر نيون", "Cyber Neon"),
+    }
+}
+
+pub fn latency_rating_text(lang: AppLang, rating: &LatencyRating) -> &'static str {
+    match rating {
+        LatencyRating::Optimal => raw_text(lang, "ممتاز", "Optimal"),
+        LatencyRating::Good => raw_text(lang, "جيد", "Good"),
+        LatencyRating::Acceptable => raw_text(lang, "مقبول", "Acceptable"),
+        LatencyRating::HighLatency => raw_text(lang, "تأخير مرتفع", "High Latency"),
+        LatencyRating::SevereStutter => raw_text(lang, "تقطيع شديد", "Severe Stutter"),
+    }
+}
+
+pub fn latency_rating_label(lang: AppLang, rating: &LatencyRating) -> LocalizedText {
+    tr_text(
+        lang,
+        latency_rating_text(AppLang::Arabic, rating),
+        latency_rating_text(AppLang::English, rating),
+    )
+}
+
+fn inline_requirement_note(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    lang: AppLang,
+    ar: &str,
+    en: &str,
+    max_chars: usize,
+) {
+    let note = if lang == AppLang::Arabic && !ar.is_empty() {
+        LocalizedText::shaped_wrapped(ar, max_chars)
+    } else {
+        LocalizedText::plain(en)
+    };
     localized_label_styled(ui, &note, true, |rt| rt.small().color(palette.text_muted));
 }
 
@@ -779,7 +817,8 @@ pub struct TweakToolApp {
     show_batch_results_modal: bool,
     batch_report_copied_at: Option<std::time::Instant>,
     last_telemetry_refresh: std::time::Instant,
-    cpu_banner: String,
+    cpu_banner_ar: String,
+    cpu_banner_en: String,
     recommendation: PresetRecommendation,
     dpc_report: Option<DpcLatencyReport>,
     dns_benchmarks: Option<Vec<DnsBenchmarkResult>>,
@@ -949,18 +988,39 @@ fn dirs_or_desktop() -> std::path::PathBuf {
     std::env::temp_dir()
 }
 
-fn format_cpu_banner(hw: &HardwareProfile) -> String {
+pub fn format_cpu_banner(hw: &HardwareProfile, lang: AppLang) -> String {
     if hw.cpu.is_intel_hybrid {
-        format!(
-            "Intel Hybrid (P: {}, E: {})",
-            hw.cpu.p_cores, hw.cpu.e_cores
-        )
+        match lang {
+            AppLang::Arabic => format!(
+                "معالج Intel هجين (P: {}, E: {})",
+                hw.cpu.p_cores, hw.cpu.e_cores
+            ),
+            AppLang::English => format!(
+                "Intel Hybrid (P: {}, E: {})",
+                hw.cpu.p_cores, hw.cpu.e_cores
+            ),
+        }
     } else if hw.cpu.is_amd_x3d {
-        "AMD 3D V-Cache (Gaming)".to_string()
+        match lang {
+            AppLang::Arabic => "معالج AMD 3D V-Cache (للألعاب)".to_string(),
+            AppLang::English => "AMD 3D V-Cache (Gaming)".to_string(),
+        }
     } else if !hw.cpu.brand_name.is_empty() {
         hw.cpu.brand_name.clone()
     } else {
-        format!("{:?} ({} Cores)", hw.cpu.vendor, hw.cpu.logical_cores)
+        let vendor_name = match &hw.cpu.vendor {
+            CpuVendor::Intel => "Intel",
+            CpuVendor::Amd => "AMD",
+            CpuVendor::Other(name) if !name.is_empty() => name.as_str(),
+            CpuVendor::Other(_) => match lang {
+                AppLang::Arabic => "معالج",
+                AppLang::English => "CPU",
+            },
+        };
+        match lang {
+            AppLang::Arabic => format!("{} ({} نواة)", vendor_name, hw.cpu.logical_cores),
+            AppLang::English => format!("{} ({} Cores)", vendor_name, hw.cpu.logical_cores),
+        }
     }
 }
 
@@ -973,7 +1033,8 @@ impl Default for TweakToolApp {
         sys.refresh_memory();
 
         let hardware_profile = get_hardware_profile();
-        let cpu_banner = format_cpu_banner(&hardware_profile);
+        let cpu_banner_ar = format_cpu_banner(&hardware_profile, AppLang::Arabic);
+        let cpu_banner_en = format_cpu_banner(&hardware_profile, AppLang::English);
         let recommendation = recommend_preset(&hardware_profile);
         let timer_info = Some(query_timer_resolution());
         let process_memory_mb = get_current_process_memory_mb();
@@ -1034,7 +1095,8 @@ impl Default for TweakToolApp {
             show_batch_results_modal: false,
             batch_report_copied_at: None,
             last_telemetry_refresh: std::time::Instant::now(),
-            cpu_banner,
+            cpu_banner_ar,
+            cpu_banner_en,
             recommendation,
             dpc_report: None,
             dns_benchmarks: None,
@@ -1187,6 +1249,40 @@ impl TweakToolApp {
     /// Sets the live state filter chip selection.
     pub fn set_live_state_filter(&mut self, filter: LiveStateFilter) {
         self.live_state_filter = filter;
+    }
+
+    /// Updates cached Arabic and English CPU banner strings from a hardware profile.
+    pub fn set_cpu_banner_from_profile(&mut self, hw: &HardwareProfile) {
+        self.cpu_banner_ar = format_cpu_banner(hw, AppLang::Arabic);
+        self.cpu_banner_en = format_cpu_banner(hw, AppLang::English);
+    }
+
+    /// Sets the DPC latency report displayed in the Gaming tab.
+    pub fn set_dpc_report(&mut self, report: Option<DpcLatencyReport>) {
+        self.dpc_report = report;
+    }
+
+    /// Sets the DNS benchmark results displayed in the Network tab.
+    pub fn set_dns_benchmarks(&mut self, benchmarks: Option<Vec<DnsBenchmarkResult>>) {
+        self.dns_benchmarks = benchmarks;
+    }
+
+    /// Sets the Anti-Cheat compliance report displayed in the Security tab.
+    pub fn set_anticheat_report(&mut self, report: Option<AntiCheatComplianceReport>) {
+        self.anticheat_report = report;
+    }
+
+    /// Opens the Profile Diff modal for a given report.
+    pub fn open_profile_diff_report(&mut self, report: ProfileDiffReport) {
+        self.profile_diff_modal = Some(ProfileDiffModalState {
+            payload: ProfileDiffPayload {
+                report,
+                validated_keys: Vec::new(),
+                profile_version: 2,
+            },
+            changes_only: false,
+            filter_query: String::new(),
+        });
     }
 
     /// Returns the effective live status for a tweak key, factoring in any recent
@@ -3122,32 +3218,25 @@ impl TweakToolApp {
 
                         // Theme selector
                         let theme_label = this.tr_fmt("المظهر:", "Theme:");
-                        let selected_theme_text = match this.theme {
-                            AppTheme::DarkObsidian => "Dark Obsidian",
-                            AppTheme::MidnightOled => "Midnight OLED",
-                            AppTheme::CyberNeon => "Cyber Neon",
-                        };
+                        let selected_theme_text = theme_display_name(this.lang, this.theme);
                         localized_labeled_combo_box(
                             ui,
                             "theme_selector",
                             &theme_label,
-                            selected_theme_text,
+                            &selected_theme_text,
                             |ui| {
-                                ui.selectable_value(
-                                    &mut this.theme,
-                                    AppTheme::DarkObsidian,
-                                    "Dark Obsidian",
-                                );
-                                ui.selectable_value(
-                                    &mut this.theme,
-                                    AppTheme::MidnightOled,
-                                    "Midnight OLED",
-                                );
-                                ui.selectable_value(
-                                    &mut this.theme,
-                                    AppTheme::CyberNeon,
-                                    "Cyber Neon",
-                                );
+                                for theme in AppTheme::ALL {
+                                    let option_text = theme_display_name(this.lang, theme);
+                                    if localized_selectable_label(
+                                        ui,
+                                        this.theme == theme,
+                                        &option_text,
+                                    )
+                                    .clicked()
+                                    {
+                                        this.theme = theme;
+                                    }
+                                }
                             },
                         );
 
@@ -3319,8 +3408,8 @@ impl TweakToolApp {
                     let palette = self.palette();
                     ui.horizontal_wrapped(|ui| {
                         let hw_label = self.tr_lazy(
-                            || format!("🖥️ العتاد: {}", self.cpu_banner),
-                            || format!("🖥️ CPU: {}", self.cpu_banner),
+                            || format!("🖥️ العتاد: {}", self.cpu_banner_ar),
+                            || format!("🖥️ CPU: {}", self.cpu_banner_en),
                         );
                         localized_colored_label(ui, palette.info_fg, &hw_label);
 
@@ -4524,41 +4613,49 @@ impl TweakToolApp {
                                             }
                                         }
                                         shown_rows += 1;
-                                        let cur_str = match &item.current_value {
-                                            Some(v) => v.to_string(),
-                                            None => "<Not Set>".to_string(),
-                                        };
-                                        let val_name = if item.name.is_empty() {
-                                            "(Default)"
+                                        let diff_value_text = tr_text_lazy(
+                                            lang,
+                                            || {
+                                                let cur = match &item.current_value {
+                                                    Some(v) => v.to_string(),
+                                                    None => "<غير محدد>".to_string(),
+                                                };
+                                                format!("{} -> {}", cur, item.proposed_value)
+                                            },
+                                            || {
+                                                let cur = match &item.current_value {
+                                                    Some(v) => v.to_string(),
+                                                    None => "<Not Set>".to_string(),
+                                                };
+                                                format!("{} -> {}", cur, item.proposed_value)
+                                            },
+                                        );
+                                        let val_name_text = if item.name.is_empty() {
+                                            tr_text(lang, "(افتراضي)", "(Default)")
                                         } else {
-                                            item.name.as_str()
+                                            LocalizedText::plain(item.name.as_str())
                                         };
-                                        let (tag, accent) = if item.will_change {
-                                            ("[CHANGE]", palette.warning_fg)
+                                        let (tag_text, accent) = if item.will_change {
+                                            (tr_text(lang, "[تغيير]", "[CHANGE]"), palette.warning_fg)
                                         } else {
-                                            ("[OK]", palette.success_fg)
+                                            (tr_text(lang, "[متطابق]", "[OK]"), palette.success_fg)
                                         };
 
                                         sub_card_frame(&palette).show(ui, |ui| {
                                             ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(tag)
-                                                        .monospace()
-                                                        .strong()
-                                                        .color(accent),
-                                                );
+                                                localized_label_styled(ui, &tag_text, false, |rt| {
+                                                    rt.monospace().strong().color(accent)
+                                                });
                                                 ui.label(
                                                     egui::RichText::new(&item.tweak_key)
                                                         .monospace()
                                                         .strong(),
                                                 );
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} -> {}",
-                                                        cur_str, item.proposed_value
-                                                    ))
-                                                    .monospace()
-                                                    .color(accent),
+                                                localized_label_styled(
+                                                    ui,
+                                                    &diff_value_text,
+                                                    false,
+                                                    |rt| rt.monospace().color(accent),
                                                 );
                                             });
                                             ui.horizontal_wrapped(|ui| {
@@ -4571,14 +4668,15 @@ impl TweakToolApp {
                                                     )
                                                     .wrap(),
                                                 );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(val_name)
-                                                            .monospace()
+                                                localized_label_styled(
+                                                    ui,
+                                                    &val_name_text,
+                                                    true,
+                                                    |rt| {
+                                                        rt.monospace()
                                                             .small()
-                                                            .color(palette.info_fg),
-                                                    )
-                                                    .wrap(),
+                                                            .color(palette.info_fg)
+                                                    },
                                                 );
                                             });
                                         });
@@ -5117,6 +5215,13 @@ impl TweakToolApp {
                         _ => LocalizedText::shaped(&item.name),
                     };
 
+                    let current_value_text =
+                        if lang == AppLang::Arabic && !item.current_value_ar.is_empty() {
+                            LocalizedText::shaped(&item.current_value_ar)
+                        } else {
+                            LocalizedText::plain(&item.current_value)
+                        };
+
                     if ui.available_width() < 580.0 {
                         ui.horizontal_wrapped(|ui| {
                             ui.colored_label(
@@ -5125,10 +5230,9 @@ impl TweakToolApp {
                             );
                             localized_strong(ui, &check_title);
                         });
-                        ui.colored_label(
-                            badge_color,
-                            egui::RichText::new(&item.current_value).small().monospace(),
-                        );
+                        localized_label_styled(ui, &current_value_text, false, |rt| {
+                            rt.small().monospace().color(badge_color)
+                        });
                     } else {
                         ui.horizontal(|ui| {
                             ui.colored_label(
@@ -5140,18 +5244,22 @@ impl TweakToolApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.colored_label(
-                                        badge_color,
-                                        egui::RichText::new(&item.current_value)
-                                            .small()
-                                            .monospace(),
-                                    );
+                                    localized_label_styled(ui, &current_value_text, false, |rt| {
+                                        rt.small().monospace().color(badge_color)
+                                    });
                                 },
                             );
                         });
                     }
 
-                    inline_requirement_note(ui, &palette, &item.requirement);
+                    inline_requirement_note(
+                        ui,
+                        &palette,
+                        lang,
+                        &item.requirement_ar,
+                        &item.requirement,
+                        inner_max_chars,
+                    );
 
                     let details =
                         tr_text_wrapped(lang, &item.details_ar, &item.details_en, inner_max_chars);
@@ -5443,14 +5551,16 @@ impl TweakToolApp {
                         lang,
                         || {
                             format!(
-                                "التقييم: {}/100 ({:?})",
-                                report.responsiveness_score, report.rating
+                                "التقييم: {}/100 ({})",
+                                report.responsiveness_score,
+                                latency_rating_text(AppLang::Arabic, &report.rating)
                             )
                         },
                         || {
                             format!(
-                                "Score: {}/100 ({:?})",
-                                report.responsiveness_score, report.rating
+                                "Score: {}/100 ({})",
+                                report.responsiveness_score,
+                                latency_rating_text(AppLang::English, &report.rating)
                             )
                         },
                     );
@@ -5458,13 +5568,21 @@ impl TweakToolApp {
 
                     ui.label(" | ");
 
-                    let max_text = format!("Max Spike: {:.1} µs", report.max_latency_us);
-                    ui.label(max_text);
+                    let max_text = tr_text_lazy(
+                        lang,
+                        || format!("أقصى ارتفاع: {:.1} µs", report.max_latency_us),
+                        || format!("Max Spike: {:.1} µs", report.max_latency_us),
+                    );
+                    localized_label(ui, &max_text);
 
                     ui.label(" | ");
 
-                    let avg_text = format!("Avg: {:.1} µs", report.avg_latency_us);
-                    ui.label(avg_text);
+                    let avg_text = tr_text_lazy(
+                        lang,
+                        || format!("المتوسط: {:.1} µs", report.avg_latency_us),
+                        || format!("Avg: {:.1} µs", report.avg_latency_us),
+                    );
+                    localized_label(ui, &avg_text);
                 });
 
                 let msg = tr_text_wrapped(
@@ -5529,10 +5647,6 @@ impl TweakToolApp {
                 ui.horizontal_wrapped(|ui| {
                     for (i, r) in bench.iter().enumerate() {
                         let is_fastest = i == 0 && r.reachable;
-                        let ping_str = match r.ping_ms {
-                            Some(ms) => format!("{:.1} ms", ms),
-                            None => "Offline".to_string(),
-                        };
                         let badge_color = if is_fastest {
                             palette.success_fg
                         } else if r.reachable {
@@ -5541,8 +5655,15 @@ impl TweakToolApp {
                             palette.danger_fg
                         };
 
-                        let label = format!("{}: {}", r.name, ping_str);
-                        ui.colored_label(badge_color, label);
+                        let label = match r.ping_ms {
+                            Some(ms) => LocalizedText::plain(format!("{}: {:.1} ms", r.name, ms)),
+                            None => tr_text_lazy(
+                                lang,
+                                || format!("{}: غير متصل", r.name),
+                                || format!("{}: Offline", r.name),
+                            ),
+                        };
+                        localized_colored_label(ui, badge_color, &label);
                         ui.label("  ");
                     }
                 });
@@ -5832,20 +5953,43 @@ impl TweakToolApp {
                                     }
                                     for entry in &st.entries {
                                         let mark = if entry.matched { "✓" } else { "✗" };
-                                        let cur = entry.current.as_deref().unwrap_or("<missing>");
-                                        let line = format!(
-                                            "{} [{}] {} = {} (target: {})",
-                                            mark, entry.scope, entry.target, cur, entry.expected
+                                        let line = tr_text_lazy(
+                                            lang,
+                                            || {
+                                                let cur = entry
+                                                    .current
+                                                    .as_deref()
+                                                    .unwrap_or("<غير موجود>");
+                                                format!(
+                                                    "{} [{}] {} = {} (المستهدف: {})",
+                                                    mark,
+                                                    entry.scope,
+                                                    entry.target,
+                                                    cur,
+                                                    entry.expected
+                                                )
+                                            },
+                                            || {
+                                                let cur =
+                                                    entry.current.as_deref().unwrap_or("<missing>");
+                                                format!(
+                                                    "{} [{}] {} = {} (target: {})",
+                                                    mark,
+                                                    entry.scope,
+                                                    entry.target,
+                                                    cur,
+                                                    entry.expected
+                                                )
+                                            },
                                         );
                                         let color = if entry.matched {
                                             egui::Color32::from_rgb(16, 185, 129)
                                         } else {
                                             egui::Color32::from_rgb(245, 158, 11)
                                         };
-                                        ui.colored_label(
-                                            color,
-                                            egui::RichText::new(line).monospace().small(),
-                                        );
+                                        localized_label_styled(ui, &line, false, |rt| {
+                                            rt.monospace().small().color(color)
+                                        });
                                     }
                                 });
                         }
@@ -9428,7 +9572,9 @@ mod tests {
                 name: "Secure Boot".to_string(),
                 status: ComplianceStatus::Compliant,
                 current_value: "Enabled".to_string(),
+                current_value_ar: "مفعّل".to_string(),
                 requirement: "Required by Riot Vanguard and FACEIT Anti-Cheat".to_string(),
+                requirement_ar: "مطلوب من Riot Vanguard و FACEIT Anti-Cheat".to_string(),
                 details_ar: "الإقلاع الآمن مفعّل".to_string(),
                 details_en: "Secure Boot is enabled.".to_string(),
             }],

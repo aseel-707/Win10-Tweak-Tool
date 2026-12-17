@@ -629,3 +629,231 @@ fn test_tweak_card_descriptions_risk_filter_and_plan_review_modal() {
         }
     }
 }
+
+#[test]
+fn test_arabic_localization_theme_cpu_banner_diagnostics_anticheat_and_diff_a11y() {
+    use win_tweak_core::anticheat::{AntiCheatCheckItem, AntiCheatComplianceReport};
+    use win_tweak_core::models::{ProfileDiffReport, RegistryDiffItem};
+    use win_tweak_core::network::DnsBenchmarkResult;
+    use win_tweak_core::{
+        ComplianceStatus, CpuArchitectureInfo, CpuVendor, DpcLatencyReport, HardwareProfile,
+        LatencyRating, SystemCapabilities,
+    };
+
+    let mut app = TweakToolApp::default();
+    let ctx = egui::Context::default();
+
+    let hw = HardwareProfile {
+        cpu: CpuArchitectureInfo {
+            vendor: CpuVendor::Intel,
+            brand_name: "Intel Core i9-14900K".to_string(),
+            logical_cores: 32,
+            physical_cores: 24,
+            is_intel_hybrid: true,
+            p_cores: 8,
+            e_cores: 16,
+            is_amd_x3d: false,
+            l3_cache_kb: 36864,
+        },
+        system: SystemCapabilities {
+            total_ram_mb: 32768,
+            total_ram_gb: 32.0,
+            is_laptop: false,
+            is_on_battery: false,
+            windows_build: 22631,
+            is_windows_11: true,
+        },
+    };
+    app.set_cpu_banner_from_profile(&hw);
+
+    // 1. Live switching CPU banner + Theme ComboBox value
+    app.set_lang(AppLang::English);
+    app.set_active_tab(ActiveTab::Security);
+    let en_out = render_with_accesskit(&ctx, &mut app);
+    let en_update = en_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(en_update.nodes.iter().any(|(_, n)| n
+        .name()
+        .is_some_and(|s| s.contains("Intel Hybrid (P: 8, E: 16)"))));
+    assert!(en_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.role() == Role::ComboBox && n.value() == Some("Dark Obsidian")));
+
+    app.set_lang(AppLang::Arabic);
+    let ar_out = render_with_accesskit(&ctx, &mut app);
+    let ar_update = ar_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(ar_update.nodes.iter().any(|(_, n)| n
+        .name()
+        .is_some_and(|s| s.contains("معالج Intel هجين (P: 8, E: 16)"))));
+    assert!(ar_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.role() == Role::ComboBox && n.value() == Some("داكن أوبسيديان")));
+
+    // 2. Anti-Cheat card Arabic fields + fallback when legacy *_ar fields are empty
+    app.set_anticheat_report(Some(AntiCheatComplianceReport {
+        is_safe_to_play: true,
+        is_fully_compliant: true,
+        compliance_score: 100,
+        supported_anticheats: vec!["Riot Vanguard".to_string()],
+        checks: vec![
+            AntiCheatCheckItem {
+                id: "secure_boot".to_string(),
+                name: "UEFI SecureBoot".to_string(),
+                status: ComplianceStatus::Compliant,
+                current_value: "Enabled (1)".to_string(),
+                current_value_ar: "مفعّل (1)".to_string(),
+                requirement: "Required on Windows 11".to_string(),
+                requirement_ar: "مطلوب على Windows 11".to_string(),
+                details_ar: "الإقلاع الآمن مفعّل.".to_string(),
+                details_en: "SecureBoot is enabled.".to_string(),
+            },
+            AntiCheatCheckItem {
+                id: "legacy_check".to_string(),
+                name: "Legacy Check".to_string(),
+                status: ComplianceStatus::Warning,
+                current_value: "Fallback Value".to_string(),
+                current_value_ar: String::new(),
+                requirement: "Fallback Requirement".to_string(),
+                requirement_ar: String::new(),
+                details_ar: "تفاصيل الفحص القديم.".to_string(),
+                details_en: "Legacy check details.".to_string(),
+            },
+        ],
+        summary_ar: "النظام متوافق.".to_string(),
+        summary_en: "System compliant.".to_string(),
+        disclaimer_en: String::new(),
+        disclaimer_ar: String::new(),
+    }));
+    let ac_out = render_with_accesskit(&ctx, &mut app);
+    let ac_update = ac_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(ac_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("مفعّل (1)")));
+    assert!(ac_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("مطلوب على Windows 11")));
+    assert!(ac_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("Fallback Value")));
+    assert!(ac_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("Fallback Requirement")));
+
+    // 3. DPC Latency rating, Max Spike, Avg in Gaming tab
+    app.set_active_tab(ActiveTab::Gaming);
+    app.set_dpc_report(Some(DpcLatencyReport {
+        samples_count: 500,
+        elapsed_ms: 500,
+        max_latency_us: 1250.5,
+        avg_latency_us: 320.2,
+        rating: LatencyRating::HighLatency,
+        responsiveness_score: 55,
+        message_ar: "زمن الاستجابة مرتفع.".to_string(),
+        message_en: "Latency is elevated.".to_string(),
+    }));
+    let dpc_out = render_with_accesskit(&ctx, &mut app);
+    let dpc_update = dpc_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(dpc_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("التقييم: 55/100 (تأخير مرتفع)")));
+    assert!(dpc_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("أقصى ارتفاع: 1250.5 µs")));
+    assert!(dpc_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("المتوسط: 320.2 µs")));
+
+    // 4. DNS Benchmark Offline in Network tab
+    app.set_active_tab(ActiveTab::Network);
+    app.set_dns_benchmarks(Some(vec![DnsBenchmarkResult {
+        id: "dns_offline".to_string(),
+        name: "Quad9 (9.9.9.9)".to_string(),
+        primary_ip: "9.9.9.9".to_string(),
+        ping_ms: None,
+        reachable: false,
+        supports_doh: true,
+    }]));
+    let dns_out = render_with_accesskit(&ctx, &mut app);
+    let dns_update = dns_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(dns_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("Quad9 (9.9.9.9): غير متصل")));
+
+    // 5. Profile Diff modal Arabic tokens
+    app.open_profile_diff_report(ProfileDiffReport {
+        profile_path: Some("sample_profile.json".to_string()),
+        total_options: 2,
+        checksum_verified: Some(true),
+        expected_checksum: None,
+        calculated_checksum: None,
+        items: vec![
+            RegistryDiffItem {
+                tweak_key: "disable_telemetry".to_string(),
+                path: "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection".to_string(),
+                name: String::new(),
+                kind: "DWord".to_string(),
+                current_value: None,
+                proposed_value: serde_json::json!(0),
+                will_change: true,
+            },
+            RegistryDiffItem {
+                tweak_key: "game_mode".to_string(),
+                path: "HKCU:\\Software\\Microsoft\\GameBar".to_string(),
+                name: "AllowAutoGameMode".to_string(),
+                kind: "DWord".to_string(),
+                current_value: Some(serde_json::json!(1)),
+                proposed_value: serde_json::json!(1),
+                will_change: false,
+            },
+        ],
+        changes_count: 1,
+        unchanged_count: 1,
+        uncovered_operations: Vec::new(),
+    });
+    let diff_out = render_with_accesskit(&ctx, &mut app);
+    let diff_update = diff_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(diff_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("[تغيير]")));
+    assert!(diff_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("[متطابق]")));
+    assert!(diff_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name().is_some_and(|s| s.contains("<غير محدد>"))));
+    assert!(diff_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("(افتراضي)")));
+
+    for (id, node) in &diff_update.nodes {
+        if let Some(name) = node.name() {
+            assert!(
+                !contains_arabic_presentation_forms(name),
+                "Profile diff AccessKit node {:?} leaked presentation forms in name {:?}",
+                id,
+                name
+            );
+        }
+        if let Some(val) = node.value() {
+            assert!(
+                !contains_arabic_presentation_forms(val),
+                "Profile diff AccessKit node {:?} leaked presentation forms in value {:?}",
+                id,
+                val
+            );
+        }
+    }
+}

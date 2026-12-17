@@ -1017,18 +1017,18 @@ fn render_diffs_tab(
                                         .color(palette.accent_secondary),
                                 );
 
-                                let val_name = if item.name.is_empty() {
-                                    "(Default)"
-                                } else {
-                                    item.name.as_str()
-                                };
-                                let full_path = format!("{}\\{}", item.path, val_name);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(full_path).monospace().size(12.0),
+                                let full_path = if item.name.is_empty() {
+                                    tr_text_lazy(
+                                        lang,
+                                        || format!("{}\\(افتراضي)", item.path),
+                                        || format!("{}\\(Default)", item.path),
                                     )
-                                    .wrap(),
-                                );
+                                } else {
+                                    LocalizedText::plain(format!("{}\\{}", item.path, item.name))
+                                };
+                                localized_label_styled(ui, &full_path, true, |rt| {
+                                    rt.monospace().size(12.0)
+                                });
 
                                 match &item.current_value {
                                     Some(v) => {
