@@ -362,6 +362,8 @@ pub struct SnapshotSummary {
     pub options: Vec<String>,
     pub restored_keys: Vec<String>,
     pub pending_keys: Vec<String>,
+    #[serde(default)]
+    pub has_pending_ownerless: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -373,6 +375,16 @@ impl SnapshotSummary {
 
     pub fn supports_selective_restore(&self) -> bool {
         !self.is_corrupt() && self.version == Some(3)
+    }
+
+    pub fn can_restore_full(&self) -> bool {
+        !self.is_corrupt()
+            && self.status != "Restored"
+            && match self.version {
+                Some(2) => true,
+                Some(3) => self.has_pending_ownerless || !self.pending_keys.is_empty(),
+                _ => false,
+            }
     }
 }
 
@@ -639,27 +651,7 @@ impl Snapshot {
             || self.power.is_some()
     }
 
-    pub(crate) fn has_ownerless_entries(&self) -> bool {
-        self.registry.values().any(|e| e.owners.is_empty())
-            || self.services.values().any(|e| e.owners.is_empty())
-            || self.dns.values().any(|e| e.owners.is_empty())
-            || self.doh.values().any(|e| e.owners.is_empty())
-            || self.bcd.values().any(|e| e.owners.is_empty())
-            || self.file_moves.values().any(|e| e.owners.is_empty())
-            || self.appx.values().any(|e| e.owners.is_empty())
-            || self.tcp.as_ref().is_some_and(|e| e.owners.is_empty())
-            || self.power.as_ref().is_some_and(|p| {
-                p.owners.is_empty() || p.settings.values().any(|e| e.owners.is_empty())
-            })
-    }
-
-    pub(crate) fn has_pending_ownerless_reversible(&self) -> bool {
-        if self.ownerless_reversible_restored
-            || self.status == "Restored"
-            || !self.has_ownerless_entries()
-        {
-            return false;
-        }
+    pub(crate) fn has_ownerless_reversible_entries(&self) -> bool {
         self.registry.values().any(|e| e.owners.is_empty())
             || self.services.values().any(|e| e.owners.is_empty())
             || self.dns.values().any(|e| e.owners.is_empty())
@@ -669,12 +661,18 @@ impl Snapshot {
             || self
                 .appx
                 .values()
-                .any(|e| !e.is_provisioned && e.owners.is_empty())
+                .any(|e| e.owners.is_empty() && !e.is_provisioned)
             || self.tcp.as_ref().is_some_and(|e| e.owners.is_empty())
             || self.power.as_ref().is_some_and(|p| {
                 ((!p.scheme.is_empty() || !p.created_schemes.is_empty()) && p.owners.is_empty())
                     || p.settings.values().any(|e| e.owners.is_empty())
             })
+    }
+
+    pub(crate) fn has_pending_ownerless_reversible(&self) -> bool {
+        !self.ownerless_reversible_restored
+            && self.status != "Restored"
+            && self.has_ownerless_reversible_entries()
     }
 
     pub fn key_has_captured_entries(&self, key: &str) -> bool {
