@@ -38,10 +38,9 @@ fn apply_logical_accessibility_and_copy(
         ui.ctx().copy_text(logical.to_owned());
     }
 
-    let logical_for_menu = logical.to_owned();
     response.context_menu(|ui| {
         if ui.button("Copy").clicked() {
-            ui.ctx().copy_text(logical_for_menu.clone());
+            ui.ctx().copy_text(logical.to_owned());
             ui.close_menu();
         }
     });
@@ -128,6 +127,38 @@ pub fn localized_checkbox_with_description(
             });
         }
     }
+    response
+}
+
+/// Renders an optionally enabled checkbox displaying `text.visual` while
+/// exposing `text.logical` and a lazily constructed AccessKit `description`
+/// (only built when AccessKit is enabled on the context).
+pub fn localized_checkbox_with_lazy_description(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    checked: &mut bool,
+    text: &LocalizedText,
+    build_description: impl FnOnce() -> String,
+) -> egui::Response {
+    let response = if enabled {
+        ui.checkbox(checked, text.visual())
+    } else {
+        ui.add_enabled(false, egui::Checkbox::new(checked, text.visual()))
+    };
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::Checkbox,
+        enabled,
+        Some(*checked),
+        text.logical(),
+    );
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        let desc = build_description();
+        if !desc.is_empty() {
+            builder.set_description(desc);
+        }
+    });
     response
 }
 
@@ -616,5 +647,56 @@ mod tests {
                 .intersects(badge_shape.visual_bounding_rect().shrink(1.0)),
             "Wrapped badge must not overlap controls on the preceding row"
         );
+    }
+
+    #[test]
+    fn test_lazy_checkbox_description_skips_builder_when_accesskit_disabled() {
+        use std::cell::Cell;
+
+        let ctx = egui::Context::default();
+        let text = LocalizedText::shaped("تعطيل القياس عن بُعد");
+        let mut checked = false;
+        let called = Cell::new(false);
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                localized_checkbox_with_lazy_description(ui, true, &mut checked, &text, || {
+                    called.set(true);
+                    "Should not be called".to_owned()
+                });
+            });
+        });
+        assert!(
+            !called.get(),
+            "build_description must not run when AccessKit is disabled"
+        );
+
+        ctx.enable_accesskit();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                localized_checkbox_with_lazy_description(ui, true, &mut checked, &text, || {
+                    called.set(true);
+                    "[آمن] — وصف منطقي".to_owned()
+                });
+            });
+        });
+        assert!(
+            called.get(),
+            "build_description must run when AccessKit is enabled"
+        );
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update must be emitted");
+        let cb_node = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::CheckBox)
+            .map(|(_, n)| n)
+            .expect("Checkbox node must exist");
+        assert_eq!(cb_node.description(), Some("[آمن] — وصف منطقي"));
+        assert!(!contains_presentation_forms(
+            cb_node.description().unwrap_or_default()
+        ));
     }
 }

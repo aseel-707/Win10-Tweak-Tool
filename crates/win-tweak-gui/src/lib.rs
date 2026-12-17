@@ -9,7 +9,7 @@ pub mod widgets;
 
 pub use theme::{AppTheme, ThemePalette};
 
-use bidi::{shape_arabic, shape_arabic_wrapped, LocalizedText};
+use bidi::{shape_arabic, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
 use review_modal::{
@@ -19,11 +19,11 @@ use review_modal::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use sysinfo::System;
 use widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
-    localized_checkbox_with_description, localized_colored_label, localized_heading,
+    localized_checkbox_with_lazy_description, localized_colored_label, localized_heading,
     localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box,
     localized_labeled_text_edit_singleline, localized_selectable_label, localized_strong,
     localized_tab, localized_text_edit_singleline, localized_wrapped_label, set_root_language,
@@ -671,6 +671,49 @@ fn tr_text_wrapped(lang: AppLang, ar: &str, en: &str, max_chars: usize) -> Local
     }
 }
 
+fn tr_text_wrapped_lazy(
+    lang: AppLang,
+    ar: impl FnOnce() -> String,
+    en: impl FnOnce() -> String,
+    max_chars: usize,
+) -> LocalizedText {
+    if lang == AppLang::Arabic {
+        LocalizedText::shaped_wrapped(ar(), max_chars)
+    } else {
+        LocalizedText::plain(en())
+    }
+}
+
+struct CatalogSearchEntry {
+    def: &'static win_tweak_core::catalog::TweakDefinition,
+    key_lower: String,
+    name_en_lower: String,
+    description_en_lower: String,
+}
+
+fn catalog_search_index() -> &'static [CatalogSearchEntry] {
+    static INDEX: OnceLock<Vec<CatalogSearchEntry>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        catalog_slice()
+            .iter()
+            .map(|def| CatalogSearchEntry {
+                def,
+                key_lower: def.key.to_lowercase(),
+                name_en_lower: def.name_en.to_lowercase(),
+                description_en_lower: def.description_en.to_lowercase(),
+            })
+            .collect()
+    })
+}
+
+#[derive(Default)]
+struct SearchFilterCache {
+    trimmed_query: String,
+    risk_filter: RiskFilter,
+    matches: Vec<&'static win_tweak_core::catalog::TweakDefinition>,
+    valid: bool,
+}
+
 fn raw_text<'a>(lang: AppLang, ar: &'a str, en: &'a str) -> &'a str {
     if lang == AppLang::Arabic {
         ar
@@ -768,6 +811,7 @@ pub struct TweakToolApp {
     active_tab: ActiveTab,
     selected_keys: HashSet<String>,
     search_query: String,
+    search_cache: SearchFilterCache,
     risk_filter: RiskFilter,
     system: System,
     status_message: String,
@@ -1023,6 +1067,7 @@ impl Default for TweakToolApp {
             active_tab: ActiveTab::Security,
             selected_keys: default_keys,
             search_query: String::new(),
+            search_cache: SearchFilterCache::default(),
             risk_filter: RiskFilter::All,
             system: sys,
             status_message: default_ar.clone(),
@@ -3263,6 +3308,7 @@ impl TweakToolApp {
 
                     let render_presets = |ui: &mut egui::Ui, this: &mut Self| {
                         let presets = presets_map();
+                        let lang = this.lang;
                         for name in [
                             "Safe",
                             "Balanced",
@@ -3274,14 +3320,20 @@ impl TweakToolApp {
                             if let Some(p) = presets.get(name) {
                                 let label = this.tr_fmt(&p.name_ar, &p.name_en);
                                 let preset_count = p.keys.len();
-                                let tooltip_ar =
-                                    format!("{} ({} خيار)", p.description_ar, preset_count);
-                                let tooltip_en =
-                                    format!("{} ({} tweaks)", p.description_en, preset_count);
-                                let tooltip = this.tr_wrapped(&tooltip_ar, &tooltip_en, 42);
                                 let resp = localized_button(ui, &label);
                                 ui.ctx().accesskit_node_builder(resp.id, |builder| {
-                                    builder.set_description(tooltip.logical().to_owned());
+                                    let desc = match lang {
+                                        AppLang::Arabic => {
+                                            format!("{} ({} خيار)", p.description_ar, preset_count)
+                                        }
+                                        AppLang::English => {
+                                            format!(
+                                                "{} ({} tweaks)",
+                                                p.description_en, preset_count
+                                            )
+                                        }
+                                    };
+                                    builder.set_description(desc);
                                 });
                                 if resp.clicked() {
                                     this.close_plan_preview();
@@ -3293,6 +3345,17 @@ impl TweakToolApp {
                                     );
                                 }
                                 resp.on_hover_ui(|ui| {
+                                    let tooltip = tr_text_wrapped_lazy(
+                                        lang,
+                                        || format!("{} ({} خيار)", p.description_ar, preset_count),
+                                        || {
+                                            format!(
+                                                "{} ({} tweaks)",
+                                                p.description_en, preset_count
+                                            )
+                                        },
+                                        42,
+                                    );
                                     localized_wrapped_label(ui, &tooltip);
                                 });
                             }
@@ -3492,8 +3555,8 @@ impl TweakToolApp {
                     if has_batch_errors {
                         let status_max_chars =
                             ((ui.available_width() - 180.0) / 8.0).max(32.0) as usize;
-                        let shaped_status =
-                            shape_arabic_wrapped(&self.status_message, status_max_chars);
+                        let status_text =
+                            LocalizedText::shaped_wrapped(&self.status_message, status_max_chars);
                         let view_btn_label =
                             self.tr_fmt("📋 عرض نتائج الدفعة", "📋 View Batch Results");
                         ui.horizontal_wrapped(|ui| {
@@ -3501,8 +3564,7 @@ impl TweakToolApp {
                                 ui,
                                 "a11y_status_region",
                                 &mut self.status_a11y,
-                                &self.status_message,
-                                shaped_status,
+                                &status_text,
                                 self.status_is_error,
                                 self.is_busy,
                                 color,
@@ -3518,14 +3580,13 @@ impl TweakToolApp {
                     } else {
                         let status_max_chars =
                             ((ui.available_width() - 16.0) / 8.0).max(32.0) as usize;
-                        let shaped_status =
-                            shape_arabic_wrapped(&self.status_message, status_max_chars);
+                        let status_text =
+                            LocalizedText::shaped_wrapped(&self.status_message, status_max_chars);
                         a11y::accessible_status_region(
                             ui,
                             "a11y_status_region",
                             &mut self.status_a11y,
-                            &self.status_message,
-                            shaped_status,
+                            &status_text,
                             self.status_is_error,
                             self.is_busy,
                             color,
@@ -4674,38 +4735,65 @@ impl eframe::App for TweakToolApp {
 }
 
 impl TweakToolApp {
-    fn render_content(&mut self, ui: &mut egui::Ui) {
-        let catalog = catalog_slice();
+    /// Updates `self.search_cache` using the pre-lowercased catalog index when the trimmed
+    /// search query or risk filter changed, so `render_live_state_toolbar` and `render_content`
+    /// share a single filtered result without repeated full-catalog lowercase scans.
+    fn sync_search_cache(&mut self) {
+        let trimmed = self.search_query.trim();
+        if self.search_cache.valid
+            && self.search_cache.risk_filter == self.risk_filter
+            && self.search_cache.trimmed_query == trimmed
+        {
+            return;
+        }
 
+        self.search_cache.trimmed_query.clear();
+        self.search_cache.trimmed_query.push_str(trimmed);
+        self.search_cache.risk_filter = self.risk_filter;
+        self.search_cache.matches.clear();
+
+        if !trimmed.is_empty() {
+            let query = trimmed.to_lowercase();
+            let risk_filter = self.risk_filter;
+            for entry in catalog_search_index() {
+                if risk_filter.matches(entry.def.risk_tier)
+                    && (entry.key_lower.contains(&query)
+                        || entry.name_en_lower.contains(&query)
+                        || entry.def.name_ar.contains(&query)
+                        || entry.description_en_lower.contains(&query)
+                        || entry.def.description_ar.contains(&query))
+                {
+                    self.search_cache.matches.push(entry.def);
+                }
+            }
+        }
+        self.search_cache.valid = true;
+    }
+
+    fn render_content(&mut self, ui: &mut egui::Ui) {
         // 1. Search Mode: display matching tweaks across all categories
         if !self.search_query.trim().is_empty() {
-            let query = self.search_query.trim().to_lowercase();
-            let matches: Vec<_> = catalog
-                .iter()
-                .filter(|t| {
-                    self.risk_filter.matches(t.risk_tier)
-                        && self
-                            .live_state_filter
-                            .matches(self.effective_live_status(t.key))
-                        && (t.key.to_lowercase().contains(&query)
-                            || t.name_en.to_lowercase().contains(&query)
-                            || t.name_ar.contains(&query)
-                            || t.description_en.to_lowercase().contains(&query)
-                            || t.description_ar.contains(&query))
-                })
-                .collect();
+            self.sync_search_cache();
 
-            if matches.is_empty() {
+            let mut rendered = 0usize;
+            let match_count = self.search_cache.matches.len();
+            for i in 0..match_count {
+                let def = self.search_cache.matches[i];
+                if self
+                    .live_state_filter
+                    .matches(self.effective_live_status(def.key))
+                {
+                    self.render_tweak_card(ui, def);
+                    rendered += 1;
+                }
+            }
+
+            if rendered == 0 {
                 let no_results = self.tr_fmt(
                     "لم يتم العثور على أي تعديل يطابق بحثك أو الفلتر المحدد.",
                     "No tweaks matching your search or selected status filter.",
                 );
                 localized_label(ui, &no_results);
-                return;
-            }
-
-            for def in matches {
-                self.render_tweak_card(ui, def);
             }
             return;
         }
@@ -4773,45 +4861,39 @@ impl TweakToolApp {
         let can_refresh = !self.live_state_probing && !self.is_busy;
 
         // Compute counts for the currently visible scope (search or active tab)
-        let scope_keys: Vec<&'static str> = if !self.search_query.trim().is_empty() {
-            let query = self.search_query.trim().to_lowercase();
-            catalog_slice()
-                .iter()
-                .filter(|t| {
-                    self.risk_filter.matches(t.risk_tier)
-                        && (t.key.to_lowercase().contains(&query)
-                            || t.name_en.to_lowercase().contains(&query)
-                            || t.name_ar.contains(&query)
-                            || t.description_en.to_lowercase().contains(&query)
-                            || t.description_ar.contains(&query))
-                })
-                .map(|t| t.key)
-                .collect()
-        } else {
-            self.active_tab
-                .keys()
-                .iter()
-                .copied()
-                .filter(|k| {
-                    find_tweak(k)
-                        .map(|d| self.risk_filter.matches(d.risk_tier))
-                        .unwrap_or(true)
-                })
-                .collect()
-        };
-
         let mut active_cnt = 0usize;
         let mut partial_cnt = 0usize;
         let mut blocked_cnt = 0usize;
-        for &k in &scope_keys {
-            match self.effective_live_status(k) {
-                Some(TweakLiveStatus::Active) => active_cnt += 1,
-                Some(TweakLiveStatus::Partial) => partial_cnt += 1,
-                Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error) => blocked_cnt += 1,
-                _ => {}
+        let mut total_cnt = 0usize;
+
+        if !self.search_query.trim().is_empty() {
+            self.sync_search_cache();
+            total_cnt = self.search_cache.matches.len();
+            for def in &self.search_cache.matches {
+                match self.effective_live_status(def.key) {
+                    Some(TweakLiveStatus::Active) => active_cnt += 1,
+                    Some(TweakLiveStatus::Partial) => partial_cnt += 1,
+                    Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error) => blocked_cnt += 1,
+                    _ => {}
+                }
+            }
+        } else {
+            for &k in self.active_tab.keys() {
+                let risk_matches = find_tweak(k)
+                    .map(|d| self.risk_filter.matches(d.risk_tier))
+                    .unwrap_or(true);
+                if !risk_matches {
+                    continue;
+                }
+                total_cnt += 1;
+                match self.effective_live_status(k) {
+                    Some(TweakLiveStatus::Active) => active_cnt += 1,
+                    Some(TweakLiveStatus::Partial) => partial_cnt += 1,
+                    Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error) => blocked_cnt += 1,
+                    _ => {}
+                }
             }
         }
-        let total_cnt = scope_keys.len();
 
         let toolbar_name = raw_text(
             self.lang,
@@ -5678,14 +5760,10 @@ impl TweakToolApp {
         };
 
         let lang = self.lang;
-        let live_state = self.live_states.get(def.key).cloned();
-        let apply_block = self.last_apply_blocks.get(def.key).cloned();
-        let (live_badge, live_color) = Self::format_live_badge(
-            lang,
-            live_state.as_ref(),
-            apply_block.as_ref(),
-            self.live_state_probing,
-        );
+        let live_state = self.live_states.get(def.key);
+        let apply_block = self.last_apply_blocks.get(def.key);
+        let (live_badge, live_color) =
+            Self::format_live_badge(lang, live_state, apply_block, self.live_state_probing);
 
         let raw_title = raw_text(lang, def.name_ar, def.name_en);
         let raw_desc = raw_text(lang, def.description_ar, def.description_en);
@@ -5695,45 +5773,32 @@ impl TweakToolApp {
         };
 
         let (risk_label, risk_fg, risk_bg) = self.risk_tier_badge(def.risk_tier);
-        let restart_label = self.tr_fmt("[إعادة تشغيل]", "[Restart]");
-        let unsupp_label = self.tr_fmt("[غير متاح]", "[Unsupported]");
+        let restart_label = def
+            .requires_restart
+            .then(|| self.tr_fmt("[إعادة تشغيل]", "[Restart]"));
+        let unsupp_label = is_unsupported.then(|| self.tr_fmt("[غير متاح]", "[Unsupported]"));
         let rev_label = if !def.reversible {
             self.tr_fmt("[غير قابل للتراجع]", "[Irreversible]")
         } else {
             self.tr_fmt("[قابل للتراجع]", "[Reversible]")
         };
-        let gui_label = self.tr_fmt("[واجهة فقط]", "[GUI Only]");
+        let gui_label = def
+            .gui_only
+            .then(|| self.tr_fmt("[واجهة فقط]", "[GUI Only]"));
 
-        let mut badge_parts: Vec<&str> = Vec::with_capacity(7);
-        badge_parts.push(live_badge.logical());
-        badge_parts.push(risk_label.logical());
-        if def.requires_restart {
-            badge_parts.push(restart_label.logical());
-        }
-        if is_unsupported {
-            badge_parts.push(unsupp_label.logical());
-        }
-        badge_parts.push(rev_label.logical());
-        if def.gui_only {
-            badge_parts.push(gui_label.logical());
-        }
-        let mut accessible_description = format!("{} — {}", badge_parts.join(" "), raw_desc);
-        if let Some(adv) = raw_advisory {
-            accessible_description.push_str(" — ");
-            accessible_description.push_str(adv);
-        }
-
-        let blocked_banner_detail: Option<String> = if let Some((_, ref msg)) = apply_block {
-            Some(msg.clone())
-        } else if let Some(ref st) = live_state {
+        let blocked_banner_detail: Option<&str> = if let Some((_, msg)) = apply_block {
+            Some(msg.as_str())
+        } else if let Some(st) = live_state {
             if st.status == TweakLiveStatus::Blocked {
-                st.detail.clone()
+                st.detail.as_deref()
             } else {
                 None
             }
         } else {
             None
         };
+
+        let mut selection_toggled: Option<bool> = None;
 
         a11y::tweak_card_group(ui, ("a11y_tweak_card", def.key), raw_title, |ui| {
             let max_chars = ((ui.available_width() - 64.0) / 10.0).max(18.0) as usize;
@@ -5746,28 +5811,52 @@ impl TweakToolApp {
             let palette = self.palette();
             // Row 1: Checkbox + Title (full card width to avoid overlap/clipping at narrow widths)
             ui.horizontal(|ui| {
+                let build_accessible_description = || {
+                    let mut desc = String::with_capacity(raw_desc.len() + 64);
+                    desc.push_str(live_badge.logical());
+                    desc.push(' ');
+                    desc.push_str(risk_label.logical());
+                    if let Some(ref lbl) = restart_label {
+                        desc.push(' ');
+                        desc.push_str(lbl.logical());
+                    }
+                    if let Some(ref lbl) = unsupp_label {
+                        desc.push(' ');
+                        desc.push_str(lbl.logical());
+                    }
+                    desc.push(' ');
+                    desc.push_str(rev_label.logical());
+                    if let Some(ref lbl) = gui_label {
+                        desc.push(' ');
+                        desc.push_str(lbl.logical());
+                    }
+                    desc.push_str(" — ");
+                    desc.push_str(raw_desc);
+                    if let Some(adv) = raw_advisory {
+                        desc.push_str(" — ");
+                        desc.push_str(adv);
+                    }
+                    desc
+                };
+
                 if is_unsupported {
-                    localized_checkbox_with_description(
+                    localized_checkbox_with_lazy_description(
                         ui,
                         false,
                         &mut checked,
                         &title,
-                        Some(&accessible_description),
+                        build_accessible_description,
                     );
-                } else if localized_checkbox_with_description(
+                } else if localized_checkbox_with_lazy_description(
                     ui,
                     true,
                     &mut checked,
                     &title,
-                    Some(&accessible_description),
+                    build_accessible_description,
                 )
                 .changed()
                 {
-                    if checked {
-                        self.select_key(def.key);
-                    } else {
-                        self.selected_keys.remove(def.key);
-                    }
+                    selection_toggled = Some(checked);
                 }
             });
 
@@ -5801,7 +5890,7 @@ impl TweakToolApp {
                                     rt.small().strong().monospace().color(live_color)
                                 })
                             });
-                        if let Some(ref st) = live_state {
+                        if let Some(st) = live_state {
                             live_frame
                                 .response
                                 .union(live_frame.inner)
@@ -5852,10 +5941,10 @@ impl TweakToolApp {
 
                         Self::render_badge_pill(ui, &risk_label, risk_fg, risk_bg);
 
-                        if def.requires_restart {
+                        if let Some(ref restart_label) = restart_label {
                             Self::render_badge_pill(
                                 ui,
-                                &restart_label,
+                                restart_label,
                                 palette.info_fg,
                                 ThemePalette::tint(palette.info_fg, 36),
                             );
@@ -5874,19 +5963,19 @@ impl TweakToolApp {
                         };
                         Self::render_badge_pill(ui, &rev_label, rev_fg, rev_bg);
 
-                        if def.gui_only {
+                        if let Some(ref gui_label) = gui_label {
                             Self::render_badge_pill(
                                 ui,
-                                &gui_label,
+                                gui_label,
                                 palette.info_fg,
                                 ThemePalette::tint(palette.info_fg, 36),
                             );
                         }
 
-                        if is_unsupported {
+                        if let Some(ref unsupp_label) = unsupp_label {
                             Self::render_badge_pill(
                                 ui,
-                                &unsupp_label,
+                                unsupp_label,
                                 palette.danger_fg,
                                 ThemePalette::tint(palette.danger_fg, 40),
                             );
@@ -5912,30 +6001,31 @@ impl TweakToolApp {
                         );
                     }
 
-                    if let (Some(adv_ar), Some(adv_en)) = (def.advisory_ar, def.advisory_en) {
-                        ui.add_space(5.0);
-                        let adv_ar_prefixed = format!("⚠ {}", adv_ar);
-                        let adv_en_prefixed = format!("⚠ {}", adv_en);
-                        egui::Frame::none()
-                            .fill(ThemePalette::tint(palette.warning_fg, 28))
-                            .stroke(egui::Stroke::new(
-                                1.0,
-                                ThemePalette::tint(palette.warning_fg, 96),
-                            ))
-                            .rounding(egui::Rounding::same(6.0))
-                            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-                            .show(ui, |ui| {
-                                let adv_max_chars =
-                                    ((ui.available_width() - 28.0) / 10.0).max(16.0) as usize;
-                                let adv_text = self.tr_wrapped(
-                                    &adv_ar_prefixed,
-                                    &adv_en_prefixed,
-                                    adv_max_chars,
-                                );
-                                localized_label_styled(ui, &adv_text, wrap_label, |rt| {
-                                    rt.small().color(palette.warning_fg)
+                    if def.advisory_ar.is_some() && def.advisory_en.is_some() {
+                        if let Some(adv) = raw_advisory {
+                            ui.add_space(5.0);
+                            let adv_prefixed = format!("⚠ {}", adv);
+                            egui::Frame::none()
+                                .fill(ThemePalette::tint(palette.warning_fg, 28))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    ThemePalette::tint(palette.warning_fg, 96),
+                                ))
+                                .rounding(egui::Rounding::same(6.0))
+                                .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                .show(ui, |ui| {
+                                    let adv_max_chars =
+                                        ((ui.available_width() - 28.0) / 10.0).max(16.0) as usize;
+                                    let adv_text = if lang == AppLang::Arabic {
+                                        LocalizedText::shaped_wrapped(&adv_prefixed, adv_max_chars)
+                                    } else {
+                                        LocalizedText::plain(adv_prefixed)
+                                    };
+                                    localized_label_styled(ui, &adv_text, wrap_label, |rt| {
+                                        rt.small().color(palette.warning_fg)
+                                    });
                                 });
-                            });
+                        }
                     }
 
                     if let Some(detail) = blocked_banner_detail {
@@ -5951,12 +6041,12 @@ impl TweakToolApp {
                             .show(ui, |ui| {
                                 let alert_max =
                                     ((ui.available_width() - 16.0) / 7.5).max(32.0) as usize;
-                                let alert_text = tr_text_wrapped(
-                                    lang,
-                                    &format!("⚠ {}", detail),
-                                    &format!("⚠ {}", detail),
-                                    alert_max,
-                                );
+                                let alert_prefixed = format!("⚠ {}", detail);
+                                let alert_text = if lang == AppLang::Arabic {
+                                    LocalizedText::shaped_wrapped(&alert_prefixed, alert_max)
+                                } else {
+                                    LocalizedText::plain(alert_prefixed)
+                                };
                                 localized_label_styled(ui, &alert_text, wrap_label, |rt| {
                                     rt.small()
                                         .monospace()
@@ -5966,6 +6056,14 @@ impl TweakToolApp {
                     }
                 });
         });
+
+        if let Some(new_checked) = selection_toggled {
+            if new_checked {
+                self.select_key(def.key);
+            } else {
+                self.selected_keys.remove(def.key);
+            }
+        }
 
         ui.add_space(5.0);
     }
@@ -6031,434 +6129,470 @@ impl TweakToolApp {
 
         ui.add_space(10.0);
 
-        let snaps: Vec<SnapshotSummary> = self.snapshots.clone().unwrap_or_default();
-        let selected_path = self.selected_snapshot_path.clone();
-        let selected_snap = selected_path
-            .as_ref()
-            .and_then(|p| snaps.iter().find(|s| &s.path == p))
-            .or_else(|| snaps.first());
+        {
+            let snaps: &[SnapshotSummary] = self.snapshots.as_deref().unwrap_or(&[]);
+            let selected_path = self.selected_snapshot_path.as_deref();
+            let selected_snap = selected_path
+                .and_then(|p| snaps.iter().find(|s| s.path.as_path() == p))
+                .or_else(|| snaps.first());
+            let last_snapshot = self.last_snapshot.as_deref();
+            let snapshot_checked_keys = &mut self.snapshot_checked_keys;
 
-        let render_left_pane =
-            |ui: &mut egui::Ui, newly_selected_path: &mut Option<std::path::PathBuf>| {
-                panel_card_frame(ui, &palette).show(ui, |ui| {
-                    let left_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
-                    let count = snaps.len();
-                    let list_title = tr_text_lazy(
-                        lang,
-                        || format!("اللقطات المحفوظة ({})", count),
-                        || format!("Saved Snapshots ({})", count),
-                    );
-                    let newest_label = tr_text(lang, "الأحدث أولاً", "Newest first");
+            let render_left_pane =
+                |ui: &mut egui::Ui, newly_selected_path: &mut Option<std::path::PathBuf>| {
+                    panel_card_frame(ui, &palette).show(ui, |ui| {
+                        let left_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
+                        let count = snaps.len();
+                        let list_title = tr_text_lazy(
+                            lang,
+                            || format!("اللقطات المحفوظة ({})", count),
+                            || format!("Saved Snapshots ({})", count),
+                        );
+                        let newest_label = tr_text(lang, "الأحدث أولاً", "Newest first");
 
-                    ui.horizontal_wrapped(|ui| {
-                        localized_strong(ui, &list_title);
-                        ui.add_space(6.0);
-                        localized_label_styled(ui, &newest_label, false, |rt| {
-                            rt.small().color(palette.text_muted)
-                        });
-                    });
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    if !is_loaded && snapshots_loading {
                         ui.horizontal_wrapped(|ui| {
-                            ui.spinner();
-                            let loading_txt = tr_text_wrapped(
+                            localized_strong(ui, &list_title);
+                            ui.add_space(6.0);
+                            localized_label_styled(ui, &newest_label, false, |rt| {
+                                rt.small().color(palette.text_muted)
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        if !is_loaded && snapshots_loading {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spinner();
+                                let loading_txt = tr_text_wrapped(
+                                    lang,
+                                    "جارٍ قراءة اللقطات المحفوظة...",
+                                    "Loading saved snapshots...",
+                                    left_max_chars.saturating_sub(4).max(16),
+                                );
+                                localized_label_styled(ui, &loading_txt, true, |rt| {
+                                    rt.color(palette.text_muted)
+                                });
+                            });
+                        } else if snaps.is_empty() {
+                            let empty_txt = tr_text_wrapped(
                                 lang,
-                                "جارٍ قراءة اللقطات المحفوظة...",
-                                "Loading saved snapshots...",
-                                left_max_chars.saturating_sub(4).max(16),
+                                "لا توجد لقطات محفوظة على القرص بعد. قم بتطبيق أي تعديل لإنشاء لقطة استرجاع تلقائية.",
+                                "No saved snapshots found on disk yet. Apply tweaks to create an automatic rollback snapshot.",
+                                left_max_chars,
                             );
-                            localized_label_styled(ui, &loading_txt, true, |rt| {
+                            localized_label_styled(ui, &empty_txt, true, |rt| {
                                 rt.color(palette.text_muted)
                             });
-                        });
-                    } else if snaps.is_empty() {
-                        let empty_txt = tr_text_wrapped(
-                            lang,
-                            "لا توجد لقطات محفوظة على القرص بعد. قم بتطبيق أي تعديل لإنشاء لقطة استرجاع تلقائية.",
-                            "No saved snapshots found on disk yet. Apply tweaks to create an automatic rollback snapshot.",
-                            left_max_chars,
-                        );
-                        localized_label_styled(ui, &empty_txt, true, |rt| {
-                            rt.color(palette.text_muted)
-                        });
-                        if let Some(last) = self.last_snapshot.as_deref() {
-                            ui.add_space(6.0);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(last)
-                                        .monospace()
-                                        .small()
-                                        .color(palette.info_fg),
-                                )
-                                .wrap(),
-                            );
-                        }
-                    } else {
-                        egui::ScrollArea::vertical()
-                            .id_salt("snapshots_timeline_scroll")
-                            .max_height(380.0)
-                            .show(ui, |ui| {
-                                for (idx, snap) in snaps.iter().enumerate() {
-                                    let is_selected = selected_snap
-                                        .is_some_and(|sel| sel.path == snap.path);
-                                    let card_fill = if is_selected {
-                                        palette.hovered_bg
-                                    } else {
-                                        palette.inner_card_fill
-                                    };
-                                    let card_stroke = if is_selected {
-                                        egui::Stroke::new(1.5, palette.success_fg)
-                                    } else {
-                                        egui::Stroke::new(1.0, palette.inactive_border)
-                                    };
-
-                                    ui.push_id(idx, |ui| {
-                                        let frame_resp = egui::Frame::none()
-                                            .fill(card_fill)
-                                            .stroke(card_stroke)
-                                            .rounding(egui::Rounding::same(6.0))
-                                            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                let (badge_text, badge_color) =
-                                                    snapshot_status_badge(lang, snap, &palette);
-
-                                                ui.horizontal_wrapped(|ui| {
-                                                    let file_label =
-                                                        LocalizedText::plain(&snap.filename);
-                                                    let sel_resp = localized_selectable_label(
-                                                        ui,
-                                                        is_selected,
-                                                        &file_label,
-                                                    );
-                                                    if sel_resp.clicked() {
-                                                        *newly_selected_path =
-                                                            Some(snap.path.clone());
-                                                    }
-                                                    render_status_pill(
-                                                        ui,
-                                                        &badge_text,
-                                                        badge_color,
-                                                    );
-                                                });
-
-                                                ui.add_space(4.0);
-
-                                                let ts = format_snapshot_timestamp(
-                                                    snap.created_at.as_deref(),
-                                                );
-                                                let active_count = snap.pending_keys.len();
-                                                let total_count = snap.options.len();
-                                                let count_label = if snap.is_corrupt() {
-                                                    tr_text(lang, "ملف تالف", "Corrupt file")
-                                                } else {
-                                                    tr_text_lazy(
-                                                        lang,
-                                                        || {
-                                                            format!(
-                                                                "{} من {} نشط",
-                                                                active_count, total_count
-                                                            )
-                                                        },
-                                                        || {
-                                                            format!(
-                                                                "{} of {} tweaks active",
-                                                                active_count, total_count
-                                                            )
-                                                        },
-                                                    )
-                                                };
-
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(&ts)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
-                                                    );
-                                                    ui.add_space(6.0);
-                                                    localized_label_styled(
-                                                        ui,
-                                                        &count_label,
-                                                        false,
-                                                        |rt| rt.small().color(palette.text_muted),
-                                                    );
-                                                });
-                                            })
-                                            .response;
-
-                                        if frame_resp.interact(egui::Sense::click()).clicked() {
-                                            *newly_selected_path = Some(snap.path.clone());
-                                        }
-                                    });
-                                    ui.add_space(6.0);
-                                }
-                            });
-                    }
-                });
-            };
-
-        let render_right_pane = |ui: &mut egui::Ui,
-                                 checked_keys: &mut HashSet<String>,
-                                 restore_snapshot_action: &mut Option<(
-            std::path::PathBuf,
-            String,
-            Vec<String>,
-        )>,
-                                 restore_all_clicked: &mut bool| {
-            panel_card_frame(ui, &palette).show(ui, |ui| {
-                let right_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
-                if let Some(snap) = selected_snap {
-                    let (badge_text, badge_color) = snapshot_status_badge(lang, snap, &palette);
-
-                    // Detail Header
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(&snap.filename)
-                                .monospace()
-                                .strong()
-                                .color(palette.info_fg),
-                        );
-                        ui.add_space(6.0);
-                        if snap.is_corrupt() {
-                            render_status_pill(ui, &badge_text, badge_color);
-                        } else {
-                            let total_n = snap.options.len();
-                            let entries_badge = tr_text_lazy(
-                                lang,
-                                || format!("{} عناصر", total_n),
-                                || format!("{} Entries", total_n),
-                            );
-                            render_status_pill(ui, &entries_badge, palette.text_muted);
-                        }
-                    });
-                    if snap.is_corrupt() {
-                        let corrupt_sub = tr_text_wrapped(
-                            lang,
-                            "تعذر تحليل ملف اللقطة — يمكنك استرجاع اللقطات السليمة الأخرى.",
-                            "Snapshot file could not be parsed — other valid snapshots remain restorable.",
-                            right_max_chars,
-                        );
-                        localized_label_styled(ui, &corrupt_sub, true, |rt| {
-                            rt.small().color(palette.danger_fg)
-                        });
-                    } else {
-                        let ver_str = snap
-                            .version
-                            .map(|v| format!("v{v}"))
-                            .unwrap_or_else(|| "v?".to_string());
-                        let active_n = snap.pending_keys.len();
-                        let restored_n = snap.restored_keys.len();
-                        let meta_ar = format!(
-                            "مخطط {} · {} نشط · {} مسترجع",
-                            ver_str, active_n, restored_n
-                        );
-                        let meta_en = format!(
-                            "Schema {} · {} Active · {} Restored",
-                            ver_str, active_n, restored_n
-                        );
-                        let meta = tr_text_wrapped(lang, &meta_ar, &meta_en, right_max_chars);
-                        localized_label_styled(ui, &meta, true, |rt| {
-                            rt.small().color(palette.text_muted)
-                        });
-                    }
-
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    if snap.is_corrupt() {
-                        sub_card_frame(&palette)
-                            .stroke(egui::Stroke::new(
-                                1.0,
-                                palette.danger_fg.gamma_multiply(0.5),
-                            ))
-                            .show(ui, |ui| {
-                                let err_heading =
-                                    tr_text(lang, "تفاصيل الخطأ:", "Read Error Details:");
-                                localized_colored_label(ui, palette.danger_fg, &err_heading);
-                                ui.add_space(4.0);
+                            if let Some(last) = last_snapshot {
+                                ui.add_space(6.0);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(
-                                            snap.error
-                                                .as_deref()
-                                                .unwrap_or("Unknown snapshot read error"),
-                                        )
-                                        .monospace()
-                                        .small()
-                                        .color(palette.danger_fg),
+                                        egui::RichText::new(last)
+                                            .monospace()
+                                            .small()
+                                            .color(palette.info_fg),
                                     )
                                     .wrap(),
                                 );
-                            });
-                    } else {
-                        if !snap.supports_selective_restore() {
-                            sub_card_frame(&palette)
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    palette.warning_fg.gamma_multiply(0.5),
-                                ))
-                                .show(ui, |ui| {
-                                    let legacy_notice = tr_text_wrapped(
-                                        lang,
-                                        "لقطة قديمة (Schema v2): الاسترجاع الانتقائي غير مدعوم لهذا الإصدار. استخدم زر «استرجاع اللقطة بالكامل».",
-                                        "Legacy Schema v2 snapshot: selective tweak rollback is disabled. Use Restore Full Snapshot instead.",
-                                        right_max_chars.saturating_sub(4).max(18),
-                                    );
-                                    localized_label_styled(ui, &legacy_notice, true, |rt| {
-                                        rt.small().color(palette.warning_fg)
-                                    });
-                                });
-                            ui.add_space(6.0);
-                        }
-
-                        if snap.options.is_empty() {
-                            let no_opts = tr_text_wrapped(
-                                lang,
-                                "لا توجد تعديلات مسجلة داخل هذه اللقطة.",
-                                "No tweak options recorded in this snapshot.",
-                                right_max_chars,
-                            );
-                            localized_label_styled(ui, &no_opts, true, |rt| {
-                                rt.color(palette.text_muted)
-                            });
+                            }
                         } else {
                             egui::ScrollArea::vertical()
-                                .id_salt("snapshot_detail_tweaks_scroll")
-                                .max_height(290.0)
+                                .id_salt("snapshots_timeline_scroll")
+                                .max_height(380.0)
                                 .show(ui, |ui| {
-                                    for (idx, key) in snap.options.iter().enumerate() {
-                                        let is_restored = snap.restored_keys.contains(key);
-                                        let is_active = !is_restored;
-                                        let checkbox_enabled = is_active
-                                            && snap.supports_selective_restore()
-                                            && can_mutate;
+                                    for (idx, snap) in snaps.iter().enumerate() {
+                                        let is_selected = selected_snap
+                                            .is_some_and(|sel| sel.path == snap.path);
+                                        let card_fill = if is_selected {
+                                            palette.hovered_bg
+                                        } else {
+                                            palette.inner_card_fill
+                                        };
+                                        let card_stroke = if is_selected {
+                                            egui::Stroke::new(1.5, palette.success_fg)
+                                        } else {
+                                            egui::Stroke::new(1.0, palette.inactive_border)
+                                        };
 
-                                        let display_name = find_tweak(key).map(|def| {
-                                            if lang == AppLang::Arabic {
-                                                def.name_ar
-                                            } else {
-                                                def.name_en
+                                        ui.push_id(idx, |ui| {
+                                            let frame_resp = egui::Frame::none()
+                                                .fill(card_fill)
+                                                .stroke(card_stroke)
+                                                .rounding(egui::Rounding::same(6.0))
+                                                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    let (badge_text, badge_color) =
+                                                        snapshot_status_badge(lang, snap, &palette);
+
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        let file_label =
+                                                            LocalizedText::plain(&snap.filename);
+                                                        let sel_resp = localized_selectable_label(
+                                                            ui,
+                                                            is_selected,
+                                                            &file_label,
+                                                        );
+                                                        if sel_resp.clicked() {
+                                                            *newly_selected_path =
+                                                                Some(snap.path.clone());
+                                                        }
+                                                        render_status_pill(
+                                                            ui,
+                                                            &badge_text,
+                                                            badge_color,
+                                                        );
+                                                    });
+
+                                                    ui.add_space(4.0);
+
+                                                    let ts = format_snapshot_timestamp(
+                                                        snap.created_at.as_deref(),
+                                                    );
+                                                    let active_count = snap.pending_keys.len();
+                                                    let total_count = snap.options.len();
+                                                    let count_label = if snap.is_corrupt() {
+                                                        tr_text(lang, "ملف تالف", "Corrupt file")
+                                                    } else {
+                                                        tr_text_lazy(
+                                                            lang,
+                                                            || {
+                                                                format!(
+                                                                    "{} من {} نشط",
+                                                                    active_count, total_count
+                                                                )
+                                                            },
+                                                            || {
+                                                                format!(
+                                                                    "{} of {} tweaks active",
+                                                                    active_count, total_count
+                                                                )
+                                                            },
+                                                        )
+                                                    };
+
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(&ts)
+                                                                .monospace()
+                                                                .small()
+                                                                .color(palette.text_muted),
+                                                        );
+                                                        ui.add_space(6.0);
+                                                        localized_label_styled(
+                                                            ui,
+                                                            &count_label,
+                                                            false,
+                                                            |rt| rt.small().color(palette.text_muted),
+                                                        );
+                                                    });
+                                                })
+                                                .response;
+
+                                            if frame_resp.interact(egui::Sense::click()).clicked() {
+                                                *newly_selected_path = Some(snap.path.clone());
                                             }
                                         });
-                                        let row_text = match display_name {
-                                            Some(name) => format!("{} ({})", name, key),
-                                            None => key.clone(),
-                                        };
-                                        let row_label = if lang == AppLang::Arabic {
-                                            LocalizedText::shaped(row_text)
-                                        } else {
-                                            LocalizedText::plain(row_text)
-                                        };
-
-                                        let mut checked =
-                                            is_active && checked_keys.contains(key);
-
-                                        ui.push_id((idx, key.as_str()), |ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                let resp = localized_checkbox_enabled(
-                                                    ui,
-                                                    checkbox_enabled,
-                                                    &mut checked,
-                                                    &row_label,
-                                                );
-                                                if checkbox_enabled && resp.changed() {
-                                                    if checked {
-                                                        checked_keys.insert(key.clone());
-                                                    } else {
-                                                        checked_keys.remove(key);
-                                                    }
-                                                }
-
-                                                if is_active {
-                                                    let active_pill =
-                                                        tr_text(lang, "نشط", "Active");
-                                                    render_status_pill(
-                                                        ui,
-                                                        &active_pill,
-                                                        palette.success_fg,
-                                                    );
-                                                } else {
-                                                    let restored_pill =
-                                                        tr_text(lang, "مسترجع", "Restored");
-                                                    render_status_pill(
-                                                        ui,
-                                                        &restored_pill,
-                                                        palette.text_muted,
-                                                    );
-                                                }
-                                            });
-                                        });
-                                        ui.add_space(4.0);
+                                        ui.add_space(6.0);
                                     }
                                 });
                         }
-                    }
+                    });
+                };
 
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(8.0);
+            let render_right_pane =
+                |ui: &mut egui::Ui,
+                 checked_keys: &mut HashSet<String>,
+                 restore_snapshot_action: &mut Option<(
+                    std::path::PathBuf,
+                    String,
+                    Vec<String>,
+                )>,
+                 restore_all_clicked: &mut bool| {
+                    panel_card_frame(ui, &palette).show(ui, |ui| {
+                    let right_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
+                    if let Some(snap) = selected_snap {
+                        let (badge_text, badge_color) = snapshot_status_badge(lang, snap, &palette);
 
-                    // Footer Actions
-                    let checked_in_snap: Vec<String> = snap
-                        .pending_keys
-                        .iter()
-                        .filter(|k| checked_keys.contains(*k))
-                        .cloned()
-                        .collect();
-                    let checked_count = checked_in_snap.len();
-                    let can_restore_selected =
-                        can_mutate && snap.supports_selective_restore() && checked_count > 0;
-                    let can_restore_full = can_mutate
-                        && !snap.is_corrupt()
-                        && (!snap.pending_keys.is_empty()
-                            || (snap.version == Some(2) && snap.status != "Restored"));
-
-                    ui.horizontal_wrapped(|ui| {
-                        let restore_sel_text = tr_text_lazy(
-                            lang,
-                            || format!("استرجاع التعديلات المحددة ({})", checked_count),
-                            || format!("Restore Selected Tweaks ({})", checked_count),
-                        );
-                        if localized_button_styled(
-                            ui,
-                            &restore_sel_text,
-                            can_restore_selected,
-                            |rt| rt.color(palette.success_fg).strong(),
-                        )
-                        .clicked()
-                        {
-                            *restore_snapshot_action = Some((
-                                snap.path.clone(),
-                                snap.filename.clone(),
-                                checked_in_snap,
-                            ));
+                        // Detail Header
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(&snap.filename)
+                                    .monospace()
+                                    .strong()
+                                    .color(palette.info_fg),
+                            );
+                            ui.add_space(6.0);
+                            if snap.is_corrupt() {
+                                render_status_pill(ui, &badge_text, badge_color);
+                            } else {
+                                let total_n = snap.options.len();
+                                let entries_badge = tr_text_lazy(
+                                    lang,
+                                    || format!("{} عناصر", total_n),
+                                    || format!("{} Entries", total_n),
+                                );
+                                render_status_pill(ui, &entries_badge, palette.text_muted);
+                            }
+                        });
+                        if snap.is_corrupt() {
+                            let corrupt_sub = tr_text_wrapped(
+                                lang,
+                                "تعذر تحليل ملف اللقطة — يمكنك استرجاع اللقطات السليمة الأخرى.",
+                                "Snapshot file could not be parsed — other valid snapshots remain restorable.",
+                                right_max_chars,
+                            );
+                            localized_label_styled(ui, &corrupt_sub, true, |rt| {
+                                rt.small().color(palette.danger_fg)
+                            });
+                        } else {
+                            let ver_str = snap
+                                .version
+                                .map(|v| format!("v{v}"))
+                                .unwrap_or_else(|| "v?".to_string());
+                            let active_n = snap.pending_keys.len();
+                            let restored_n = snap.restored_keys.len();
+                            let meta = tr_text_wrapped_lazy(
+                                lang,
+                                || {
+                                    format!(
+                                        "مخطط {} · {} نشط · {} مسترجع",
+                                        ver_str, active_n, restored_n
+                                    )
+                                },
+                                || {
+                                    format!(
+                                        "Schema {} · {} Active · {} Restored",
+                                        ver_str, active_n, restored_n
+                                    )
+                                },
+                                right_max_chars,
+                            );
+                            localized_label_styled(ui, &meta, true, |rt| {
+                                rt.small().color(palette.text_muted)
+                            });
                         }
 
-                        let restore_full_text = tr_text(
-                            lang,
-                            "استرجاع اللقطة بالكامل",
-                            "Restore Full Snapshot",
-                        );
-                        if localized_button_styled(
-                            ui,
-                            &restore_full_text,
-                            can_restore_full,
-                            |rt| rt,
-                        )
-                        .clicked()
-                        {
-                            *restore_snapshot_action = Some((
-                                snap.path.clone(),
-                                snap.filename.clone(),
-                                Vec::new(),
-                            ));
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        if snap.is_corrupt() {
+                            sub_card_frame(&palette)
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    palette.danger_fg.gamma_multiply(0.5),
+                                ))
+                                .show(ui, |ui| {
+                                    let err_heading =
+                                        tr_text(lang, "تفاصيل الخطأ:", "Read Error Details:");
+                                    localized_colored_label(ui, palette.danger_fg, &err_heading);
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(
+                                                snap.error
+                                                    .as_deref()
+                                                    .unwrap_or("Unknown snapshot read error"),
+                                            )
+                                            .monospace()
+                                            .small()
+                                            .color(palette.danger_fg),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        } else {
+                            if !snap.supports_selective_restore() {
+                                sub_card_frame(&palette)
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        palette.warning_fg.gamma_multiply(0.5),
+                                    ))
+                                    .show(ui, |ui| {
+                                        let legacy_notice = tr_text_wrapped(
+                                            lang,
+                                            "لقطة قديمة (Schema v2): الاسترجاع الانتقائي غير مدعوم لهذا الإصدار. استخدم زر «استرجاع اللقطة بالكامل».",
+                                            "Legacy Schema v2 snapshot: selective tweak rollback is disabled. Use Restore Full Snapshot instead.",
+                                            right_max_chars.saturating_sub(4).max(18),
+                                        );
+                                        localized_label_styled(ui, &legacy_notice, true, |rt| {
+                                            rt.small().color(palette.warning_fg)
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+
+                            if snap.options.is_empty() {
+                                let no_opts = tr_text_wrapped(
+                                    lang,
+                                    "لا توجد تعديلات مسجلة داخل هذه اللقطة.",
+                                    "No tweak options recorded in this snapshot.",
+                                    right_max_chars,
+                                );
+                                localized_label_styled(ui, &no_opts, true, |rt| {
+                                    rt.color(palette.text_muted)
+                                });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("snapshot_detail_tweaks_scroll")
+                                    .max_height(290.0)
+                                    .show(ui, |ui| {
+                                        for (idx, key) in snap.options.iter().enumerate() {
+                                            let is_restored = snap.restored_keys.contains(key);
+                                            let is_active = !is_restored;
+                                            let checkbox_enabled = is_active
+                                                && snap.supports_selective_restore()
+                                                && can_mutate;
+
+                                            let display_name = find_tweak(key).map(|def| {
+                                                if lang == AppLang::Arabic {
+                                                    def.name_ar
+                                                } else {
+                                                    def.name_en
+                                                }
+                                            });
+                                            let row_text = match display_name {
+                                                Some(name) => format!("{} ({})", name, key),
+                                                None => key.clone(),
+                                            };
+                                            let row_label = if lang == AppLang::Arabic {
+                                                LocalizedText::shaped(row_text)
+                                            } else {
+                                                LocalizedText::plain(row_text)
+                                            };
+
+                                            let mut checked =
+                                                is_active && checked_keys.contains(key);
+
+                                            ui.push_id((idx, key.as_str()), |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let resp = localized_checkbox_enabled(
+                                                        ui,
+                                                        checkbox_enabled,
+                                                        &mut checked,
+                                                        &row_label,
+                                                    );
+                                                    if checkbox_enabled && resp.changed() {
+                                                        if checked {
+                                                            checked_keys.insert(key.clone());
+                                                        } else {
+                                                            checked_keys.remove(key);
+                                                        }
+                                                    }
+
+                                                    if is_active {
+                                                        let active_pill =
+                                                            tr_text(lang, "نشط", "Active");
+                                                        render_status_pill(
+                                                            ui,
+                                                            &active_pill,
+                                                            palette.success_fg,
+                                                        );
+                                                    } else {
+                                                        let restored_pill =
+                                                            tr_text(lang, "مسترجع", "Restored");
+                                                        render_status_pill(
+                                                            ui,
+                                                            &restored_pill,
+                                                            palette.text_muted,
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(4.0);
+                                        }
+                                    });
+                            }
                         }
 
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        // Footer Actions
+                        let checked_count = snap
+                            .pending_keys
+                            .iter()
+                            .filter(|k| checked_keys.contains(*k))
+                            .count();
+                        let can_restore_selected =
+                            can_mutate && snap.supports_selective_restore() && checked_count > 0;
+                        let can_restore_full = can_mutate
+                            && !snap.is_corrupt()
+                            && (!snap.pending_keys.is_empty()
+                                || (snap.version == Some(2) && snap.status != "Restored"));
+
+                        ui.horizontal_wrapped(|ui| {
+                            let restore_sel_text = tr_text_lazy(
+                                lang,
+                                || format!("استرجاع التعديلات المحددة ({})", checked_count),
+                                || format!("Restore Selected Tweaks ({})", checked_count),
+                            );
+                            if localized_button_styled(
+                                ui,
+                                &restore_sel_text,
+                                can_restore_selected,
+                                |rt| rt.color(palette.success_fg).strong(),
+                            )
+                            .clicked()
+                            {
+                                let checked_in_snap: Vec<String> = snap
+                                    .pending_keys
+                                    .iter()
+                                    .filter(|k| checked_keys.contains(*k))
+                                    .cloned()
+                                    .collect();
+                                *restore_snapshot_action = Some((
+                                    snap.path.clone(),
+                                    snap.filename.clone(),
+                                    checked_in_snap,
+                                ));
+                            }
+
+                            let restore_full_text = tr_text(
+                                lang,
+                                "استرجاع اللقطة بالكامل",
+                                "Restore Full Snapshot",
+                            );
+                            if localized_button_styled(
+                                ui,
+                                &restore_full_text,
+                                can_restore_full,
+                                |rt| rt,
+                            )
+                            .clicked()
+                            {
+                                *restore_snapshot_action = Some((
+                                    snap.path.clone(),
+                                    snap.filename.clone(),
+                                    Vec::new(),
+                                ));
+                            }
+
+                            let restore_all_text = tr_text(
+                                lang,
+                                "⏮️ استرجاع جميع التعديلات المحفوظة الآن",
+                                "⏮️ Restore All Recorded Settings Now",
+                            );
+                            if localized_button_styled(ui, &restore_all_text, can_mutate, |rt| rt)
+                                .clicked()
+                            {
+                                *restore_all_clicked = true;
+                            }
+                        });
+                    } else {
+                        let placeholder = tr_text_wrapped(
+                            lang,
+                            "اختر لقطة من القائمة لعرض تفاصيل التعديلات واسترجاعها بشكل انتقائي.",
+                            "Select a saved snapshot from the timeline to inspect tweaks and perform selective rollback.",
+                            right_max_chars,
+                        );
+                        localized_label_styled(ui, &placeholder, true, |rt| {
+                            rt.color(palette.text_muted)
+                        });
+                        ui.add_space(12.0);
                         let restore_all_text = tr_text(
                             lang,
                             "⏮️ استرجاع جميع التعديلات المحفوظة الآن",
@@ -6469,67 +6603,46 @@ impl TweakToolApp {
                         {
                             *restore_all_clicked = true;
                         }
-                    });
-                } else {
-                    let placeholder = tr_text_wrapped(
-                        lang,
-                        "اختر لقطة من القائمة لعرض تفاصيل التعديلات واسترجاعها بشكل انتقائي.",
-                        "Select a saved snapshot from the timeline to inspect tweaks and perform selective rollback.",
-                        right_max_chars,
-                    );
-                    localized_label_styled(ui, &placeholder, true, |rt| {
-                        rt.color(palette.text_muted)
-                    });
-                    ui.add_space(12.0);
-                    let restore_all_text = tr_text(
-                        lang,
-                        "⏮️ استرجاع جميع التعديلات المحفوظة الآن",
-                        "⏮️ Restore All Recorded Settings Now",
-                    );
-                    if localized_button_styled(ui, &restore_all_text, can_mutate, |rt| rt)
-                        .clicked()
-                    {
-                        *restore_all_clicked = true;
                     }
-                }
-            });
-        };
+                });
+                };
 
-        let avail_w = ui.available_width();
-        if avail_w >= 680.0 {
-            let left_w = (avail_w * 0.38).clamp(240.0, 380.0);
-            let right_w = (avail_w - left_w - 12.0).max(260.0);
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(left_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        render_left_pane(ui, &mut newly_selected_path);
-                    },
+            let avail_w = ui.available_width();
+            if avail_w >= 680.0 {
+                let left_w = (avail_w * 0.38).clamp(240.0, 380.0);
+                let right_w = (avail_w - left_w - 12.0).max(260.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            render_left_pane(ui, &mut newly_selected_path);
+                        },
+                    );
+                    ui.add_space(8.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            render_right_pane(
+                                ui,
+                                snapshot_checked_keys,
+                                &mut restore_snapshot_action,
+                                &mut restore_all_clicked,
+                            );
+                        },
+                    );
+                });
+            } else {
+                render_left_pane(ui, &mut newly_selected_path);
+                ui.add_space(10.0);
+                render_right_pane(
+                    ui,
+                    snapshot_checked_keys,
+                    &mut restore_snapshot_action,
+                    &mut restore_all_clicked,
                 );
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(right_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        render_right_pane(
-                            ui,
-                            &mut self.snapshot_checked_keys,
-                            &mut restore_snapshot_action,
-                            &mut restore_all_clicked,
-                        );
-                    },
-                );
-            });
-        } else {
-            render_left_pane(ui, &mut newly_selected_path);
-            ui.add_space(10.0);
-            render_right_pane(
-                ui,
-                &mut self.snapshot_checked_keys,
-                &mut restore_snapshot_action,
-                &mut restore_all_clicked,
-            );
+            }
         }
 
         if let Some(path) = newly_selected_path {

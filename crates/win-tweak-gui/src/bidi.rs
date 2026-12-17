@@ -1,9 +1,9 @@
 //! Arabic text reshaping and Bidirectional layout reordering for egui.
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ar_reshaper::ArabicReshaper;
 use unicode_bidi::{BidiInfo, Level};
@@ -11,56 +11,107 @@ use unicode_bidi::{BidiInfo, Level};
 const MAX_SHAPE_CACHE_ENTRIES: usize = 2048;
 const MAX_WRAPPED_CACHE_ENTRIES: usize = 1024;
 
+#[derive(Clone, Debug)]
+enum TextRepr {
+    Shared(Arc<str>),
+    Owned(String),
+}
+
+impl TextRepr {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            TextRepr::Shared(s) => s,
+            TextRepr::Owned(s) => s,
+        }
+    }
+}
+
 /// Dual-representation text pairing visually shaped/reordered glyphs for `egui`
 /// painting with logical Unicode text for AccessKit screen readers and clipboard actions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LocalizedText {
     /// Visually shaped and BiDi-reordered string for painting in `egui`.
-    pub visual: String,
+    /// `None` means `logical` is already suitable for visual rendering (e.g. plain/ASCII text),
+    /// avoiding a second heap allocation.
+    visual: Option<TextRepr>,
     /// Original unshaped logical Unicode string for AccessKit and clipboard copy.
-    pub logical: String,
+    logical: TextRepr,
 }
+
+impl PartialEq for LocalizedText {
+    fn eq(&self, other: &Self) -> bool {
+        self.visual() == other.visual() && self.logical() == other.logical()
+    }
+}
+
+impl Eq for LocalizedText {}
 
 impl LocalizedText {
     /// Creates a `LocalizedText` from explicit visual and logical strings.
     pub fn new(visual: impl Into<String>, logical: impl Into<String>) -> Self {
         Self {
-            visual: visual.into(),
-            logical: logical.into(),
+            visual: Some(TextRepr::Owned(visual.into())),
+            logical: TextRepr::Owned(logical.into()),
         }
     }
 
-    /// Creates a `LocalizedText` whose visual and logical strings are identical (e.g. English/ASCII).
+    /// Creates a `LocalizedText` whose visual and logical strings are identical (e.g. English/ASCII),
+    /// storing a single buffer without cloning.
     pub fn plain(text: impl Into<String>) -> Self {
-        let logical = text.into();
         Self {
-            visual: logical.clone(),
-            logical,
+            visual: None,
+            logical: TextRepr::Owned(text.into()),
         }
     }
 
     /// Shapes Arabic text for visual display using `SHAPE_CACHE` while preserving logical Unicode.
-    pub fn shaped(text: impl Into<String>) -> Self {
-        let logical = text.into();
-        let visual = shape_arabic(&logical);
-        Self { visual, logical }
+    /// Cache hits reuse shared `Arc<str>` handles with zero heap allocations.
+    pub fn shaped(text: impl AsRef<str>) -> Self {
+        let s = text.as_ref();
+        if let Some((logical, visual)) = shape_arabic_cached_pair(s) {
+            Self {
+                visual: Some(TextRepr::Shared(visual)),
+                logical: TextRepr::Shared(logical),
+            }
+        } else {
+            Self {
+                visual: None,
+                logical: TextRepr::Owned(s.to_owned()),
+            }
+        }
     }
 
     /// Wraps and shapes Arabic text using `WRAPPED_SHAPE_CACHE` while preserving logical Unicode.
-    pub fn shaped_wrapped(text: impl Into<String>, max_chars_per_line: usize) -> Self {
-        let logical = text.into();
-        let visual = shape_arabic_wrapped(&logical, max_chars_per_line);
-        Self { visual, logical }
+    /// Cache hits reuse shared `Arc<str>` handles with zero heap allocations.
+    pub fn shaped_wrapped(text: impl AsRef<str>, max_chars_per_line: usize) -> Self {
+        let s = text.as_ref();
+        if let Some((logical, visual)) = shape_arabic_wrapped_cached_pair(s, max_chars_per_line) {
+            Self {
+                visual: Some(TextRepr::Shared(visual)),
+                logical: TextRepr::Shared(logical),
+            }
+        } else {
+            Self {
+                visual: None,
+                logical: TextRepr::Owned(s.to_owned()),
+            }
+        }
     }
 
     /// Returns the visually shaped string for `egui` rendering.
+    #[inline]
     pub fn visual(&self) -> &str {
-        &self.visual
+        match &self.visual {
+            Some(v) => v.as_str(),
+            None => self.logical.as_str(),
+        }
     }
 
     /// Returns the unshaped logical Unicode string for AccessKit and clipboard actions.
+    #[inline]
     pub fn logical(&self) -> &str {
-        &self.logical
+        self.logical.as_str()
     }
 }
 
@@ -84,8 +135,8 @@ impl Hash for dyn WrappedKeyRef + '_ {
     }
 }
 
-#[derive(Eq)]
-struct WrappedCacheKey(String, usize);
+#[derive(Clone, Eq)]
+struct WrappedCacheKey(Arc<str>, usize);
 
 impl PartialEq for WrappedCacheKey {
     fn eq(&self, other: &Self) -> bool {
@@ -95,7 +146,7 @@ impl PartialEq for WrappedCacheKey {
 
 impl Hash for WrappedCacheKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.as_str().hash(state);
+        self.0.as_ref().hash(state);
         self.1.hash(state);
     }
 }
@@ -126,20 +177,83 @@ impl<'a> Borrow<dyn WrappedKeyRef + 'a> for WrappedCacheKey {
     }
 }
 
+struct BoundedCache<K> {
+    map: HashMap<K, Arc<str>>,
+    order: VecDeque<K>,
+    max_entries: usize,
+}
+
+impl<K: Eq + Hash + Clone> BoundedCache<K> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries,
+        }
+    }
+
+    fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &Arc<str>)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.get_key_value(key)
+    }
+
+    fn insert(&mut self, key: K, value: Arc<str>) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = value;
+            return;
+        }
+        while self.map.len() >= self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn get<Q>(&self, key: &Q) -> Option<&Arc<str>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.get(key)
+    }
+
+    #[cfg(test)]
+    fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.contains_key(key)
+    }
+}
+
 static RESHAPER: OnceLock<ArabicReshaper> = OnceLock::new();
-static SHAPE_CACHE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
-static WRAPPED_SHAPE_CACHE: OnceLock<RwLock<HashMap<WrappedCacheKey, String>>> = OnceLock::new();
+static SHAPE_CACHE: OnceLock<RwLock<BoundedCache<Arc<str>>>> = OnceLock::new();
+static WRAPPED_SHAPE_CACHE: OnceLock<RwLock<BoundedCache<WrappedCacheKey>>> = OnceLock::new();
 
 fn get_reshaper() -> &'static ArabicReshaper {
     RESHAPER.get_or_init(ArabicReshaper::default)
 }
 
-fn get_cache() -> &'static RwLock<HashMap<String, String>> {
-    SHAPE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn get_cache() -> &'static RwLock<BoundedCache<Arc<str>>> {
+    SHAPE_CACHE.get_or_init(|| RwLock::new(BoundedCache::new(MAX_SHAPE_CACHE_ENTRIES)))
 }
 
-fn get_wrapped_cache() -> &'static RwLock<HashMap<WrappedCacheKey, String>> {
-    WRAPPED_SHAPE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn get_wrapped_cache() -> &'static RwLock<BoundedCache<WrappedCacheKey>> {
+    WRAPPED_SHAPE_CACHE.get_or_init(|| RwLock::new(BoundedCache::new(MAX_WRAPPED_CACHE_ENTRIES)))
 }
 
 fn mirror_bidi_char(c: char) -> char {
@@ -245,6 +359,45 @@ fn shape_arabic_core(text: &str, reshaper: &ArabicReshaper) -> String {
     out
 }
 
+fn shape_arabic_cached_pair(text: &str) -> Option<(Arc<str>, Arc<str>)> {
+    if text.is_empty() || text.is_ascii() {
+        return None;
+    }
+
+    let cache = get_cache();
+    let cached = {
+        let guard = cache.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .get_key_value(text)
+            .map(|(k, v)| (Arc::clone(k), Arc::clone(v)))
+    };
+
+    if let Some(pair) = cached {
+        return Some(pair);
+    }
+
+    let reshaper = get_reshaper();
+    if !reshaper.need_reshape(text) {
+        return None;
+    }
+
+    let shaped: Arc<str> = Arc::from(shape_arabic_core(text, reshaper));
+    let logical: Arc<str> = Arc::from(text);
+
+    let mut guard = cache.write().unwrap_or_else(|p| p.into_inner());
+    guard.insert(Arc::clone(&logical), Arc::clone(&shaped));
+
+    Some((logical, shaped))
+}
+
+/// Shapes Arabic text and returns a shared `Arc<str>` handle, reusing cached buffers on hits.
+pub fn shape_arabic_shared(text: &str) -> Arc<str> {
+    match shape_arabic_cached_pair(text) {
+        Some((_, visual)) => visual,
+        None => Arc::from(text),
+    }
+}
+
 /// Shapes Arabic text by connecting cursive letters and reordering for visual RTL display
 /// within LTR rendering engines like `egui`.
 ///
@@ -255,34 +408,10 @@ pub fn shape_arabic(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    if text.is_ascii() {
-        return text.to_string();
+    match shape_arabic_cached_pair(text) {
+        Some((_, visual)) => visual.as_ref().to_owned(),
+        None => text.to_owned(),
     }
-
-    let cache = get_cache();
-    let cached = match cache.read() {
-        Ok(guard) => guard.get(text).cloned(),
-        Err(poisoned) => poisoned.into_inner().get(text).cloned(),
-    };
-
-    if let Some(res) = cached {
-        return res;
-    }
-
-    let reshaper = get_reshaper();
-    if !reshaper.need_reshape(text) {
-        return text.to_string();
-    }
-
-    let shaped = shape_arabic_core(text, reshaper);
-
-    let mut guard = cache.write().unwrap_or_else(|p| p.into_inner());
-    if !guard.contains_key(text) && guard.len() >= MAX_SHAPE_CACHE_ENTRIES {
-        guard.clear();
-    }
-    guard.insert(text.to_string(), shaped.clone());
-
-    shaped
 }
 
 fn split_preserving_parens(line: &str) -> Vec<&str> {
@@ -315,33 +444,34 @@ fn split_preserving_parens(line: &str) -> Vec<&str> {
     tokens
 }
 
-/// Wraps raw Arabic text at word boundaries *before* shaping and BiDi reordering,
-/// ensuring multi-line Arabic paragraphs read top-to-bottom without line-order inversion.
-/// Pure Latin/ASCII text is returned unchanged so `egui` can wrap it natively.
-pub fn shape_arabic_wrapped(text: &str, max_chars_per_line: usize) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
-    if text.is_ascii() {
-        return text.to_string();
-    }
-
-    let reshaper = get_reshaper();
-    if !reshaper.need_reshape(text) {
-        return text.to_string();
+fn shape_arabic_wrapped_cached_pair(
+    text: &str,
+    max_chars_per_line: usize,
+) -> Option<(Arc<str>, Arc<str>)> {
+    if text.is_empty() || text.is_ascii() {
+        return None;
     }
 
     let max_chars = max_chars_per_line.max(20);
     let lookup = WrappedKeyLookup(text, max_chars);
     let key_ref: &dyn WrappedKeyRef = &lookup;
 
+    // Check WRAPPED_SHAPE_CACHE before running reshape detection so hot cache hits
+    // skip scanning the string in `need_reshape`.
     let cache = get_wrapped_cache();
-    let cached = match cache.read() {
-        Ok(guard) => guard.get(key_ref).cloned(),
-        Err(poisoned) => poisoned.into_inner().get(key_ref).cloned(),
+    let cached = {
+        let guard = cache.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .get_key_value(key_ref)
+            .map(|(k, v)| (Arc::clone(&k.0), Arc::clone(v)))
     };
-    if let Some(res) = cached {
-        return res;
+    if let Some(pair) = cached {
+        return Some(pair);
+    }
+
+    let reshaper = get_reshaper();
+    if !reshaper.need_reshape(text) {
+        return None;
     }
 
     let mut wrapped_buf = String::with_capacity(text.len() + 16);
@@ -411,15 +541,37 @@ pub fn shape_arabic_wrapped(text: &str, max_chars_per_line: usize) -> String {
         }
     }
 
-    let shaped = shape_arabic_core(&wrapped_buf, reshaper);
+    let shaped: Arc<str> = Arc::from(shape_arabic_core(&wrapped_buf, reshaper));
+    let logical: Arc<str> = Arc::from(text);
 
     let mut guard = cache.write().unwrap_or_else(|p| p.into_inner());
-    if !guard.contains_key(key_ref) && guard.len() >= MAX_WRAPPED_CACHE_ENTRIES {
-        guard.clear();
-    }
-    guard.insert(WrappedCacheKey(text.to_string(), max_chars), shaped.clone());
+    guard.insert(
+        WrappedCacheKey(Arc::clone(&logical), max_chars),
+        Arc::clone(&shaped),
+    );
 
-    shaped
+    Some((logical, shaped))
+}
+
+/// Wraps and shapes Arabic text, returning a shared `Arc<str>` handle on cache hits.
+pub fn shape_arabic_wrapped_shared(text: &str, max_chars_per_line: usize) -> Arc<str> {
+    match shape_arabic_wrapped_cached_pair(text, max_chars_per_line) {
+        Some((_, visual)) => visual,
+        None => Arc::from(text),
+    }
+}
+
+/// Wraps raw Arabic text at word boundaries *before* shaping and BiDi reordering,
+/// ensuring multi-line Arabic paragraphs read top-to-bottom without line-order inversion.
+/// Pure Latin/ASCII text is returned unchanged so `egui` can wrap it natively.
+pub fn shape_arabic_wrapped(text: &str, max_chars_per_line: usize) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    match shape_arabic_wrapped_cached_pair(text, max_chars_per_line) {
+        Some((_, visual)) => visual.as_ref().to_owned(),
+        None => text.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -459,7 +611,7 @@ mod tests {
         // Verify it was stored in the memoization cache
         let cache = get_cache();
         let guard = cache.read().unwrap();
-        assert_eq!(guard.get(input), Some(&res1));
+        assert_eq!(guard.get(input).map(|v| v.as_ref()), Some(res1.as_str()));
     }
 
     #[test]
@@ -592,7 +744,10 @@ mod tests {
 
         // Reuses SHAPE_CACHE
         let cache_guard = get_cache().read().unwrap();
-        assert_eq!(cache_guard.get(raw), Some(&localized.visual));
+        assert_eq!(
+            cache_guard.get(raw).map(|v| v.as_ref()),
+            Some(localized.visual())
+        );
         drop(cache_guard);
 
         // Wrapped constructor preserves logical Unicode and reuses WRAPPED_SHAPE_CACHE
@@ -606,9 +761,42 @@ mod tests {
             .chars()
             .any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c)));
 
-        // Plain constructor leaves visual and logical identical
+        // Plain constructor leaves visual and logical identical with single buffer
         let en = LocalizedText::plain("Apply Selected");
         assert_eq!(en.visual(), "Apply Selected");
         assert_eq!(en.logical(), "Apply Selected");
+        assert!(en.visual.is_none());
+        assert_eq!(en, LocalizedText::new("Apply Selected", "Apply Selected"));
+    }
+
+    #[test]
+    fn test_bidi_cache_returns_shared_handles_and_evicts_incrementally() {
+        let ar = "اختبار مشاركة الذاكرة في التخزين المؤقت";
+        let h1 = shape_arabic_shared(ar);
+        let h2 = shape_arabic_shared(ar);
+        assert!(
+            Arc::ptr_eq(&h1, &h2),
+            "Repeated SHAPE_CACHE hits must share the same Arc<str> allocation"
+        );
+
+        let wrapped_ar = "نص عربي طويل لاختبار مشاركة الذاكرة المؤقتة عند الالتفاف المتكرر.";
+        let w1 = shape_arabic_wrapped_shared(wrapped_ar, 32);
+        let w2 = shape_arabic_wrapped_shared(wrapped_ar, 32);
+        assert!(
+            Arc::ptr_eq(&w1, &w2),
+            "Repeated WRAPPED_SHAPE_CACHE hits must share the same Arc<str> allocation"
+        );
+
+        // Verify BoundedCache evicts one oldest entry instead of wiping all entries
+        let mut cache = BoundedCache::new(3);
+        cache.insert(Arc::from("a"), Arc::from("A"));
+        cache.insert(Arc::from("b"), Arc::from("B"));
+        cache.insert(Arc::from("c"), Arc::from("C"));
+        cache.insert(Arc::from("d"), Arc::from("D"));
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains_key("a"));
+        assert!(cache.contains_key("b"));
+        assert!(cache.contains_key("c"));
+        assert!(cache.contains_key("d"));
     }
 }
