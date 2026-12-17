@@ -554,9 +554,7 @@ fn query_profile_dos_device(device: &str) -> Result<String> {
         .ok_or_else(|| TweakError::Safety(format!("Could not verify profile drive {device:?}")))
 }
 
-fn resolve_local_profile_volume_root(
-    volume_root: &std::path::Path,
-) -> Result<std::path::PathBuf> {
+fn resolve_local_profile_volume_root(volume_root: &std::path::Path) -> Result<std::path::PathBuf> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
 
@@ -565,19 +563,17 @@ fn resolve_local_profile_volume_root(
         .and_then(|s| s.strip_suffix('\\'))
         .ok_or_else(|| TweakError::Safety("Invalid profile drive".to_string()))?;
     let drive_target = query_profile_dos_device(drive)?;
-    let mount: Vec<u16> = drive
-        .encode_utf16()
-        .chain(['\\' as u16, 0])
-        .collect();
+    let mount: Vec<u16> = drive.encode_utf16().chain(['\\' as u16, 0]).collect();
     let mut resolved = [0u16; 64];
     unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR::from_raw(mount.as_ptr()), &mut resolved) }
         .map_err(|err| {
-            TweakError::Safety(format!(
-                "Profile import requires a local mounted volume for {volume_root:?}: {err}"
-            ))
-        })?;
-    let pinned = parse_local_profile_volume_root(&resolved)
-        .ok_or_else(|| TweakError::Safety("Invalid mounted volume returned for profile".to_string()))?;
+        TweakError::Safety(format!(
+            "Profile import requires a local mounted volume for {volume_root:?}: {err}"
+        ))
+    })?;
+    let pinned = parse_local_profile_volume_root(&resolved).ok_or_else(|| {
+        TweakError::Safety("Invalid mounted volume returned for profile".to_string())
+    })?;
     let device = pinned
         .strip_prefix(r"\\?\")
         .and_then(|s| s.strip_suffix('\\'))
@@ -1158,7 +1154,11 @@ mod tests {
     #[test]
     fn test_profile_volume_uses_only_verified_local_identity() {
         let canonical = r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\";
-        let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
+        let wide = |text: &str| {
+            text.encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
             parse_local_profile_volume_root(&wide(canonical)).as_deref(),
             Some(canonical)
@@ -1166,9 +1166,15 @@ mod tests {
         assert!(parse_local_profile_volume_root(&wide(r"C:\")).is_none());
         assert!(parse_local_profile_volume_root(&wide(r"\\?\Volume{invalid}\")).is_none());
         assert!(parse_local_profile_volume_root(&wide(canonical.trim_end_matches('\\'))).is_none());
-        assert!(parse_local_profile_volume_root(&canonical.encode_utf16().collect::<Vec<_>>()).is_none());
+        assert!(
+            parse_local_profile_volume_root(&canonical.encode_utf16().collect::<Vec<_>>())
+                .is_none()
+        );
         assert!(same_volume_mapping("local-volume-1", "LOCAL-VOLUME-1"));
-        assert!(!same_volume_mapping("local-volume-1/alias", "local-volume-1"));
+        assert!(!same_volume_mapping(
+            "local-volume-1/alias",
+            "local-volume-1"
+        ));
         assert!(!same_volume_mapping("", ""));
     }
 
