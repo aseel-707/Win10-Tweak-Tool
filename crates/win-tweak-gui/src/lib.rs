@@ -22,16 +22,16 @@ use review_modal::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use theme::{named_text_style, TEXT_STYLE_SECTION, TEXT_STYLE_SUBTITLE};
 use widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
-    localized_checkbox_with_description, localized_colored_label, localized_heading,
+    localized_checkbox_with_lazy_description, localized_colored_label, localized_heading,
     localized_icon_button, localized_label, localized_label_styled,
     localized_labeled_combo_box_text, localized_labeled_text_edit_singleline,
     localized_primary_button, localized_secondary_button, localized_selectable_label,
     localized_selectable_value, localized_strong, localized_tab, localized_warning_button,
-    localized_wrapped_label_styled, set_root_language,
+    localized_wrapped_label, localized_wrapped_label_styled, set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier, TweakDefinition};
 use win_tweak_core::get_hardware_profile;
@@ -57,10 +57,10 @@ use win_tweak_core::{
     audit_anticheat_compliance, get_current_process_memory_mb, get_startup_programs,
     probe_all_tweaks, query_timer_resolution, restore_daemon_boosted_processes,
     run_daemon_single_cycle, set_startup_program_state, trim_all_background_working_sets,
-    AntiCheatComplianceReport, ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState,
-    DaemonStopSignal, DpcLatencyReport, HardwareProfile, LiveStateReport, PresetRecommendation,
-    SnapshotSummary, StartupProgram, SystemTelemetrySampler, TimerResolutionInfo, TweakLiveState,
-    TweakLiveStatus, WriteBlockCause,
+    AntiCheatComplianceReport, ComplianceStatus, CpuVendor, DaemonConfig, DaemonEvent, DaemonState,
+    DaemonStopSignal, DpcLatencyReport, HardwareProfile, LatencyRating, LiveStateReport,
+    PresetRecommendation, SnapshotSummary, StartupProgram, SystemTelemetrySampler,
+    TimerResolutionInfo, TweakLiveState, TweakLiveStatus, WriteBlockCause,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
@@ -736,6 +736,7 @@ pub fn run_worker_panic_smoke() {
 enum WorkerMessage {
     WingetProbed(bool),
     AntiCheatAudit {
+        generation: u64,
         report: AntiCheatComplianceReport,
         timer: TimerResolutionInfo,
         announce: bool,
@@ -848,6 +849,51 @@ fn tr_text_wrapped(lang: AppLang, ar: &str, en: &str, max_chars: usize) -> Local
     }
 }
 
+struct CatalogSearchEntry {
+    def: &'static TweakDefinition,
+    key_norm: String,
+    name_en_norm: String,
+    name_ar_norm: String,
+    description_en_norm: String,
+    description_ar_norm: String,
+}
+
+impl CatalogSearchEntry {
+    fn matches_normalized_query(&self, normalized_query: &str) -> bool {
+        normalized_query.is_empty()
+            || self.key_norm.contains(normalized_query)
+            || self.name_en_norm.contains(normalized_query)
+            || self.name_ar_norm.contains(normalized_query)
+            || self.description_en_norm.contains(normalized_query)
+            || self.description_ar_norm.contains(normalized_query)
+    }
+}
+
+fn catalog_search_index() -> &'static [CatalogSearchEntry] {
+    static INDEX: OnceLock<Vec<CatalogSearchEntry>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        catalog_slice()
+            .iter()
+            .map(|def| CatalogSearchEntry {
+                def,
+                key_norm: bidi::normalize_search_text(def.key),
+                name_en_norm: bidi::normalize_search_text(def.name_en),
+                name_ar_norm: bidi::normalize_search_text(def.name_ar),
+                description_en_norm: bidi::normalize_search_text(def.description_en),
+                description_ar_norm: bidi::normalize_search_text(def.description_ar),
+            })
+            .collect()
+    })
+}
+
+#[derive(Default)]
+struct SearchFilterCache {
+    trimmed_query: String,
+    risk_filter: RiskFilter,
+    matches: Vec<&'static TweakDefinition>,
+    valid: bool,
+}
+
 fn raw_text<'a>(lang: AppLang, ar: &'a str, en: &'a str) -> &'a str {
     if lang == AppLang::Arabic {
         ar
@@ -856,9 +902,37 @@ fn raw_text<'a>(lang: AppLang, ar: &'a str, en: &'a str) -> &'a str {
     }
 }
 
-fn inline_requirement_note(ui: &mut egui::Ui, palette: &ThemePalette, text: &str) {
-    let note = LocalizedText::plain(text);
-    localized_label_styled(ui, &note, true, |rt| rt.small().color(palette.text_muted));
+pub fn latency_rating_text(lang: AppLang, rating: &LatencyRating) -> &'static str {
+    match rating {
+        LatencyRating::Optimal => raw_text(lang, "ممتاز", "Optimal"),
+        LatencyRating::Good => raw_text(lang, "جيد", "Good"),
+        LatencyRating::Acceptable => raw_text(lang, "مقبول", "Acceptable"),
+        LatencyRating::HighLatency => raw_text(lang, "تأخير مرتفع", "High Latency"),
+        LatencyRating::SevereStutter => raw_text(lang, "تقطيع شديد", "Severe Stutter"),
+    }
+}
+
+pub fn latency_rating_label(lang: AppLang, rating: &LatencyRating) -> LocalizedText {
+    tr_text(
+        lang,
+        latency_rating_text(AppLang::Arabic, rating),
+        latency_rating_text(AppLang::English, rating),
+    )
+}
+
+fn inline_requirement_note(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    lang: AppLang,
+    ar: &str,
+    en: &str,
+) {
+    let text = if lang == AppLang::Arabic && !ar.is_empty() {
+        ar
+    } else {
+        en
+    };
+    localized_wrapped_label_styled(ui, text, |rt| rt.small().color(palette.text_muted));
 }
 
 fn disabled_reason_caption(
@@ -967,6 +1041,7 @@ pub struct TweakToolApp {
     active_tab: ActiveTab,
     selected_keys: HashSet<String>,
     search_query: String,
+    search_cache: SearchFilterCache,
     risk_filter: RiskFilter,
     telemetry: SystemTelemetrySampler,
     status_message: String,
@@ -980,12 +1055,14 @@ pub struct TweakToolApp {
     last_telemetry_refresh: std::time::Instant,
     was_minimized: bool,
     was_unfocused: bool,
-    cpu_banner: String,
+    cpu_banner_ar: String,
+    cpu_banner_en: String,
     recommendation: PresetRecommendation,
     dpc_report: Option<DpcLatencyReport>,
     dns_benchmarks: Option<Vec<DnsBenchmarkResult>>,
     anticheat_report: Option<AntiCheatComplianceReport>,
     anticheat_probing: bool,
+    anticheat_generation: u64,
     timer_info: Option<TimerResolutionInfo>,
     daemon: DaemonController,
     daemon_stopping: bool,
@@ -1292,18 +1369,39 @@ fn dirs_or_desktop() -> std::path::PathBuf {
     std::env::temp_dir()
 }
 
-fn format_cpu_banner(hw: &HardwareProfile) -> String {
+pub fn format_cpu_banner(hw: &HardwareProfile, lang: AppLang) -> String {
     if hw.cpu.is_intel_hybrid {
-        format!(
-            "Intel Hybrid (P: {}, E: {})",
-            hw.cpu.p_cores, hw.cpu.e_cores
-        )
+        match lang {
+            AppLang::Arabic => format!(
+                "معالج Intel هجين (P: {}, E: {})",
+                hw.cpu.p_cores, hw.cpu.e_cores
+            ),
+            AppLang::English => format!(
+                "Intel Hybrid (P: {}, E: {})",
+                hw.cpu.p_cores, hw.cpu.e_cores
+            ),
+        }
     } else if hw.cpu.is_amd_x3d {
-        "AMD 3D V-Cache (Gaming)".to_string()
+        match lang {
+            AppLang::Arabic => "معالج AMD 3D V-Cache (للألعاب)".to_string(),
+            AppLang::English => "AMD 3D V-Cache (Gaming)".to_string(),
+        }
     } else if !hw.cpu.brand_name.is_empty() {
         hw.cpu.brand_name.clone()
     } else {
-        format!("{:?} ({} Cores)", hw.cpu.vendor, hw.cpu.logical_cores)
+        let vendor_name = match &hw.cpu.vendor {
+            CpuVendor::Intel => "Intel",
+            CpuVendor::Amd => "AMD",
+            CpuVendor::Other(name) if !name.is_empty() => name.as_str(),
+            CpuVendor::Other(_) => match lang {
+                AppLang::Arabic => "معالج",
+                AppLang::English => "CPU",
+            },
+        };
+        match lang {
+            AppLang::Arabic => format!("{} ({} نواة)", vendor_name, hw.cpu.logical_cores),
+            AppLang::English => format!("{} ({} Cores)", vendor_name, hw.cpu.logical_cores),
+        }
     }
 }
 
@@ -1324,7 +1422,8 @@ impl TweakToolApp {
         telemetry.refresh();
 
         let hardware_profile = get_hardware_profile();
-        let cpu_banner = format_cpu_banner(&hardware_profile);
+        let cpu_banner_ar = format_cpu_banner(&hardware_profile, AppLang::Arabic);
+        let cpu_banner_en = format_cpu_banner(&hardware_profile, AppLang::English);
         let recommendation = recommend_preset(&hardware_profile);
         let timer_info = Some(query_timer_resolution());
         let process_memory_mb = get_current_process_memory_mb();
@@ -1337,6 +1436,7 @@ impl TweakToolApp {
         let default_en = "Ready to apply or rollback tweaks safely.".to_string();
 
         let (worker_tx, worker_rx) = mpsc::channel();
+        let anticheat_generation = 0u64;
         let anticheat_probing = spawn_worker(
             &worker_tx,
             ctx.as_ref(),
@@ -1345,6 +1445,7 @@ impl TweakToolApp {
                 let report = audit_anticheat_compliance();
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::AntiCheatAudit {
+                    generation: anticheat_generation,
                     report,
                     timer,
                     announce: false,
@@ -1378,6 +1479,7 @@ impl TweakToolApp {
             active_tab: ActiveTab::Security,
             selected_keys: default_keys,
             search_query: String::new(),
+            search_cache: SearchFilterCache::default(),
             risk_filter: RiskFilter::All,
             telemetry,
             status_message: default_ar.clone(),
@@ -1391,12 +1493,14 @@ impl TweakToolApp {
             last_telemetry_refresh: std::time::Instant::now(),
             was_minimized: false,
             was_unfocused: false,
-            cpu_banner,
+            cpu_banner_ar,
+            cpu_banner_en,
             recommendation,
             dpc_report: None,
             dns_benchmarks: None,
             anticheat_report: None,
             anticheat_probing,
+            anticheat_generation,
             timer_info,
             daemon: DaemonController::default(),
             daemon_stopping: false,
@@ -1643,6 +1747,42 @@ impl TweakToolApp {
         self.live_state_filter = filter;
     }
 
+    /// Updates cached Arabic and English CPU banner strings from a hardware profile.
+    pub fn set_cpu_banner_from_profile(&mut self, hw: &HardwareProfile) {
+        self.cpu_banner_ar = format_cpu_banner(hw, AppLang::Arabic);
+        self.cpu_banner_en = format_cpu_banner(hw, AppLang::English);
+    }
+
+    /// Sets the DPC latency report displayed in the Gaming tab.
+    pub fn set_dpc_report(&mut self, report: Option<DpcLatencyReport>) {
+        self.dpc_report = report;
+    }
+
+    /// Sets the DNS benchmark results displayed in the Network tab.
+    pub fn set_dns_benchmarks(&mut self, benchmarks: Option<Vec<DnsBenchmarkResult>>) {
+        self.dns_benchmarks = benchmarks;
+    }
+
+    /// Sets the Anti-Cheat compliance report displayed in the Security tab.
+    pub fn set_anticheat_report(&mut self, report: Option<AntiCheatComplianceReport>) {
+        self.anticheat_generation = self.anticheat_generation.wrapping_add(1);
+        self.anticheat_report = report;
+        self.anticheat_probing = false;
+    }
+
+    /// Opens the Profile Diff modal for a given report.
+    pub fn open_profile_diff_report(&mut self, report: ProfileDiffReport) {
+        self.profile_diff_modal = Some(ProfileDiffModalState {
+            payload: ProfileDiffPayload {
+                report,
+                validated_keys: Vec::new(),
+                profile_version: 2,
+            },
+            changes_only: false,
+            filter_query: String::new(),
+        });
+    }
+
     /// Returns the effective live status for a tweak key, factoring in any recent
     /// post-write read-back block recorded on apply.
     fn effective_live_status(&self, key: &str) -> Option<TweakLiveStatus> {
@@ -1726,6 +1866,7 @@ impl TweakToolApp {
     }
 
     pub fn refresh_anticheat_audit(&mut self) {
+        self.anticheat_generation = self.anticheat_generation.wrapping_add(1);
         self.anticheat_report = Some(audit_anticheat_compliance());
         self.timer_info = Some(query_timer_resolution());
         self.anticheat_probing = false;
@@ -1739,11 +1880,15 @@ impl TweakToolApp {
                     self.winget_probing = false;
                 }
                 WorkerMessage::AntiCheatAudit {
+                    generation,
                     report,
                     timer,
                     announce,
                     clears_busy,
                 } => {
+                    if generation != self.anticheat_generation {
+                        continue;
+                    }
                     let score = report.compliance_score;
                     let safe = report.is_safe_to_play;
                     self.anticheat_report = Some(report);
@@ -2570,6 +2715,8 @@ impl TweakToolApp {
             return;
         }
         self.anticheat_probing = true;
+        self.anticheat_generation = self.anticheat_generation.wrapping_add(1);
+        let generation = self.anticheat_generation;
         if announce {
             self.is_busy = true;
             self.set_status(
@@ -2585,6 +2732,7 @@ impl TweakToolApp {
                 let report = audit_anticheat_compliance();
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::AntiCheatAudit {
+                    generation,
                     report,
                     timer,
                     announce,
@@ -4180,6 +4328,7 @@ impl TweakToolApp {
 
                         let render_presets = |ui: &mut egui::Ui, this: &mut Self| {
                             let presets = presets_map();
+                            let lang = this.lang;
                             for name in [
                                 "Safe",
                                 "Balanced",
@@ -4191,15 +4340,20 @@ impl TweakToolApp {
                                 if let Some(p) = presets.get(name) {
                                     let label = this.tr_fmt(&p.name_ar, &p.name_en);
                                     let preset_count = p.keys.len();
-                                    let tooltip_ar =
-                                        format!("{} ({} خيار)", p.description_ar, preset_count);
-                                    let tooltip_en =
-                                        format!("{} ({} tweaks)", p.description_en, preset_count);
-                                    let tooltip_logical =
-                                        raw_text(this.lang, &tooltip_ar, &tooltip_en).to_owned();
+                                    let tooltip = || match lang {
+                                        AppLang::Arabic => {
+                                            format!("{} ({} خيار)", p.description_ar, preset_count)
+                                        }
+                                        AppLang::English => {
+                                            format!(
+                                                "{} ({} tweaks)",
+                                                p.description_en, preset_count
+                                            )
+                                        }
+                                    };
                                     let resp = localized_button(ui, &label);
                                     ui.ctx().accesskit_node_builder(resp.id, |builder| {
-                                        builder.set_description(tooltip_logical.clone());
+                                        builder.set_description(tooltip());
                                     });
                                     if resp.clicked() {
                                         this.close_plan_preview();
@@ -4211,11 +4365,7 @@ impl TweakToolApp {
                                         );
                                     }
                                     resp.on_hover_ui(|ui| {
-                                        localized_wrapped_label_styled(
-                                            ui,
-                                            &tooltip_logical,
-                                            |rt| rt,
-                                        );
+                                        localized_wrapped_label_styled(ui, &tooltip(), |rt| rt);
                                     });
                                 }
                             }
@@ -4248,8 +4398,8 @@ impl TweakToolApp {
                         let palette = self.palette();
                         layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
                             let hw_label = self.tr_lazy(
-                                || format!("🖥️ العتاد: {}", self.cpu_banner),
-                                || format!("🖥️ CPU: {}", self.cpu_banner),
+                                || format!("🖥️ العتاد: {}", self.cpu_banner_ar),
+                                || format!("🖥️ CPU: {}", self.cpu_banner_en),
                             );
                             localized_colored_label(ui, palette.info_fg, &hw_label);
 
@@ -4754,7 +4904,16 @@ impl TweakToolApp {
                             );
                             localized_colored_label(ui, this.palette().text_muted, &stats_badge);
                         } else if !this.search_query.trim().is_empty() {
-                            let match_count = this.search_matches().len();
+                            this.sync_search_cache();
+                            let match_count = this
+                                .search_cache
+                                .matches
+                                .iter()
+                                .filter(|t| {
+                                    this.live_state_filter
+                                        .matches(this.effective_live_status(t.key))
+                                })
+                                .count();
                             let total_count = catalog_slice().len();
                             let match_badge = this.tr_lazy(
                                 || format!("({} مطابقة من {})", match_count, total_count),
@@ -5683,64 +5842,65 @@ impl TweakToolApp {
                         let render_rows = |ui: &mut egui::Ui| {
                             let shown_rows = filtered_items.len();
                             for item in &filtered_items {
-                                let cur_str = match &item.current_value {
-                                    Some(v) => v.to_string(),
-                                    None => "<Not Set>".to_string(),
-                                };
-                                let val_name = if item.name.is_empty() {
-                                    "(Default)"
+                                let diff_value_text = tr_text_lazy(
+                                    lang,
+                                    || {
+                                        let cur = match &item.current_value {
+                                            Some(v) => v.to_string(),
+                                            None => "<غير محدد>".to_string(),
+                                        };
+                                        format!("{} -> {}", cur, item.proposed_value)
+                                    },
+                                    || {
+                                        let cur = match &item.current_value {
+                                            Some(v) => v.to_string(),
+                                            None => "<Not Set>".to_string(),
+                                        };
+                                        format!("{} -> {}", cur, item.proposed_value)
+                                    },
+                                );
+                                let val_name_text = if item.name.is_empty() {
+                                    tr_text(lang, "(افتراضي)", "(Default)")
                                 } else {
-                                    item.name.as_str()
+                                    LocalizedText::plain(item.name.as_str())
                                 };
-                                let (tag, accent) = if item.will_change {
-                                    ("[CHANGE]", palette.warning_fg)
+                                let (tag_text, accent) = if item.will_change {
+                                    (tr_text(lang, "[تغيير]", "[CHANGE]"), palette.warning_fg)
                                 } else {
-                                    ("[OK]", palette.success_fg)
+                                    (tr_text(lang, "[متطابق]", "[OK]"), palette.success_fg)
                                 };
 
                                 sub_card_frame(&palette).show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(tag)
-                                                    .monospace()
-                                                    .strong()
-                                                    .color(accent),
-                                            )
-                                            .extend(),
-                                        );
+                                    layout::horizontal_wrapped_dir(ui, lang.is_rtl(), |ui| {
+                                        localized_label_styled(ui, &tag_text, true, |rt| {
+                                            rt.monospace().strong().color(accent)
+                                        });
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(&item.tweak_key)
                                                     .monospace()
                                                     .strong(),
                                             )
-                                            .extend(),
+                                            .wrap(),
                                         );
+                                        localized_label_styled(ui, &diff_value_text, true, |rt| {
+                                            rt.monospace().color(accent)
+                                        });
+                                    });
+                                    layout::horizontal_wrapped_dir(ui, lang.is_rtl(), |ui| {
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(format!(
-                                                    "{} -> {}",
-                                                    cur_str, item.proposed_value
-                                                ))
-                                                .monospace()
-                                                .color(accent),
+                                                egui::RichText::new(&item.path)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.text_muted),
                                             )
-                                            .extend(),
+                                            .wrap(),
                                         );
+                                        localized_label_styled(ui, &val_name_text, true, |rt| {
+                                            rt.monospace().small().color(palette.info_fg)
+                                        });
                                     });
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(format!(
-                                                "{}  ·  {}",
-                                                item.path, val_name
-                                            ))
-                                            .monospace()
-                                            .small()
-                                            .color(palette.text_muted),
-                                        )
-                                        .wrap(),
-                                    );
                                 });
                                 ui.add_space(4.0);
                             }
@@ -5850,35 +6010,55 @@ impl eframe::App for TweakToolApp {
     }
 }
 
-pub(crate) fn tweak_matches_normalized_query(
-    def: &TweakDefinition,
-    normalized_query: &str,
-) -> bool {
-    if normalized_query.is_empty() {
-        return true;
-    }
-    bidi::normalize_search_text(def.key).contains(normalized_query)
-        || bidi::normalize_search_text(def.name_en).contains(normalized_query)
-        || bidi::normalize_search_text(def.name_ar).contains(normalized_query)
-        || bidi::normalize_search_text(def.description_en).contains(normalized_query)
-        || bidi::normalize_search_text(def.description_ar).contains(normalized_query)
-}
-
 impl TweakToolApp {
+    /// Updates `self.search_cache` using the pre-normalized catalog index when the trimmed
+    /// search query or risk filter changed, so the header badge, `render_live_state_toolbar`,
+    /// and `render_content` share a single filtered result without repeated full-catalog scans.
+    fn sync_search_cache(&mut self) {
+        let trimmed = self.search_query.trim();
+        if self.search_cache.valid
+            && self.search_cache.risk_filter == self.risk_filter
+            && self.search_cache.trimmed_query == trimmed
+        {
+            return;
+        }
+
+        self.search_cache.trimmed_query.clear();
+        self.search_cache.trimmed_query.push_str(trimmed);
+        self.search_cache.risk_filter = self.risk_filter;
+        self.search_cache.matches.clear();
+
+        if !trimmed.is_empty() {
+            let normalized_query = bidi::normalize_search_text(trimmed);
+            let risk_filter = self.risk_filter;
+            for entry in catalog_search_index() {
+                if risk_filter.matches(entry.def.risk_tier)
+                    && entry.matches_normalized_query(&normalized_query)
+                {
+                    self.search_cache.matches.push(entry.def);
+                }
+            }
+        }
+        self.search_cache.valid = true;
+    }
+
     /// Returns catalog tweaks matching `search_query` and `risk_filter` (before `live_state_filter`),
     /// shared by both search rendering and the live-state toolbar counters.
+    #[cfg(test)]
     pub(crate) fn search_matches_before_live_filter(&self) -> Vec<&'static TweakDefinition> {
         let normalized_query = bidi::normalize_search_text(&self.search_query);
-        catalog_slice()
+        catalog_search_index()
             .iter()
-            .filter(|t| {
-                self.risk_filter.matches(t.risk_tier)
-                    && tweak_matches_normalized_query(t, &normalized_query)
+            .filter(|entry| {
+                self.risk_filter.matches(entry.def.risk_tier)
+                    && entry.matches_normalized_query(&normalized_query)
             })
+            .map(|entry| entry.def)
             .collect()
     }
 
     /// Returns catalog tweaks matching `search_query`, `risk_filter`, and `live_state_filter`.
+    #[cfg(test)]
     pub(crate) fn search_matches(&self) -> Vec<&'static TweakDefinition> {
         self.search_matches_before_live_filter()
             .into_iter()
@@ -5894,6 +6074,7 @@ impl TweakToolApp {
         self.search_query.clear();
         self.risk_filter = RiskFilter::All;
         self.live_state_filter = LiveStateFilter::All;
+        self.search_cache.valid = false;
     }
 
     /// Counts tweaks matching active `risk_filter` and `live_state_filter` across tabs other than `self.active_tab`.
@@ -6037,15 +6218,23 @@ impl TweakToolApp {
     fn render_content(&mut self, ui: &mut egui::Ui) {
         // 1. Search Mode: display matching tweaks across all categories
         if !self.search_query.trim().is_empty() {
-            let matches = self.search_matches();
+            self.sync_search_cache();
 
-            if matches.is_empty() {
-                self.render_empty_filter_state(ui, true);
-                return;
+            let mut rendered = 0usize;
+            let match_count = self.search_cache.matches.len();
+            for i in 0..match_count {
+                let def = self.search_cache.matches[i];
+                if self
+                    .live_state_filter
+                    .matches(self.effective_live_status(def.key))
+                {
+                    self.render_tweak_card(ui, def);
+                    rendered += 1;
+                }
             }
 
-            for def in matches {
-                self.render_tweak_card(ui, def);
+            if rendered == 0 {
+                self.render_empty_filter_state(ui, true);
             }
             return;
         }
@@ -6109,42 +6298,47 @@ impl TweakToolApp {
         let can_refresh = !self.live_state_probing && !self.is_busy;
 
         // Compute counts for the currently visible scope (search or active tab)
-        let scope_keys: Vec<&'static str> = if !self.search_query.trim().is_empty() {
-            self.search_matches_before_live_filter()
-                .into_iter()
-                .map(|t| t.key)
-                .collect()
-        } else {
-            self.active_tab
-                .keys()
-                .iter()
-                .copied()
-                .filter(|k| {
-                    find_tweak(k)
-                        .map(|d| self.risk_filter.matches(d.risk_tier))
-                        .unwrap_or(true)
-                })
-                .collect()
-        };
-
         let mut active_cnt = 0usize;
         let mut partial_cnt = 0usize;
         let mut inactive_cnt = 0usize;
         let mut blocked_cnt = 0usize;
         let mut action_only_cnt = 0usize;
         let mut unscanned_cnt = 0usize;
-        for &k in &scope_keys {
-            match self.effective_live_status(k) {
-                Some(TweakLiveStatus::Active) => active_cnt += 1,
-                Some(TweakLiveStatus::Partial) => partial_cnt += 1,
-                Some(TweakLiveStatus::Inactive) => inactive_cnt += 1,
-                Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error) => blocked_cnt += 1,
-                Some(TweakLiveStatus::ActionOnly) => action_only_cnt += 1,
-                None => unscanned_cnt += 1,
+        let mut total_cnt = 0usize;
+
+        if !self.search_query.trim().is_empty() {
+            self.sync_search_cache();
+            total_cnt = self.search_cache.matches.len();
+            for def in &self.search_cache.matches {
+                match self.effective_live_status(def.key) {
+                    Some(TweakLiveStatus::Active) => active_cnt += 1,
+                    Some(TweakLiveStatus::Partial) => partial_cnt += 1,
+                    Some(TweakLiveStatus::Inactive) => inactive_cnt += 1,
+                    Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error) => blocked_cnt += 1,
+                    Some(TweakLiveStatus::ActionOnly) => action_only_cnt += 1,
+                    None => unscanned_cnt += 1,
+                }
+            }
+        } else {
+            for &k in self.active_tab.keys() {
+                let risk_matches = find_tweak(k)
+                    .map(|d| self.risk_filter.matches(d.risk_tier))
+                    .unwrap_or(true);
+                if !risk_matches {
+                    continue;
+                }
+                total_cnt += 1;
+                match self.effective_live_status(k) {
+                    Some(TweakLiveStatus::Active) => active_cnt += 1,
+                    Some(TweakLiveStatus::Partial) => partial_cnt += 1,
+                    Some(TweakLiveStatus::Inactive) => inactive_cnt += 1,
+                    Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error) => blocked_cnt += 1,
+                    Some(TweakLiveStatus::ActionOnly) => action_only_cnt += 1,
+                    None => unscanned_cnt += 1,
+                }
             }
         }
         let active_or_partial_cnt = active_cnt + partial_cnt;
-        let total_cnt = scope_keys.len();
         let checked_active_cnt = self
             .selected_keys
             .iter()
@@ -6577,6 +6771,13 @@ impl TweakToolApp {
                         _ => LocalizedText::shaped(&item.name),
                     };
 
+                    let current_value_text =
+                        if lang == AppLang::Arabic && !item.current_value_ar.is_empty() {
+                            LocalizedText::shaped(&item.current_value_ar)
+                        } else {
+                            LocalizedText::plain(&item.current_value)
+                        };
+
                     if ui.available_width() < 620.0 {
                         ui.horizontal_wrapped(|ui| {
                             ui.add(
@@ -6590,10 +6791,9 @@ impl TweakToolApp {
                             );
                             localized_strong(ui, &check_title);
                         });
-                        ui.colored_label(
-                            badge_color,
-                            egui::RichText::new(&item.current_value).small().monospace(),
-                        );
+                        localized_label_styled(ui, &current_value_text, false, |rt| {
+                            rt.small().monospace().color(badge_color)
+                        });
                     } else {
                         let rtl = lang.is_rtl();
                         layout::horizontal_dir(ui, rtl, |ui| {
@@ -6604,15 +6804,20 @@ impl TweakToolApp {
                             localized_strong(ui, &check_title);
 
                             layout::trailing_controls_row(ui, rtl, |ui| {
-                                ui.colored_label(
-                                    badge_color,
-                                    egui::RichText::new(&item.current_value).small().monospace(),
-                                );
+                                localized_label_styled(ui, &current_value_text, false, |rt| {
+                                    rt.small().monospace().color(badge_color)
+                                });
                             });
                         });
                     }
 
-                    inline_requirement_note(ui, &palette, &item.requirement);
+                    inline_requirement_note(
+                        ui,
+                        &palette,
+                        lang,
+                        &item.requirement_ar,
+                        &item.requirement,
+                    );
 
                     localized_wrapped_label_styled(
                         ui,
@@ -6906,14 +7111,16 @@ impl TweakToolApp {
                         lang,
                         || {
                             format!(
-                                "التقييم: {}/100 ({:?})",
-                                report.responsiveness_score, report.rating
+                                "التقييم: {}/100 ({})",
+                                report.responsiveness_score,
+                                latency_rating_text(AppLang::Arabic, &report.rating)
                             )
                         },
                         || {
                             format!(
-                                "Score: {}/100 ({:?})",
-                                report.responsiveness_score, report.rating
+                                "Score: {}/100 ({})",
+                                report.responsiveness_score,
+                                latency_rating_text(AppLang::English, &report.rating)
                             )
                         },
                     );
@@ -6921,13 +7128,21 @@ impl TweakToolApp {
 
                     ui.add(egui::Label::new(" | ").extend());
 
-                    let max_text = format!("Max Spike: {:.1} µs", report.max_latency_us);
-                    ui.add(egui::Label::new(max_text).extend());
+                    let max_text = tr_text_lazy(
+                        lang,
+                        || format!("أقصى ارتفاع: {:.1} µs", report.max_latency_us),
+                        || format!("Max Spike: {:.1} µs", report.max_latency_us),
+                    );
+                    localized_label(ui, &max_text);
 
                     ui.add(egui::Label::new(" | ").extend());
 
-                    let avg_text = format!("Avg: {:.1} µs", report.avg_latency_us);
-                    ui.add(egui::Label::new(avg_text).extend());
+                    let avg_text = tr_text_lazy(
+                        lang,
+                        || format!("المتوسط: {:.1} µs", report.avg_latency_us),
+                        || format!("Avg: {:.1} µs", report.avg_latency_us),
+                    );
+                    localized_label(ui, &avg_text);
                 });
 
                 localized_wrapped_label_styled(
@@ -6993,10 +7208,6 @@ impl TweakToolApp {
                 ui.horizontal_wrapped(|ui| {
                     for (i, r) in bench.iter().enumerate() {
                         let is_fastest = i == 0 && r.reachable;
-                        let ping_str = match r.ping_ms {
-                            Some(ms) => format!("{:.1} ms", ms),
-                            None => "Offline".to_string(),
-                        };
                         let badge_color = if is_fastest {
                             palette.success_fg
                         } else if r.reachable {
@@ -7005,11 +7216,15 @@ impl TweakToolApp {
                             palette.danger_fg
                         };
 
-                        let label = format!("{}: {}", r.name, ping_str);
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(label).color(badge_color))
-                                .extend(),
-                        );
+                        let label = match r.ping_ms {
+                            Some(ms) => LocalizedText::plain(format!("{}: {:.1} ms", r.name, ms)),
+                            None => tr_text_lazy(
+                                lang,
+                                || format!("{}: غير متصل", r.name),
+                                || format!("{}: Offline", r.name),
+                            ),
+                        };
+                        localized_colored_label(ui, badge_color, &label);
                         ui.add_space(6.0);
                     }
                 });
@@ -7146,13 +7361,13 @@ impl TweakToolApp {
 
         let lang = self.lang;
         let palette = self.palette();
-        let live_state = self.live_states.get(def.key).cloned();
-        let apply_block = self.last_apply_blocks.get(def.key).cloned();
+        let live_state = self.live_states.get(def.key);
+        let apply_block = self.last_apply_blocks.get(def.key);
         let (live_badge, live_color) = Self::format_live_badge(
             lang,
             palette,
-            live_state.as_ref(),
-            apply_block.as_ref(),
+            live_state,
+            apply_block,
             self.live_state_probing,
         );
 
@@ -7163,44 +7378,26 @@ impl TweakToolApp {
             AppLang::English => def.advisory_en,
         };
 
-        let queued_label = self.tr_fmt("[محدد للتطبيق]", "[Queued]");
+        let queued_label = checked.then(|| self.tr_fmt("[محدد للتطبيق]", "[Queued]"));
         let (risk_label, risk_fg, _) = self.risk_tier_badge(def.risk_tier);
-        let restart_label = self.tr_fmt("[إعادة تشغيل]", "[Restart]");
-        let unsupp_label = self.tr_fmt("[غير متاح]", "[Unsupported]");
+        let restart_label = def
+            .requires_restart
+            .then(|| self.tr_fmt("[إعادة تشغيل]", "[Restart]"));
+        let unsupp_label = is_unsupported.then(|| self.tr_fmt("[غير متاح]", "[Unsupported]"));
         let rev_label = if !def.reversible {
             self.tr_fmt("[غير قابل للتراجع]", "[Irreversible]")
         } else {
             self.tr_fmt("[قابل للتراجع]", "[Reversible]")
         };
-        let gui_label = self.tr_fmt("[واجهة فقط]", "[GUI Only]");
+        let gui_label = def
+            .gui_only
+            .then(|| self.tr_fmt("[واجهة فقط]", "[GUI Only]"));
 
-        let mut badge_parts: Vec<&str> = Vec::with_capacity(8);
-        badge_parts.push(live_badge.logical());
-        if checked {
-            badge_parts.push(queued_label.logical());
-        }
-        badge_parts.push(risk_label.logical());
-        if def.requires_restart {
-            badge_parts.push(restart_label.logical());
-        }
-        if is_unsupported {
-            badge_parts.push(unsupp_label.logical());
-        }
-        badge_parts.push(rev_label.logical());
-        if def.gui_only {
-            badge_parts.push(gui_label.logical());
-        }
-        let mut accessible_description = format!("{} — {}", badge_parts.join(" "), raw_desc);
-        if let Some(adv) = raw_advisory {
-            accessible_description.push_str(" — ");
-            accessible_description.push_str(adv);
-        }
-
-        let blocked_banner_detail: Option<String> = if let Some((_, ref msg)) = apply_block {
-            Some(msg.clone())
-        } else if let Some(ref st) = live_state {
+        let blocked_banner_detail: Option<&str> = if let Some((_, msg)) = apply_block {
+            Some(msg.as_str())
+        } else if let Some(st) = live_state {
             if st.status == TweakLiveStatus::Blocked {
-                st.detail.clone()
+                st.detail.as_deref()
             } else {
                 None
             }
@@ -7208,31 +7405,29 @@ impl TweakToolApp {
             None
         };
 
-        let card_palette = self.palette();
+        let mut selection_toggled: Option<bool> = None;
+
         let card_state = if apply_block.is_some()
             || matches!(
-                live_state.as_ref().map(|s| s.status),
+                live_state.map(|s| s.status),
                 Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error)
             ) {
             CardVisualState::Blocked
         } else if checked {
             CardVisualState::Queued
-        } else if matches!(
-            live_state.as_ref().map(|s| s.status),
-            Some(TweakLiveStatus::Active)
-        ) {
+        } else if matches!(live_state.map(|s| s.status), Some(TweakLiveStatus::Active)) {
             CardVisualState::Active
         } else {
             CardVisualState::Idle
         };
 
-        let badge_bg = |fg| card_palette.card_badge_fill(card_state, fg);
+        let badge_bg = |fg| palette.card_badge_fill(card_state, fg);
 
         a11y::tweak_card_group(
             ui,
             ("a11y_tweak_card", def.key),
             raw_title,
-            &card_palette,
+            &palette,
             card_state,
             |ui| {
                 let max_chars = ((ui.available_width() - 64.0) / 11.0).max(16.0) as usize;
@@ -7242,32 +7437,58 @@ impl TweakToolApp {
                     LocalizedText::new(wrap_plain_words(def.name_en, max_chars), def.name_en)
                 };
 
-                let palette = self.palette();
                 let rtl = lang.is_rtl();
                 // Row 1: Checkbox + Title (full card width to avoid overlap/clipping at narrow widths)
                 layout::horizontal_dir(ui, rtl, |ui| {
+                    let build_accessible_description = || {
+                        let mut desc = String::with_capacity(raw_desc.len() + 80);
+                        desc.push_str(live_badge.logical());
+                        if let Some(ref lbl) = queued_label {
+                            desc.push(' ');
+                            desc.push_str(lbl.logical());
+                        }
+                        desc.push(' ');
+                        desc.push_str(risk_label.logical());
+                        if let Some(ref lbl) = restart_label {
+                            desc.push(' ');
+                            desc.push_str(lbl.logical());
+                        }
+                        if let Some(ref lbl) = unsupp_label {
+                            desc.push(' ');
+                            desc.push_str(lbl.logical());
+                        }
+                        desc.push(' ');
+                        desc.push_str(rev_label.logical());
+                        if let Some(ref lbl) = gui_label {
+                            desc.push(' ');
+                            desc.push_str(lbl.logical());
+                        }
+                        desc.push_str(" — ");
+                        desc.push_str(raw_desc);
+                        if let Some(adv) = raw_advisory {
+                            desc.push_str(" — ");
+                            desc.push_str(adv);
+                        }
+                        desc
+                    };
                     if is_unsupported {
-                        localized_checkbox_with_description(
+                        localized_checkbox_with_lazy_description(
                             ui,
                             false,
                             &mut checked,
                             &title,
-                            Some(&accessible_description),
+                            build_accessible_description,
                         );
-                    } else if localized_checkbox_with_description(
+                    } else if localized_checkbox_with_lazy_description(
                         ui,
                         true,
                         &mut checked,
                         &title,
-                        Some(&accessible_description),
+                        build_accessible_description,
                     )
                     .changed()
                     {
-                        if checked {
-                            self.select_key(def.key);
-                        } else {
-                            self.selected_keys.remove(def.key);
-                        }
+                        selection_toggled = Some(checked);
                     }
                 });
 
@@ -7290,11 +7511,14 @@ impl TweakToolApp {
                                     rt.small().strong().monospace().color(live_color)
                                 })
                             });
-                        if let Some(ref st) = live_state {
+                        if let Some(st) = live_state {
                             live_frame
                                 .response
                                 .union(live_frame.inner)
                                 .on_hover_ui(|ui| {
+                                    ui.set_max_width(
+                                        ui.available_width().min(ui.spacing().tooltip_width),
+                                    );
                                     let hdr = tr_text_lazy(
                                         lang,
                                         || {
@@ -7317,43 +7541,76 @@ impl TweakToolApp {
                                     localized_strong(ui, &hdr);
                                     if let Some(ref detail) = st.detail {
                                         let d = tr_text(lang, detail, detail);
-                                        localized_label(ui, &d);
+                                        localized_wrapped_label(ui, &d);
                                     }
                                     for entry in &st.entries {
                                         let mark = if entry.matched { "✓" } else { "✗" };
-                                        let cur = entry.current.as_deref().unwrap_or("<missing>");
-                                        let line = format!(
-                                            "{} [{}] {} = {} (target: {})",
-                                            mark, entry.scope, entry.target, cur, entry.expected
+                                        let line = tr_text_lazy(
+                                            lang,
+                                            || {
+                                                let cur = entry
+                                                    .current
+                                                    .as_deref()
+                                                    .unwrap_or("<غير موجود>");
+                                                format!(
+                                                    "{} [{}] {} = {} (المستهدف: {})",
+                                                    mark,
+                                                    entry.scope,
+                                                    entry.target,
+                                                    cur,
+                                                    entry.expected
+                                                )
+                                            },
+                                            || {
+                                                let cur =
+                                                    entry.current.as_deref().unwrap_or("<missing>");
+                                                format!(
+                                                    "{} [{}] {} = {} (target: {})",
+                                                    mark,
+                                                    entry.scope,
+                                                    entry.target,
+                                                    cur,
+                                                    entry.expected
+                                                )
+                                            },
                                         );
                                         let color = if entry.matched {
                                             palette.success_fg
                                         } else {
                                             palette.warning_fg
                                         };
-                                        ui.colored_label(
-                                            color,
-                                            egui::RichText::new(line).monospace().small(),
-                                        );
+                                        localized_label_styled(ui, &line, true, |rt| {
+                                            rt.monospace().small().color(color)
+                                        });
                                     }
                                 });
                         }
 
                         if checked {
-                            Self::render_badge_pill(
-                                ui,
-                                &queued_label,
-                                palette.info_fg,
-                                badge_bg(palette.info_fg),
-                            );
+                            if let Some(ref queued_label) = queued_label {
+                                Self::render_badge_pill(
+                                    ui,
+                                    queued_label,
+                                    palette.info_fg,
+                                    badge_bg(palette.info_fg),
+                                );
+                            } else {
+                                let freshly_queued = tr_text(lang, "[محدد للتطبيق]", "[Queued]");
+                                Self::render_badge_pill(
+                                    ui,
+                                    &freshly_queued,
+                                    palette.info_fg,
+                                    badge_bg(palette.info_fg),
+                                );
+                            }
                         }
 
                         Self::render_badge_pill(ui, &risk_label, risk_fg, badge_bg(risk_fg));
 
-                        if def.requires_restart {
+                        if let Some(ref restart_label) = restart_label {
                             Self::render_badge_pill(
                                 ui,
-                                &restart_label,
+                                restart_label,
                                 palette.info_fg,
                                 badge_bg(palette.info_fg),
                             );
@@ -7372,19 +7629,19 @@ impl TweakToolApp {
                         };
                         Self::render_badge_pill(ui, &rev_label, rev_fg, rev_bg);
 
-                        if def.gui_only {
+                        if let Some(ref gui_label) = gui_label {
                             Self::render_badge_pill(
                                 ui,
-                                &gui_label,
+                                gui_label,
                                 palette.info_fg,
                                 badge_bg(palette.info_fg),
                             );
                         }
 
-                        if is_unsupported {
+                        if let Some(ref unsupp_label) = unsupp_label {
                             Self::render_badge_pill(
                                 ui,
-                                &unsupp_label,
+                                unsupp_label,
                                 palette.danger_fg,
                                 badge_bg(palette.danger_fg),
                             );
@@ -7409,25 +7666,24 @@ impl TweakToolApp {
                         );
                     }
 
-                    if let (Some(adv_ar), Some(adv_en)) = (def.advisory_ar, def.advisory_en) {
-                        ui.add_space(5.0);
-                        let adv_ar_prefixed = format!("⚠ {}", adv_ar);
-                        let adv_en_prefixed = format!("⚠ {}", adv_en);
-                        egui::Frame::none()
-                            .fill(ThemePalette::tint(palette.warning_fg, 28))
-                            .stroke(egui::Stroke::new(
-                                1.0,
-                                ThemePalette::tint(palette.warning_fg, 96),
-                            ))
-                            .rounding(egui::Rounding::same(6.0))
-                            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-                            .show(ui, |ui| {
-                                localized_wrapped_label_styled(
-                                    ui,
-                                    raw_text(self.lang, &adv_ar_prefixed, &adv_en_prefixed),
-                                    |rt| rt.small().color(palette.warning_fg),
-                                );
-                            });
+                    if def.advisory_ar.is_some() && def.advisory_en.is_some() {
+                        if let Some(adv) = raw_advisory {
+                            ui.add_space(5.0);
+                            let adv_prefixed = format!("⚠ {}", adv);
+                            egui::Frame::none()
+                                .fill(ThemePalette::tint(palette.warning_fg, 28))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    ThemePalette::tint(palette.warning_fg, 96),
+                                ))
+                                .rounding(egui::Rounding::same(6.0))
+                                .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                .show(ui, |ui| {
+                                    localized_wrapped_label_styled(ui, &adv_prefixed, |rt| {
+                                        rt.small().color(palette.warning_fg)
+                                    });
+                                });
+                        }
                     }
 
                     if let Some(detail) = blocked_banner_detail {
@@ -7450,6 +7706,14 @@ impl TweakToolApp {
                 });
             },
         );
+
+        if let Some(new_checked) = selection_toggled {
+            if new_checked {
+                self.select_key(def.key);
+            } else {
+                self.selected_keys.remove(def.key);
+            }
+        }
 
         ui.add_space(5.0);
     }
@@ -7513,16 +7777,18 @@ impl TweakToolApp {
 
         ui.add_space(10.0);
 
-        let snaps: Vec<SnapshotSummary> = self.snapshots.clone().unwrap_or_default();
-        let selected_path = self.selected_snapshot_path.clone();
-        let selected_snap = selected_path
-            .as_ref()
-            .and_then(|p| snaps.iter().find(|s| &s.path == p))
-            .or_else(|| snaps.first());
+        {
+            let snaps: &[SnapshotSummary] = self.snapshots.as_deref().unwrap_or(&[]);
+            let selected_path = self.selected_snapshot_path.as_deref();
+            let selected_snap = selected_path
+                .and_then(|p| snaps.iter().find(|s| s.path.as_path() == p))
+                .or_else(|| snaps.first());
+            let last_snapshot = self.last_snapshot.as_deref();
+            let snapshot_checked_keys = &mut self.snapshot_checked_keys;
 
-        let render_left_pane =
-            |ui: &mut egui::Ui, newly_selected_path: &mut Option<std::path::PathBuf>| {
-                panel_card_frame(ui, &palette).show(ui, |ui| {
+            let render_left_pane =
+                |ui: &mut egui::Ui, newly_selected_path: &mut Option<std::path::PathBuf>| {
+                    panel_card_frame(ui, &palette).show(ui, |ui| {
                     let count = snaps.len();
                     let list_title = tr_text_lazy(
                         lang,
@@ -7563,7 +7829,7 @@ impl TweakToolApp {
                         localized_wrapped_label_styled(ui, empty_txt, |rt| {
                             rt.color(palette.text_muted)
                         });
-                        if let Some(last) = self.last_snapshot.as_deref() {
+                        if let Some(last) = last_snapshot {
                             ui.add_space(6.0);
                             ui.add(
                                 egui::Label::new(
@@ -7681,17 +7947,18 @@ impl TweakToolApp {
                             });
                     }
                 });
-            };
+                };
 
-        let render_right_pane = |ui: &mut egui::Ui,
-                                 checked_keys: &mut HashSet<String>,
-                                 restore_snapshot_action: &mut Option<(
-            std::path::PathBuf,
-            String,
-            Vec<String>,
-        )>,
-                                 restore_all_clicked: &mut bool| {
-            panel_card_frame(ui, &palette).show(ui, |ui| {
+            let render_right_pane =
+                |ui: &mut egui::Ui,
+                 checked_keys: &mut HashSet<String>,
+                 restore_snapshot_action: &mut Option<(
+                    std::path::PathBuf,
+                    String,
+                    Vec<String>,
+                )>,
+                 restore_all_clicked: &mut bool| {
+                    panel_card_frame(ui, &palette).show(ui, |ui| {
                 if let Some(snap) = selected_snap {
                     let (badge_text, badge_color) = snapshot_status_badge(lang, snap, &palette);
 
@@ -7736,17 +8003,17 @@ impl TweakToolApp {
                             .unwrap_or_else(|| "v?".to_string());
                         let active_n = snap.pending_keys.len();
                         let restored_n = snap.restored_keys.len();
-                        let meta_ar = format!(
-                            "مخطط {} · {} نشط · {} مسترجع",
-                            ver_str, active_n, restored_n
-                        );
-                        let meta_en = format!(
-                            "Schema {} · {} Active · {} Restored",
-                            ver_str, active_n, restored_n
-                        );
+                        let meta = match lang {
+                            AppLang::Arabic => format!(
+                                "مخطط {} · {} نشط · {} مسترجع", ver_str, active_n, restored_n
+                            ),
+                            AppLang::English => format!(
+                                "Schema {} · {} Active · {} Restored", ver_str, active_n, restored_n
+                            ),
+                        };
                         localized_wrapped_label_styled(
                             ui,
-                            raw_text(lang, &meta_ar, &meta_en),
+                            &meta,
                             |rt| rt.small().color(palette.text_muted),
                         );
                     }
@@ -7800,7 +8067,17 @@ impl TweakToolApp {
                             ui.add_space(6.0);
                         }
 
-                        if snap.options.is_empty() {
+                        if snap.has_pending_ownerless {
+                            let ownerless_notice = raw_text(
+                                lang,
+                                "تحتوي هذه اللقطة على تغييرات لا تُستعاد إلا باسترجاعها بالكامل.",
+                                "This snapshot contains changes that can only be restored together.",
+                            );
+                            localized_wrapped_label_styled(ui, ownerless_notice, |rt| {
+                                rt.color(palette.text_muted)
+                            });
+                        }
+                        if snap.options.is_empty() && !snap.has_pending_ownerless {
                             let no_opts = raw_text(
                                 lang,
                                 "لا توجد تعديلات مسجلة داخل هذه اللقطة.",
@@ -7887,19 +8164,11 @@ impl TweakToolApp {
                     ui.add_space(8.0);
 
                     // Footer Actions
-                    let checked_in_snap: Vec<String> = snap
-                        .pending_keys
-                        .iter()
-                        .filter(|k| checked_keys.contains(*k))
-                        .cloned()
-                        .collect();
-                    let checked_count = checked_in_snap.len();
+                    let checked_count =
+                        snap.pending_keys.iter().filter(|k| checked_keys.contains(*k)).count();
                     let can_restore_selected =
                         can_mutate && snap.supports_selective_restore() && checked_count > 0;
-                    let can_restore_full = can_mutate
-                        && !snap.is_corrupt()
-                        && (!snap.pending_keys.is_empty()
-                            || (snap.version == Some(2) && snap.status != "Restored"));
+                    let can_restore_full = can_mutate && snap.can_restore_full();
 
                     layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         let restore_sel_text = tr_text_lazy(
@@ -7918,7 +8187,9 @@ impl TweakToolApp {
                             *restore_snapshot_action = Some((
                                 snap.path.clone(),
                                 snap.filename.clone(),
-                                checked_in_snap,
+                                snap.pending_keys
+                                    .iter().filter(|k| checked_keys.contains(*k))
+                                    .cloned().collect(),
                             ));
                         }
 
@@ -7975,39 +8246,40 @@ impl TweakToolApp {
                     }
                 }
             });
-        };
+                };
 
-        let avail_w = ui.available_width();
-        if avail_w >= 680.0 {
-            let left_w = (avail_w * 0.38).clamp(240.0, 380.0);
-            let right_w = (avail_w - left_w - 12.0).max(260.0);
-            layout::master_detail_panes(
-                ui,
-                lang.is_rtl(),
-                left_w,
-                right_w,
-                8.0,
-                |ui| {
-                    render_left_pane(ui, &mut newly_selected_path);
-                },
-                |ui| {
-                    render_right_pane(
-                        ui,
-                        &mut self.snapshot_checked_keys,
-                        &mut restore_snapshot_action,
-                        &mut restore_all_clicked,
-                    );
-                },
-            );
-        } else {
-            render_left_pane(ui, &mut newly_selected_path);
-            ui.add_space(10.0);
-            render_right_pane(
-                ui,
-                &mut self.snapshot_checked_keys,
-                &mut restore_snapshot_action,
-                &mut restore_all_clicked,
-            );
+            let avail_w = ui.available_width();
+            if avail_w >= 680.0 {
+                let left_w = (avail_w * 0.38).clamp(240.0, 380.0);
+                let right_w = (avail_w - left_w - 12.0).max(260.0);
+                layout::master_detail_panes(
+                    ui,
+                    lang.is_rtl(),
+                    left_w,
+                    right_w,
+                    8.0,
+                    |ui| {
+                        render_left_pane(ui, &mut newly_selected_path);
+                    },
+                    |ui| {
+                        render_right_pane(
+                            ui,
+                            snapshot_checked_keys,
+                            &mut restore_snapshot_action,
+                            &mut restore_all_clicked,
+                        );
+                    },
+                );
+            } else {
+                render_left_pane(ui, &mut newly_selected_path);
+                ui.add_space(10.0);
+                render_right_pane(
+                    ui,
+                    snapshot_checked_keys,
+                    &mut restore_snapshot_action,
+                    &mut restore_all_clicked,
+                );
+            }
         }
 
         if let Some(path) = newly_selected_path {
@@ -12284,7 +12556,9 @@ mod tests {
                 name: "Secure Boot".to_string(),
                 status: ComplianceStatus::Compliant,
                 current_value: "Enabled".to_string(),
+                current_value_ar: "مفعّل".to_string(),
                 requirement: "Required by Riot Vanguard and FACEIT Anti-Cheat".to_string(),
+                requirement_ar: "مطلوب من Riot Vanguard و FACEIT Anti-Cheat".to_string(),
                 details_ar: "الإقلاع الآمن مفعّل".to_string(),
                 details_en: "Secure Boot is enabled.".to_string(),
             }],
@@ -12656,6 +12930,7 @@ mod tests {
             options: vec!["timerres".to_string(), "gamemode".to_string()],
             restored_keys: vec!["gamemode".to_string()],
             pending_keys: vec!["timerres".to_string()],
+            has_pending_ownerless: false,
             error: None,
         };
         let snap_corrupt = SnapshotSummary {
@@ -12667,6 +12942,7 @@ mod tests {
             options: Vec::new(),
             restored_keys: Vec::new(),
             pending_keys: Vec::new(),
+            has_pending_ownerless: false,
             error: Some("expected value at line 1 column 1".to_string()),
         };
 
@@ -12726,6 +13002,7 @@ mod tests {
                 options: vec!["timerres".to_string(), "gamemode".to_string()],
                 restored_keys: vec!["gamemode".to_string()],
                 pending_keys: vec!["timerres".to_string()],
+                has_pending_ownerless: false,
                 error: None,
             },
             SnapshotSummary {
@@ -12737,6 +13014,7 @@ mod tests {
                 options: vec!["telemetry".to_string()],
                 restored_keys: Vec::new(),
                 pending_keys: vec!["telemetry".to_string()],
+                has_pending_ownerless: false,
                 error: None,
             },
             SnapshotSummary {
@@ -12748,6 +13026,7 @@ mod tests {
                 options: Vec::new(),
                 restored_keys: Vec::new(),
                 pending_keys: Vec::new(),
+                has_pending_ownerless: false,
                 error: Some("invalid json".to_string()),
             },
         ]);
@@ -15116,6 +15395,7 @@ mod tests {
             options: vec!["telemetry".to_string()],
             restored_keys: Vec::new(),
             pending_keys: vec!["telemetry".to_string()],
+            has_pending_ownerless: false,
             error: None,
         };
 
