@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "baseline_status": "template",
+  "notes": "Baseline template for Windows CI performance benchmarks. Replace with a real perf-results.json artifact from a clean main run on windows-latest and set baseline_status to 'active' to enable regression warnings.",
+  "generated_at_utc": null,
+  "environment": null,
+  "metrics": []
+}
