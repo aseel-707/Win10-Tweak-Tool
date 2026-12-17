@@ -721,11 +721,21 @@ fn format_snapshot_timestamp(raw: Option<&str>) -> String {
     let Some(s) = raw else {
         return "--".to_string();
     };
+    if s.is_empty() {
+        return "--".to_string();
+    }
     let bytes = s.as_bytes();
-    if bytes.len() >= 16 && bytes[4] == b'-' && bytes[7] == b'-' && bytes[10] == b'T' {
+    let has_valid_iso_prefix = bytes.len() >= 16
+        && s.is_char_boundary(16)
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
+            .into_iter()
+            .all(|i| bytes[i].is_ascii_digit());
+    if has_valid_iso_prefix {
         format!("{} {} UTC", &s[0..10], &s[11..16])
-    } else if s.is_empty() {
-        "--".to_string()
     } else {
         s.to_string()
     }
@@ -7282,6 +7292,86 @@ fn split_header_row(
 mod tests {
     use super::*;
     use eframe::App;
+
+    #[test]
+    fn format_snapshot_timestamp_handles_valid_and_invalid_inputs() {
+        // Valid RFC3339 / ISO-8601 timestamps
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:30:00Z")),
+            "2026-04-12 14:30 UTC"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:30:45.123456Z")),
+            "2026-04-12 14:30 UTC"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:30")),
+            "2026-04-12 14:30 UTC"
+        );
+
+        // None and empty strings
+        assert_eq!(format_snapshot_timestamp(None), "--");
+        assert_eq!(format_snapshot_timestamp(Some("")), "--");
+
+        // Short strings
+        assert_eq!(format_snapshot_timestamp(Some("2026-04-12")), "2026-04-12");
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:3")),
+            "2026-04-12T14:3"
+        );
+
+        // Malformed ASCII strings (missing ':', non-digits, wrong separators)
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14-30:00Z")),
+            "2026-04-12T14-30:00Z"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("abcd-ef-ghTij:klZ")),
+            "abcd-ef-ghTij:klZ"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026/04/12T14:30:00Z")),
+            "2026/04/12T14:30:00Z"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12 14:30:00Z")),
+            "2026-04-12 14:30:00Z"
+        );
+    }
+
+    #[test]
+    fn format_snapshot_timestamp_handles_multibyte_utf8_without_panicking() {
+        // Arabic-Indic digits after 'T' where byte 16 lands inside a multi-byte char
+        let arabic_mid_char = "2026-04-12T١٢٣";
+        assert!(!arabic_mid_char.is_char_boundary(16));
+        assert_eq!(
+            format_snapshot_timestamp(Some(arabic_mid_char)),
+            arabic_mid_char
+        );
+
+        let arabic_mixed = "2026-04-12T1١:٣٠";
+        assert!(!arabic_mixed.is_char_boundary(16));
+        assert_eq!(format_snapshot_timestamp(Some(arabic_mixed)), arabic_mixed);
+
+        // Arabic-Indic digits after 'T' where byte 16 happens to be a char boundary
+        let arabic_boundary = "2026-04-12T١٤:٣٠Z";
+        assert_eq!(
+            format_snapshot_timestamp(Some(arabic_boundary)),
+            arabic_boundary
+        );
+
+        // Multi-byte emoji after 'T' where byte 16 lands inside a 4-byte char
+        let emoji_mid_char = "2026-04-12T😀😀";
+        assert!(!emoji_mid_char.is_char_boundary(16));
+        assert_eq!(
+            format_snapshot_timestamp(Some(emoji_mid_char)),
+            emoji_mid_char
+        );
+
+        // Multi-byte UTF-8 in date slots where '-', '-', 'T' still align with offsets 4, 7, 10
+        let arabic_date = "٢٢-04-12T14:30Z";
+        assert_eq!(format_snapshot_timestamp(Some(arabic_date)), arabic_date);
+    }
 
     #[test]
     fn lang_pref_parses_saved_codes_only() {
