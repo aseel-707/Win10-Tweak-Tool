@@ -5,12 +5,15 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
 
-use ar_reshaper::config::{Language, LigaturesFlags, ReshaperConfig};
 use ar_reshaper::ArabicReshaper;
+use eframe::egui;
 use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 
 const MAX_SHAPE_CACHE_ENTRIES: usize = 2048;
 const MAX_WRAPPED_CACHE_ENTRIES: usize = 1024;
+const MAX_FONT_WRAPPED_CACHE_ENTRIES: usize = 1024;
+const MIN_WRAP_WIDTH_PX: f32 = 48.0;
+const WRAP_WIDTH_BUCKET_PX: f32 = 4.0;
 
 /// Dual-representation text pairing visually shaped/reordered glyphs for `egui`
 /// painting with logical Unicode text for AccessKit screen readers and clipboard actions.
@@ -128,22 +131,89 @@ impl<'a> Borrow<dyn WrappedKeyRef + 'a> for WrappedCacheKey {
 }
 
 static RESHAPER: OnceLock<ArabicReshaper> = OnceLock::new();
-static TEXT_EDIT_RESHAPER: OnceLock<ArabicReshaper> = OnceLock::new();
 static SHAPE_CACHE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
 static WRAPPED_SHAPE_CACHE: OnceLock<RwLock<HashMap<WrappedCacheKey, String>>> = OnceLock::new();
+static FONT_WRAPPED_SHAPE_CACHE: OnceLock<RwLock<HashMap<FontWrappedCacheKey, String>>> =
+    OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FontMetricsKey {
+    width_bucket: u32,
+    font_size_tenths: u32,
+    font_family_hash: u64,
+    pixels_per_point_hundredths: u32,
+}
+
+trait FontWrappedKeyRef {
+    fn text(&self) -> &str;
+    fn metrics(&self) -> FontMetricsKey;
+}
+
+impl PartialEq for dyn FontWrappedKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.metrics() == other.metrics() && self.text() == other.text()
+    }
+}
+
+impl Eq for dyn FontWrappedKeyRef + '_ {}
+
+impl Hash for dyn FontWrappedKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.text().hash(state);
+        self.metrics().hash(state);
+    }
+}
+
+#[derive(Eq)]
+struct FontWrappedCacheKey {
+    text: String,
+    metrics: FontMetricsKey,
+}
+
+impl PartialEq for FontWrappedCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.metrics == other.metrics && self.text == other.text
+    }
+}
+
+impl Hash for FontWrappedCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.text.as_str().hash(state);
+        self.metrics.hash(state);
+    }
+}
+
+impl FontWrappedKeyRef for FontWrappedCacheKey {
+    fn text(&self) -> &str {
+        &self.text
+    }
+    fn metrics(&self) -> FontMetricsKey {
+        self.metrics
+    }
+}
+
+struct FontWrappedKeyLookup<'a> {
+    text: &'a str,
+    metrics: FontMetricsKey,
+}
+
+impl FontWrappedKeyRef for FontWrappedKeyLookup<'_> {
+    fn text(&self) -> &str {
+        self.text
+    }
+    fn metrics(&self) -> FontMetricsKey {
+        self.metrics
+    }
+}
+
+impl<'a> Borrow<dyn FontWrappedKeyRef + 'a> for FontWrappedCacheKey {
+    fn borrow(&self) -> &(dyn FontWrappedKeyRef + 'a) {
+        self
+    }
+}
 
 fn get_reshaper() -> &'static ArabicReshaper {
     RESHAPER.get_or_init(ArabicReshaper::default)
-}
-
-fn get_text_edit_reshaper() -> &'static ArabicReshaper {
-    TEXT_EDIT_RESHAPER.get_or_init(|| {
-        let mut config = ReshaperConfig::new(Language::Arabic, LigaturesFlags::none());
-        config.support_ligatures = false;
-        config.delete_harakat = false;
-        config.delete_tatweel = false;
-        ArabicReshaper::new(config)
-    })
 }
 
 fn get_cache() -> &'static RwLock<HashMap<String, String>> {
@@ -152,6 +222,19 @@ fn get_cache() -> &'static RwLock<HashMap<String, String>> {
 
 fn get_wrapped_cache() -> &'static RwLock<HashMap<WrappedCacheKey, String>> {
     WRAPPED_SHAPE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn get_font_wrapped_cache() -> &'static RwLock<HashMap<FontWrappedCacheKey, String>> {
+    FONT_WRAPPED_SHAPE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Returns `true` when `text` contains Arabic characters requiring cursive shaping and BiDi
+/// reordering. Pure ASCII and empty strings take a zero-allocation fast path returning `false`.
+pub fn needs_arabic_shaping(text: &str) -> bool {
+    if text.is_empty() || text.is_ascii() {
+        return false;
+    }
+    get_reshaper().need_reshape(text)
 }
 
 fn mirror_bidi_char(c: char) -> char {
@@ -434,6 +517,204 @@ pub fn shape_arabic_wrapped(text: &str, max_chars_per_line: usize) -> String {
     shaped
 }
 
+fn hash_font_family(family: &egui::FontFamily) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    family.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn measure_shaped_line_width(
+    fonts: &egui::text::Fonts,
+    font_id: &egui::FontId,
+    logical_line: &str,
+    reshaper: &ArabicReshaper,
+) -> f32 {
+    if logical_line.is_empty() {
+        return 0.0;
+    }
+    let measured_text = if !logical_line.is_ascii() && reshaper.need_reshape(logical_line) {
+        reshaper.reshape(logical_line)
+    } else {
+        logical_line.to_owned()
+    };
+    fonts
+        .layout_no_wrap(measured_text, font_id.clone(), egui::Color32::WHITE)
+        .size()
+        .x
+}
+
+fn push_wrapped_line(buf: &mut String, has_lines: &mut bool, line: &str) {
+    if *has_lines {
+        buf.push('\n');
+    }
+    buf.push_str(line);
+    *has_lines = true;
+}
+
+fn split_oversized_token(
+    token: &str,
+    mut fits: impl FnMut(&str) -> bool,
+    mut emit: impl FnMut(&str),
+) -> &str {
+    use unicode_segmentation::UnicodeSegmentation as _;
+
+    let mut start = 0;
+    let mut previous_end = 0;
+    for (end, _) in token
+        .grapheme_indices(true)
+        .skip(1)
+        .chain(std::iter::once((token.len(), "")))
+    {
+        if previous_end > start && !fits(&token[start..end]) {
+            emit(&token[start..previous_end]);
+            start = previous_end;
+        }
+        previous_end = end;
+    }
+    &token[start..]
+}
+
+/// Wraps raw logical Arabic text at word boundaries using actual `egui::Fonts` glyph
+/// measurements for `font_id` and `max_width_px`, then runs `shape_arabic_core` once on the
+/// pre-wrapped logical lines.
+///
+/// - Parenthesized groups and mixed Arabic-English tokens stay intact when they fit on one line,
+///   falling back to whitespace or grapheme boundaries when needed.
+/// - Pure Latin/ASCII or non-Arabic text is returned unchanged so `egui` wraps it natively.
+/// - Non-finite, zero, or very narrow widths are clamped to `MIN_WRAP_WIDTH_PX` to avoid panics
+///   or infinite loops.
+/// - Results are memoized in a strictly bounded cache keyed by logical text, quantized pixel
+///   width bucket, and font metrics.
+pub fn shape_arabic_wrapped_for_fonts(
+    text: &str,
+    fonts: &egui::text::Fonts,
+    font_id: &egui::FontId,
+    max_width_px: f32,
+) -> String {
+    if text.is_empty() || text.is_ascii() {
+        return text.to_string();
+    }
+
+    let reshaper = get_reshaper();
+    if !reshaper.need_reshape(text) {
+        return text.to_string();
+    }
+
+    if max_width_px.is_infinite() && max_width_px.is_sign_positive() {
+        return shape_arabic(text);
+    }
+
+    let safe_width = if max_width_px.is_finite() {
+        max_width_px.max(MIN_WRAP_WIDTH_PX)
+    } else {
+        MIN_WRAP_WIDTH_PX
+    };
+    let width_bucket =
+        ((safe_width - 1.0).max(MIN_WRAP_WIDTH_PX) / WRAP_WIDTH_BUCKET_PX).floor() as u32;
+    let effective_width = (width_bucket as f32 * WRAP_WIDTH_BUCKET_PX).max(MIN_WRAP_WIDTH_PX);
+
+    let metrics = FontMetricsKey {
+        width_bucket,
+        font_size_tenths: (font_id.size.max(1.0) * 10.0).round() as u32,
+        font_family_hash: hash_font_family(&font_id.family),
+        pixels_per_point_hundredths: (fonts.pixels_per_point().max(0.5) * 100.0).round() as u32,
+    };
+
+    let lookup = FontWrappedKeyLookup { text, metrics };
+    let key_ref: &dyn FontWrappedKeyRef = &lookup;
+
+    let cache = get_font_wrapped_cache();
+    let cached = match cache.read() {
+        Ok(guard) => guard.get(key_ref).cloned(),
+        Err(poisoned) => poisoned.into_inner().get(key_ref).cloned(),
+    };
+    if let Some(res) = cached {
+        return res;
+    }
+
+    let mut wrapped_buf = String::with_capacity(text.len() + 16);
+    let mut has_lines = false;
+    let mut current = String::new();
+    let mut candidate = String::new();
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty()
+            || measure_shaped_line_width(fonts, font_id, line, reshaper) <= effective_width
+        {
+            push_wrapped_line(&mut wrapped_buf, &mut has_lines, line);
+            continue;
+        }
+
+        current.clear();
+
+        for group in split_preserving_parens(line) {
+            let split_group = group.contains(char::is_whitespace)
+                && measure_shaped_line_width(fonts, font_id, group, reshaper) > effective_width;
+            let words = std::iter::once(group)
+                .filter(|_| !split_group)
+                .chain(group.split_whitespace().filter(|_| split_group));
+            for word in words {
+                if measure_shaped_line_width(fonts, font_id, word, reshaper) > effective_width {
+                    if !current.is_empty() {
+                        push_wrapped_line(&mut wrapped_buf, &mut has_lines, &current);
+                        current.clear();
+                    }
+                    let tail = split_oversized_token(
+                        word,
+                        |part| {
+                            measure_shaped_line_width(fonts, font_id, part, reshaper)
+                                <= effective_width
+                        },
+                        |part| push_wrapped_line(&mut wrapped_buf, &mut has_lines, part),
+                    );
+                    current.push_str(tail);
+                    continue;
+                }
+                if current.is_empty() {
+                    current.push_str(word);
+                } else {
+                    candidate.clear();
+                    candidate.push_str(&current);
+                    candidate.push(' ');
+                    candidate.push_str(word);
+                    if measure_shaped_line_width(fonts, font_id, &candidate, reshaper)
+                        <= effective_width
+                    {
+                        current.push(' ');
+                        current.push_str(word);
+                    } else {
+                        push_wrapped_line(&mut wrapped_buf, &mut has_lines, &current);
+                        current.clear();
+                        current.push_str(word);
+                    }
+                }
+            }
+        }
+
+        if !current.is_empty() {
+            push_wrapped_line(&mut wrapped_buf, &mut has_lines, &current);
+        }
+    }
+
+    // Run single-pass shaping and BiDi reordering once on the pre-wrapped logical lines.
+    let shaped = shape_arabic_core(&wrapped_buf, reshaper);
+
+    let mut guard = cache.write().unwrap_or_else(|p| p.into_inner());
+    if !guard.contains_key(key_ref) && guard.len() >= MAX_FONT_WRAPPED_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(
+        FontWrappedCacheKey {
+            text: text.to_string(),
+            metrics,
+        },
+        shaped.clone(),
+    );
+
+    shaped
+}
+
 /// Normalizes Arabic and Latin text for case-insensitive, diacritic-insensitive search matching.
 ///
 /// - Trims leading and trailing whitespace
@@ -493,73 +774,6 @@ pub fn starts_with_rtl(text: &str) -> bool {
         }
     }
     false
-}
-
-fn contains_arabic_presentation_forms(text: &str) -> bool {
-    text.chars().any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c))
-}
-
-/// Shapes and BiDi-reorders single-line `egui::TextEdit` text for visual display while
-/// preserving a strict 1-to-1 `char` count with the logical Unicode buffer.
-///
-/// - Pure ASCII / English strings bypass Arabic reshaping completely.
-/// - Strings already containing Arabic Presentation Forms are returned unchanged to avoid double-shaping.
-/// - Disables ligature collapsing (`لا`) and harakat deletion so `egui` `CCursor` indices remain
-///   synchronized with the logical `String` buffer during typing, caret movement, backspace, and copy-paste.
-pub fn shape_arabic_for_text_edit(text: &str) -> String {
-    if text.is_empty() || text.is_ascii() {
-        return text.to_string();
-    }
-    if contains_arabic_presentation_forms(text) {
-        return text.to_string();
-    }
-
-    let reshaper = get_text_edit_reshaper();
-    if !reshaper.need_reshape(text) {
-        return text.to_string();
-    }
-
-    let expected_chars = text.chars().count();
-    let reshaped = reshaper.reshape(text);
-    let default_level = if starts_with_rtl(text) {
-        Some(Level::rtl())
-    } else {
-        None
-    };
-
-    let mut out = String::with_capacity(reshaped.len());
-    let bidi_info = BidiInfo::new(&reshaped, default_level);
-    if let Some(para) = bidi_info.paragraphs.first() {
-        let r = para.range.clone();
-        if r.is_empty() {
-            out.push_str(&reshaped);
-        } else {
-            let (levels, runs) = bidi_info.visual_runs(para, r);
-            for run in runs {
-                let slice = &reshaped[run.clone()];
-                if levels[run.start].is_rtl() {
-                    for cluster in split_clusters(slice).into_iter().rev() {
-                        let mut chars = cluster.chars();
-                        if let (Some(first), None) = (chars.next(), chars.next()) {
-                            out.push(mirror_bidi_char(first));
-                        } else {
-                            out.push_str(cluster);
-                        }
-                    }
-                } else {
-                    out.push_str(slice);
-                }
-            }
-        }
-    } else {
-        out.push_str(&reshaped);
-    }
-
-    // Defensive invariant: never desynchronize egui CCursor char count from the logical buffer
-    if out.chars().count() != expected_chars {
-        return text.to_string();
-    }
-    out
 }
 
 #[cfg(test)]
@@ -752,6 +966,173 @@ mod tests {
         assert_eq!(en.logical(), "Apply Selected");
     }
 
+    fn with_test_fonts<R>(pixels_per_point: f32, f: impl FnOnce(&egui::text::Fonts) -> R) -> R {
+        let ctx = egui::Context::default();
+        let mut raw_input = egui::RawInput::default();
+        raw_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(pixels_per_point);
+        let mut f = Some(f);
+        let mut result = None;
+        let _ = ctx.run(raw_input, |ctx| {
+            if let Some(cb) = f.take() {
+                result = Some(ctx.fonts(cb));
+            }
+        });
+        result.expect("font closure must run")
+    }
+
+    #[test]
+    fn measured_wrapping_splits_oversized_arabic_words() {
+        let raw = "تَجْرِبَة".repeat(24);
+        let font_id = egui::FontId::proportional(14.0);
+        with_test_fonts(1.0, |fonts| {
+            let wrapped = shape_arabic_wrapped_for_fonts(&raw, fonts, &font_id, 120.0);
+            assert!(wrapped.lines().count() > 1);
+            for line in wrapped.lines() {
+                let galley =
+                    fonts.layout_no_wrap(line.to_owned(), font_id.clone(), egui::Color32::WHITE);
+                assert!(galley.size().x <= 121.0);
+            }
+        });
+    }
+
+    #[test]
+    fn oversized_words_split_only_between_graphemes() {
+        use unicode_segmentation::UnicodeSegmentation as _;
+
+        let mut emitted = Vec::new();
+        let tail = split_oversized_token(
+            "بَتُثِ",
+            |part| part.graphemes(true).count() <= 1,
+            |part| emitted.push(part.to_owned()),
+        );
+        assert_eq!(emitted, ["بَ", "تُ"]);
+        assert_eq!(tail, "ثِ");
+    }
+
+    #[test]
+    fn test_shape_arabic_wrapped_for_fonts_respects_width_and_reading_order() {
+        let raw = "وضع الاختبار مفعّل (Testsigning). جميع برامج مكافحة الغش (EAC, Vanguard) تمنع تشغيل اللعبة فوراً.";
+        let font_id = egui::FontId::proportional(14.0);
+
+        with_test_fonts(1.0, |fonts| {
+            let max_width = 240.0;
+            let wrapped = shape_arabic_wrapped_for_fonts(raw, fonts, &font_id, max_width);
+            let lines: Vec<&str> = wrapped.lines().collect();
+            assert!(
+                lines.len() >= 2,
+                "Expected narrow pixel width to wrap into multiple lines, got {:?}",
+                lines
+            );
+
+            // Top-to-bottom logical reading order: Testsigning appears before EAC, Vanguard
+            let testsigning_line = lines
+                .iter()
+                .position(|l| l.contains("Testsigning"))
+                .expect("Testsigning token must remain intact");
+            let eac_line = lines
+                .iter()
+                .position(|l| l.contains("EAC, Vanguard"))
+                .expect("Parenthesized (EAC, Vanguard) group must stay intact when it fits");
+            assert!(
+                testsigning_line <= eac_line,
+                "Expected top-to-bottom logical order, got Testsigning on line {} and EAC on line {}",
+                testsigning_line,
+                eac_line
+            );
+
+            // Each wrapped line must fit within the requested pixel width
+            for line in &lines {
+                let width = fonts
+                    .layout_no_wrap((*line).to_owned(), font_id.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x;
+                assert!(
+                    width <= max_width + 1.0,
+                    "Wrapped line {:?} width {:.1} exceeded max_width {:.1}",
+                    line,
+                    width,
+                    max_width
+                );
+            }
+
+            // Pure ASCII / English returns unchanged
+            let en = "System is compliant with all anti-cheat engines.";
+            assert_eq!(
+                shape_arabic_wrapped_for_fonts(en, fonts, &font_id, 120.0),
+                en
+            );
+        });
+    }
+
+    #[test]
+    fn test_shape_arabic_wrapped_for_fonts_splits_oversized_parens_and_handles_narrow_widths() {
+        let font_id = egui::FontId::proportional(14.0);
+        with_test_fonts(1.0, |fonts| {
+            // Oversized parenthesized group falls back to word splitting
+            let long_parens = "اختبار (alpha beta gamma delta epsilon zeta eta theta) نهاية";
+            let wrapped = shape_arabic_wrapped_for_fonts(long_parens, fonts, &font_id, 140.0);
+            assert!(wrapped.lines().count() >= 2);
+
+            // Zero, negative, NaN, and very narrow widths must not panic or loop infinitely
+            let sample = "تحذير: بعض التعديلات تتطلب إعادة تشغيل ويندوز.";
+            for width in [0.0, -50.0, f32::NAN, 1.0, 12.0, f32::INFINITY] {
+                let out = shape_arabic_wrapped_for_fonts(sample, fonts, &font_id, width);
+                assert!(!out.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn test_shape_arabic_wrapped_for_fonts_single_pass_no_double_shaping() {
+        let font_id = egui::FontId::proportional(14.0);
+        let raw =
+            "إعادة التشغيل مطلوبة: تعديلات مطبّقة تحتاج إلى إعادة تشغيل ويندوز لتفعيلها بالكامل.";
+        with_test_fonts(1.0, |fonts| {
+            let wrapped = shape_arabic_wrapped_for_fonts(raw, fonts, &font_id, 200.0);
+            assert!(wrapped.lines().count() >= 2);
+            // Each produced visual line must already be shaped (contain Presentation Forms)
+            // and must match shaping a single logical line once (no double-shaping corruption).
+            let reshaper = get_reshaper();
+            for line in wrapped.lines() {
+                assert!(
+                    line.chars().any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c)),
+                    "Expected shaped Arabic glyphs on line {:?}",
+                    line
+                );
+                // Re-running shape_arabic_core on an already-shaped Presentation Forms line
+                // must be a no-op because `need_reshape` is false for Presentation Forms.
+                assert_eq!(shape_arabic_core(line, reshaper), line);
+            }
+        });
+    }
+
+    #[test]
+    fn test_font_wrapped_cache_is_bounded() {
+        let font_id = egui::FontId::proportional(14.0);
+        with_test_fonts(1.5, |fonts| {
+            for i in 0..(MAX_FONT_WRAPPED_CACHE_ENTRIES + 48) {
+                let s = format!(
+                    "رسالة حالة تجريبية طويلة رقم {} للتحقق من سعة ذاكرة التخزين المؤقت",
+                    i
+                );
+                let w1 = shape_arabic_wrapped_for_fonts(&s, fonts, &font_id, 220.0);
+                let w2 = shape_arabic_wrapped_for_fonts(&s, fonts, &font_id, 220.0);
+                assert_eq!(w1, w2);
+            }
+        });
+        let len = get_font_wrapped_cache().read().unwrap().len();
+        assert!(
+            len <= MAX_FONT_WRAPPED_CACHE_ENTRIES,
+            "FONT_WRAPPED_SHAPE_CACHE exceeded bound: {} > {}",
+            len,
+            MAX_FONT_WRAPPED_CACHE_ENTRIES
+        );
+    }
+
     #[test]
     fn test_normalize_search_text_arabic_and_latin() {
         // Diacritics (shadda, fathatan, damma) and tatweel stripped
@@ -790,38 +1171,5 @@ mod tests {
         assert!(!starts_with_rtl("Game Mode الألعاب"));
         assert!(!starts_with_rtl(""));
         assert!(!starts_with_rtl("12345"));
-    }
-
-    #[test]
-    fn test_shape_arabic_for_text_edit_preserves_char_count_and_avoids_double_shaping() {
-        // Pure ASCII bypasses reshaping completely
-        assert_eq!(shape_arabic_for_text_edit(""), "");
-        assert_eq!(shape_arabic_for_text_edit("telemetry 123"), "telemetry 123");
-
-        // Pure Arabic, Lam-Alef, vocalized, and mixed Arabic-English preserve 1-to-1 char count
-        for sample in [
-            "يسرع",
-            "وضع الألعاب",
-            "لا توجد",
-            "يفعّل وضع الألعاب",
-            "وضع Game Mode",
-            "Game Mode الألعاب",
-            "حظر (غير الموثوقة)",
-        ] {
-            let shaped = shape_arabic_for_text_edit(sample);
-            assert_eq!(
-                shaped.chars().count(),
-                sample.chars().count(),
-                "1-to-1 char count must hold for {:?}",
-                sample
-            );
-            assert!(
-                contains_arabic_presentation_forms(&shaped),
-                "Expected shaped presentation forms for {:?}",
-                sample
-            );
-            // Calling again must not double-shape or flip
-            assert_eq!(shape_arabic_for_text_edit(&shaped), shaped);
-        }
     }
 }
