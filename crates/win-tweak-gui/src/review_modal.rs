@@ -8,6 +8,7 @@ use win_tweak_core::models::{ProfileDiffReport, RegistryDiffItem};
 use win_tweak_core::plan::{PlanItem, TweakPlan};
 
 use crate::a11y;
+use crate::bidi::LocalizedText;
 use crate::layout;
 use crate::modal_shell::{ModalFocusController, ModalKind, ModalShell, ModalShellConfig};
 use crate::theme::{named_text_style, TEXT_STYLE_SUBTITLE, TEXT_STYLE_TITLE};
@@ -1101,12 +1102,15 @@ fn render_diffs_tab(
                         localized_colored_label(ui, palette.text_muted, &empty);
                     } else {
                         for item in filtered {
-                            let val_name = if item.name.is_empty() {
-                                "(Default)"
+                            let full_path = if item.name.is_empty() {
+                                tr_text_lazy(
+                                    lang,
+                                    || format!("{}\\(افتراضي)", item.path),
+                                    || format!("{}\\(Default)", item.path),
+                                )
                             } else {
-                                item.name.as_str()
+                                LocalizedText::plain(format!("{}\\{}", item.path, item.name))
                             };
-                            let full_path = format!("{}\\{}", item.path, val_name);
                             let prop_str = format_diff_value(&item.proposed_value);
                             let prop_color = if item.will_change {
                                 palette.success_fg
@@ -1158,15 +1162,9 @@ fn render_diffs_tab(
                                     }
                                 }
                             });
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(full_path)
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(palette.text_muted),
-                                )
-                                .wrap(),
-                            );
+                            localized_label_styled(ui, &full_path, true, |rt| {
+                                rt.monospace().size(11.5).color(palette.text_muted)
+                            });
                             ui.separator();
                         }
                     }
@@ -1222,22 +1220,23 @@ fn render_diffs_tab(
                                             .color(palette.info_fg),
                                     );
 
-                                    let val_name = if item.name.is_empty() {
-                                        "(Default)"
+                                    let full_path = if item.name.is_empty() {
+                                        tr_text_lazy(
+                                            lang,
+                                            || format!("{}\\(افتراضي)", item.path),
+                                            || format!("{}\\(Default)", item.path),
+                                        )
                                     } else {
-                                        item.name.as_str()
+                                        LocalizedText::plain(format!(
+                                            "{}\\{}",
+                                            item.path, item.name
+                                        ))
                                     };
-                                    let full_path = format!("{}\\{}", item.path, val_name);
                                     ui.scope(|ui| {
                                         ui.set_max_width(path_col_w);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(full_path)
-                                                    .monospace()
-                                                    .size(12.0),
-                                            )
-                                            .wrap(),
-                                        );
+                                        localized_label_styled(ui, &full_path, true, |rt| {
+                                            rt.monospace().size(12.0)
+                                        });
                                     });
 
                                     match &item.current_value {

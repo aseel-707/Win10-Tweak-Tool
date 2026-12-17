@@ -5,9 +5,27 @@ use eframe::egui;
 
 use crate::bidi::{needs_arabic_shaping, shape_arabic_wrapped_for_fonts, LocalizedText};
 
-/// Sets the BCP-47 language tag (e.g. `"ar"` or `"en"`) on the root AccessKit node
+fn root_language_data_id() -> egui::Id {
+    egui::Id::new("win_tweak_root_language")
+}
+
+fn is_arabic_root_language(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<String>(root_language_data_id())
+            .is_some_and(|lang| {
+                let lower = lang.to_ascii_lowercase();
+                lower == "ar" || lower.starts_with("ar-")
+            })
+    })
+}
+
+/// Sets the BCP-47 language tag (e.g. `"ar"` or `"en"`) on the root AccessKit node,
+/// caches it in `egui::Context` temporary data for shared widget helpers,
 /// and synchronizes the active layout direction in `egui::Context`.
 pub fn set_root_language(ctx: &egui::Context, language: &str) {
+    ctx.data_mut(|d| {
+        d.insert_temp(root_language_data_id(), language.to_owned());
+    });
     crate::layout::set_rtl(ctx, language == "ar");
     ctx.accesskit_node_builder(egui::accesskit_root_id(), |builder| {
         builder.set_language(language.to_owned());
@@ -40,10 +58,25 @@ fn apply_logical_accessibility_and_copy(
         ui.ctx().copy_text(logical.to_owned());
     }
 
-    let logical_for_menu = logical.to_owned();
     response.context_menu(|ui| {
-        if ui.button("Copy").clicked() {
-            ui.ctx().copy_text(logical_for_menu.clone());
+        let copy_label = if is_arabic_root_language(ui.ctx()) {
+            LocalizedText::shaped("نسخ")
+        } else {
+            LocalizedText::plain("Copy")
+        };
+        let copy_btn = ui.button(copy_label.visual());
+        copy_btn.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                copy_label.logical(),
+            )
+        });
+        ui.ctx().accesskit_node_builder(copy_btn.id, |builder| {
+            builder.set_name(copy_label.logical().to_owned());
+        });
+        if copy_btn.clicked() {
+            ui.ctx().copy_text(logical.to_owned());
             ui.close_menu();
         }
     });
@@ -309,6 +342,35 @@ pub fn localized_checkbox_with_description(
             });
         }
     }
+    response
+}
+
+/// Renders an optionally enabled checkbox displaying `text.visual` while
+/// exposing `text.logical` and a lazily constructed AccessKit `description`
+/// (only built when AccessKit is enabled on the context).
+pub fn localized_checkbox_with_lazy_description(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    checked: &mut bool,
+    text: &LocalizedText,
+    build_description: impl FnOnce() -> String,
+) -> egui::Response {
+    let rtl = crate::layout::is_rtl(ui.ctx());
+    let response = crate::layout::directional_checkbox(ui, enabled, checked, text.visual(), rtl);
+    apply_logical_accessibility_and_copy(
+        ui,
+        &response,
+        egui::WidgetType::Checkbox,
+        enabled,
+        Some(*checked),
+        text.logical(),
+    );
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        let desc = build_description();
+        if !desc.is_empty() {
+            builder.set_description(desc);
+        }
+    });
     response
 }
 
@@ -638,21 +700,22 @@ pub fn localized_labeled_combo_box<R>(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
     label: &LocalizedText,
-    selected_text: &str,
+    selected_text: &LocalizedText,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<Option<R>> {
     ui.horizontal(|ui| {
         let label_response = localized_label(ui, label);
         let combo = egui::ComboBox::from_id_salt(id_salt)
-            .selected_text(selected_text)
+            .selected_text(selected_text.visual())
             .show_ui(ui, add_contents);
 
         let response = combo.response.labelled_by(label_response.id);
         let logical = label.logical();
+        let selected_logical = selected_text.logical();
         response.widget_info(|| {
             let mut info =
                 egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), logical);
-            info.current_text_value = Some(selected_text.to_owned());
+            info.current_text_value = Some(selected_logical.to_owned());
             info
         });
         crate::a11y::set_accessible_name(ui.ctx(), response.id, logical);
@@ -893,10 +956,30 @@ mod tests {
     fn test_localized_labeled_combo_box_exposes_label_and_value() {
         use egui::accesskit::Role;
 
-        for (label, expected_name) in [
-            (LocalizedText::plain("Theme:"), "Theme:"),
-            (LocalizedText::shaped("المظهر:"), "المظهر:"),
+        for (label, selected, expected_name, expected_value, expect_shaped_visual) in [
+            (
+                LocalizedText::plain("Theme:"),
+                LocalizedText::plain("Dark Obsidian"),
+                "Theme:",
+                "Dark Obsidian",
+                false,
+            ),
+            (
+                LocalizedText::shaped("المظهر:"),
+                LocalizedText::shaped("داكن أوبسيديان"),
+                "المظهر:",
+                "داكن أوبسيديان",
+                true,
+            ),
         ] {
+            if expect_shaped_visual {
+                assert!(
+                    contains_presentation_forms(selected.visual()),
+                    "Arabic selected_text visual must be shaped"
+                );
+                assert!(!contains_presentation_forms(selected.logical()));
+            }
+
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
 
@@ -906,11 +989,33 @@ mod tests {
                         ui,
                         "test_theme_selector",
                         &label,
-                        "Dark Obsidian",
+                        &selected,
                         |_| {},
                     );
                 });
             });
+
+            let mut rendered_texts = Vec::new();
+            fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(ts) => out.push(ts.galley.text().to_string()),
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            collect_texts(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for clipped in &out.shapes {
+                collect_texts(&clipped.shape, &mut rendered_texts);
+            }
+            assert!(
+                rendered_texts.iter().any(|t| t == selected.visual()),
+                "ComboBox must render visual text {:?}, got {:?}",
+                selected.visual(),
+                rendered_texts
+            );
 
             let update = out
                 .platform_output
@@ -922,7 +1027,7 @@ mod tests {
                 .find(|(_, n)| n.role() == Role::ComboBox)
                 .expect("ComboBox node must exist in AccessKit tree");
             assert_eq!(combo_node.name(), Some(expected_name));
-            assert_eq!(combo_node.value(), Some("Dark Obsidian"));
+            assert_eq!(combo_node.value(), Some(expected_value));
             assert!(
                 !combo_node.labelled_by().is_empty(),
                 "ComboBox must reference its persistent visible label via labelled_by"
@@ -930,6 +1035,168 @@ mod tests {
             assert!(!contains_presentation_forms(
                 combo_node.name().unwrap_or_default()
             ));
+            assert!(!contains_presentation_forms(
+                combo_node.value().unwrap_or_default()
+            ));
+        }
+    }
+
+    #[test]
+    fn test_context_menu_copy_button_localized_and_defaults_to_english() {
+        use egui::accesskit::Role;
+
+        for (root_lang, expected_logical, expect_shaped_visual) in [
+            (None, "Copy", false),
+            (Some("en"), "Copy", false),
+            (Some("ar"), "نسخ", true),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+
+            let label_text = LocalizedText::shaped("تطبيق التعديلات");
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+            let mut target_center = egui::Pos2::ZERO;
+
+            // Frame 1: render label and locate its center
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    if let Some(lang) = root_lang {
+                        set_root_language(ctx, lang);
+                    }
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = localized_label(ui, &label_text);
+                        target_center = resp.rect.center();
+                    });
+                },
+            );
+
+            // Frame 2 & 3: right-click press + release to open context menu
+            for pressed in [true, false] {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![
+                            egui::Event::PointerMoved(target_center),
+                            egui::Event::PointerButton {
+                                pos: target_center,
+                                button: egui::PointerButton::Secondary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        if let Some(lang) = root_lang {
+                            set_root_language(ctx, lang);
+                        }
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            localized_label(ui, &label_text);
+                        });
+                    },
+                );
+            }
+
+            // Frame 4: inspect open context menu
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    if let Some(lang) = root_lang {
+                        set_root_language(ctx, lang);
+                    }
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        localized_label(ui, &label_text);
+                    });
+                },
+            );
+
+            let expected_visual = if expect_shaped_visual {
+                LocalizedText::shaped(expected_logical).visual().to_owned()
+            } else {
+                expected_logical.to_owned()
+            };
+
+            let mut menu_btn_center = None;
+            fn find_shape(shape: &egui::Shape, needle: &str, out: &mut Option<egui::Pos2>) {
+                match shape {
+                    egui::Shape::Text(ts) if ts.galley.text() == needle => {
+                        *out = Some(ts.visual_bounding_rect().center());
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            find_shape(s, needle, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for clipped in &out.shapes {
+                find_shape(&clipped.shape, &expected_visual, &mut menu_btn_center);
+            }
+            let btn_pos = menu_btn_center.unwrap_or_else(|| {
+                panic!(
+                    "Context menu Copy button {:?} not rendered for root_lang={:?}",
+                    expected_visual, root_lang
+                )
+            });
+
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit update must be emitted");
+            let (_, copy_node) = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Button && n.name() == Some(expected_logical))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "AccessKit Copy button with logical name {:?} not found for root_lang={:?}",
+                        expected_logical, root_lang
+                    )
+                });
+            assert!(!contains_presentation_forms(
+                copy_node.name().unwrap_or_default()
+            ));
+
+            // Click the Copy button and verify logical text is copied
+            let mut copied = String::new();
+            for pressed in [true, false] {
+                let click_out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![
+                            egui::Event::PointerMoved(btn_pos),
+                            egui::Event::PointerButton {
+                                pos: btn_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        if let Some(lang) = root_lang {
+                            set_root_language(ctx, lang);
+                        }
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            localized_label(ui, &label_text);
+                        });
+                    },
+                );
+                if !click_out.platform_output.copied_text.is_empty() {
+                    copied = click_out.platform_output.copied_text;
+                }
+            }
+            assert_eq!(copied, label_text.logical());
+            assert!(!contains_presentation_forms(&copied));
         }
     }
 
@@ -1142,6 +1409,57 @@ mod tests {
                 .intersects(badge_shape.visual_bounding_rect().shrink(1.0)),
             "Wrapped badge must not overlap controls on the preceding row"
         );
+    }
+
+    #[test]
+    fn test_lazy_checkbox_description_skips_builder_when_accesskit_disabled() {
+        use std::cell::Cell;
+
+        let ctx = egui::Context::default();
+        let text = LocalizedText::shaped("تعطيل القياس عن بُعد");
+        let mut checked = false;
+        let called = Cell::new(false);
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                localized_checkbox_with_lazy_description(ui, true, &mut checked, &text, || {
+                    called.set(true);
+                    "Should not be called".to_owned()
+                });
+            });
+        });
+        assert!(
+            !called.get(),
+            "build_description must not run when AccessKit is disabled"
+        );
+
+        ctx.enable_accesskit();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                localized_checkbox_with_lazy_description(ui, true, &mut checked, &text, || {
+                    called.set(true);
+                    "[آمن] — وصف منطقي".to_owned()
+                });
+            });
+        });
+        assert!(
+            called.get(),
+            "build_description must run when AccessKit is enabled"
+        );
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update must be emitted");
+        let cb_node = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::CheckBox)
+            .map(|(_, n)| n)
+            .expect("Checkbox node must exist");
+        assert_eq!(cb_node.description(), Some("[آمن] — وصف منطقي"));
+        assert!(!contains_presentation_forms(
+            cb_node.description().unwrap_or_default()
+        ));
     }
 
     #[test]
