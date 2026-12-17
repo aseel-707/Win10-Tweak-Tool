@@ -8067,7 +8067,17 @@ impl TweakToolApp {
                             ui.add_space(6.0);
                         }
 
-                        if snap.options.is_empty() {
+                        if snap.has_pending_ownerless {
+                            let ownerless_notice = raw_text(
+                                lang,
+                                "تحتوي هذه اللقطة على تغييرات لا تُستعاد إلا باسترجاعها بالكامل.",
+                                "This snapshot contains changes that can only be restored together.",
+                            );
+                            localized_wrapped_label_styled(ui, ownerless_notice, |rt| {
+                                rt.color(palette.text_muted)
+                            });
+                        }
+                        if snap.options.is_empty() && !snap.has_pending_ownerless {
                             let no_opts = raw_text(
                                 lang,
                                 "لا توجد تعديلات مسجلة داخل هذه اللقطة.",
@@ -8158,10 +8168,7 @@ impl TweakToolApp {
                         snap.pending_keys.iter().filter(|k| checked_keys.contains(*k)).count();
                     let can_restore_selected =
                         can_mutate && snap.supports_selective_restore() && checked_count > 0;
-                    let can_restore_full = can_mutate
-                        && !snap.is_corrupt()
-                        && (!snap.pending_keys.is_empty()
-                            || (snap.version == Some(2) && snap.status != "Restored"));
+                    let can_restore_full = can_mutate && snap.can_restore_full();
 
                     layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         let restore_sel_text = tr_text_lazy(
@@ -12923,6 +12930,7 @@ mod tests {
             options: vec!["timerres".to_string(), "gamemode".to_string()],
             restored_keys: vec!["gamemode".to_string()],
             pending_keys: vec!["timerres".to_string()],
+            has_pending_ownerless: false,
             error: None,
         };
         let snap_corrupt = SnapshotSummary {
@@ -12934,6 +12942,7 @@ mod tests {
             options: Vec::new(),
             restored_keys: Vec::new(),
             pending_keys: Vec::new(),
+            has_pending_ownerless: false,
             error: Some("expected value at line 1 column 1".to_string()),
         };
 
@@ -12993,6 +13002,7 @@ mod tests {
                 options: vec!["timerres".to_string(), "gamemode".to_string()],
                 restored_keys: vec!["gamemode".to_string()],
                 pending_keys: vec!["timerres".to_string()],
+                has_pending_ownerless: false,
                 error: None,
             },
             SnapshotSummary {
@@ -13004,6 +13014,7 @@ mod tests {
                 options: vec!["telemetry".to_string()],
                 restored_keys: Vec::new(),
                 pending_keys: vec!["telemetry".to_string()],
+                has_pending_ownerless: false,
                 error: None,
             },
             SnapshotSummary {
@@ -13015,6 +13026,7 @@ mod tests {
                 options: Vec::new(),
                 restored_keys: Vec::new(),
                 pending_keys: Vec::new(),
+                has_pending_ownerless: false,
                 error: Some("invalid json".to_string()),
             },
         ]);
@@ -15383,6 +15395,7 @@ mod tests {
             options: vec!["telemetry".to_string()],
             restored_keys: Vec::new(),
             pending_keys: vec!["telemetry".to_string()],
+            has_pending_ownerless: false,
             error: None,
         };
 

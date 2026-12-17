@@ -816,6 +816,62 @@ fn abort_snapshot_guard_releases_lock_and_preserves_wal_for_restore() {
 }
 
 #[test]
+fn snapshot_list_distinguishes_ownerless_full_restore_from_an_empty_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let snaps = journal.snapshot_dir();
+    let original = tmp.path().join("fixture.lnk");
+    let moved = tmp.path().join("fixture.lnk.disabled");
+    let mut snapshot = win_tweak_core::models::Snapshot {
+        version: 3,
+        status: "Completed".to_string(),
+        ..Default::default()
+    };
+    snapshot.file_moves.insert(
+        original.to_string_lossy().into_owned(),
+        win_tweak_core::models::FileMoveSnapshotEntry {
+            source: original.to_string_lossy().into_owned(),
+            destination: moved.to_string_lossy().into_owned(),
+            owners: Vec::new(),
+        },
+    );
+    let save = |name, value: &win_tweak_core::models::Snapshot| {
+        std::fs::write(snaps.join(name), serde_json::to_vec(value).unwrap()).unwrap();
+    };
+    save("snapshot_000_pending.json", &snapshot);
+    snapshot.status = "PartiallyRestored".to_string();
+    snapshot.ownerless_reversible_restored = true;
+    save("snapshot_005_durable_marker.json", &snapshot);
+    snapshot.ownerless_reversible_restored = false;
+    snapshot.status = "Restored".to_string();
+    save("snapshot_001_restored.json", &snapshot);
+    snapshot.status = "Completed".to_string();
+    snapshot.file_moves.clear();
+    save("snapshot_002_empty.json", &snapshot);
+    std::fs::write(snaps.join("snapshot_003_corrupt.json"), b"{ broken").unwrap();
+    snapshot.appx.insert(
+        "fixture".to_string(),
+        win_tweak_core::models::AppxSnapshotEntry {
+            package_name: "fixture".to_string(),
+            package_family_name: "fixture".to_string(),
+            is_provisioned: true,
+            manifest_path: None,
+            owners: Vec::new(),
+        },
+    );
+    save("snapshot_004_provisioned.json", &snapshot);
+
+    let list = journal.list_snapshots().unwrap();
+    assert_eq!(list.len(), 6);
+    assert!(list.iter().all(|entry| entry.pending_keys.is_empty()));
+    for entry in list {
+        let expected = entry.filename == "snapshot_000_pending.json";
+        assert_eq!(entry.has_pending_ownerless, expected);
+        assert_eq!(entry.can_restore_full(), expected);
+    }
+}
+
+#[test]
 fn selective_restore_leaves_ownerless_baseline_pending_for_full_revert() {
     use win_tweak_core::journal::SnapshotAbortGuard;
 
