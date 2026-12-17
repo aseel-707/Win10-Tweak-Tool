@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
@@ -120,7 +121,7 @@ mod tests {
         assert!(stopped);
         assert!(
             elapsed < Duration::from_secs(1),
-            "expected prompt Condvar wakeup, got {:?}",
+            "expected prompt wakeup, got {:?}",
             elapsed
         );
     }
@@ -142,9 +143,29 @@ mod tests {
         assert!(stopped);
         assert!(
             elapsed < Duration::from_secs(1),
-            "expected prompt non-blocking Condvar wakeup, got {:?}",
+            "expected prompt non-blocking wakeup, got {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn stop_signal_retains_wake_before_worker_waits() {
+        let signal = DaemonStopSignal::new();
+        let receiver = signal.wake_rx.lock().unwrap();
+        // The worker owns the wait state but has not yet entered its wait.
+        assert!(!signal.is_stopped());
+        signal.request_stop_nonblocking();
+        assert_eq!(receiver.try_recv(), Ok(()));
+        assert!(signal.is_stopped());
+        drop(receiver);
+
+        signal.request_stop_nonblocking();
+        signal.reset();
+        assert_eq!(
+            signal.wake_rx.lock().unwrap().try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        assert!(!signal.wait_timeout(Duration::from_millis(1)));
     }
 
     #[test]
@@ -352,13 +373,22 @@ pub enum DaemonEvent {
     },
 }
 
-/// Shared stop signal backed by an `AtomicBool`, `Mutex`, and `Condvar` so sleeping
-/// daemon threads block for the full poll interval and wake immediately on stop.
-#[derive(Default)]
+/// Stop flag and a one-slot wake channel for each daemon worker.
 pub struct DaemonStopSignal {
     stopped: AtomicBool,
-    lock: Mutex<bool>,
-    condvar: Condvar,
+    wake_tx: SyncSender<()>,
+    wake_rx: Mutex<Receiver<()>>,
+}
+
+impl Default for DaemonStopSignal {
+    fn default() -> Self {
+        let (wake_tx, wake_rx) = sync_channel(1);
+        Self {
+            stopped: AtomicBool::new(false),
+            wake_tx,
+            wake_rx: Mutex::new(wake_rx),
+        }
+    }
 }
 
 impl DaemonStopSignal {
@@ -371,53 +401,38 @@ impl DaemonStopSignal {
     }
 
     pub fn request_stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        let mut guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = true;
-        self.condvar.notify_all();
+        self.request_stop_nonblocking();
     }
 
-    /// Non-blocking stop request safe for OS console control handler threads.
+    /// Non-blocking stop request for OS console control handler threads.
     pub fn request_stop_nonblocking(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.lock.try_lock() {
-            *guard = true;
-        }
-        self.condvar.notify_all();
+        self.stopped.store(true, Ordering::Release);
+        // A queued wake survives a stop between the worker's flag check and
+        // entering its wait. If the slot is full, a wake is already pending.
+        let _ = self.wake_tx.try_send(());
     }
 
+    /// Reset before starting the worker, never while it is waiting.
     pub fn reset(&self) {
-        let mut guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = false;
-        self.stopped.store(false, Ordering::SeqCst);
+        let receiver = self.wake_rx.lock().unwrap_or_else(|p| p.into_inner());
+        self.stopped.store(false, Ordering::Release);
+        let _ = receiver.try_recv();
     }
 
-    /// Blocks up to `timeout` waiting for a stop signal. Returns `true` if stop was requested.
+    /// Blocks up to `timeout` waiting for stop. Each signal has one daemon waiter.
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
-        if self.is_stopped() {
-            return true;
-        }
-        if timeout.is_zero() {
+        if self.is_stopped() || timeout.is_zero() {
             return self.is_stopped();
         }
-        let deadline = Instant::now() + timeout;
-        let mut guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        while !*guard && !self.stopped.load(Ordering::SeqCst) {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let (next_guard, wait_res) = self
-                .condvar
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(|p| p.into_inner());
-            guard = next_guard;
-            if wait_res.timed_out() {
+        let receiver = self.wake_rx.lock().unwrap_or_else(|p| p.into_inner());
+        let start = Instant::now();
+        while !self.is_stopped() {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() || receiver.recv_timeout(remaining).is_err() {
                 break;
             }
         }
-        *guard || self.stopped.load(Ordering::SeqCst)
+        self.is_stopped()
     }
 }
 
@@ -1052,7 +1067,7 @@ pub fn install_ctrl_c_signal_handler(stop_signal: Arc<DaemonStopSignal>) -> bool
     install_ctrl_c_target(CtrlCStopTarget::Signal(stop_signal))
 }
 
-/// Runs background auto-boost loop until `stop_signal` is triggered, blocking on a `Condvar`
+/// Runs background auto-boost loop until `stop_signal` is triggered, waiting on its wake channel
 /// for the full poll interval between cycles.
 pub fn run_auto_boost_daemon_with_signal(
     config: DaemonConfig,
