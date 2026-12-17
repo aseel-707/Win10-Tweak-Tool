@@ -2876,16 +2876,7 @@ impl Journal {
 
         // Mark restored keys
         let candidate_keys = if keys.is_empty() {
-            if snapshot.version == 3 {
-                snapshot
-                    .options
-                    .iter()
-                    .filter(|k| snapshot.key_has_captured_entries(k))
-                    .cloned()
-                    .collect()
-            } else {
-                snapshot.options.clone()
-            }
+            snapshot.options.clone()
         } else {
             keys.iter()
                 .filter(|k| snapshot.options.contains(k))
@@ -3086,7 +3077,6 @@ impl Journal {
             }
 
             let restore_keys: &[String] = if keys.is_empty() { &[] } else { &selected };
-            let before_restored_len = snap.restored_keys.len();
             let dry_run_expected_restored = if self.is_dry_run() && keys.is_empty() {
                 let provisioned_owners = pending_provisioned_owner_keys(&snap);
                 selected
@@ -3107,10 +3097,10 @@ impl Journal {
             let newly_restored = if self.is_dry_run() {
                 dry_run_expected_restored
             } else {
-                updated_snap
-                    .restored_keys
-                    .len()
-                    .saturating_sub(before_restored_len)
+                selected
+                    .iter()
+                    .filter(|k| updated_snap.restored_keys.contains(k))
+                    .count()
             };
             if updated_snap.status != "Restored"
                 && (updated_snap.version != 3 || snapshot_has_unrestored_baseline(&updated_snap))
