@@ -5416,14 +5416,15 @@ impl TweakToolApp {
                             &filter_hint,
                             search_w,
                         );
-                        if !state.filter_query.is_empty() {
-                            let clear_lbl = LocalizedText::new(
-                                "✖",
+                        if !state.filter_query.is_empty()
+                            && vector_close_button(
+                                ui,
                                 raw_text(lang, "مسح التصفية", "Clear filter"),
-                            );
-                            if localized_icon_button(ui, &clear_lbl).clicked() {
-                                state.filter_query.clear();
-                            }
+                                palette.text_muted,
+                            )
+                            .clicked()
+                        {
+                            state.filter_query.clear();
                         }
                     });
 

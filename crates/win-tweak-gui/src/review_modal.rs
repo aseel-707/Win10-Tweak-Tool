@@ -11,12 +11,14 @@ use crate::a11y;
 use crate::bidi::LocalizedText;
 use crate::icons::{inline_icon, VectorIcon};
 use crate::layout;
-use crate::modal_shell::{ModalFocusController, ModalKind, ModalShell, ModalShellConfig, ModalSize};
+use crate::modal_shell::{
+    ModalFocusController, ModalKind, ModalShell, ModalShellConfig, ModalSize,
+};
 use crate::widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_colored_label, localized_label_styled, localized_label_with_icon_styled,
-    localized_labeled_text_edit_singleline, localized_strong, localized_tab, localized_wrapped_label,
-    localized_wrapped_label_styled,
+    localized_labeled_text_edit_singleline, localized_strong, localized_tab,
+    localized_wrapped_label, localized_wrapped_label_styled,
 };
 use crate::{raw_text, tr_text, tr_text_lazy, AppLang, AppTheme, ThemePalette};
 
@@ -1640,8 +1642,7 @@ fn render_action_confirm_window(
             ui.separator();
 
             // Footer
-            let can_confirm =
-                is_admin && !is_busy && (!requires_winget || state.winget_available);
+            let can_confirm = is_admin && !is_busy && (!requires_winget || state.winget_available);
             let confirm_label = match &state.action {
                 PendingConfirmAction::RestoreAllDefaults
                 | PendingConfirmAction::RestoreSnapshotSelected { .. }
@@ -1669,16 +1670,10 @@ fn render_action_confirm_window(
                             )
                             .fill(palette.warn_btn_fill);
                             let r = ui.add(btn);
-                            a11y::set_accessible_name(
-                                ui.ctx(),
-                                r.id,
-                                confirm_label.logical(),
-                            );
+                            a11y::set_accessible_name(ui.ctx(), r.id, confirm_label.logical());
                             r
                         } else {
-                            localized_button_styled(ui, &confirm_label, false, |rt| {
-                                rt.strong()
-                            })
+                            localized_button_styled(ui, &confirm_label, false, |rt| rt.strong())
                         };
                         if confirm_resp.clicked() && can_confirm {
                             action = ModalAction::ConfirmAction(state.action.clone());
