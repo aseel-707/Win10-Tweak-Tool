@@ -9,6 +9,7 @@ use win_tweak_core::plan::{PlanItem, TweakPlan};
 
 use crate::a11y;
 use crate::bidi::LocalizedText;
+use crate::layout;
 use crate::widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_colored_label, localized_label_styled, localized_strong, localized_tab,
@@ -340,6 +341,7 @@ pub(crate) fn render_pending_restart_banner(
                 .rounding(egui::Rounding::same(8.0))
                 .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                 .show(ui, |ui| {
+                    let rtl = lang.is_rtl();
                     let avail_w = ui.available_width();
                     let is_narrow = avail_w < 540.0;
                     let heading_ar = format!(
@@ -360,7 +362,7 @@ pub(crate) fn render_pending_restart_banner(
                             rt.strong().color(palette.warn_text)
                         });
                         ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             if localized_button(ui, &dismiss_label).clicked() {
                                 dismiss_clicked = true;
                             }
@@ -369,19 +371,16 @@ pub(crate) fn render_pending_restart_banner(
                         let heading_max_chars = ((avail_w - 110.0) / 9.5).max(24.0) as usize;
                         let heading =
                             tr_text_wrapped(lang, &heading_ar, &heading_en, heading_max_chars);
-                        ui.horizontal(|ui| {
+                        layout::horizontal_dir(ui, rtl, |ui| {
                             localized_label_styled(ui, &heading, true, |rt| {
                                 rt.strong().color(palette.warn_text)
                             });
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if localized_button(ui, &dismiss_label).clicked() {
-                                        dismiss_clicked = true;
-                                    }
-                                },
-                            );
+                            layout::trailing_controls_row(ui, rtl, |ui| {
+                                if localized_button(ui, &dismiss_label).clicked() {
+                                    dismiss_clicked = true;
+                                }
+                            });
                         });
                     }
 
@@ -500,11 +499,12 @@ fn render_plan_review_window(
                 dialog_name,
                 |ui| {
                     // ---- Modal Header ----
+                    let rtl = lang.is_rtl();
                     egui::Frame::none()
                         .fill(palette.header_fill)
                         .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            layout::horizontal_dir(ui, rtl, |ui| {
                                 let count = state.selected_keys.len();
                                 let title_size = if is_compact_modal { 15.0 } else { 17.0 };
                                 let title_max_w = (modal_width - pad_x * 2.0 - 44.0).max(120.0);
@@ -535,18 +535,15 @@ fn render_plan_review_window(
                                     },
                                 );
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let close_btn = LocalizedText::new(
-                                            "✖",
-                                            raw_text(lang, "إغلاق النافذة", "Close modal"),
-                                        );
-                                        if localized_button(ui, &close_btn).clicked() {
-                                            action = ModalAction::Close;
-                                        }
-                                    },
-                                );
+                                layout::trailing_controls_row(ui, rtl, |ui| {
+                                    let close_btn = LocalizedText::new(
+                                        "✖",
+                                        raw_text(lang, "إغلاق النافذة", "Close modal"),
+                                    );
+                                    if localized_button(ui, &close_btn).clicked() {
+                                        action = ModalAction::Close;
+                                    }
+                                });
                             });
                         });
 
@@ -642,7 +639,7 @@ fn render_plan_review_window(
                                         tablist_name,
                                         |ui| {
                                             sub_card_frame(palette).show(ui, |ui| {
-                                                ui.horizontal_wrapped(|ui| {
+                                                layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                                                     let adv_tab_label = tr_text_lazy(
                                                         lang,
                                                         || {
@@ -792,7 +789,7 @@ fn render_plan_review_window(
                                     &rp_label,
                                 );
                                 ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
+                                layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                                     if localized_button(ui, &cancel_label).clicked() {
                                         action = ModalAction::Close;
                                     }
@@ -804,7 +801,7 @@ fn render_plan_review_window(
                                     }
                                 });
                             } else {
-                                ui.horizontal_wrapped(|ui| {
+                                layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                                     localized_checkbox_enabled(
                                         ui,
                                         is_admin && !is_busy && !state.loading,
@@ -812,21 +809,17 @@ fn render_plan_review_window(
                                         &rp_label,
                                     );
 
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if render_confirm_btn(ui).clicked() && can_confirm {
-                                                action = ModalAction::ConfirmApply {
-                                                    keys: state.selected_keys.clone(),
-                                                    create_restore_point: state
-                                                        .create_restore_point,
-                                                };
-                                            }
-                                            if localized_button(ui, &cancel_label).clicked() {
-                                                action = ModalAction::Close;
-                                            }
-                                        },
-                                    );
+                                    layout::trailing_controls_row(ui, rtl, |ui| {
+                                        if render_confirm_btn(ui).clicked() && can_confirm {
+                                            action = ModalAction::ConfirmApply {
+                                                keys: state.selected_keys.clone(),
+                                                create_restore_point: state.create_restore_point,
+                                            };
+                                        }
+                                        if localized_button(ui, &cancel_label).clicked() {
+                                            action = ModalAction::Close;
+                                        }
+                                    });
                                 });
                             }
 
@@ -1079,6 +1072,7 @@ fn render_diffs_tab(
     let search_w = (avail_w - 24.0).clamp(120.0, 260.0);
 
     // Filter row: checkbox + search bar
+    let rtl = lang.is_rtl();
     let changed_only_lbl = tr_text(lang, "إظهار القيم المتغيرة فقط", "Show changed values only");
     let search_hint = tr_text(
         lang,
@@ -1090,10 +1084,10 @@ fn render_diffs_tab(
         ui.add_space(4.0);
         localized_text_edit_singleline(ui, diff_search, &search_hint, search_w);
     } else {
-        ui.horizontal_wrapped(|ui| {
+        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
             localized_checkbox(ui, show_changed_only, &changed_only_lbl);
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            layout::trailing_controls_row(ui, rtl, |ui| {
                 localized_text_edit_singleline(ui, diff_search, &search_hint, search_w);
             });
         });
@@ -1337,7 +1331,7 @@ fn render_diffs_tab(
                 "PowerShell & Service Tasks",
             );
             if ui.available_width() < 520.0 {
-                ui.horizontal_wrapped(|ui| {
+                layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                     if localized_button(ui, &ops_header).clicked() {
                         *ops_expanded = !*ops_expanded;
                     }
@@ -1346,11 +1340,11 @@ fn render_diffs_tab(
                     });
                 });
             } else {
-                ui.horizontal(|ui| {
+                layout::horizontal_dir(ui, rtl, |ui| {
                     if localized_button(ui, &ops_header).clicked() {
                         *ops_expanded = !*ops_expanded;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    layout::trailing_controls_row(ui, rtl, |ui| {
                         localized_label_styled(ui, &subtitle, false, |rt| {
                             rt.size(11.5).color(palette.muted_text)
                         });
@@ -1433,11 +1427,12 @@ fn render_restore_confirm_window(
                 dialog_name,
                 |ui| {
                     // Header
+                    let rtl = lang.is_rtl();
                     egui::Frame::none()
                         .fill(palette.header_fill)
                         .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            layout::horizontal_dir(ui, rtl, |ui| {
                                 let title_size = if is_compact_modal { 14.5 } else { 16.5 };
                                 let title_max_w = (modal_width - pad_x * 2.0 - 44.0).max(120.0);
                                 let title_max_chars =
@@ -1461,18 +1456,15 @@ fn render_restore_confirm_window(
                                     },
                                 );
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let close_btn = LocalizedText::new(
-                                            "✖",
-                                            raw_text(lang, "إغلاق النافذة", "Close modal"),
-                                        );
-                                        if localized_button(ui, &close_btn).clicked() {
-                                            action = ModalAction::Close;
-                                        }
-                                    },
-                                );
+                                layout::trailing_controls_row(ui, rtl, |ui| {
+                                    let close_btn = LocalizedText::new(
+                                        "✖",
+                                        raw_text(lang, "إغلاق النافذة", "Close modal"),
+                                    );
+                                    if localized_button(ui, &close_btn).clicked() {
+                                        action = ModalAction::Close;
+                                    }
+                                });
                             });
                         });
 
@@ -1574,7 +1566,7 @@ fn render_restore_confirm_window(
                         .fill(palette.header_fill)
                         .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                         .show(ui, |ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            layout::trailing_controls_row(ui, rtl, |ui| {
                                 let confirm_label =
                                     tr_text(lang, "تأكيد والاسترجاع", "Confirm & Restore");
                                 let confirm_resp = if can_restore {
