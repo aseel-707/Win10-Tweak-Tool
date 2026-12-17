@@ -3682,10 +3682,25 @@ impl TweakToolApp {
                 && self.snapshots.is_none())
     }
 
-    pub fn render_ui(&mut self, ctx: &egui::Context) {
-        const TELEMETRY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
-        const SPINNER_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+    const TELEMETRY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 
+    fn periodic_repaint_delay(
+        minimized: bool,
+        focused: bool,
+        has_spinner: bool,
+    ) -> Option<std::time::Duration> {
+        if minimized {
+            None
+        } else if has_spinner {
+            Some(std::time::Duration::from_millis(50))
+        } else if focused {
+            Some(Self::TELEMETRY_REFRESH_INTERVAL)
+        } else {
+            None
+        }
+    }
+
+    pub fn render_ui(&mut self, ctx: &egui::Context) {
         self.poll_worker_results(Some(ctx));
         self.apply_theme(ctx);
         set_root_language(ctx, self.lang.bcp47_code());
@@ -3701,7 +3716,7 @@ impl TweakToolApp {
         if !is_minimized
             && (just_restored_or_focused
                 || (is_focused
-                    && self.last_telemetry_refresh.elapsed() >= TELEMETRY_REFRESH_INTERVAL))
+                    && self.last_telemetry_refresh.elapsed() >= Self::TELEMETRY_REFRESH_INTERVAL))
         {
             self.refresh_telemetry(just_restored_or_focused);
         }
@@ -4448,12 +4463,12 @@ impl TweakToolApp {
             && self.search_query.trim().is_empty();
         self.daemon.set_gaming_panel_visible(gaming_panel_visible);
 
-        if !is_minimized {
-            if self.has_visible_spinner() {
-                ctx.request_repaint_after(SPINNER_REPAINT_INTERVAL);
-            } else if is_focused {
-                ctx.request_repaint_after(TELEMETRY_REFRESH_INTERVAL);
-            }
+        if let Some(delay) = Self::periodic_repaint_delay(
+            is_minimized,
+            is_focused,
+            !is_minimized && self.has_visible_spinner(),
+        ) {
+            ctx.request_repaint_after(delay);
         }
     }
 
@@ -12409,6 +12424,51 @@ mod tests {
         app.active_tab = ActiveTab::Security;
     }
 
+    fn sample_settled_viewport(
+        ctx: &egui::Context,
+        app: &mut TweakToolApp,
+        time: f64,
+        minimized: bool,
+        focused: bool,
+    ) -> egui::FullOutput {
+        let mut out = ctx.run(viewport_raw_input(time, Some(minimized), Some(focused)), |ctx| {
+            app.render_ui(ctx);
+        });
+        // egui may owe an immediate pass after input or an animation. Do not
+        // mistake it for a periodic timer; fail the caller if it never settles.
+        for step in 1..=5 {
+            if out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                != std::time::Duration::ZERO
+            {
+                break;
+            }
+            out = ctx.run(
+                viewport_raw_input(time + 0.01 * f64::from(step), Some(minimized), Some(focused)),
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn test_periodic_repaint_policy_is_independent_of_egui_carry_over() {
+        let delay = TweakToolApp::periodic_repaint_delay;
+        for focused in [false, true] {
+            for spinner in [false, true] {
+                assert_eq!(delay(true, focused, spinner), None);
+            }
+        }
+        assert_eq!(delay(false, false, false), None);
+        assert_eq!(
+            delay(false, false, true),
+            Some(std::time::Duration::from_millis(50))
+        );
+        assert_eq!(
+            delay(false, true, false),
+            Some(std::time::Duration::from_secs(3))
+        );
+    }
+
     #[test]
     fn test_render_ui_gates_telemetry_and_repaints_by_viewport_visibility() {
         let ctx = egui::Context::default();
@@ -12426,9 +12486,7 @@ mod tests {
         }
 
         // 1. Focused & visible: schedules 3s periodic repaint
-        let out_focused = ctx.run(viewport_raw_input(10.0, Some(false), Some(true)), |ctx| {
-            app.render_ui(ctx);
-        });
+        let out_focused = sample_settled_viewport(&ctx, &mut app, 10.0, false, true);
         let delay_focused = out_focused
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -12450,11 +12508,7 @@ mod tests {
             app.render_ui(ctx);
         });
         assert_eq!(app.last_telemetry_refresh, stale_ts);
-        // egui can carry one immediate repaint from the previous pass.
-        // Check the first steady minimized pass for newly scheduled timers.
-        let out_min = ctx.run(viewport_raw_input(11.1, Some(true), Some(false)), |ctx| {
-            app.render_ui(ctx);
-        });
+        let out_min = sample_settled_viewport(&ctx, &mut app, 11.1, true, false);
         let delay_min = out_min
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -12492,9 +12546,7 @@ mod tests {
             app.render_ui(ctx);
         });
         assert_eq!(app.last_telemetry_refresh, stale_unfocused);
-        let out_unfocused = ctx.run(viewport_raw_input(13.1, Some(false), Some(false)), |ctx| {
-            app.render_ui(ctx);
-        });
+        let out_unfocused = sample_settled_viewport(&ctx, &mut app, 13.1, false, false);
         let delay_unfocused = out_unfocused
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -12510,9 +12562,12 @@ mod tests {
 
         // 5. Regaining focus: immediately refreshes telemetry and resumes 3s timer
         app.timer_info = None;
-        let out_refocused = ctx.run(viewport_raw_input(14.0, Some(false), Some(true)), |ctx| {
+        let _ = ctx.run(viewport_raw_input(14.0, Some(false), Some(true)), |ctx| {
             app.render_ui(ctx);
         });
+        assert!(app.last_telemetry_refresh > stale_unfocused);
+        assert!(app.timer_info.is_some());
+        let out_refocused = sample_settled_viewport(&ctx, &mut app, 14.1, false, true);
         let delay_refocused = out_refocused
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -12552,9 +12607,7 @@ mod tests {
         app.startup_loading = true;
         app.daemon_stopping = true;
         assert!(!app.has_visible_spinner());
-        let out_non_spinner = ctx.run(viewport_raw_input(10.0, Some(false), Some(true)), |ctx| {
-            app.render_ui(ctx);
-        });
+        let out_non_spinner = sample_settled_viewport(&ctx, &mut app, 10.0, false, true);
         let delay_non_spinner = out_non_spinner
             .viewport_output
             .get(&egui::ViewportId::ROOT)
