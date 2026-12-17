@@ -551,11 +551,11 @@ fn push_wrapped_line(buf: &mut String, has_lines: &mut bool, line: &str) {
     *has_lines = true;
 }
 
-fn split_oversized_token<'a>(
-    token: &'a str,
+fn split_oversized_token(
+    token: &str,
     mut fits: impl FnMut(&str) -> bool,
     mut emit: impl FnMut(&str),
-) -> &'a str {
+) -> &str {
     use unicode_segmentation::UnicodeSegmentation as _;
 
     let mut start = 0;
@@ -931,11 +931,8 @@ mod tests {
             let wrapped = shape_arabic_wrapped_for_fonts(&raw, fonts, &font_id, 120.0);
             assert!(wrapped.lines().count() > 1);
             for line in wrapped.lines() {
-                let galley = fonts.layout_no_wrap(
-                    line.to_owned(),
-                    font_id.clone(),
-                    egui::Color32::WHITE,
-                );
+                let galley =
+                    fonts.layout_no_wrap(line.to_owned(), font_id.clone(), egui::Color32::WHITE);
                 assert!(galley.size().x <= 121.0);
             }
         });
