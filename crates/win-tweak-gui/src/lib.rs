@@ -4471,7 +4471,7 @@ impl TweakToolApp {
                                             |ui| {
                                                 localized_wrapped_label_styled(
                                                     ui,
-                                                    &tooltip_logical,
+                                                    &tooltip(),
                                                     |rt| rt,
                                                 );
                                             },
