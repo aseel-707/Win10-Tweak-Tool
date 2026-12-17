@@ -305,6 +305,14 @@ pub fn parse_system_start_options(options: &str) -> (bool, bool) {
 
 /// Audits system configuration against leading esports Anti-Cheat engines
 pub fn audit_anticheat_compliance() -> AntiCheatComplianceReport {
+    audit_anticheat_compliance_with_bcd(&crate::bcd::SharedBcdSnapshot::new())
+}
+
+/// Audits system configuration using a shared `bcdedit.exe /enum {current}` snapshot
+/// so elevated startup avoids running `bcdedit.exe` twice across worker threads.
+pub fn audit_anticheat_compliance_with_bcd(
+    bcd_snapshot: &crate::bcd::SharedBcdSnapshot,
+) -> AntiCheatComplianceReport {
     let target_anticheats = vec![
         "Riot Vanguard (VALORANT / LoL)".to_string(),
         "Easy Anti-Cheat (Fortnite / Apex Legends)".to_string(),
@@ -402,48 +410,41 @@ pub fn audit_anticheat_compliance() -> AntiCheatComplianceReport {
 
     // Tertiary: BCD current entry (catches pending-reboot changes when elevated)
     if (!testsigning_active || !dse_disabled) && crate::is_elevated() {
-        if let Ok(bcdedit) = crate::get_system32_exe("bcdedit.exe") {
-            if let Ok(out) = std::process::Command::new(bcdedit)
-                .args(["/enum", "{current}"])
-                .output()
-            {
-                if out.status.success() {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    for line in text.lines() {
-                        let trimmed = line.trim();
-                        let Some(ws_idx) = trimmed.find(char::is_whitespace) else {
-                            continue;
-                        };
-                        let key = &trimmed[..ws_idx];
-                        let is_ts = key.eq_ignore_ascii_case("testsigning");
-                        let is_dse = !is_ts
-                            && (key.eq_ignore_ascii_case("nointegritychecks")
-                                || key.eq_ignore_ascii_case("disable_integrity_checks"));
-                        if !is_ts && !is_dse {
-                            continue;
-                        }
-                        let val_trimmed = trimmed[ws_idx..].trim();
-                        let is_affirmative = val_trimmed.eq_ignore_ascii_case("yes")
-                            || val_trimmed.eq_ignore_ascii_case("on")
-                            || val_trimmed == "1"
-                            || val_trimmed.eq_ignore_ascii_case("true")
-                            || val_trimmed == "نعم"
-                            || val_trimmed.eq_ignore_ascii_case("ja")
-                            || val_trimmed.eq_ignore_ascii_case("oui")
-                            || val_trimmed.eq_ignore_ascii_case("sí")
-                            || val_trimmed.eq_ignore_ascii_case("si")
-                            || val_trimmed.eq_ignore_ascii_case("sim")
-                            || val_trimmed.eq_ignore_ascii_case("да");
+        if let crate::bcd::BcdSnapshotOutcome::Ok(snapshot) = bcd_snapshot.get_or_query() {
+            let text = snapshot.raw_stdout();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                let Some(ws_idx) = trimmed.find(char::is_whitespace) else {
+                    continue;
+                };
+                let key = &trimmed[..ws_idx];
+                let is_ts = key.eq_ignore_ascii_case("testsigning");
+                let is_dse = !is_ts
+                    && (key.eq_ignore_ascii_case("nointegritychecks")
+                        || key.eq_ignore_ascii_case("disable_integrity_checks"));
+                if !is_ts && !is_dse {
+                    continue;
+                }
+                let val_trimmed = trimmed[ws_idx..].trim();
+                let is_affirmative = val_trimmed.eq_ignore_ascii_case("yes")
+                    || val_trimmed.eq_ignore_ascii_case("on")
+                    || val_trimmed == "1"
+                    || val_trimmed.eq_ignore_ascii_case("true")
+                    || val_trimmed == "نعم"
+                    || val_trimmed.eq_ignore_ascii_case("ja")
+                    || val_trimmed.eq_ignore_ascii_case("oui")
+                    || val_trimmed.eq_ignore_ascii_case("sí")
+                    || val_trimmed.eq_ignore_ascii_case("si")
+                    || val_trimmed.eq_ignore_ascii_case("sim")
+                    || val_trimmed.eq_ignore_ascii_case("да");
 
-                        if is_ts && is_affirmative {
-                            testsigning_active = true;
-                        } else if is_dse && is_affirmative {
-                            dse_disabled = true;
-                        }
-                        if testsigning_active && dse_disabled {
-                            break;
-                        }
-                    }
+                if is_ts && is_affirmative {
+                    testsigning_active = true;
+                } else if is_dse && is_affirmative {
+                    dse_disabled = true;
+                }
+                if testsigning_active && dse_disabled {
+                    break;
                 }
             }
         }

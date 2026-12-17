@@ -986,11 +986,14 @@ impl Default for TweakToolApp {
         let default_en = "Ready to apply or rollback tweaks safely.".to_string();
 
         let (worker_tx, worker_rx) = mpsc::channel();
+        let shared_bcd = Arc::new(win_tweak_core::SharedBcdSnapshot::new());
+
         let init_tx = worker_tx.clone();
+        let anticheat_bcd = Arc::clone(&shared_bcd);
         let anticheat_probing = std::thread::Builder::new()
             .name("win-tweak-init-anticheat".to_string())
             .spawn(move || {
-                let report = audit_anticheat_compliance();
+                let report = win_tweak_core::audit_anticheat_compliance_with_bcd(&anticheat_bcd);
                 let timer = query_timer_resolution();
                 let _ = init_tx.send(WorkerMessage::AntiCheatAudit {
                     report,
@@ -1002,10 +1005,11 @@ impl Default for TweakToolApp {
             .is_ok();
 
         let live_tx = worker_tx.clone();
+        let live_bcd = Arc::clone(&shared_bcd);
         let live_state_probing = std::thread::Builder::new()
             .name("win-tweak-init-live-state".to_string())
             .spawn(move || {
-                let report = probe_all_tweaks();
+                let report = win_tweak_core::probe_all_tweaks_with_bcd(&live_bcd);
                 let _ = live_tx.send(WorkerMessage::LiveStateProbed {
                     report,
                     announce: false,

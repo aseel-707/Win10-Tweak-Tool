@@ -452,6 +452,9 @@ pub struct Journal {
     dry_run: Mutex<bool>,
     recorded_diffs: Mutex<IndexMap<String, crate::models::RegistryDiffItem>>,
     applied_tcp_params: Mutex<HashMap<String, String>>,
+    tweak_verified_reg_writes: std::sync::atomic::AtomicUsize,
+    tweak_other_writes: std::sync::atomic::AtomicUsize,
+    tweak_tcp_mutated: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Journal {
@@ -492,7 +495,34 @@ impl Journal {
             dry_run: Mutex::new(dry_run),
             recorded_diffs: Mutex::new(IndexMap::new()),
             applied_tcp_params: Mutex::new(HashMap::new()),
+            tweak_verified_reg_writes: std::sync::atomic::AtomicUsize::new(0),
+            tweak_other_writes: std::sync::atomic::AtomicUsize::new(0),
+            tweak_tcp_mutated: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn reset_tweak_write_tracking(&self) {
+        self.tweak_verified_reg_writes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.tweak_other_writes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.tweak_tcp_mutated
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn completed_only_verified_reg_writes(&self) -> bool {
+        self.tweak_verified_reg_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+            && self
+                .tweak_other_writes
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+    }
+
+    pub(crate) fn did_mutate_tcp(&self) -> bool {
+        self.tweak_tcp_mutated
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[doc(hidden)]
@@ -857,6 +887,8 @@ impl Journal {
         if self.should_skip_capture() {
             return Ok(());
         }
+        self.tweak_other_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
             let entry = crate::models::FileMoveSnapshotEntry {
@@ -917,7 +949,10 @@ impl Journal {
         }
 
         self.save_registry_original_state(path, name)?;
-        reg_set_raw(path, name, value, kind)
+        reg_set_raw(path, name, value, kind)?;
+        self.tweak_verified_reg_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn remove_reg_value(&self, path: &str, name: &str) -> Result<()> {
@@ -961,6 +996,8 @@ impl Journal {
         }
 
         self.save_registry_original_state(path, name)?;
+        self.tweak_other_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         reg_remove_value(path, name)
     }
 
@@ -1051,6 +1088,8 @@ impl Journal {
         if self.is_dry_run() {
             return Ok(());
         }
+        self.tweak_other_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.save_service_original_state(name)?;
         crate::services::ServiceManager::set_service_startup(name, startup_type)
     }
@@ -1141,6 +1180,8 @@ impl Journal {
         if self.is_dry_run() {
             return Ok(());
         }
+        self.tweak_other_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let scheme = self.capture_power_setting(subgroup, setting)?;
         crate::power::set_scheme_values(&scheme, &[(subgroup, setting, value)])
     }
@@ -1167,8 +1208,7 @@ impl Journal {
                     None
                 }
             } else {
-                let bcd = crate::get_system32_exe("bcdedit.exe")?;
-                let output = std::process::Command::new(bcd)
+                let output = crate::system32_command("bcdedit.exe")?
                     .args(["/enum", "{current}"])
                     .output()
                     .map_err(|e| TweakError::Bcd(format!("Failed to execute bcdedit: {}", e)))?;
@@ -1231,6 +1271,8 @@ impl Journal {
                 name, value
             )));
         }
+        self.tweak_other_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.save_bcd_original_state(name)?;
         crate::bcd::set_bcd_value(name, value)
     }
@@ -1286,6 +1328,12 @@ impl Journal {
 
     /// Records TCP parameters as applied within the active transaction.
     pub(crate) fn record_applied_tcp_params(&self, params: &[(&str, &str)]) {
+        if !params.is_empty() {
+            self.tweak_other_writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.tweak_tcp_mutated
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut applied = self
             .applied_tcp_params
             .lock()
@@ -2206,26 +2254,17 @@ impl Journal {
             &mut errors,
         );
 
-        // Restore DoH entries
+        // Restore DoH entries in a single batched PowerShell invocation with per-server error isolation
         let mut doh_entries: Vec<crate::models::DohSnapshotEntry> =
             snapshot.doh.values().cloned().collect();
         doh_entries.reverse();
-
-        for entry in doh_entries {
-            if !should_restore(&entry.owners) {
-                continue;
-            }
-
-            if let Err(e) = crate::network::restore_doh_server(&entry) {
-                for o in &entry.owners {
-                    failed_keys.insert(o.clone());
-                }
-                errors.push(format!(
-                    "DoH restore error for {}: {}",
-                    entry.server_address, e
-                ));
-            }
-        }
+        restore_doh_entries_with(
+            doh_entries,
+            should_restore,
+            crate::network::restore_doh_servers,
+            &mut failed_keys,
+            &mut errors,
+        );
 
         // Restore FileMove entries (destination -> source)
         let mut file_moves: Vec<crate::models::FileMoveSnapshotEntry> = snapshot
@@ -2606,6 +2645,50 @@ impl Journal {
         }
 
         Ok(restored_count)
+    }
+}
+
+fn restore_doh_entries_with<FShould, FApply>(
+    doh_entries: Vec<crate::models::DohSnapshotEntry>,
+    should_restore: FShould,
+    mut apply_batch: FApply,
+    failed_keys: &mut std::collections::HashSet<String>,
+    errors: &mut Vec<String>,
+) where
+    FShould: Fn(&[String]) -> bool,
+    FApply: FnMut(&[crate::models::DohSnapshotEntry]) -> Vec<Result<()>>,
+{
+    let pending: Vec<crate::models::DohSnapshotEntry> = doh_entries
+        .into_iter()
+        .filter(|entry| should_restore(&entry.owners))
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+
+    let mut results = apply_batch(&pending).into_iter();
+    for entry in &pending {
+        match results.next() {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                for o in &entry.owners {
+                    failed_keys.insert(o.clone());
+                }
+                errors.push(format!(
+                    "DoH restore error for {}: {}",
+                    entry.server_address, e
+                ));
+            }
+            None => {
+                for o in &entry.owners {
+                    failed_keys.insert(o.clone());
+                }
+                errors.push(format!(
+                    "DoH restore error for {}: missing batch result",
+                    entry.server_address
+                ));
+            }
+        }
     }
 }
 
@@ -3162,5 +3245,78 @@ mod power_rollback_tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("DNS restore error for Wi-Fi"));
         assert!(errors[0].contains("Wi-Fi adapter disconnected"));
+    }
+
+    #[test]
+    fn restore_doh_entries_with_batches_and_isolates_owner_failures() {
+        let entries = vec![
+            crate::models::DohSnapshotEntry {
+                server_address: "1.1.1.1".to_string(),
+                exists: true,
+                doh_template: "https://cloudflare-dns.com/dns-query".to_string(),
+                auto_upgrade: true,
+                allow_fallback_to_udp: false,
+                owners: vec!["dns_cf".to_string()],
+            },
+            crate::models::DohSnapshotEntry {
+                server_address: "8.8.8.8".to_string(),
+                exists: false,
+                doh_template: String::new(),
+                auto_upgrade: false,
+                allow_fallback_to_udp: false,
+                owners: vec!["dns_gg".to_string()],
+            },
+            crate::models::DohSnapshotEntry {
+                server_address: "9.9.9.9".to_string(),
+                exists: false,
+                doh_template: String::new(),
+                auto_upgrade: false,
+                allow_fallback_to_udp: false,
+                owners: vec!["dns_quad9".to_string()],
+            },
+        ];
+
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+        let mut batch_calls = 0usize;
+
+        restore_doh_entries_with(
+            entries,
+            |owners| !owners.iter().any(|o| o == "dns_quad9"),
+            |pending| {
+                batch_calls += 1;
+                assert_eq!(pending.len(), 2);
+                vec![
+                    Ok(()),
+                    Err(TweakError::Network("DoH remove failed".to_string())),
+                ]
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        assert_eq!(batch_calls, 1);
+        assert!(!failed_keys.contains("dns_cf"));
+        assert!(failed_keys.contains("dns_gg"));
+        assert!(!failed_keys.contains("dns_quad9"));
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("DoH restore error for 8.8.8.8"));
+        assert!(errors[0].contains("DoH remove failed"));
+    }
+
+    #[test]
+    fn journal_tweak_write_tracking_flags_behave_accurately() {
+        let journal = Journal::new_dry_run();
+        journal.reset_tweak_write_tracking();
+        assert!(!journal.completed_only_verified_reg_writes());
+        assert!(!journal.did_mutate_tcp());
+
+        journal.record_applied_tcp_params(&[("rss", "enabled")]);
+        assert!(journal.did_mutate_tcp());
+        assert!(!journal.completed_only_verified_reg_writes());
+
+        journal.reset_tweak_write_tracking();
+        assert!(!journal.did_mutate_tcp());
+        assert!(!journal.completed_only_verified_reg_writes());
     }
 }

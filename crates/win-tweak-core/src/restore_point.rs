@@ -1,7 +1,6 @@
 use crate::error::{Result, TweakError};
 use crate::is_elevated;
 use serde::{Deserialize, Serialize};
-use std::process::Command;
 
 /// Represents the distinct outcome of a System Restore Point operation
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,10 +86,10 @@ impl RestorePointBackend for WindowsRestorePointBackend {
         // Execute Checkpoint-Computer passing description via env var (zero string interpolation)
         let ps_script = "& { try { Checkpoint-Computer -Description $env:WTT_RP_DESC -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop; 'STATUS:CREATED' } catch { $hr = [int]$_.Exception.HResult; $id = [string]$_.FullyQualifiedErrorId; $msg = [string]$_.Exception.Message; \"STATUS:FAILED:$hr:$id:$msg\" } }";
 
-        let ps_exe = crate::get_system32_exe("powershell.exe")
+        let mut cmd = crate::system32_command("powershell.exe")
             .map_err(|e| format!("PowerShell executable not found: {}", e))?;
 
-        let output = Command::new(ps_exe)
+        let output = cmd
             .env("WTT_RP_DESC", description)
             .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
             .output()

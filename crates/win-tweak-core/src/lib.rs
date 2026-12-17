@@ -24,9 +24,11 @@ pub mod snapshot_security;
 pub mod startup;
 
 pub use anticheat::{
-    audit_anticheat_compliance, lock_timer_resolution, query_timer_resolution, AntiCheatCheckItem,
-    AntiCheatComplianceReport, ComplianceStatus, TimerResolutionInfo, TimerResolutionLock,
+    audit_anticheat_compliance, audit_anticheat_compliance_with_bcd, lock_timer_resolution,
+    query_timer_resolution, AntiCheatCheckItem, AntiCheatComplianceReport, ComplianceStatus,
+    TimerResolutionInfo, TimerResolutionLock,
 };
+pub use bcd::{BcdCurrentSnapshot, BcdSnapshotOutcome, SharedBcdSnapshot};
 pub use catalog::RiskTier;
 pub use cleaner::{
     clear_safe_directory, clear_safe_directory_with_stats, clear_spool_queue_with_stats,
@@ -61,7 +63,9 @@ pub use presets::{
     diff_keys, diff_profile, export_profile, import_profile, import_profile_with_info,
     ImportedProfileInfo,
 };
-pub use probe::{is_action_only_tweak, probe_all_tweaks, probe_tweak, probe_tweaks};
+pub use probe::{
+    is_action_only_tweak, probe_all_tweaks, probe_all_tweaks_with_bcd, probe_tweak, probe_tweaks,
+};
 pub use restore_point::{create_system_restore_point, RestorePointResult};
 pub use startup::{get_startup_programs, set_startup_program_state, StartupProgram};
 
@@ -360,6 +364,33 @@ pub fn get_system32_exe(name: &str) -> Result<std::path::PathBuf> {
     )))
 }
 
+/// Windows process creation flag that suppresses console window flashes for background subprocesses.
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Configures `cmd` to run without creating a visible console window on Windows.
+pub fn configure_no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Builds a `std::process::Command` for `exe` with Windows `CREATE_NO_WINDOW` enabled.
+pub fn hidden_command(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    configure_no_window(&mut cmd);
+    cmd
+}
+
+/// Resolves a trusted System32 executable via `get_system32_exe` and returns a `Command`
+/// configured with Windows `CREATE_NO_WINDOW` (`0x08000000`).
+pub fn system32_command(name: &str) -> Result<std::process::Command> {
+    let exe = get_system32_exe(name)?;
+    Ok(hidden_command(exe))
+}
+
 /// True when the Windows display (UI) language is Arabic (primary language ID `LANG_ARABIC` = 0x01).
 pub fn is_arabic_ui_language() -> bool {
     let lang_id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
@@ -446,4 +477,23 @@ pub fn relaunch_as_admin() -> bool {
 
 pub fn relaunch_as_admin_with_args(args: &str) -> bool {
     relaunch_as_admin_inner((!args.is_empty()).then_some(args))
+}
+
+#[cfg(test)]
+mod command_helper_tests {
+    use super::*;
+
+    #[test]
+    fn test_system32_command_rejects_traversal_and_empty() {
+        assert!(matches!(system32_command(""), Err(TweakError::Safety(_))));
+        assert!(matches!(
+            system32_command("..\\cmd.exe"),
+            Err(TweakError::Safety(_))
+        ));
+        assert!(matches!(
+            system32_command("C:\\Windows\\System32\\cmd.exe"),
+            Err(TweakError::Safety(_))
+        ));
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+    }
 }
