@@ -2,6 +2,7 @@ use crate::error::{Result, TweakError};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::BOOL;
 use windows::Win32::System::Services::*;
 
 pub fn is_win32_error_code(code: i32, win32_err: u32) -> bool {
@@ -65,6 +66,22 @@ fn wait_for_state(
     }
 }
 
+pub(crate) fn validate_service_write_target(name: &str) -> Result<()> {
+    if !crate::is_valid_service_name(name) {
+        return Err(TweakError::Safety(format!(
+            "Invalid Windows service name: '{}'",
+            name
+        )));
+    }
+    if !crate::allowlist::is_allowed_service_name(name) {
+        return Err(TweakError::Safety(format!(
+            "Invalid or prohibited Windows service name: '{}'",
+            name
+        )));
+    }
+    Ok(())
+}
+
 /// Validates `name` and opens it with `access`. Returns (SCM, service) handles; keep both alive.
 fn open_service(name: &str, access: u32) -> Result<(ScHandle, ScHandle)> {
     if !crate::is_valid_service_name(name) {
@@ -81,6 +98,29 @@ fn open_service(name: &str, access: u32) -> Result<(ScHandle, ScHandle)> {
     let raw_svc = unsafe { OpenServiceW(sc_guard.raw(), PCWSTR(wide_name.as_ptr()), access) }
         .map_err(|e| TweakError::Service(format!("Failed to open service {}: {}", name, e)))?;
     Ok((sc_guard, ScHandle::new(raw_svc)))
+}
+
+fn classify_scm_access_denied(name: &str, action: &str) -> TweakError {
+    let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{name}");
+    let cause =
+        crate::registry::classify_write_block(&reg_path, Some(5), false, crate::is_elevated());
+    TweakError::WriteBlocked {
+        cause,
+        target: format!("Service\\{name}"),
+        detail: format!(
+            "Access denied {action} service {name} ({})",
+            cause.description_en()
+        ),
+    }
+}
+
+fn map_open_service_access_denied(name: &str, action: &str, err: TweakError) -> TweakError {
+    let msg = err.to_string();
+    if msg.contains("0x80070005") || msg.to_ascii_lowercase().contains("access is denied") {
+        classify_scm_access_denied(name, action)
+    } else {
+        err
+    }
 }
 
 pub struct ServiceManager {
@@ -107,6 +147,7 @@ impl ServiceManager {
         name: &str,
         startup_type: u32, // SERVICE_AUTO_START (2), SERVICE_DEMAND_START (3), SERVICE_DISABLED (4)
     ) -> Result<()> {
+        validate_service_write_target(name)?;
         if !matches!(startup_type, 2..=4) {
             return Err(TweakError::Safety(format!(
                 "Invalid service startup type {} for '{}' (expected 2=Auto, 3=Manual, or 4=Disabled)",
@@ -207,6 +248,91 @@ impl ServiceManager {
         Ok(())
     }
 
+    pub fn query_service_delayed_autostart(name: &str) -> Result<bool> {
+        let (_scm, svc_guard) = open_service(name, SERVICE_QUERY_CONFIG).map_err(|e| {
+            map_open_service_access_denied(name, "querying delayed autostart for", e)
+        })?;
+
+        let info_size = std::mem::size_of::<SERVICE_DELAYED_AUTO_START_INFO>();
+        let mut buf = vec![0u8; info_size];
+        let mut bytes_needed: u32 = 0;
+
+        let mut res = unsafe {
+            QueryServiceConfig2W(
+                svc_guard.raw(),
+                SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                Some(&mut buf),
+                &mut bytes_needed,
+            )
+        };
+
+        if let Err(ref e) = res {
+            if is_win32_error_code(e.code().0, 122) && (bytes_needed as usize) > buf.len() {
+                buf.resize(bytes_needed as usize, 0);
+                res = unsafe {
+                    QueryServiceConfig2W(
+                        svc_guard.raw(),
+                        SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                        Some(&mut buf),
+                        &mut bytes_needed,
+                    )
+                };
+            }
+        }
+
+        if let Err(e) = res {
+            if is_win32_error_code(e.code().0, 5) {
+                return Err(classify_scm_access_denied(
+                    name,
+                    "querying delayed autostart for",
+                ));
+            }
+            return Err(TweakError::Service(format!(
+                "Failed to query delayed autostart for {}: {}",
+                name, e
+            )));
+        }
+
+        // bytes_needed is meaningful only on ERROR_INSUFFICIENT_BUFFER.
+        let info = unsafe {
+            std::ptr::read_unaligned(buf.as_ptr().cast::<SERVICE_DELAYED_AUTO_START_INFO>())
+        };
+        Ok(info.fDelayedAutostart.as_bool())
+    }
+
+    pub fn set_service_delayed_autostart(name: &str, delayed: bool) -> Result<()> {
+        validate_service_write_target(name)?;
+        let (_scm, svc_guard) = open_service(name, SERVICE_CHANGE_CONFIG).map_err(|e| {
+            map_open_service_access_denied(name, "changing delayed autostart for", e)
+        })?;
+
+        let info = SERVICE_DELAYED_AUTO_START_INFO {
+            fDelayedAutostart: BOOL::from(delayed),
+        };
+        let res = unsafe {
+            ChangeServiceConfig2W(
+                svc_guard.raw(),
+                SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                Some((&info as *const SERVICE_DELAYED_AUTO_START_INFO).cast::<std::ffi::c_void>()),
+            )
+        };
+
+        if let Err(e) = res {
+            if is_win32_error_code(e.code().0, 5) {
+                return Err(classify_scm_access_denied(
+                    name,
+                    "configuring delayed autostart for",
+                ));
+            }
+            return Err(TweakError::Service(format!(
+                "Failed to change delayed autostart config for {}: {}",
+                name, e
+            )));
+        }
+
+        Ok(())
+    }
+
     pub fn query_service_status(name: &str) -> Result<String> {
         let (_scm, svc_guard) = open_service(name, SERVICE_QUERY_STATUS)?;
 
@@ -264,6 +390,14 @@ impl ServiceManager {
     }
 }
 
+pub fn query_service_delayed_autostart(name: &str) -> Result<bool> {
+    ServiceManager::query_service_delayed_autostart(name)
+}
+
+pub fn set_service_delayed_autostart(name: &str, delayed: bool) -> Result<()> {
+    ServiceManager::set_service_delayed_autostart(name, delayed)
+}
+
 pub fn query_service_status(name: &str) -> Result<String> {
     ServiceManager::query_service_status(name)
 }
@@ -278,13 +412,61 @@ pub fn stop_service(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_win32_error_code, open_service};
+    use super::{is_win32_error_code, open_service, validate_service_write_target, ServiceManager};
+    use crate::allowlist::ALLOWED_SERVICE_NAMES;
     use crate::error::TweakError;
 
     #[test]
     fn test_open_service_rejects_invalid_name_before_scm() {
         for bad in ["", "a\\b", "a/b", "a\0b", "a\nb"] {
             assert!(matches!(open_service(bad, 0), Err(TweakError::Safety(_))));
+        }
+    }
+
+    #[test]
+    fn test_set_service_startup_rejects_non_allowlisted_services_before_scm() {
+        for blocked in [
+            "WinDefend",
+            "EventLog",
+            "LanmanServer",
+            "wuauserv",
+            "Spooler",
+        ] {
+            assert!(
+                matches!(
+                    ServiceManager::set_service_startup(blocked, 4),
+                    Err(TweakError::Safety(_))
+                ),
+                "Expected TweakError::Safety for non-allowlisted service '{blocked}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_set_service_delayed_autostart_rejects_non_allowlisted_services_before_scm() {
+        for blocked in [
+            "WinDefend",
+            "EventLog",
+            "LanmanServer",
+            "wuauserv",
+            "Spooler",
+        ] {
+            assert!(
+                matches!(
+                    ServiceManager::set_service_delayed_autostart(blocked, true),
+                    Err(TweakError::Safety(_))
+                ),
+                "Expected TweakError::Safety for non-allowlisted service '{blocked}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_service_write_target_accepts_all_allowlisted_case_insensitively() {
+        for &svc in ALLOWED_SERVICE_NAMES {
+            assert!(validate_service_write_target(svc).is_ok());
+            assert!(validate_service_write_target(&svc.to_ascii_lowercase()).is_ok());
+            assert!(validate_service_write_target(&svc.to_ascii_uppercase()).is_ok());
         }
     }
 
