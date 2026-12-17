@@ -4256,7 +4256,7 @@ impl TweakToolApp {
                                 rt.strong().color(egui::Color32::from_rgb(255, 185, 95))
                             });
 
-                            if !is_compact_modal {
+                            if !is_compact_modal && modal_width >= 700.0 {
                                 if let Some(snap_path) = &res.snapshot_path {
                                     let filename = snap_path
                                         .file_name()
@@ -4279,14 +4279,14 @@ impl TweakToolApp {
                                 }
                             }
                         });
-                        if is_compact_modal {
+                        if is_compact_modal || modal_width < 700.0 {
                             if let Some(snap_path) = &res.snapshot_path {
                                 let filename = snap_path
                                     .file_name()
                                     .and_then(|f| f.to_str())
                                     .unwrap_or("snapshot.json");
                                 let snap_max_chars =
-                                    ((modal_width - pad_x * 2.0 - 16.0) / 8.0).max(24.0) as usize;
+                                    ((modal_width - pad_x * 2.0 - 16.0) / 9.5).max(20.0) as usize;
                                 let snap_lbl = tr_text_wrapped(
                                     lang,
                                     &format!("تم حفظ اللقطة: {}", filename),
@@ -4689,172 +4689,169 @@ impl TweakToolApp {
 
                             ui.add_space(4.0);
 
-                            // Profile path + SHA-256 verification badge + summary stats
-                            let report = &state.payload.report;
-                            let path_str = report
-                                .profile_path
-                                .as_deref()
-                                .unwrap_or("<in-memory profile>");
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(path_str)
-                                            .monospace()
-                                            .color(palette.info_fg),
-                                    )
-                                    .wrap(),
-                                );
-
-                                let (badge_text, badge_color) = match report.checksum_verified {
-                                    Some(true) => (
-                                        tr_text(
-                                            lang,
-                                            "✓ تم التحقق من SHA-256",
-                                            "✓ SHA-256 Verified",
-                                        ),
-                                        palette.success_fg,
-                                    ),
-                                    None => (
-                                        tr_text_lazy(
-                                            lang,
-                                            || {
-                                                format!(
-                                                    "⚠ ملف قديم غير موقّع (v{})",
-                                                    state.payload.profile_version
-                                                )
-                                            },
-                                            || {
-                                                format!(
-                                                    "⚠ Unsigned Legacy Profile (v{})",
-                                                    state.payload.profile_version
-                                                )
-                                            },
-                                        ),
-                                        palette.warning_fg,
-                                    ),
-                                    Some(false) => (
-                                        tr_text(
-                                            lang,
-                                            "✖ فشل التحقق من SHA-256",
-                                            "✖ SHA-256 Verification Failed",
-                                        ),
-                                        palette.danger_fg,
-                                    ),
-                                };
-                                localized_colored_label(ui, badge_color, &badge_text);
-                            });
-
-                            ui.add_space(2.0);
-                            let summary = tr_text_lazy(
-                                lang,
-                                || {
-                                    format!(
-                                        "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
-                                        report.total_options,
-                                        report.changes_count,
-                                        report.unchanged_count
-                                    )
-                                },
-                                || {
-                                    format!(
-                                        "{} options | {} registry changes | {} already match",
-                                        report.total_options,
-                                        report.changes_count,
-                                        report.unchanged_count
-                                    )
-                                },
-                            );
-                            localized_colored_label(ui, palette.text_muted, &summary);
-
-                            let retired_count = state
-                                .payload
-                                .validated_keys
-                                .iter()
-                                .filter(|k| Self::is_retired_key(k))
-                                .count();
-                            if retired_count > 0 {
-                                let max_chars = ((modal_w - 48.0) / 8.0).max(32.0) as usize;
-                                let notice_ar = format!(
-                                    "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
-                                    retired_count
-                                );
-                                let notice_en = format!(
-                                    "Note: {} retired option(s) will be skipped when loading into selection.",
-                                    retired_count
-                                );
-                                let notice =
-                                    tr_text_wrapped(lang, &notice_ar, &notice_en, max_chars);
-                                localized_label_styled(ui, &notice, true, |rt| {
-                                    rt.color(palette.warning_fg)
-                                });
-                            }
-
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-
-                            // Compact filter toolbar: Changes Only / All toggle + search input
-                            ui.horizontal_wrapped(|ui| {
-                                let changes_only_lbl =
-                                    tr_text(lang, "التغييرات فقط", "Changes Only");
-                                if localized_selectable_label(
-                                    ui,
-                                    state.changes_only,
-                                    &changes_only_lbl,
-                                )
-                                .clicked()
-                                {
-                                    state.changes_only = true;
-                                }
-
-                                let all_lbl = tr_text(lang, "الكل", "All");
-                                if localized_selectable_label(ui, !state.changes_only, &all_lbl)
-                                    .clicked()
-                                {
-                                    state.changes_only = false;
-                                }
-
-                                ui.add_space(8.0);
-
-                                let filter_hint = tr_text(
-                                    lang,
-                                    "تصفية حسب المفتاح أو مسار السجل...",
-                                    "Filter by key or registry path...",
-                                );
-                                let search_w = (modal_w - 220.0).clamp(110.0, 280.0);
-                                localized_text_edit_singleline(
-                                    ui,
-                                    &mut state.filter_query,
-                                    &filter_hint,
-                                    search_w,
-                                );
-                                if !state.filter_query.is_empty() {
-                                    let clear_lbl = LocalizedText::new(
-                                        "✖",
-                                        raw_text(lang, "مسح التصفية", "Clear filter"),
+                            let compact_outer_body_h = (modal_h - 116.0).max(96.0);
+                            let mut render_profile_diff_body = |ui: &mut egui::Ui| {
+                                // Profile path + SHA-256 verification badge + summary stats
+                                let report = &state.payload.report;
+                                let path_str = report
+                                    .profile_path
+                                    .as_deref()
+                                    .unwrap_or("<in-memory profile>");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(path_str)
+                                                .monospace()
+                                                .color(palette.info_fg),
+                                        )
+                                        .wrap(),
                                     );
-                                    if localized_icon_button(ui, &clear_lbl).clicked() {
-                                        state.filter_query.clear();
-                                    }
+
+                                    let (badge_text, badge_color) = match report.checksum_verified {
+                                        Some(true) => (
+                                            tr_text(
+                                                lang,
+                                                "✓ تم التحقق من SHA-256",
+                                                "✓ SHA-256 Verified",
+                                            ),
+                                            palette.success_fg,
+                                        ),
+                                        None => (
+                                            tr_text_lazy(
+                                                lang,
+                                                || {
+                                                    format!(
+                                                        "⚠ ملف قديم غير موقّع (v{})",
+                                                        state.payload.profile_version
+                                                    )
+                                                },
+                                                || {
+                                                    format!(
+                                                        "⚠ Unsigned Legacy Profile (v{})",
+                                                        state.payload.profile_version
+                                                    )
+                                                },
+                                            ),
+                                            palette.warning_fg,
+                                        ),
+                                        Some(false) => (
+                                            tr_text(
+                                                lang,
+                                                "✖ فشل التحقق من SHA-256",
+                                                "✖ SHA-256 Verification Failed",
+                                            ),
+                                            palette.danger_fg,
+                                        ),
+                                    };
+                                    localized_colored_label(ui, badge_color, &badge_text);
+                                });
+
+                                ui.add_space(2.0);
+                                let summary = tr_text_lazy(
+                                    lang,
+                                    || {
+                                        format!(
+                                            "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
+                                            report.total_options,
+                                            report.changes_count,
+                                            report.unchanged_count
+                                        )
+                                    },
+                                    || {
+                                        format!(
+                                            "{} options | {} registry changes | {} already match",
+                                            report.total_options,
+                                            report.changes_count,
+                                            report.unchanged_count
+                                        )
+                                    },
+                                );
+                                localized_colored_label(ui, palette.text_muted, &summary);
+
+                                let retired_count = state
+                                    .payload
+                                    .validated_keys
+                                    .iter()
+                                    .filter(|k| Self::is_retired_key(k))
+                                    .count();
+                                if retired_count > 0 {
+                                    let max_chars = ((modal_w - 48.0) / 9.5).max(20.0) as usize;
+                                    let notice_ar = format!(
+                                        "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
+                                        retired_count
+                                    );
+                                    let notice_en = format!(
+                                        "Note: {} retired option(s) will be skipped when loading into selection.",
+                                        retired_count
+                                    );
+                                    let notice =
+                                        tr_text_wrapped(lang, &notice_ar, &notice_en, max_chars);
+                                    localized_label_styled(ui, &notice, true, |rt| {
+                                        rt.color(palette.warning_fg)
+                                    });
                                 }
-                            });
 
-                            ui.add_space(6.0);
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
 
-                            // Scrollable diff rows + Non-Registry Operations
-                            let reserved_h = if is_compact_modal {
-                                if retired_count > 0 { 248.0 } else { 218.0 }
-                            } else if retired_count > 0 {
-                                260.0
-                            } else {
-                                230.0
-                            };
-                            let scroll_max_h = (modal_h - reserved_h).max(56.0);
-                            let query_lower = state.filter_query.trim().to_ascii_lowercase();
-                            egui::ScrollArea::vertical()
-                                .id_salt("profile_diff_scroll")
-                                .max_height(scroll_max_h)
-                                .show(ui, |ui| {
+                                // Compact filter toolbar: Changes Only / All toggle + search input
+                                ui.horizontal_wrapped(|ui| {
+                                    let changes_only_lbl =
+                                        tr_text(lang, "التغييرات فقط", "Changes Only");
+                                    if localized_selectable_label(
+                                        ui,
+                                        state.changes_only,
+                                        &changes_only_lbl,
+                                    )
+                                    .clicked()
+                                    {
+                                        state.changes_only = true;
+                                    }
+
+                                    let all_lbl = tr_text(lang, "الكل", "All");
+                                    if localized_selectable_label(
+                                        ui,
+                                        !state.changes_only,
+                                        &all_lbl,
+                                    )
+                                    .clicked()
+                                    {
+                                        state.changes_only = false;
+                                    }
+
+                                    ui.add_space(8.0);
+
+                                    let filter_hint = tr_text(
+                                        lang,
+                                        "تصفية حسب المفتاح أو مسار السجل...",
+                                        "Filter by key or registry path...",
+                                    );
+                                    let search_w = (modal_w - 220.0).clamp(110.0, 280.0);
+                                    localized_text_edit_singleline(
+                                        ui,
+                                        &mut state.filter_query,
+                                        &filter_hint,
+                                        search_w,
+                                    );
+                                    if !state.filter_query.is_empty() {
+                                        let clear_lbl = LocalizedText::new(
+                                            "✖",
+                                            raw_text(lang, "مسح التصفية", "Clear filter"),
+                                        );
+                                        if localized_icon_button(ui, &clear_lbl).clicked() {
+                                            state.filter_query.clear();
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(6.0);
+
+                                // Scrollable diff rows + Non-Registry Operations
+                                let reserved_h = if retired_count > 0 { 260.0 } else { 230.0 };
+                                let scroll_max_h = (modal_h - reserved_h).max(56.0);
+                                let query_lower = state.filter_query.trim().to_ascii_lowercase();
+                                let render_rows = |ui: &mut egui::Ui| {
                                     let mut shown_rows = 0usize;
                                     for item in &report.items {
                                         if state.changes_only && !item.will_change {
@@ -4940,7 +4937,7 @@ impl TweakToolApp {
                                     }
 
                                     if shown_rows == 0 {
-                                        let max_chars = ((modal_w - 64.0) / 8.0).max(28.0) as usize;
+                                        let max_chars = ((modal_w - 64.0) / 9.5).max(20.0) as usize;
                                         let empty_lbl = tr_text_wrapped(
                                             lang,
                                             "لا توجد تغييرات سجل تطابق التصفية الحالية.",
@@ -4976,7 +4973,29 @@ impl TweakToolApp {
                                             }
                                         });
                                     }
-                                });
+                                };
+
+                                if is_compact_modal {
+                                    render_rows(ui);
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("profile_diff_scroll")
+                                        .max_height(scroll_max_h)
+                                        .show(ui, render_rows);
+                                }
+                            };
+
+                            if is_compact_modal {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("profile_diff_compact_body_scroll")
+                                    .max_height(compact_outer_body_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        render_profile_diff_body(ui);
+                                    });
+                            } else {
+                                render_profile_diff_body(ui);
+                            }
 
                             ui.add_space(6.0);
                             ui.separator();
@@ -7136,11 +7155,13 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let title = self.tr_fmt(
+            let apps_title_max = ((ui.available_width() - 20.0) / 10.5).max(18.0) as usize;
+            let title = self.tr_wrapped(
                 "📦 إدارة وتثبيت حزم التطبيقات والمكتبات البرمجية",
                 "📦 Application & Runtime Management",
+                apps_title_max,
             );
-            localized_label_styled(ui, &title, false, |rt| rt.strong().size(16.0));
+            localized_label_styled(ui, &title, true, |rt| rt.strong().size(16.0));
             ui.add_space(4.0);
 
             let (winget_status, winget_color) = match self.winget_available {
@@ -7203,11 +7224,13 @@ impl TweakToolApp {
             ui.add_space(12.0);
 
             // Section 2: Popular WinGet Apps Checklist
-            let apps_header = self.tr_fmt(
+            let apps_header = tr_text_wrapped(
+                self.lang,
                 "📥 حزم وتطبيقات ويندوز الشائعة (WinGet):",
                 "📥 Popular Applications (WinGet):",
+                apps_hdr_max,
             );
-            localized_label_styled(ui, &apps_header, false, |rt| rt.heading().size(14.0));
+            localized_label_styled(ui, &apps_header, true, |rt| rt.heading().size(14.0));
             ui.add_space(4.0);
 
             let available_apps = [
@@ -7253,12 +7276,12 @@ impl TweakToolApp {
                 ),
             ];
 
+            let app_row_max_chars = ((ui.available_width() - 44.0) / 9.5).max(18.0) as usize;
             for (app_id, desc_ar, desc_en) in &available_apps {
                 let mut selected = self.apps_selected.contains(*app_id);
-                let label = self.tr_lazy(
-                    || format!("{} - {}", app_id, desc_ar),
-                    || format!("{} - {}", app_id, desc_en),
-                );
+                let ar_line = format!("{} - {}", app_id, desc_ar);
+                let en_line = format!("{} - {}", app_id, desc_en);
+                let label = tr_text_wrapped(self.lang, &ar_line, &en_line, app_row_max_chars);
                 if localized_checkbox(ui, &mut selected, &label).changed() {
                     if selected {
                         self.apps_selected.insert((*app_id).to_string());
@@ -7373,14 +7396,16 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-                let title = self.tr_fmt(
+                let repair_title_max = ((ui.available_width() - 20.0) / 10.5).max(18.0) as usize;
+                let title = self.tr_wrapped(
                     "🔧 أدوات الصيانة وإصلاح مشاكل النظام (System Repair)",
                     "🔧 System Repair & Maintenance Tools",
+                    repair_title_max,
                 );
-                localized_label_styled(ui, &title, false, |rt| rt.strong().size(16.0));
+                localized_label_styled(ui, &title, true, |rt| rt.strong().size(16.0));
                 ui.add_space(4.0);
 
-                let outer_max_chars = ((ui.available_width() - 16.0) / 8.5).max(30.0) as usize;
+                let outer_max_chars = ((ui.available_width() - 20.0) / 9.5).max(20.0) as usize;
                 let desc = self.tr_wrapped(
                     "أدوات إصلاح سريعة وشاملة للمكونات الحيوية في ويندوز مع التحقق الدقيق واستعادة الخدمات عند أي تعثر.",
                     "Quick and safe repair operations for vital Windows subsystems with service state preservation.",
@@ -7439,7 +7464,7 @@ impl TweakToolApp {
                         }
                         ui.add_space(2.0);
                         let inner_max_chars =
-                            ((ui.available_width() - 12.0) / 8.5).max(28.0) as usize;
+                            ((ui.available_width() - 16.0) / 9.5).max(20.0) as usize;
                         let desc_text = self.tr_wrapped(desc_ar, desc_en, inner_max_chars);
                         localized_label_styled(ui, &desc_text, true, |rt| {
                             rt.small().color(palette.text_muted)

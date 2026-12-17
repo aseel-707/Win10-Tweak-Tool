@@ -854,7 +854,7 @@ fn render_plan_warning_banner(
     let has_errors = !plan.success || unsupported > 0 || !plan.errors.is_empty();
     let has_warnings = has_errors || irreversible > 0 || sensitive > 0;
 
-    let max_chars = ((ui.available_width() - 28.0) / 8.5).max(24.0) as usize;
+    let max_chars = ((ui.available_width() - 36.0) / 9.5).max(20.0) as usize;
     if !has_warnings {
         if restart > 0 {
             sub_card_frame(palette).show(ui, |ui| {
@@ -927,7 +927,7 @@ fn render_advisories_tab(
     palette: ModalPalette,
     scroll_max_height: f32,
 ) {
-    let max_chars = ((ui.available_width() - 48.0) / 8.0).max(24.0) as usize;
+    let max_chars = ((ui.available_width() - 60.0) / 9.5).max(20.0) as usize;
 
     egui::ScrollArea::vertical()
         .id_salt("plan_advisories_scroll")
