@@ -7841,7 +7841,7 @@ impl TweakToolApp {
                         ui.spacing_mut().item_spacing.y = 3.0;
 
                         let live_bg = badge_bg(live_color);
-                        if let Some(ref st) = live_state {
+                        if let Some(st) = live_state {
                             let is_expanded = self.expanded_probe_keys.contains(def.key);
                             let chevron = if is_expanded { "▾" } else { "▸" };
                             let pill_visual = tr_text_lazy(
@@ -8055,7 +8055,7 @@ impl TweakToolApp {
                     );
 
                     if probe_expanded {
-                        if let Some(ref st) = live_state {
+                        if let Some(st) = live_state {
                             ui.add_space(5.0);
                             sub_card_frame(&palette).show(ui, |ui| {
                                 let hdr = tr_text_lazy(
