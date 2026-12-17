@@ -346,12 +346,18 @@ fn is_entry_pending(owners: &[String], restored_keys: &HashSet<&str>) -> bool {
     }
 }
 
-// Any baseline shared by multiple still-pending options makes those options a
-// single restore unit. A selected subset must never silently broaden its scope.
+// Pending owners that are all selected for restore and share a captured baseline
+// must pass overlap filtering as a single unit so blocking one co-owner never
+// marks another co-owner restored without restoring their shared baseline.
+// Unselected pending co-owners are intentionally left out so explicit selective
+// rollback of one owner still succeeds while `should_restore` preserves the
+// shared baseline until the final pending owner is reverted.
 fn pending_restore_owner_groups<'a>(
     snapshot: &'a Snapshot,
     selected: &'a [String],
 ) -> Vec<Vec<&'a str>> {
+    let eligible: HashSet<&str> = selected.iter().map(String::as_str).collect();
+    let restored: HashSet<&str> = snapshot.restored_keys.iter().map(String::as_str).collect();
     let owner_slices: Vec<&[String]> = snapshot
         .registry
         .values()
@@ -367,8 +373,14 @@ fn pending_restore_owner_groups<'a>(
             std::iter::once(power.owners.as_slice())
                 .chain(power.settings.values().map(|e| e.owners.as_slice()))
         }))
+        .filter(|owners| {
+            let mut pending = owners
+                .iter()
+                .map(String::as_str)
+                .filter(|owner| !restored.contains(owner));
+            pending.clone().next().is_some() && pending.all(|owner| eligible.contains(owner))
+        })
         .collect();
-    let restored: HashSet<&str> = snapshot.restored_keys.iter().map(String::as_str).collect();
     let mut seen = HashSet::new();
     let mut groups = Vec::new();
     for seed in selected.iter().map(String::as_str) {
@@ -2526,15 +2538,6 @@ impl Journal {
             .and_then(|f| f.to_str())
             .unwrap_or_default();
         let selected_keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
-        if let Some(incomplete) = pending_restore_owner_groups(&snapshot, keys)
-            .into_iter()
-            .find(|group| group.iter().any(|key| !selected_keys.contains(key)))
-        {
-            return Err(TweakError::Journal(format!(
-                "Shared rollback requires all pending owners: {}",
-                incomplete.join(", ")
-            )));
-        }
 
         if let Some(tracked_newer) = newer_snapshots {
             if let Some(blocked) =
@@ -3187,7 +3190,6 @@ impl Journal {
                 }
             } else {
                 let groups = pending_restore_owner_groups(&snap, &selected);
-                let eligible: HashSet<&str> = selected.iter().map(String::as_str).collect();
                 let provisioned_owners = if keys.is_empty() {
                     pending_provisioned_owner_keys(&snap)
                 } else {
@@ -3195,17 +3197,11 @@ impl Journal {
                 };
                 let mut disjoint = Vec::with_capacity(selected.len());
                 for group in groups {
-                    let label = group.join(", ");
-                    if group.iter().any(|key| !eligible.contains(key)) {
-                        revert_errors.push(format!(
-                            "{name} ({label}): shared rollback requires all pending owners"
-                        ));
-                        continue;
-                    }
                     if group.iter().any(|key| provisioned_owners.contains(key)) {
                         skipped_irreversible_provisioned_snapshots += 1;
                         continue;
                     }
+                    let label = group.join(", ");
                     let group: Vec<String> = group.into_iter().map(str::to_owned).collect();
                     match Self::check_tracked_restore_overlap(
                         &snap,
@@ -3998,14 +3994,14 @@ mod power_rollback_tests {
             .collect();
         assert_eq!(disjoint, ["independent"]);
 
+        // Selecting only `b` while `a` remains active keeps `b` independent so
+        // explicit single-owner selective rollback succeeds while `should_restore`
+        // preserves the shared baseline until `a` is reverted.
         let subset: Vec<String> = ["b", "independent"].map(str::to_owned).to_vec();
-        let eligible: HashSet<&str> = subset.iter().map(String::as_str).collect();
-        let allowed: Vec<&str> = pending_restore_owner_groups(&older, &subset)
-            .into_iter()
-            .filter(|group| group.iter().all(|key| eligible.contains(key)))
-            .flatten()
-            .collect();
-        assert_eq!(allowed, ["independent"]);
+        assert_eq!(
+            pending_restore_owner_groups(&older, &subset),
+            [vec!["b"], vec!["independent"]]
+        );
 
         older.restored_keys.push("a".to_string());
         assert_eq!(
