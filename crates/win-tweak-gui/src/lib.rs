@@ -1032,6 +1032,9 @@ pub fn is_compact_viewport(screen_size: egui::Vec2) -> bool {
     screen_size.x < COMPACT_WIDTH_THRESHOLD || screen_size.y < COMPACT_HEIGHT_THRESHOLD
 }
 
+#[cfg(test)]
+type DiskHealthTestQuery = fn() -> std::result::Result<Vec<DiskHealthInfo>, String>;
+
 pub struct TweakToolApp {
     journal: Arc<Journal>,
     is_admin: bool,
@@ -1059,6 +1062,8 @@ pub struct TweakToolApp {
     cpu_banner_en: String,
     recommendation: PresetRecommendation,
     dpc_report: Option<DpcLatencyReport>,
+    #[cfg(test)]
+    disk_health_test_query: Option<DiskHealthTestQuery>,
     dns_benchmarks: Option<Vec<DnsBenchmarkResult>>,
     anticheat_report: Option<AntiCheatComplianceReport>,
     anticheat_probing: bool,
@@ -1497,6 +1502,8 @@ impl TweakToolApp {
             cpu_banner_en,
             recommendation,
             dpc_report: None,
+            #[cfg(test)]
+            disk_health_test_query: None,
             dns_benchmarks: None,
             anticheat_report: None,
             anticheat_probing,
@@ -2986,11 +2993,18 @@ impl TweakToolApp {
             "Checking physical disk health...",
             false,
         );
+        #[cfg(test)]
+        let test_query = self.disk_health_test_query;
+
         if !self.spawn_worker(
             Some(ctx),
             WorkerSpec::busy("win-tweak-disk-health"),
             move |tx| {
-                let res = test_disk_health().map_err(|e| e.to_string());
+                let query = || test_disk_health().map_err(|e| e.to_string());
+                #[cfg(test)]
+                let res = test_query.map_or_else(query, |test_query| test_query());
+                #[cfg(not(test))]
+                let res = query();
                 let _ = tx.send(WorkerMessage::DiskHealthChecked(res));
             },
         ) {
@@ -9910,16 +9924,20 @@ mod tests {
         let out = ctx.run(base_input.clone(), |ctx| app.render_ui(ctx));
         let disk_pos = find_text_center(&out.shapes, "Disk Health")
             .expect("Disk Health button must be present in bottom panel");
+        app.disk_health_test_query = Some(|| {
+            Ok(vec![DiskHealthInfo {
+                friendly_name: "Fixture Disk".to_string(),
+                health_status: "Healthy".to_string(),
+                operational_status: "OK".to_string(),
+                is_healthy: true,
+            }])
+        });
         let _ = click_at(&ctx, &mut app, size, disk_pos);
-        // Get-PhysicalDisk loads the PowerShell Storage module on a cold start.
         wait_for_worker_idle(&mut app, std::time::Duration::from_secs(30));
         assert!(!app.is_busy, "Disk check timed out: {}", app.status_message);
-        assert!(
-            app.status_message.contains("Disk Health")
-                || app.status_message.contains("No physical disks")
-                || app.status_message.contains("Failed to query disk health"),
-            "Unexpected disk check result: {}",
-            app.status_message
+        assert_eq!(
+            app.status_message,
+            "Disk Health: Fixture Disk: Healthy (OK)"
         );
     }
 
