@@ -26,8 +26,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
 const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
-const STATUS_OBJECT_NAME_NOT_FOUND_RAW: i32 = 0xC000_0034_u32 as i32;
-const STATUS_OBJECT_PATH_NOT_FOUND_RAW: i32 = 0xC000_003A_u32 as i32;
+pub(crate) const STATUS_OBJECT_NAME_NOT_FOUND_RAW: i32 = 0xC000_0034_u32 as i32;
+pub(crate) const STATUS_OBJECT_PATH_NOT_FOUND_RAW: i32 = 0xC000_003A_u32 as i32;
 const MAX_CLEANUP_DEPTH: usize = 128;
 
 pub const FILE_ATTRIBUTE_REPARSE_POINT_MASK: u32 = 0x00000400;
@@ -207,7 +207,7 @@ fn child_name_to_wide_checked(child_name: &OsStr) -> Result<Vec<u16>> {
     Ok(wide)
 }
 
-fn open_child_handle_relative(
+pub(crate) fn open_child_handle_relative(
     parent_handle: HANDLE,
     child_name: &OsStr,
     desired_access: u32,
@@ -363,7 +363,7 @@ fn enumerate_dir_entries_by_handle(dir_handle: HANDLE) -> Result<Vec<DirEntryInf
     Ok(entries)
 }
 
-fn open_verified_dir_handle_relative_status(
+pub(crate) fn open_verified_dir_handle_relative_status(
     parent_handle: HANDLE,
     child_name: &OsStr,
     display_path: &Path,
@@ -557,25 +557,80 @@ fn safe_delete_optional_file_relative(
     Ok(())
 }
 
-/// Deletes a file safely using an open Windows handle without following reparse points.
-/// Checks reparse attributes on the opened handle.
-/// Returns Ok(true) if removed, Ok(false) if skipped (e.g. reparse point or directory detected on handle),
-/// or Err on I/O failure.
-pub fn safe_delete_file_via_handle(path: &Path) -> Result<bool> {
+fn has_dot_or_parent_segment(path: &Path) -> bool {
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        ) || matches!(c, std::path::Component::Normal(s) if s == "." || s == "..")
+    }) {
+        return true;
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let rest = if wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
+        || wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16])
+    {
+        &wide[4..]
+    } else {
+        &wide[..]
+    };
+
+    rest.split(|&u| u == b'\\' as u16 || u == b'/' as u16)
+        .any(|seg| seg == [b'.' as u16] || seg == [b'.' as u16, b'.' as u16])
+}
+
+fn lock_deletion_parent<'a>(
+    path: &'a Path,
+    context: &str,
+) -> Result<(Vec<SafeHandle>, HANDLE, &'a OsStr)> {
+    if !path.is_absolute() {
+        return Err(TweakError::Safety(format!(
+            "Failed to open handle for {} {:?}: path must be absolute",
+            context, path
+        )));
+    }
+    if has_dot_or_parent_segment(path) {
+        return Err(TweakError::Safety(format!(
+            "Failed to open handle for {} {:?}: path must not contain '.' or '..' components",
+            context, path
+        )));
+    }
     let parent = path.parent().ok_or_else(|| {
         TweakError::Safety(format!(
-            "Failed to open handle for file deletion {:?}: missing parent directory",
-            path
+            "Failed to open handle for {} {:?}: missing parent directory",
+            context, path
         ))
     })?;
     let child_name = path.file_name().ok_or_else(|| {
         TweakError::Safety(format!(
-            "Failed to open handle for file deletion {:?}: missing file name",
-            path
+            "Failed to open handle for {} {:?}: missing target name",
+            context, path
         ))
     })?;
-    let parent_handle = open_verified_dir_handle(parent)?;
-    Ok(safe_delete_file_via_handle_with_size(parent_handle.0, child_name, path)?.is_some())
+    let parent_guard = lock_local_directory(parent)?;
+    let parent_handle = parent_guard
+        .last()
+        .ok_or_else(|| {
+            TweakError::Safety(format!(
+                "Failed to lock parent directory for {} {:?}",
+                context, path
+            ))
+        })?
+        .0;
+    Ok((parent_guard, parent_handle, child_name))
+}
+
+/// Deletes a file safely using an open Windows handle without following reparse points.
+/// Locks and verifies every ancestor directory from the volume root before opening the target.
+/// Checks reparse attributes on the opened handle.
+/// Returns Ok(true) if removed, Ok(false) if skipped (e.g. reparse point or directory detected on handle),
+/// or Err on I/O failure.
+pub fn safe_delete_file_via_handle(path: &Path) -> Result<bool> {
+    let (parent_guard, parent_handle, child_name) = lock_deletion_parent(path, "file deletion")?;
+    let deleted = safe_delete_file_via_handle_with_size(parent_handle, child_name, path)?.is_some();
+    drop(parent_guard);
+    Ok(deleted)
 }
 
 /// Deletes an empty directory safely relative to an open parent directory handle without
@@ -647,24 +702,16 @@ fn safe_delete_dir_via_parent_handle(
 }
 
 /// Deletes an empty directory safely using an open Windows handle without following reparse points.
+/// Locks and verifies every ancestor directory from the volume root before opening the target.
 /// Checks reparse attributes on the opened handle.
 /// Returns Ok(true) if removed, Ok(false) if skipped (e.g. reparse point or non-directory detected on handle),
 /// or Err on I/O failure.
 pub fn safe_delete_dir_via_handle(path: &Path) -> Result<bool> {
-    let parent = path.parent().ok_or_else(|| {
-        TweakError::Safety(format!(
-            "Failed to open handle for directory deletion {:?}: missing parent directory",
-            path
-        ))
-    })?;
-    let child_name = path.file_name().ok_or_else(|| {
-        TweakError::Safety(format!(
-            "Failed to open handle for directory deletion {:?}: missing directory name",
-            path
-        ))
-    })?;
-    let parent_handle = open_verified_dir_handle(parent)?;
-    safe_delete_dir_via_parent_handle(parent_handle.0, child_name, path)
+    let (parent_guard, parent_handle, child_name) =
+        lock_deletion_parent(path, "directory deletion")?;
+    let deleted = safe_delete_dir_via_parent_handle(parent_handle, child_name, path)?;
+    drop(parent_guard);
+    Ok(deleted)
 }
 
 fn normalize_path_key(p: &Path) -> String {

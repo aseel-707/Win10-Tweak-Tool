@@ -274,15 +274,94 @@ fn test_elevation_check_integrity() {
 
 #[test]
 fn test_services_handle_safety_on_invalid_service() {
-    // Non-existent service name
+    // Non-existent service name (also outside catalog allowlist)
     let non_existent_svc = "ThisServiceDoesNotExist_WinTweakSecurityAudit_99999";
 
-    // Attempting to configure or stop a non-existent service must return Err without leaking handles
+    // Attempting to configure a non-allowlisted service must fail with Safety before opening SCM
     let res_cfg = ServiceManager::set_service_startup(non_existent_svc, 4); // 4 = SERVICE_DISABLED
-    assert!(res_cfg.is_err());
+    assert!(
+        matches!(res_cfg, Err(TweakError::Safety(_))),
+        "Expected TweakError::Safety for non-allowlisted service, got: {res_cfg:?}"
+    );
 
+    // Attempting to stop a non-existent service must still return Err without leaking handles
     let res_stop = ServiceManager::stop_service(non_existent_svc);
     assert!(res_stop.is_err());
+}
+
+#[test]
+fn test_service_write_boundaries_reject_non_allowlisted_services() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let snap_path = journal.start_snapshot(&["services".to_string()]).unwrap();
+    journal.set_current_key(Some("services".to_string()));
+
+    let dry_journal = Journal::new(Some(tmp.path().join("dry_snapshots"))).unwrap();
+    dry_journal.set_dry_run(true);
+
+    for blocked in ["WinDefend", "EventLog", "LanmanServer", "Spooler"] {
+        assert!(
+            matches!(
+                ServiceManager::set_service_startup(blocked, 4),
+                Err(TweakError::Safety(_))
+            ),
+            "ServiceManager::set_service_startup must reject '{blocked}' with TweakError::Safety"
+        );
+        assert!(
+            matches!(
+                journal.save_service_original_state(blocked),
+                Err(TweakError::Safety(_))
+            ),
+            "Journal::save_service_original_state must reject '{blocked}' with TweakError::Safety"
+        );
+        assert!(
+            matches!(
+                journal.set_service_startup(blocked, 4),
+                Err(TweakError::Safety(_))
+            ),
+            "Journal::set_service_startup must reject '{blocked}' with TweakError::Safety"
+        );
+        assert!(
+            matches!(
+                dry_journal.set_service_startup(blocked, 4),
+                Err(TweakError::Safety(_))
+            ),
+            "Journal::set_service_startup (dry-run) must reject '{blocked}' with TweakError::Safety"
+        );
+    }
+
+    journal.complete_snapshot("Completed", &[]).unwrap();
+    let snap = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert!(
+        snap.services.is_empty(),
+        "Rejected non-allowlisted services must not be recorded in the snapshot"
+    );
+}
+
+#[test]
+fn test_journal_set_service_startup_dry_run_accepts_allowlisted_case_insensitively() {
+    let tmp = tempdir().unwrap();
+    let dry_journal = Journal::new(Some(tmp.path().join("dry_snapshots"))).unwrap();
+    dry_journal.set_dry_run(true);
+
+    for &svc in win_tweak_core::allowlist::ALLOWED_SERVICE_NAMES {
+        assert!(
+            dry_journal.set_service_startup(svc, 4).is_ok(),
+            "Allowlisted service '{svc}' must pass validation in dry-run mode"
+        );
+        assert!(
+            dry_journal
+                .set_service_startup(&svc.to_ascii_lowercase(), 3)
+                .is_ok(),
+            "Lowercase allowlisted service '{svc}' must pass validation in dry-run mode"
+        );
+        assert!(
+            dry_journal
+                .set_service_startup(&svc.to_ascii_uppercase(), 2)
+                .is_ok(),
+            "Uppercase allowlisted service '{svc}' must pass validation in dry-run mode"
+        );
+    }
 }
 
 // =========================================================================
@@ -455,6 +534,143 @@ fn test_journal_case_insensitive_and_slash_deduplication() {
     // Cleanup
     let _ = reg_remove_value(key1, "Val1");
     let _ = win_tweak_core::registry::reg_remove_key_if_empty(key1);
+}
+
+#[test]
+fn test_journal_hive_alias_shared_baseline_and_dry_run_deduplication() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let key_ps = r"HKCU:\Software\WinTweakTest_HiveAliasBaseline";
+    let key_full = r"HKEY_CURRENT_USER\Software\WinTweakTest_HiveAliasBaseline\";
+    let key_short = r"HKCU\Software\WinTweakTest_HiveAliasBaseline/";
+
+    // Initialize baseline value
+    reg_set_raw(key_ps, "SharedVal", &json!(11), "DWord").unwrap();
+
+    let snap_path = journal
+        .start_snapshot(&[
+            "opt_ps".to_string(),
+            "opt_full".to_string(),
+            "opt_short".to_string(),
+        ])
+        .unwrap();
+
+    journal.set_current_key(Some("opt_ps".to_string()));
+    journal
+        .set_reg(key_ps, "SharedVal", &json!(22), "DWord")
+        .unwrap();
+
+    journal.set_current_key(Some("opt_full".to_string()));
+    journal
+        .save_registry_original_state(key_full, "SharedVal")
+        .unwrap();
+    reg_set_raw(key_full, "SharedVal", &json!(33), "DWord").unwrap();
+
+    journal.set_current_key(Some("opt_short".to_string()));
+    journal
+        .set_reg(key_short, "SharedVal", &json!(44), "DWord")
+        .unwrap();
+
+    journal.complete_snapshot("Completed", &[]).unwrap();
+
+    let snap = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(
+        snap.registry.len(),
+        1,
+        "Equivalent hive aliases in one transaction must share one baseline entry"
+    );
+    let entry = snap
+        .find_registry_entry(key_full, "SharedVal")
+        .expect("Shared baseline entry must be found via any hive alias");
+    assert_eq!(entry.value, Some(json!(11)));
+    assert_eq!(entry.owners, vec!["opt_ps", "opt_full", "opt_short"]);
+
+    // Verify dry-run diff deduplication across hive aliases
+    let dry = Journal::new_dry_run();
+    dry.set_current_key(Some("opt_ps".to_string()));
+    dry.set_reg(key_ps, "SharedVal", &json!(100), "DWord")
+        .unwrap();
+    dry.set_current_key(Some("opt_full".to_string()));
+    dry.set_reg(key_full, "SharedVal", &json!(200), "DWord")
+        .unwrap();
+    let diffs = dry.get_recorded_diffs();
+    assert_eq!(
+        diffs.len(),
+        1,
+        "Dry-run diffs must deduplicate equivalent hive aliases into one item"
+    );
+    assert_eq!(diffs[0].proposed_value, json!(200));
+
+    let _ = reg_remove_value(key_ps, "SharedVal");
+    let _ = win_tweak_core::registry::reg_remove_key_if_empty(key_ps);
+}
+
+#[test]
+fn test_restore_blocks_older_snapshot_when_newer_uses_different_hive_alias() {
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+
+    let older_path = snap_dir.join("snapshot_20260101_000001.json");
+    let newer_path = snap_dir.join("snapshot_20260102_000001.json");
+
+    let mut older = win_tweak_core::models::Snapshot {
+        version: 3,
+        status: "Completed".to_string(),
+        options: vec!["telemetry".to_string()],
+        ..Default::default()
+    };
+    older.registry.insert(
+        win_tweak_core::models::canonical_registry_id(
+            r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+            "AllowTelemetry",
+        ),
+        win_tweak_core::models::RegistrySnapshotEntry {
+            path: r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection".to_string(),
+            name: "AllowTelemetry".to_string(),
+            key_existed: true,
+            exists: true,
+            kind: Some("DWord".to_string()),
+            value: Some(json!(1)),
+            owners: vec!["telemetry".to_string()],
+        },
+    );
+
+    let mut newer = win_tweak_core::models::Snapshot {
+        version: 3,
+        status: "Completed".to_string(),
+        options: vec!["telemetry_strict".to_string()],
+        ..Default::default()
+    };
+    // Simulate a legacy or differently-formatted newer snapshot using HKEY_LOCAL_MACHINE\ + trailing backslash
+    newer.registry.insert(
+        r"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection\|AllowTelemetry"
+            .to_string(),
+        win_tweak_core::models::RegistrySnapshotEntry {
+            path: r"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection\"
+                .to_string(),
+            name: "AllowTelemetry".to_string(),
+            key_existed: true,
+            exists: true,
+            kind: Some("DWord".to_string()),
+            value: Some(json!(0)),
+            owners: vec!["telemetry_strict".to_string()],
+        },
+    );
+
+    fs::write(&older_path, serde_json::to_string_pretty(&older).unwrap()).unwrap();
+    fs::write(&newer_path, serde_json::to_string_pretty(&newer).unwrap()).unwrap();
+
+    let err = journal
+        .restore_snapshot(&older_path, &["telemetry".to_string()])
+        .expect_err(
+            "Restoring older snapshot must be blocked by newer snapshot with different hive alias",
+        );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Restore newer dependent options first"),
+        "Expected dependency overlap error, got: {msg}"
+    );
 }
 
 #[test]
@@ -721,6 +937,147 @@ fn test_handle_based_deletion_blocks_directory_replaced_with_junction() {
     );
 
     let _ = fs::remove_dir(&fake_sub);
+}
+
+#[test]
+fn test_handle_based_deletion_blocks_nested_targets_and_traversal_beneath_ancestor_junction() {
+    use std::path::Path;
+    use win_tweak_core::cleaner::{safe_delete_dir_via_handle, safe_delete_file_via_handle};
+
+    let tmp = tempdir().unwrap();
+    let outside_vault = tmp.path().join("outside_vault");
+    let outside_nested = outside_vault.join("nested");
+    let outside_empty_leaf = outside_nested.join("empty_leaf_dir");
+    let outside_sibling_empty = outside_vault.join("empty_sibling_dir");
+    fs::create_dir_all(&outside_empty_leaf).unwrap();
+    fs::create_dir_all(&outside_sibling_empty).unwrap();
+
+    let outside_top_file = outside_vault.join("top_secret.txt");
+    let outside_nested_file = outside_nested.join("nested_secret.txt");
+    fs::write(&outside_top_file, "TOP_SECRET").unwrap();
+    fs::write(&outside_nested_file, "NESTED_SECRET").unwrap();
+
+    let cleanup_root = tmp.path().join("cleanup_sandbox");
+    fs::create_dir_all(&cleanup_root).unwrap();
+
+    let ancestor_junction = cleanup_root.join("ancestor_junction");
+    assert!(
+        create_junction(&ancestor_junction, &outside_vault),
+        "Failed to create ancestor junction"
+    );
+
+    // 1. Nested file beneath an intermediate ancestor junction must be rejected with TweakError::Safety
+    let nested_file_via_junction = ancestor_junction.join("nested").join("nested_secret.txt");
+    let file_res = safe_delete_file_via_handle(&nested_file_via_junction);
+    assert!(
+        matches!(file_res, Err(TweakError::Safety(_))),
+        "safe_delete_file_via_handle must reject nested file beneath ancestor junction, got: {:?}",
+        file_res
+    );
+    assert!(
+        outside_nested_file.is_file(),
+        "Outside nested file must remain untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_nested_file).unwrap(),
+        "NESTED_SECRET"
+    );
+
+    // 2. Nested empty directory beneath an intermediate ancestor junction must be rejected with TweakError::Safety
+    let nested_dir_via_junction = ancestor_junction.join("nested").join("empty_leaf_dir");
+    let dir_res = safe_delete_dir_via_handle(&nested_dir_via_junction);
+    assert!(
+        matches!(dir_res, Err(TweakError::Safety(_))),
+        "safe_delete_dir_via_handle must reject nested empty dir beneath ancestor junction, got: {:?}",
+        dir_res
+    );
+    assert!(
+        outside_empty_leaf.is_dir(),
+        "Outside nested empty directory must remain untouched"
+    );
+
+    // 3. '..' traversal beneath an ancestor junction must be rejected for both helpers
+    let traversal_file = ancestor_junction
+        .join("nested")
+        .join("..")
+        .join("top_secret.txt");
+    let traversal_file_res = safe_delete_file_via_handle(&traversal_file);
+    assert!(
+        matches!(traversal_file_res, Err(TweakError::Safety(_))),
+        "safe_delete_file_via_handle must reject '..' traversal beneath junction, got: {:?}",
+        traversal_file_res
+    );
+    assert!(
+        outside_top_file.is_file(),
+        "Outside file targeted via '..' traversal must remain untouched"
+    );
+
+    let traversal_dir = ancestor_junction
+        .join("nested")
+        .join("..")
+        .join("empty_sibling_dir");
+    let traversal_dir_res = safe_delete_dir_via_handle(&traversal_dir);
+    assert!(
+        matches!(traversal_dir_res, Err(TweakError::Safety(_))),
+        "safe_delete_dir_via_handle must reject '..' traversal beneath junction, got: {:?}",
+        traversal_dir_res
+    );
+    assert!(
+        outside_sibling_empty.is_dir(),
+        "Outside directory targeted via '..' traversal must remain untouched"
+    );
+
+    // 4. Relative paths and '.' components must be rejected with TweakError::Safety
+    assert!(matches!(
+        safe_delete_file_via_handle(Path::new("relative_target.txt")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        safe_delete_dir_via_handle(Path::new("relative_dir")),
+        Err(TweakError::Safety(_))
+    ));
+
+    let real_file = cleanup_root.join("real_file.txt");
+    let real_empty_dir = cleanup_root.join("real_empty_dir");
+    fs::write(&real_file, b"ok").unwrap();
+    fs::create_dir_all(&real_empty_dir).unwrap();
+
+    assert!(matches!(
+        safe_delete_file_via_handle(&cleanup_root.join(".").join("real_file.txt")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        safe_delete_dir_via_handle(&cleanup_root.join(".").join("real_empty_dir")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        safe_delete_file_via_handle(&real_file.join(".")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(matches!(
+        safe_delete_file_via_handle(Path::new(r"C:\nonexistent_volume_root_guard.tmp")),
+        Err(TweakError::Safety(_))
+    ));
+    assert!(real_file.is_file());
+    assert!(real_empty_dir.is_dir());
+
+    // 5. Normal deletions (including dotfiles) under a real directory still succeed and return Ok(true)
+    let hidden_file = cleanup_root.join(".hidden_file");
+    fs::write(&hidden_file, b"ok").unwrap();
+    assert!(matches!(
+        safe_delete_file_via_handle(&hidden_file),
+        Ok(true)
+    ));
+    assert!(!hidden_file.exists());
+    assert!(matches!(safe_delete_file_via_handle(&real_file), Ok(true)));
+    assert!(!real_file.exists());
+    assert!(matches!(
+        safe_delete_dir_via_handle(&real_empty_dir),
+        Ok(true)
+    ));
+    assert!(!real_empty_dir.exists());
+
+    let _ = fs::remove_dir(&ancestor_junction);
 }
 
 #[test]

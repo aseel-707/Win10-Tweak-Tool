@@ -1,7 +1,12 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
 use tempfile::tempdir;
 use win_tweak_core::{
-    error::TweakError, journal::Journal, operations::invoke_tweak_batch_with_applier,
+    error::TweakError,
+    journal::Journal,
+    models::{canonical_registry_id, RegistrySnapshotEntry, Snapshot},
+    operations::invoke_tweak_batch_with_applier,
+    startup::{set_startup_program_state_with_dir, StartupProgram},
 };
 
 fn fixture() -> (tempfile::TempDir, Journal, std::path::PathBuf) {
@@ -139,6 +144,981 @@ fn empty_failure_does_not_block_prior_full_rollback() {
     })
     .unwrap();
     assert!(!failed.success);
+    assert_eq!(j.revert_with_startup_dir(&[], t.path()).unwrap(), 1);
+    assert!(t.path().join("demo.lnk").exists());
+}
+
+fn absent_dns_entry(alias: &str, owner: &str) -> win_tweak_core::models::DnsSnapshotEntry {
+    win_tweak_core::models::DnsSnapshotEntry {
+        interface_alias: alias.to_string(),
+        interface_guid: "11111111-2222-3333-4444-555555555555".to_string(),
+        address_family: "IPv4".to_string(),
+        automatic: false,
+        server_addresses: vec!["1.1.1.1".to_string()],
+        owners: vec![owner.to_string()],
+    }
+}
+
+fn file_move_entry(
+    dir: &std::path::Path,
+    filename: &str,
+    owner: &str,
+) -> win_tweak_core::models::FileMoveSnapshotEntry {
+    win_tweak_core::models::FileMoveSnapshotEntry {
+        source: dir.join(filename).to_string_lossy().to_string(),
+        destination: dir
+            .join(format!("{filename}.disabled"))
+            .to_string_lossy()
+            .to_string(),
+        owners: vec![owner.to_string()],
+    }
+}
+
+#[test]
+fn selective_restore_of_unrelated_key_succeeds_with_disconnected_dns_adapter() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+    fs::write(t.path().join("demo.lnk.disabled"), b"sample").unwrap();
+
+    let mut snap = win_tweak_core::models::Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["dns_cf".to_string(), "startup".to_string()],
+        ..Default::default()
+    };
+    snap.dns.insert(
+        "USB-Dock".to_string(),
+        absent_dns_entry("USB-Dock", "dns_cf"),
+    );
+    snap.file_moves.insert(
+        "demo".to_string(),
+        file_move_entry(t.path(), "demo.lnk", "startup"),
+    );
+
+    let snap_path = j.snapshot_dir().join("snapshot_20261210_120000.json");
+    fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+
+    j.restore_snapshot_with_startup_dir(&snap_path, &["startup".to_string()], t.path())
+        .unwrap();
+
+    assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"sample");
+    let updated = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(updated.status, "PartiallyRestored");
+    assert_eq!(updated.restored_keys, vec!["startup".to_string()]);
+}
+
+#[test]
+fn restore_of_remaining_keys_succeeds_when_disconnected_dns_already_restored() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+    fs::write(t.path().join("demo.lnk.disabled"), b"sample").unwrap();
+
+    let mut snap = win_tweak_core::models::Snapshot {
+        status: "PartiallyRestored".to_string(),
+        options: vec!["dns_cf".to_string(), "startup".to_string()],
+        restored_keys: vec!["dns_cf".to_string()],
+        ..Default::default()
+    };
+    snap.dns.insert(
+        "USB-Dock".to_string(),
+        absent_dns_entry("USB-Dock", "dns_cf"),
+    );
+    snap.file_moves.insert(
+        "demo".to_string(),
+        file_move_entry(t.path(), "demo.lnk", "startup"),
+    );
+
+    let snap_path = j.snapshot_dir().join("snapshot_20261210_120000.json");
+    fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+
+    j.restore_snapshot_with_startup_dir(&snap_path, &[], t.path())
+        .unwrap();
+
+    assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"sample");
+    let updated = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(updated.status, "Restored");
+    assert!(updated.restored_keys.contains(&"dns_cf".to_string()));
+    assert!(updated.restored_keys.contains(&"startup".to_string()));
+}
+
+#[test]
+fn full_restore_with_disconnected_dns_adapter_persists_partially_restored() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+    fs::write(t.path().join("demo.lnk.disabled"), b"sample").unwrap();
+
+    let mut snap = win_tweak_core::models::Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["dns_cf".to_string(), "startup".to_string()],
+        ..Default::default()
+    };
+    snap.dns.insert(
+        "USB-Dock".to_string(),
+        absent_dns_entry("USB-Dock", "dns_cf"),
+    );
+    snap.file_moves.insert(
+        "demo".to_string(),
+        file_move_entry(t.path(), "demo.lnk", "startup"),
+    );
+
+    let snap_path = j.snapshot_dir().join("snapshot_20261210_120000.json");
+    fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+
+    let err = j
+        .restore_snapshot_with_startup_dir(&snap_path, &[], t.path())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("DNS restore error for USB-Dock"),
+        "Expected disconnected adapter error, got: {err}"
+    );
+
+    assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"sample");
+    let updated = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(updated.status, "PartiallyRestored");
+    assert_eq!(updated.restored_keys, vec!["startup".to_string()]);
+    assert!(!updated.restored_keys.contains(&"dns_cf".to_string()));
+}
+
+#[test]
+fn full_revert_continues_to_non_overlapping_older_snapshots_and_blocks_overlapping() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+    fs::write(t.path().join("old.lnk.disabled"), b"older").unwrap();
+    fs::write(t.path().join("new.lnk.disabled"), b"newer").unwrap();
+
+    // Oldest snapshot: unrelated startup file move (must be restored)
+    let mut oldest = win_tweak_core::models::Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["startup".to_string()],
+        ..Default::default()
+    };
+    oldest.file_moves.insert(
+        "old".to_string(),
+        file_move_entry(t.path(), "old.lnk", "startup"),
+    );
+    let oldest_path = j.snapshot_dir().join("snapshot_20261208_120000.json");
+    fs::write(&oldest_path, serde_json::to_string_pretty(&oldest).unwrap()).unwrap();
+
+    // Middle snapshot: overlapping DNS entry for the same disconnected adapter (must be blocked)
+    let mut middle = win_tweak_core::models::Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["dns_cf".to_string()],
+        ..Default::default()
+    };
+    middle.dns.insert(
+        "USB-Dock".to_string(),
+        absent_dns_entry("USB-Dock", "dns_cf"),
+    );
+    let middle_path = j.snapshot_dir().join("snapshot_20261209_120000.json");
+    fs::write(&middle_path, serde_json::to_string_pretty(&middle).unwrap()).unwrap();
+
+    // Newest snapshot: disconnected DNS adapter + unrelated startup file move
+    let mut newest = win_tweak_core::models::Snapshot {
+        status: "Completed".to_string(),
+        options: vec!["dns_cf".to_string(), "startup".to_string()],
+        ..Default::default()
+    };
+    newest.dns.insert(
+        "USB-Dock".to_string(),
+        absent_dns_entry("USB-Dock", "dns_cf"),
+    );
+    newest.file_moves.insert(
+        "new".to_string(),
+        file_move_entry(t.path(), "new.lnk", "startup"),
+    );
+    let newest_path = j.snapshot_dir().join("snapshot_20261210_120000.json");
+    fs::write(&newest_path, serde_json::to_string_pretty(&newest).unwrap()).unwrap();
+
+    let err = j.revert_with_startup_dir(&[], t.path()).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("DNS restore error for USB-Dock"),
+        "Expected disconnected adapter error in summary, got: {msg}"
+    );
+    assert!(
+        msg.contains("Restore newer dependent options first"),
+        "Expected overlap block error for middle snapshot in summary, got: {msg}"
+    );
+
+    // Unrelated tweaks in both newest and oldest snapshots were restored
+    assert_eq!(fs::read(t.path().join("new.lnk")).unwrap(), b"newer");
+    assert_eq!(fs::read(t.path().join("old.lnk")).unwrap(), b"older");
+
+    let newest_after = Journal::read_json_snapshot(&newest_path).unwrap();
+    assert_eq!(newest_after.status, "PartiallyRestored");
+    assert_eq!(newest_after.restored_keys, vec!["startup".to_string()]);
+
+    let middle_after = Journal::read_json_snapshot(&middle_path).unwrap();
+    assert_eq!(middle_after.status, "Completed");
+    assert!(middle_after.restored_keys.is_empty());
+
+    let oldest_after = Journal::read_json_snapshot(&oldest_path).unwrap();
+    assert_eq!(oldest_after.status, "Restored");
+    assert_eq!(oldest_after.restored_keys, vec!["startup".to_string()]);
+}
+
+#[test]
+fn revert_skips_unapplied_in_progress_key_and_restores_older_snapshot() {
+    let t = tempdir().unwrap();
+    let snap_dir = t.path().join("snapshots");
+
+    // Older completed snapshot applies opt_b.
+    let older_src = t.path().join("opt_b.lnk");
+    let older_dst = t.path().join("opt_b.lnk.disabled");
+    fs::write(&older_dst, b"older-b").unwrap();
+    {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let older_path = j.start_snapshot(&["opt_b".into()]).unwrap();
+        j.set_current_key(Some("opt_b".into()));
+        j.record_file_move(older_src.to_str().unwrap(), older_dst.to_str().unwrap())
+            .unwrap();
+        j.complete_snapshot("Completed", &[]).unwrap();
+        fs::rename(older_path, snap_dir.join("snapshot_000_old.json")).unwrap();
+    }
+
+    // Newer crashed v3 InProgress snapshot declares [opt_a, opt_b] but crashes after opt_a.
+    let newer_src = t.path().join("opt_a.lnk");
+    let newer_dst = t.path().join("opt_a.lnk.disabled");
+    fs::write(&newer_dst, b"newer-a").unwrap();
+    let newer_path = {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let p = j.start_snapshot(&["opt_a".into(), "opt_b".into()]).unwrap();
+        j.set_current_key(Some("opt_a".into()));
+        j.record_file_move(newer_src.to_str().unwrap(), newer_dst.to_str().unwrap())
+            .unwrap();
+        // Drop without complete_snapshot to simulate a mid-batch crash.
+        p
+    };
+
+    let recovery = Journal::new(Some(snap_dir)).unwrap();
+    let restored = recovery
+        .revert_with_startup_dir(&["opt_b".into()], t.path())
+        .unwrap();
+    assert_eq!(restored, 1);
+    assert_eq!(fs::read(&older_src).unwrap(), b"older-b");
+    assert!(
+        newer_dst.exists() && !newer_src.exists(),
+        "opt_a in the newer InProgress snapshot must remain untouched"
+    );
+    let newer_snap = Journal::read_json_snapshot(&newer_path).unwrap();
+    assert_eq!(newer_snap.status, "InProgress");
+    assert!(newer_snap.restored_keys.is_empty());
+}
+
+#[test]
+fn revert_all_after_mid_batch_crash_restores_only_captured_keys_and_cleans_wal() {
+    let t = tempdir().unwrap();
+    let snap_dir = t.path().join("snapshots");
+
+    let src = t.path().join("opt_a.lnk");
+    let dst = t.path().join("opt_a.lnk.disabled");
+    fs::write(&dst, b"captured-a").unwrap();
+
+    let snap_path = {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let p = j.start_snapshot(&["opt_a".into(), "opt_b".into()]).unwrap();
+        j.set_current_key(Some("opt_a".into()));
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())
+            .unwrap();
+        p
+    };
+
+    let wal_path = std::path::PathBuf::from(format!("{}.wal", snap_path.display()));
+    assert!(wal_path.exists(), "WAL sidecar should exist after crash");
+
+    let recovery = Journal::new(Some(snap_dir)).unwrap();
+    let restored = recovery.revert_with_startup_dir(&[], t.path()).unwrap();
+    assert_eq!(restored, 1);
+    assert_eq!(fs::read(&src).unwrap(), b"captured-a");
+    assert!(
+        !wal_path.exists(),
+        "WAL sidecar must be deleted after restore"
+    );
+
+    let final_snap = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(final_snap.status, "Restored");
+    assert_eq!(final_snap.options, vec!["opt_a".to_string()]);
+    assert_eq!(final_snap.restored_keys, vec!["opt_a".to_string()]);
+}
+
+#[test]
+fn restore_older_snapshot_exempts_empty_in_progress_but_blocks_non_empty() {
+    let t = tempdir().unwrap();
+    let snap_dir = t.path().join("snapshots");
+
+    let older_src = t.path().join("older.lnk");
+    let older_dst = t.path().join("older.lnk.disabled");
+    fs::write(&older_dst, b"older").unwrap();
+    let older_path = snap_dir.join("snapshot_000_old.json");
+    {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let p = j.start_snapshot(&["startup".into()]).unwrap();
+        j.set_current_key(Some("startup".into()));
+        j.record_file_move(older_src.to_str().unwrap(), older_dst.to_str().unwrap())
+            .unwrap();
+        j.complete_snapshot("Completed", &[]).unwrap();
+        fs::rename(p, &older_path).unwrap();
+    }
+
+    // Newer v3 InProgress snapshot with captured entries must still block full restore of older.
+    let newer_src = t.path().join("newer.lnk");
+    let newer_dst = t.path().join("newer.lnk.disabled");
+    fs::write(&newer_dst, b"newer").unwrap();
+    let non_empty_in_progress = {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let p = j.start_snapshot(&["opt_a".into(), "opt_b".into()]).unwrap();
+        j.set_current_key(Some("opt_a".into()));
+        j.record_file_move(newer_src.to_str().unwrap(), newer_dst.to_str().unwrap())
+            .unwrap();
+        p
+    };
+
+    let recovery = Journal::new(Some(snap_dir.clone())).unwrap();
+    let blocked = recovery.restore_snapshot_with_startup_dir(&older_path, &[], t.path());
+    assert!(
+        blocked.is_err(),
+        "non-empty newer InProgress snapshot must block full restore of older snapshot"
+    );
+
+    // Replace non-empty InProgress snapshot with an empty v3 InProgress snapshot (zero captured entries).
+    fs::remove_file(&non_empty_in_progress).unwrap();
+    let _ = fs::remove_file(format!("{}.wal", non_empty_in_progress.display()));
+    {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let _empty_in_progress = j.start_snapshot(&["opt_a".into(), "opt_b".into()]).unwrap();
+        // Drop without capturing any baseline or calling complete_snapshot.
+    }
+
+    let recovery2 = Journal::new(Some(snap_dir)).unwrap();
+    recovery2
+        .restore_snapshot_with_startup_dir(&older_path, &[], t.path())
+        .unwrap();
+    assert_eq!(fs::read(&older_src).unwrap(), b"older");
+}
+
+#[test]
+fn list_snapshots_in_dir_filters_in_progress_pending_keys_to_captured_baselines() {
+    let t = tempdir().unwrap();
+    let snap_dir = t.path().join("snapshots");
+
+    let src = t.path().join("opt_a.lnk");
+    let dst = t.path().join("opt_a.lnk.disabled");
+    fs::write(&dst, b"captured-a").unwrap();
+
+    // Crash after capturing opt_a, leaving opt_b unapplied.
+    let partial_path = {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        let p = j.start_snapshot(&["opt_a".into(), "opt_b".into()]).unwrap();
+        j.set_current_key(Some("opt_a".into()));
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())
+            .unwrap();
+        p
+    };
+
+    // Also create an empty v3 InProgress snapshot with zero captured baselines.
+    let empty_path = {
+        let j = Journal::new(Some(snap_dir.clone())).unwrap();
+        j.start_snapshot(&["opt_c".into(), "opt_d".into()]).unwrap()
+    };
+
+    let summaries = Journal::list_snapshots_in_dir(&snap_dir).unwrap();
+    let partial_summary = summaries
+        .iter()
+        .find(|s| s.path == partial_path)
+        .expect("partial InProgress snapshot must be listed");
+    assert_eq!(partial_summary.status, "InProgress");
+    assert_eq!(partial_summary.pending_keys, vec!["opt_a".to_string()]);
+
+    let empty_summary = summaries
+        .iter()
+        .find(|s| s.path == empty_path)
+        .expect("empty InProgress snapshot must be listed");
+    assert_eq!(empty_summary.status, "InProgress");
+    assert!(empty_summary.pending_keys.is_empty());
+}
+
+#[test]
+fn snapshot_baseline_helpers_cover_all_nine_collections() {
+    use indexmap::IndexMap;
+    use win_tweak_core::models::{
+        AppxSnapshotEntry, BcdSnapshotEntry, DnsSnapshotEntry, DohSnapshotEntry,
+        FileMoveSnapshotEntry, PowerSettingEntry, PowerSnapshot, RegistrySnapshotEntry,
+        ServiceSnapshotEntry, Snapshot, TcpGlobalSnapshotEntry,
+    };
+
+    let empty = Snapshot::default();
+    assert!(!empty.has_captured_entries());
+    assert!(!empty.key_has_captured_entries("k"));
+
+    // 1. registry
+    let mut s = Snapshot::default();
+    s.registry.insert(
+        "r".into(),
+        RegistrySnapshotEntry {
+            path: "HKCU:\\Software\\Test".into(),
+            name: "V".into(),
+            key_existed: true,
+            exists: false,
+            kind: None,
+            value: None,
+            owners: vec!["k_reg".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_reg"));
+    assert!(!s.key_has_captured_entries("other"));
+
+    // 2. services
+    let mut s = Snapshot::default();
+    s.services.insert(
+        "svc".into(),
+        ServiceSnapshotEntry {
+            name: "DiagTrack".into(),
+            start_mode: "Auto".into(),
+            status: "Running".into(),
+            has_delayed_auto_start: false,
+            delayed_auto_start: 0,
+            owners: vec!["k_svc".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_svc"));
+
+    // 3. dns
+    let mut s = Snapshot::default();
+    s.dns.insert(
+        "dns".into(),
+        DnsSnapshotEntry {
+            interface_alias: "Ethernet".into(),
+            interface_guid: "{0000}".into(),
+            address_family: "IPv4".into(),
+            automatic: true,
+            server_addresses: vec![],
+            owners: vec!["k_dns".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_dns"));
+
+    // 4. doh
+    let mut s = Snapshot::default();
+    s.doh.insert(
+        "doh".into(),
+        DohSnapshotEntry {
+            server_address: "1.1.1.1".into(),
+            doh_template: "https://cloudflare-dns.com/dns-query".into(),
+            auto_upgrade: true,
+            allow_fallback_to_udp: false,
+            exists: false,
+            owners: vec!["k_doh".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_doh"));
+
+    // 5. bcd
+    let mut s = Snapshot::default();
+    s.bcd.insert(
+        "bcd".into(),
+        BcdSnapshotEntry {
+            name: "useplatformclock".into(),
+            exists: false,
+            value: None,
+            owners: vec!["k_bcd".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_bcd"));
+
+    // 6. file_moves
+    let mut s = Snapshot::default();
+    s.file_moves.insert(
+        "fm".into(),
+        FileMoveSnapshotEntry {
+            source: "a.lnk".into(),
+            destination: "a.lnk.disabled".into(),
+            owners: vec!["k_fm".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_fm"));
+
+    // 7. appx
+    let mut s = Snapshot::default();
+    s.appx.insert(
+        "appx".into(),
+        AppxSnapshotEntry {
+            package_name: "Pkg".into(),
+            package_family_name: "Pkg_fam".into(),
+            is_provisioned: false,
+            manifest_path: None,
+            owners: vec!["k_appx".into()],
+        },
+    );
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_appx"));
+
+    // 8. tcp
+    let s = Snapshot {
+        tcp: Some(TcpGlobalSnapshotEntry {
+            autotuninglevel: "normal".into(),
+            ecncapability: "disabled".into(),
+            rss: "enabled".into(),
+            congestionprovider: "default".into(),
+            owners: vec!["k_tcp".into()],
+        }),
+        ..Default::default()
+    };
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_tcp"));
+
+    // 9. power (both scheme owners and setting owners)
+    let mut settings = IndexMap::new();
+    settings.insert(
+        "ps".into(),
+        PowerSettingEntry {
+            scheme_guid: "s".into(),
+            subgroup_guid: "sg".into(),
+            setting_guid: "st".into(),
+            ac_value_index: Some(1),
+            dc_value_index: Some(1),
+            exists: true,
+            owners: vec!["k_power_setting".into()],
+        },
+    );
+    let s = Snapshot {
+        power: Some(PowerSnapshot {
+            scheme: "381b4222-f694-41f0-9685-ff5bb260df2e".into(),
+            created_schemes: vec![],
+            settings,
+            owners: vec!["k_power_scheme".into()],
+        }),
+        ..Default::default()
+    };
+    assert!(s.has_captured_entries());
+    assert!(s.key_has_captured_entries("k_power_scheme"));
+    assert!(s.key_has_captured_entries("k_power_setting"));
+    assert!(!s.key_has_captured_entries("other"));
+}
+
+#[test]
+fn failed_standalone_startup_toggle_prunes_key_and_does_not_block_older_restore() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+
+    let older_path = j
+        .start_snapshot(&["startup_item:Demo".to_string()])
+        .unwrap();
+    j.set_current_key(Some("startup_item:Demo".to_string()));
+    j.record_file_move(
+        t.path().join("demo.lnk").to_str().unwrap(),
+        t.path().join("demo.lnk.disabled").to_str().unwrap(),
+    )
+    .unwrap();
+    j.complete_snapshot("Completed", &[]).unwrap();
+    fs::write(t.path().join("demo.lnk.disabled"), b"demo").unwrap();
+
+    let older = j.snapshot_dir().join("snapshot_20260101_000001.json");
+    fs::rename(older_path, &older).unwrap();
+
+    let unauthorized_item = StartupProgram {
+        name: "Demo".to_string(),
+        command: "demo.exe".to_string(),
+        command_kind: "String".to_string(),
+        location: "HKCU Run".to_string(),
+        reg_path: r"HKCU:\Software\Unauthorized\Run".to_string(),
+        enabled: true,
+    };
+    let err = set_startup_program_state_with_dir(&unauthorized_item, false, &j, t.path())
+        .expect_err("Unauthorized Run key must fail before capturing any baseline");
+    assert!(matches!(err, TweakError::Safety(_)));
+
+    let summaries = j.list_snapshots().unwrap();
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].status, "CompletedWithErrors");
+    assert!(summaries[0].options.is_empty());
+    assert!(summaries[0].pending_keys.is_empty());
+
+    let failed_snap = Journal::read_json_snapshot(&summaries[0].path).unwrap();
+    assert!(failed_snap.registry.is_empty());
+    assert!(failed_snap.file_moves.is_empty());
+
+    j.restore_snapshot_with_startup_dir(&older, &[], t.path())
+        .unwrap();
+    assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"demo");
+    assert!(!t.path().join("demo.lnk.disabled").exists());
+}
+
+#[test]
+fn partial_failure_startup_toggle_retains_key_and_stays_restorable() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+
+    let older_path = j
+        .start_snapshot(&["startup_item:Other".to_string()])
+        .unwrap();
+    j.set_current_key(Some("startup_item:Other".to_string()));
+    j.record_file_move(
+        t.path().join("other.lnk").to_str().unwrap(),
+        t.path().join("other.lnk.disabled").to_str().unwrap(),
+    )
+    .unwrap();
+    j.complete_snapshot("Completed", &[]).unwrap();
+    fs::write(t.path().join("other.lnk.disabled"), b"other").unwrap();
+
+    let older = j.snapshot_dir().join("snapshot_20260101_000001.json");
+    fs::rename(older_path, &older).unwrap();
+
+    let demo_src = t.path().join("demo.lnk");
+    fs::write(&demo_src, b"demo").unwrap();
+
+    // Hold FILE_SHARE_READ | FILE_SHARE_WRITE without FILE_SHARE_DELETE so canonicalize and
+    // record_file_move succeed, but MoveFileExW fails with a sharing violation.
+    let lock_handle = OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2)
+        .open(&demo_src)
+        .unwrap();
+
+    let item = StartupProgram {
+        name: "Demo".to_string(),
+        command: demo_src.to_string_lossy().to_string(),
+        command_kind: String::new(),
+        location: "Startup Folder".to_string(),
+        reg_path: demo_src.to_string_lossy().to_string(),
+        enabled: true,
+    };
+    let res = set_startup_program_state_with_dir(&item, false, &j, t.path());
+    drop(lock_handle);
+    assert!(
+        res.is_err(),
+        "Locked startup file move must fail after recording baseline"
+    );
+
+    let summaries = j.list_snapshots().unwrap();
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].status, "CompletedWithErrors");
+    assert_eq!(summaries[0].options, vec!["startup_item:Demo".to_string()]);
+    let partial_snap = Journal::read_json_snapshot(&summaries[0].path).unwrap();
+    assert_eq!(partial_snap.file_moves.len(), 1);
+
+    // Partial failure captured a baseline, so it must NOT be exempt from overlap checks.
+    let blocked = j
+        .restore_snapshot_with_startup_dir(&older, &[], t.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        blocked.contains("Restore newer snapshot first"),
+        "Expected partial-failure snapshot to block older full restore, got: {blocked}"
+    );
+
+    // The partial-failure snapshot remains restorable and once restored unblocks older restores.
+    assert_eq!(
+        j.revert_with_startup_dir(&["startup_item:Demo".to_string()], t.path())
+            .unwrap(),
+        1
+    );
+    j.restore_snapshot_with_startup_dir(&older, &[], t.path())
+        .unwrap();
+    assert_eq!(fs::read(t.path().join("other.lnk")).unwrap(), b"other");
+}
+
+#[test]
+fn historical_empty_error_snapshot_with_lingering_key_does_not_block_targeted_or_full_revert() {
+    // 1. Targeted revert skips historical empty CompletedWithErrors snapshot without altering it.
+    {
+        let t = tempdir().unwrap();
+        let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+
+        let older_path = j
+            .start_snapshot(&["startup_item:Demo".to_string()])
+            .unwrap();
+        j.set_current_key(Some("startup_item:Demo".to_string()));
+        j.record_file_move(
+            t.path().join("demo.lnk").to_str().unwrap(),
+            t.path().join("demo.lnk.disabled").to_str().unwrap(),
+        )
+        .unwrap();
+        j.complete_snapshot("Completed", &[]).unwrap();
+        fs::write(t.path().join("demo.lnk.disabled"), b"demo").unwrap();
+
+        let older = j.snapshot_dir().join("snapshot_20260101_000001.json");
+        fs::rename(older_path, &older).unwrap();
+
+        let historical_path = j.snapshot_dir().join("snapshot_20260102_000001.json");
+        let historical = Snapshot {
+            version: 3,
+            status: "CompletedWithErrors".to_string(),
+            options: vec!["startup_item:Demo".to_string()],
+            notes: vec!["Destination startup file already exists".to_string()],
+            ..Snapshot::default()
+        };
+        fs::write(
+            &historical_path,
+            serde_json::to_string_pretty(&historical).unwrap(),
+        )
+        .unwrap();
+        let historical_before = fs::read(&historical_path).unwrap();
+
+        let restored = j
+            .revert_with_startup_dir(&["startup_item:Demo".to_string()], t.path())
+            .unwrap();
+        assert_eq!(restored, 1);
+        assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"demo");
+        assert!(!t.path().join("demo.lnk.disabled").exists());
+        assert_eq!(fs::read(&historical_path).unwrap(), historical_before);
+    }
+
+    // 2. Direct full restore of an older snapshot succeeds past a newer historical empty error snapshot.
+    {
+        let t = tempdir().unwrap();
+        let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+
+        let older_path = j
+            .start_snapshot(&["startup_item:Demo".to_string()])
+            .unwrap();
+        j.set_current_key(Some("startup_item:Demo".to_string()));
+        j.record_file_move(
+            t.path().join("demo.lnk").to_str().unwrap(),
+            t.path().join("demo.lnk.disabled").to_str().unwrap(),
+        )
+        .unwrap();
+        j.complete_snapshot("Completed", &[]).unwrap();
+        fs::write(t.path().join("demo.lnk.disabled"), b"demo").unwrap();
+
+        let older = j.snapshot_dir().join("snapshot_20260101_000001.json");
+        fs::rename(older_path, &older).unwrap();
+
+        let historical_path = j.snapshot_dir().join("snapshot_20260102_000001.json");
+        let historical = Snapshot {
+            version: 3,
+            status: "CompletedWithErrors".to_string(),
+            options: vec!["startup_item:Demo".to_string()],
+            notes: vec!["Unauthorized Run key".to_string()],
+            ..Snapshot::default()
+        };
+        fs::write(
+            &historical_path,
+            serde_json::to_string_pretty(&historical).unwrap(),
+        )
+        .unwrap();
+
+        j.restore_snapshot_with_startup_dir(&older, &[], t.path())
+            .unwrap();
+        assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"demo");
+        assert!(!t.path().join("demo.lnk.disabled").exists());
+    }
+}
+
+#[test]
+fn failed_full_restore_of_empty_options_snapshot_is_not_marked_restored() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+    let p = j.start_snapshot(&[]).unwrap();
+    j.record_file_move(
+        t.path().join("demo.lnk").to_str().unwrap(),
+        t.path().join("demo.lnk.disabled").to_str().unwrap(),
+    )
+    .unwrap();
+    j.complete_snapshot("Completed", &[]).unwrap();
+
+    // Neither file exists, so full restore must fail and must NOT mark the snapshot Restored.
+    let result = j.restore_snapshot_with_startup_dir(&p, &[], t.path());
+    assert!(result.is_err());
+
+    let snap = Journal::read_json_snapshot(&p).unwrap();
+    assert_eq!(snap.status, "Completed");
+    assert!(snap.restored_keys.is_empty());
+
+    // Once the disabled file is present, a subsequent full restore succeeds and marks Restored.
+    fs::write(t.path().join("demo.lnk.disabled"), b"sample").unwrap();
+    j.restore_snapshot_with_startup_dir(&p, &[], t.path())
+        .unwrap();
+    let restored_snap = Journal::read_json_snapshot(&p).unwrap();
+    assert_eq!(restored_snap.status, "Restored");
+    assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"sample");
+}
+
+#[test]
+fn selective_restore_of_empty_options_snapshot_is_not_marked_restored() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+    let p = j.start_snapshot(&[]).unwrap();
+    j.record_file_move(
+        t.path().join("demo.lnk").to_str().unwrap(),
+        t.path().join("demo.lnk.disabled").to_str().unwrap(),
+    )
+    .unwrap();
+    j.complete_snapshot("Completed", &[]).unwrap();
+
+    let backup = t.path().join("demo.lnk.disabled");
+    fs::write(&backup, b"sample").unwrap();
+
+    let result = j.restore_snapshot_with_startup_dir(&p, &["startup".into()], t.path());
+    assert!(result.is_err());
+    assert!(backup.exists());
+    assert!(!t.path().join("demo.lnk").exists());
+
+    let snap = Journal::read_json_snapshot(&p).unwrap();
+    assert_eq!(snap.status, "Completed");
+    assert!(snap.restored_keys.is_empty());
+}
+
+#[test]
+fn selective_restore_blocked_by_newer_unowned_entry() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+
+    let reg_path = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled";
+    let reg_name = "WinTweakTest_UnownedOverlap";
+    let reg_id = canonical_registry_id(reg_path, reg_name);
+
+    let mut older = Snapshot {
+        version: 3,
+        status: "Completed".to_string(),
+        options: vec!["startup".to_string()],
+        ..Default::default()
+    };
+    older.registry.insert(
+        reg_id.clone(),
+        RegistrySnapshotEntry {
+            path: reg_path.to_string(),
+            name: reg_name.to_string(),
+            key_existed: true,
+            exists: true,
+            kind: Some("DWord".to_string()),
+            value: Some(serde_json::json!(1)),
+            owners: vec!["startup".to_string()],
+        },
+    );
+
+    let mut newer = Snapshot {
+        version: 3,
+        status: "Completed".to_string(),
+        options: vec![],
+        ..Default::default()
+    };
+    newer.registry.insert(
+        reg_id,
+        RegistrySnapshotEntry {
+            path: reg_path.to_string(),
+            name: reg_name.to_string(),
+            key_existed: true,
+            exists: true,
+            kind: Some("DWord".to_string()),
+            value: Some(serde_json::json!(2)),
+            owners: vec![],
+        },
+    );
+
+    let older_path = j.snapshot_dir().join("snapshot_20260101_000001.json");
+    let newer_path = j.snapshot_dir().join("snapshot_20260101_000002.json");
+    fs::write(&older_path, serde_json::to_string_pretty(&older).unwrap()).unwrap();
+    fs::write(&newer_path, serde_json::to_string_pretty(&newer).unwrap()).unwrap();
+
+    let err = j
+        .restore_snapshot(&older_path, &["startup".to_string()])
+        .unwrap_err();
+    match err {
+        TweakError::Journal(msg) => {
+            assert!(
+                msg.contains("Restore newer dependent options first")
+                    && msg.contains("snapshot_20260101_000002.json"),
+                "Expected overlap error referencing newer snapshot, got: {msg}"
+            );
+        }
+        other => panic!("Expected TweakError::Journal, got: {other:?}"),
+    }
+}
+
+#[test]
+fn storage_latency_is_reversible_and_trim_registry_is_allowlisted() {
+    let def = win_tweak_core::catalog::find_tweak("storage_latency").unwrap();
+    assert!(def.reversible);
+    assert!(win_tweak_core::allowlist::is_allowed_registry_target(
+        r"HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem",
+        "NtfsMemoryUsage",
+    ));
+    assert!(win_tweak_core::allowlist::is_allowed_registry_target(
+        r"HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem",
+        "DisableDeleteNotification",
+    ));
+
+    let dry = Journal::new_dry_run();
+    dry.set_current_key(Some("storage_latency".into()));
+    (def.apply)(&dry).unwrap();
+    let diffs = dry.get_recorded_diffs();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].name, "NtfsMemoryUsage");
+}
+
+#[test]
+fn storage_latency_batch_rollback_marks_snapshot_restored_and_unblocks_older_restore() {
+    let (t, j, p) = fixture();
+    fs::write(t.path().join("demo.lnk.disabled"), b"older").unwrap();
+    let older = j.snapshot_dir().join("snapshot_000_old.json");
+    fs::rename(p, &older).unwrap();
+
+    let src = t.path().join("storage_latency.lnk");
+    let dst = t.path().join("storage_latency.lnk.disabled");
+    fs::write(&src, b"storage").unwrap();
+
+    let batch = invoke_tweak_batch_with_applier(&["storage_latency".into()], false, &j, |_, j| {
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
+        fs::rename(&src, &dst).unwrap();
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(batch.success);
+    let undo = batch.rollback_applied_keys();
+    assert_eq!(undo, vec!["storage_latency".to_string()]);
+
+    let snap_path = batch.snapshot_path.as_ref().unwrap();
+    j.restore_snapshot_with_startup_dir(snap_path, &undo, t.path())
+        .unwrap();
+    assert!(src.exists());
+
+    let snap = Journal::read_json_snapshot(snap_path).unwrap();
+    assert_eq!(snap.status, "Restored");
+    assert_eq!(snap.restored_keys, vec!["storage_latency".to_string()]);
+
+    assert_eq!(j.revert_with_startup_dir(&[], t.path()).unwrap(), 1);
+    assert!(t.path().join("demo.lnk").exists());
+}
+
+#[test]
+fn storage_latency_mid_tweak_fsutil_failure_rolls_back_and_unblocks_older_restore() {
+    let (t, j, p) = fixture();
+    fs::write(t.path().join("demo.lnk.disabled"), b"older").unwrap();
+    let older = j.snapshot_dir().join("snapshot_000_old.json");
+    fs::rename(p, &older).unwrap();
+
+    let src = t.path().join("storage_latency_partial.lnk");
+    let dst = t.path().join("storage_latency_partial.lnk.disabled");
+    fs::write(&src, b"partial").unwrap();
+
+    let batch = invoke_tweak_batch_with_applier(&["storage_latency".into()], false, &j, |_, j| {
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
+        fs::rename(&src, &dst).unwrap();
+        Err(TweakError::System(
+            "fsutil behavior set DisableDeleteNotify failed".to_string(),
+        ))
+    })
+    .unwrap();
+
+    assert!(!batch.success);
+    let undo = batch.rollback_applied_keys();
+    assert_eq!(undo, vec!["storage_latency".to_string()]);
+
+    let snap_path = batch.snapshot_path.as_ref().unwrap();
+    j.restore_snapshot_with_startup_dir(snap_path, &undo, t.path())
+        .unwrap();
+    assert!(src.exists());
+
+    let snap = Journal::read_json_snapshot(snap_path).unwrap();
+    assert_eq!(snap.status, "Restored");
+    assert_eq!(snap.restored_keys, vec!["storage_latency".to_string()]);
+
     assert_eq!(j.revert_with_startup_dir(&[], t.path()).unwrap(), 1);
     assert!(t.path().join("demo.lnk").exists());
 }

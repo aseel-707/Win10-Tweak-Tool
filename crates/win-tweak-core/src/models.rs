@@ -120,6 +120,12 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ProvisionedRemovalOutcome {
+    AttemptedUnknown,
+    ConfirmedRemoved,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct AppxSnapshotEntry {
@@ -307,6 +313,10 @@ pub struct Snapshot {
     pub file_moves: IndexMap<String, FileMoveSnapshotEntry>,
     #[serde(default)]
     pub appx: IndexMap<String, AppxSnapshotEntry>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub provisioned_removal_outcomes: IndexMap<String, ProvisionedRemovalOutcome>,
+    #[serde(default)]
+    pub ownerless_reversible_restored: bool,
     #[serde(default, deserialize_with = "deserialize_power_opt")]
     pub power: Option<PowerSnapshot>,
     #[serde(default)]
@@ -331,6 +341,8 @@ impl Default for Snapshot {
             bcd: IndexMap::new(),
             file_moves: IndexMap::new(),
             appx: IndexMap::new(),
+            provisioned_removal_outcomes: IndexMap::new(),
+            ownerless_reversible_restored: false,
             power: None,
             tcp: None,
             restored_keys: Vec::new(),
@@ -350,6 +362,8 @@ pub struct SnapshotSummary {
     pub options: Vec<String>,
     pub restored_keys: Vec<String>,
     pub pending_keys: Vec<String>,
+    #[serde(default)]
+    pub has_pending_ownerless: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -362,43 +376,61 @@ impl SnapshotSummary {
     pub fn supports_selective_restore(&self) -> bool {
         !self.is_corrupt() && self.version == Some(3)
     }
+
+    pub fn can_restore_full(&self) -> bool {
+        !self.is_corrupt()
+            && self.status != "Restored"
+            && match self.version {
+                Some(2) => true,
+                Some(3) => self.has_pending_ownerless || !self.pending_keys.is_empty(),
+                _ => false,
+            }
+    }
 }
 
 pub fn canonical_registry_id(path: &str, name: &str) -> String {
-    let trimmed = if path.len() >= "microsoft.powershell.core\\registry::".len()
-        && path.as_bytes()[.."microsoft.powershell.core\\registry::".len()]
-            .iter()
-            .zip(b"microsoft.powershell.core\\registry::")
-            .all(|(&a, &b)| {
-                let norm = if a == b'/' {
-                    b'\\'
-                } else {
-                    a.to_ascii_lowercase()
-                };
-                norm == b
-            }) {
-        &path["microsoft.powershell.core\\registry::".len()..]
-    } else if path.len() >= "registry::".len()
-        && path.as_bytes()[.."registry::".len()].eq_ignore_ascii_case(b"registry::")
-    {
-        &path["registry::".len()..]
+    if let Some(normalized) = crate::registry::normalize_registry_path(path) {
+        let prefix = normalized.hive.canonical_prefix_lower();
+        let sub = normalized.subpath.as_ref();
+        let mut out = String::with_capacity(prefix.len() + sub.len() + 1 + name.len());
+        out.push_str(prefix);
+        for ch in sub.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+        out.push('|');
+        for ch in name.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+        return out;
+    }
+
+    // Infallible normalized fallback for unrecognized/unauthorized hives (e.g. HKCR:\.exe)
+    let clean: std::borrow::Cow<'_, str> = if path.contains('/') {
+        std::borrow::Cow::Owned(path.replace('/', "\\"))
     } else {
-        path
+        std::borrow::Cow::Borrowed(path)
     };
+    let trimmed = crate::registry::strip_registry_provider_prefix(&clean).trim_end_matches('\\');
 
     let mut out = String::with_capacity(trimmed.len() + 1 + name.len());
     for ch in trimmed.chars() {
-        if ch == '/' {
-            out.push('\\');
-        } else {
-            out.push(ch.to_ascii_lowercase());
-        }
+        out.push(ch.to_ascii_lowercase());
     }
     out.push('|');
     for ch in name.chars() {
         out.push(ch.to_ascii_lowercase());
     }
     out
+}
+
+#[inline]
+fn registry_entry_matches(k: &str, v: &RegistrySnapshotEntry, target_id: &str) -> bool {
+    let key_matches = if let Some((p, n)) = k.split_once('|') {
+        canonical_registry_id(p, n) == target_id
+    } else {
+        k.eq_ignore_ascii_case(target_id)
+    };
+    key_matches || canonical_registry_id(&v.path, &v.name) == target_id
 }
 
 impl Snapshot {
@@ -412,14 +444,11 @@ impl Snapshot {
             return self.registry.get_mut(&target_id);
         }
         self.registry.iter_mut().find_map(|(k, v)| {
-            if let Some((p, n)) = k.split_once('|') {
-                if canonical_registry_id(p, n) == target_id {
-                    return Some(v);
-                }
-            } else if k.eq_ignore_ascii_case(&target_id) {
-                return Some(v);
+            if registry_entry_matches(k, v, &target_id) {
+                Some(v)
+            } else {
+                None
             }
-            None
         })
     }
 
@@ -429,14 +458,11 @@ impl Snapshot {
             return Some(entry);
         }
         self.registry.iter().find_map(|(k, v)| {
-            if let Some((p, n)) = k.split_once('|') {
-                if canonical_registry_id(p, n) == target_id {
-                    return Some(v);
-                }
-            } else if k.eq_ignore_ascii_case(&target_id) {
-                return Some(v);
+            if registry_entry_matches(k, v, &target_id) {
+                Some(v)
+            } else {
+                None
             }
-            None
         })
     }
 
@@ -581,5 +607,180 @@ impl Snapshot {
         } else {
             None
         }
+    }
+
+    pub fn has_captured_entries(&self) -> bool {
+        !self.registry.is_empty()
+            || !self.services.is_empty()
+            || !self.dns.is_empty()
+            || !self.doh.is_empty()
+            || !self.bcd.is_empty()
+            || !self.file_moves.is_empty()
+            || !self.appx.is_empty()
+            || self.tcp.is_some()
+            || self.power.is_some()
+    }
+
+    pub(crate) fn has_ownerless_reversible_entries(&self) -> bool {
+        self.registry.values().any(|e| e.owners.is_empty())
+            || self.services.values().any(|e| e.owners.is_empty())
+            || self.dns.values().any(|e| e.owners.is_empty())
+            || self.doh.values().any(|e| e.owners.is_empty())
+            || self.bcd.values().any(|e| e.owners.is_empty())
+            || self.file_moves.values().any(|e| e.owners.is_empty())
+            || self
+                .appx
+                .values()
+                .any(|e| e.owners.is_empty() && !e.is_provisioned)
+            || self.tcp.as_ref().is_some_and(|e| e.owners.is_empty())
+            || self.power.as_ref().is_some_and(|p| {
+                ((!p.scheme.is_empty() || !p.created_schemes.is_empty()) && p.owners.is_empty())
+                    || p.settings.values().any(|e| e.owners.is_empty())
+            })
+    }
+
+    pub(crate) fn has_pending_ownerless_reversible(&self) -> bool {
+        !self.ownerless_reversible_restored
+            && self.status != "Restored"
+            && self.has_ownerless_reversible_entries()
+    }
+
+    pub fn key_has_captured_entries(&self, key: &str) -> bool {
+        let owns = |owners: &[String]| owners.iter().any(|o| o == key);
+        self.registry.values().any(|e| owns(&e.owners))
+            || self.services.values().any(|e| owns(&e.owners))
+            || self.dns.values().any(|e| owns(&e.owners))
+            || self.doh.values().any(|e| owns(&e.owners))
+            || self.bcd.values().any(|e| owns(&e.owners))
+            || self.file_moves.values().any(|e| owns(&e.owners))
+            || self.appx.values().any(|e| owns(&e.owners))
+            || self.tcp.as_ref().is_some_and(|e| owns(&e.owners))
+            || self
+                .power
+                .as_ref()
+                .is_some_and(|p| owns(&p.owners) || p.settings.values().any(|e| owns(&e.owners)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_canonical_registry_id_hklm_aliases_and_trailing_slashes() {
+        let expected = r"hklm:\path|myvalue";
+        for path in [
+            r"HKLM:\Path",
+            r"HKLM\Path",
+            r"HKEY_LOCAL_MACHINE\Path",
+            r"HKLM:/Path/",
+            r"Registry::HKEY_LOCAL_MACHINE\Path\",
+            r"Microsoft.PowerShell.Core\Registry::HKEY_LOCAL_MACHINE\Path",
+            r"microsoft.powershell.core/registry::hklm:/path///",
+        ] {
+            assert_eq!(
+                canonical_registry_id(path, "MyValue"),
+                expected,
+                "Failed to canonicalize HKLM alias: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_canonical_registry_id_hkcu_aliases_and_trailing_slashes() {
+        let expected = r"hkcu:\software\test|val";
+        for path in [
+            r"HKCU:\Software\Test",
+            r"HKCU\Software\Test",
+            r"HKEY_CURRENT_USER\Software\Test",
+            r"HKCU:/Software/Test/",
+            r"Registry::HKEY_CURRENT_USER\Software\Test\",
+            r"Microsoft.PowerShell.Core\Registry::HKEY_CURRENT_USER\Software\Test",
+        ] {
+            assert_eq!(
+                canonical_registry_id(path, "VAL"),
+                expected,
+                "Failed to canonicalize HKCU alias: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_canonical_registry_id_bare_roots_and_unrecognized_hive_fallback() {
+        for root in [
+            "HKCU",
+            "HKCU:",
+            r"HKCU:\",
+            r"HKCU\",
+            "HKEY_CURRENT_USER",
+            r"HKEY_CURRENT_USER\",
+        ] {
+            assert_eq!(canonical_registry_id(root, "Val"), r"hkcu:\|val");
+        }
+        for root in [
+            "HKLM",
+            "HKLM:",
+            r"HKLM:\",
+            r"HKLM\",
+            "HKEY_LOCAL_MACHINE",
+            r"HKEY_LOCAL_MACHINE\",
+        ] {
+            assert_eq!(canonical_registry_id(root, "Val"), r"hklm:\|val");
+        }
+
+        // Unrecognized hives must remain infallible and normalized
+        assert_eq!(
+            canonical_registry_id(r"HKCR:\.exe", "Bad"),
+            r"hkcr:\.exe|bad"
+        );
+        assert_eq!(
+            canonical_registry_id(r"Registry::HKCR/.exe/", "Bad"),
+            r"hkcr\.exe|bad"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_find_registry_entry_matches_legacy_keys_and_entry_fields() {
+        let mut snap = Snapshot::default();
+        // Legacy map key with unnormalized hive alias + trailing backslash
+        snap.registry.insert(
+            r"HKEY_LOCAL_MACHINE\Software\Legacy\|ValA".to_string(),
+            RegistrySnapshotEntry {
+                path: r"HKEY_LOCAL_MACHINE\Software\Legacy\".to_string(),
+                name: "ValA".to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(1)),
+                owners: vec!["opt1".to_string()],
+            },
+        );
+        // Opaque map key whose entry path/name carry the actual target
+        snap.registry.insert(
+            "opaque_legacy_key_0".to_string(),
+            RegistrySnapshotEntry {
+                path: r"Microsoft.PowerShell.Core\Registry::HKEY_CURRENT_USER\Software\Opaque\"
+                    .to_string(),
+                name: "ValB".to_string(),
+                key_existed: true,
+                exists: true,
+                kind: Some("DWord".to_string()),
+                value: Some(serde_json::json!(2)),
+                owners: vec!["opt2".to_string()],
+            },
+        );
+
+        assert!(snap
+            .find_registry_entry(r"HKLM:\Software\Legacy", "vala")
+            .is_some());
+        assert!(snap
+            .find_registry_entry_mut(r"HKLM\Software\Legacy\", "ValA")
+            .is_some());
+        assert!(snap
+            .find_registry_entry(r"HKCU:\Software\Opaque", "valb")
+            .is_some());
+        assert!(snap
+            .find_registry_entry_mut(r"HKCU:/Software/Opaque/", "ValB")
+            .is_some());
     }
 }

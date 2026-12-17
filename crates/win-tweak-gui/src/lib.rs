@@ -3,15 +3,18 @@
 
 pub mod a11y;
 pub mod bidi;
+pub mod layout;
+mod modal_shell;
 mod review_modal;
 pub mod theme;
 pub mod widgets;
 
-pub use theme::{AppTheme, ThemePalette};
+pub use theme::{AppTheme, CardVisualState, ThemePalette};
 
-use bidi::{shape_arabic, shape_arabic_wrapped, LocalizedText};
+use bidi::{shape_arabic, LocalizedText};
 use eframe::egui;
 use eframe::egui::accesskit::Role;
+use modal_shell::{ModalFocusController, ModalKind, ModalShell, ModalShellConfig};
 use review_modal::{
     render_active_modal, render_pending_restart_banner, ActiveModal, ModalAction,
     PlanReviewModalState, RestoreConfirmModalState,
@@ -19,16 +22,18 @@ use review_modal::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use sysinfo::System;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use theme::{named_text_style, TEXT_STYLE_SECTION, TEXT_STYLE_SUBTITLE};
 use widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
-    localized_checkbox_with_description, localized_colored_label, localized_heading,
-    localized_icon_button, localized_label, localized_label_styled, localized_labeled_combo_box,
-    localized_labeled_text_edit_singleline, localized_selectable_label, localized_strong,
-    localized_tab, localized_text_edit_singleline, localized_wrapped_label, set_root_language,
+    localized_checkbox_with_lazy_description, localized_colored_label, localized_heading,
+    localized_icon_button, localized_label, localized_label_styled,
+    localized_labeled_combo_box_text, localized_labeled_text_edit_singleline,
+    localized_primary_button, localized_secondary_button, localized_selectable_label,
+    localized_selectable_value, localized_strong, localized_tab, localized_warning_button,
+    localized_wrapped_label, localized_wrapped_label_styled, set_root_language,
 };
-use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier};
+use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier, TweakDefinition};
 use win_tweak_core::get_hardware_profile;
 use win_tweak_core::is_elevated;
 use win_tweak_core::journal::Journal;
@@ -52,9 +57,10 @@ use win_tweak_core::{
     audit_anticheat_compliance, get_current_process_memory_mb, get_startup_programs,
     probe_all_tweaks, query_timer_resolution, restore_daemon_boosted_processes,
     run_daemon_single_cycle, set_startup_program_state, trim_all_background_working_sets,
-    AntiCheatComplianceReport, ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState,
-    DpcLatencyReport, HardwareProfile, LiveStateReport, PresetRecommendation, SnapshotSummary,
-    StartupProgram, TimerResolutionInfo, TweakLiveState, TweakLiveStatus, WriteBlockCause,
+    AntiCheatComplianceReport, ComplianceStatus, CpuVendor, DaemonConfig, DaemonEvent, DaemonState,
+    DaemonStopSignal, DpcLatencyReport, HardwareProfile, LatencyRating, LiveStateReport,
+    PresetRecommendation, SnapshotSummary, StartupProgram, SystemTelemetrySampler,
+    TimerResolutionInfo, TweakLiveState, TweakLiveStatus, WriteBlockCause,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
@@ -92,15 +98,22 @@ impl AppLang {
             AppLang::English => "en",
         }
     }
+
+    /// Returns `true` when this language uses right-to-left (RTL) layout.
+    pub fn is_rtl(self) -> bool {
+        matches!(self, AppLang::Arabic)
+    }
 }
 
-#[derive(PartialEq, Clone, Copy, Debug, Default)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
 pub enum LiveStateFilter {
     #[default]
     All,
     Active,
     Inactive,
     Blocked,
+    ActionOnly,
+    Unscanned,
 }
 
 impl LiveStateFilter {
@@ -116,6 +129,8 @@ impl LiveStateFilter {
                 status,
                 Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error)
             ),
+            LiveStateFilter::ActionOnly => matches!(status, Some(TweakLiveStatus::ActionOnly)),
+            LiveStateFilter::Unscanned => status.is_none(),
         }
     }
 }
@@ -300,8 +315,90 @@ pub struct DaemonUiSnapshot {
     pub last_event_en: Option<String>,
 }
 
+fn apply_daemon_cycle_events(
+    snap: &mut DaemonUiSnapshot,
+    state: &DaemonState,
+    events: Vec<DaemonEvent>,
+) -> bool {
+    let mut should_repaint = false;
+
+    if state.active_boosted.is_empty() {
+        if !snap.active_games.is_empty() {
+            snap.active_games.clear();
+            should_repaint = true;
+        }
+    } else {
+        let mut games: Vec<String> = state
+            .active_boosted
+            .values()
+            .map(|p| format!("{} ({})", p.name, p.pid))
+            .collect();
+        games.sort();
+        if snap.active_games != games {
+            snap.active_games = games;
+            should_repaint = true;
+        }
+    }
+
+    let timer_locked = state.timer_lock.is_some();
+    if snap.timer_locked != timer_locked {
+        snap.timer_locked = timer_locked;
+        should_repaint = true;
+    }
+
+    for ev in events {
+        match ev {
+            DaemonEvent::GameDetectedAndBoosted { name, pid, .. } => {
+                snap.last_event_ar = Some(format!("تم تعزيز اللعبة: {} (PID {})", name, pid));
+                snap.last_event_en = Some(format!("Boosted game: {} (PID {})", name, pid));
+                should_repaint = true;
+            }
+            DaemonEvent::GameExited { name, pid } => {
+                snap.last_event_ar = Some(format!("انتهت اللعبة: {} (PID {})", name, pid));
+                snap.last_event_en = Some(format!("Game exited: {} (PID {})", name, pid));
+                should_repaint = true;
+            }
+            DaemonEvent::TimerResolutionLocked { period_ms } => {
+                snap.timer_locked = true;
+                snap.last_event_ar =
+                    Some(format!("تم تثبيت المؤقت على {:.2} مللي ثانية", period_ms));
+                snap.last_event_en = Some(format!("Timer locked at {:.2} ms", period_ms));
+                should_repaint = true;
+            }
+            DaemonEvent::TimerResolutionRestored => {
+                snap.timer_locked = false;
+                should_repaint = true;
+            }
+            DaemonEvent::WorkingSetsTrimmed { trimmed_count } => {
+                snap.total_trimmed += trimmed_count;
+                snap.last_event_ar = Some(format!("تم تحرير ذاكرة {} عملية خلفية", trimmed_count));
+                snap.last_event_en = Some(format!(
+                    "Trimmed RAM for {} background processes",
+                    trimmed_count
+                ));
+                should_repaint = true;
+            }
+            DaemonEvent::CycleCompleted { .. } => {
+                snap.cycles_completed += 1;
+            }
+            DaemonEvent::PriorityRestored { .. } => {}
+            DaemonEvent::PriorityRestoreFailed { name, reason, .. } => {
+                snap.last_event_ar = Some(format!("تعذر استعادة أولوية {}: {}", name, reason));
+                snap.last_event_en = Some(format!(
+                    "Failed to restore priority for {}: {}",
+                    name, reason
+                ));
+                should_repaint = true;
+            }
+        }
+    }
+
+    should_repaint
+}
+
 pub struct DaemonController {
-    stop_flag: Arc<AtomicBool>,
+    stop_signal: Arc<DaemonStopSignal>,
+    gaming_panel_visible: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     snapshot: Arc<Mutex<DaemonUiSnapshot>>,
     pub config: DaemonConfig,
@@ -310,7 +407,8 @@ pub struct DaemonController {
 impl Default for DaemonController {
     fn default() -> Self {
         Self {
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::new(DaemonStopSignal::new()),
+            gaming_panel_visible: Arc::new(AtomicBool::new(false)),
             thread: None,
             snapshot: Arc::new(Mutex::new(DaemonUiSnapshot::default())),
             config: DaemonConfig::default(),
@@ -319,6 +417,14 @@ impl Default for DaemonController {
 }
 
 impl DaemonController {
+    pub fn set_gaming_panel_visible(&self, visible: bool) {
+        self.gaming_panel_visible.store(visible, Ordering::Relaxed);
+    }
+
+    pub fn is_gaming_panel_visible(&self) -> bool {
+        self.gaming_panel_visible.load(Ordering::Relaxed)
+    }
+
     pub fn is_running(&self) -> bool {
         self.thread.as_ref().is_some_and(|h| !h.is_finished())
     }
@@ -339,7 +445,9 @@ impl DaemonController {
             let _ = old.join();
         }
 
-        self.stop_flag.store(false, Ordering::SeqCst);
+        // Allocate a fresh stop signal per start so any prior begin_stop() thread stays signaled
+        let stop_signal = Arc::new(DaemonStopSignal::new());
+        self.stop_signal = Arc::clone(&stop_signal);
         {
             let mut snap = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
             snap.running = true;
@@ -352,7 +460,7 @@ impl DaemonController {
                 Some("Auto-Boost daemon started and monitoring games...".to_string());
         }
 
-        let stop_flag = Arc::clone(&self.stop_flag);
+        let gaming_panel_visible = Arc::clone(&self.gaming_panel_visible);
         let snapshot = Arc::clone(&self.snapshot);
         let config = self.config.clone();
 
@@ -363,92 +471,21 @@ impl DaemonController {
                 let interval =
                     std::time::Duration::from_millis(config.poll_interval_ms.clamp(500, 10000));
 
-                while !stop_flag.load(Ordering::Relaxed) {
+                while !stop_signal.is_stopped() {
                     let events = run_daemon_single_cycle(&mut state, &config);
-                    let mut should_repaint = false;
-
-                    {
+                    let should_repaint = {
                         let mut snap = snapshot.lock().unwrap_or_else(|p| p.into_inner());
-                        let mut games: Vec<String> = state
-                            .active_boosted
-                            .values()
-                            .map(|p| format!("{} ({})", p.name, p.pid))
-                            .collect();
-                        games.sort();
-                        snap.active_games = games;
-                        snap.timer_locked = state.timer_lock.is_some();
+                        apply_daemon_cycle_events(&mut snap, &state, events)
+                    };
 
-                        for ev in events {
-                            match ev {
-                                DaemonEvent::GameDetectedAndBoosted { name, pid, .. } => {
-                                    snap.last_event_ar =
-                                        Some(format!("تم تعزيز اللعبة: {} (PID {})", name, pid));
-                                    snap.last_event_en =
-                                        Some(format!("Boosted game: {} (PID {})", name, pid));
-                                    should_repaint = true;
-                                }
-                                DaemonEvent::GameExited { name, pid } => {
-                                    snap.last_event_ar =
-                                        Some(format!("انتهت اللعبة: {} (PID {})", name, pid));
-                                    snap.last_event_en =
-                                        Some(format!("Game exited: {} (PID {})", name, pid));
-                                    should_repaint = true;
-                                }
-                                DaemonEvent::TimerResolutionLocked { period_ms } => {
-                                    snap.timer_locked = true;
-                                    snap.last_event_ar = Some(format!(
-                                        "تم تثبيت المؤقت على {:.2} مللي ثانية",
-                                        period_ms
-                                    ));
-                                    snap.last_event_en =
-                                        Some(format!("Timer locked at {:.2} ms", period_ms));
-                                    should_repaint = true;
-                                }
-                                DaemonEvent::TimerResolutionRestored => {
-                                    snap.timer_locked = false;
-                                    should_repaint = true;
-                                }
-                                DaemonEvent::WorkingSetsTrimmed { trimmed_count } => {
-                                    snap.total_trimmed += trimmed_count;
-                                    snap.last_event_ar = Some(format!(
-                                        "تم تحرير ذاكرة {} عملية خلفية",
-                                        trimmed_count
-                                    ));
-                                    snap.last_event_en = Some(format!(
-                                        "Trimmed RAM for {} background processes",
-                                        trimmed_count
-                                    ));
-                                    should_repaint = true;
-                                }
-                                DaemonEvent::CycleCompleted { .. } => {
-                                    snap.cycles_completed += 1;
-                                    should_repaint = true;
-                                }
-                                DaemonEvent::PriorityRestored { .. } => {}
-                                DaemonEvent::PriorityRestoreFailed { name, reason, .. } => {
-                                    snap.last_event_ar =
-                                        Some(format!("تعذر استعادة أولوية {}: {}", name, reason));
-                                    snap.last_event_en = Some(format!(
-                                        "Failed to restore priority for {}: {}",
-                                        name, reason
-                                    ));
-                                    should_repaint = true;
-                                }
-                            }
-                        }
-                    }
-
-                    if should_repaint {
+                    if should_repaint && gaming_panel_visible.load(Ordering::Relaxed) {
                         if let Some(ref c) = ctx {
                             c.request_repaint();
                         }
                     }
 
-                    let mut waited = std::time::Duration::ZERO;
-                    while waited < interval && !stop_flag.load(Ordering::Relaxed) {
-                        let step = std::time::Duration::from_millis(250).min(interval - waited);
-                        std::thread::sleep(step);
-                        waited += step;
+                    if stop_signal.wait_timeout(interval) {
+                        break;
                     }
                 }
 
@@ -464,8 +501,10 @@ impl DaemonController {
                     snap.last_event_en =
                         Some("Auto-Boost stopped and process/timer state restored.".to_string());
                 }
-                if let Some(ref c) = ctx {
-                    c.request_repaint();
+                if gaming_panel_visible.load(Ordering::Relaxed) {
+                    if let Some(ref c) = ctx {
+                        c.request_repaint();
+                    }
                 }
             })
             .map_err(|e| {
@@ -481,12 +520,12 @@ impl DaemonController {
     }
 
     pub fn begin_stop(&mut self) -> Option<std::thread::JoinHandle<()>> {
-        self.stop_flag.store(true, Ordering::SeqCst);
+        self.stop_signal.request_stop();
         self.thread.take()
     }
 
     pub fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
+        self.stop_signal.request_stop();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -573,9 +612,131 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerKind {
+    Busy,
+    AntiCheat,
+    LiveState,
+    Winget,
+    StartupLoad,
+    StartupToggle,
+    Snapshots,
+    DaemonStop,
+    PlanReview { request_id: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkerSpec {
+    name: &'static str,
+    kind: WorkerKind,
+    clears_busy: bool,
+    clears_daemon_stopping: bool,
+}
+
+impl WorkerSpec {
+    fn new(name: &'static str, kind: WorkerKind, clears_busy: bool) -> Self {
+        Self {
+            name,
+            kind,
+            clears_busy,
+            clears_daemon_stopping: matches!(kind, WorkerKind::DaemonStop),
+        }
+    }
+
+    fn busy(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: WorkerKind::Busy,
+            clears_busy: true,
+            clears_daemon_stopping: false,
+        }
+    }
+
+    fn busy_with_daemon(name: &'static str, clears_daemon_stopping: bool) -> Self {
+        Self {
+            name,
+            kind: WorkerKind::Busy,
+            clears_busy: true,
+            clears_daemon_stopping,
+        }
+    }
+}
+
+fn extract_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        if !msg.is_empty() {
+            return (*msg).to_string();
+        }
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        if !msg.is_empty() {
+            return msg.clone();
+        }
+    }
+    "unknown panic payload".to_string()
+}
+
+fn spawn_worker(
+    worker_tx: &mpsc::Sender<WorkerMessage>,
+    ctx: Option<&egui::Context>,
+    spec: WorkerSpec,
+    work: impl FnOnce(mpsc::Sender<WorkerMessage>) + Send + 'static,
+) -> bool {
+    let tx = worker_tx.clone();
+    let ctx_clone = ctx.cloned();
+    std::thread::Builder::new()
+        .name(spec.name.to_string())
+        .spawn(move || {
+            let work_tx = tx.clone();
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || work(work_tx)))
+            {
+                let details = extract_panic_payload(payload.as_ref());
+                eprintln!(
+                    "[win-tweak-gui] background worker '{}' panicked: {}",
+                    spec.name, details
+                );
+                let _ = tx.send(WorkerMessage::WorkerPanicked {
+                    kind: spec.kind,
+                    worker_name: spec.name,
+                    clears_busy: spec.clears_busy,
+                    clears_daemon_stopping: spec.clears_daemon_stopping,
+                    details,
+                });
+            }
+            if let Some(c) = ctx_clone {
+                c.request_repaint();
+            }
+        })
+        .is_ok()
+}
+
+/// Exercises the real worker in a separate release-profile process without
+/// creating a GUI or touching settings.
+#[doc(hidden)]
+#[cfg(feature = "worker-panic-smoke")]
+pub fn run_worker_panic_smoke() {
+    let (tx, rx) = mpsc::channel();
+    assert!(spawn_worker(
+        &tx,
+        None,
+        WorkerSpec::busy("release-panic-smoke"),
+        |_| panic!("release-panic-smoke-marker"),
+    ));
+    assert!(matches!(
+        rx.recv_timeout(std::time::Duration::from_secs(10)),
+        Ok(WorkerMessage::WorkerPanicked {
+            worker_name: "release-panic-smoke",
+            clears_busy: true,
+            details,
+            ..
+        }) if details == "release-panic-smoke-marker"
+    ));
+}
+
 enum WorkerMessage {
     WingetProbed(bool),
     AntiCheatAudit {
+        generation: u64,
         report: AntiCheatComplianceReport,
         timer: TimerResolutionInfo,
         announce: bool,
@@ -592,6 +753,7 @@ enum WorkerMessage {
         enable_auto_booster: bool,
         enable_auto_ram: bool,
         restore_point_notice: Option<(String, String)>,
+        restore_daemon_on_failure: Option<DaemonConfig>,
     },
     RestoreComplete {
         result: std::result::Result<usize, String>,
@@ -626,6 +788,7 @@ enum WorkerMessage {
     ProfileExported(Option<std::result::Result<(std::path::PathBuf, usize), String>>),
     ProfileDiffLoaded(Option<std::result::Result<ProfileDiffPayload, String>>),
     SnapshotsLoaded {
+        generation: u64,
         result: std::result::Result<Vec<SnapshotSummary>, String>,
         announce: bool,
         clears_busy: bool,
@@ -637,9 +800,24 @@ enum WorkerMessage {
         timer: TimerResolutionInfo,
     },
     LiveStateProbed {
+        generation: u64,
         report: LiveStateReport,
         announce: bool,
         clears_busy: bool,
+    },
+    WorkerPanicked {
+        kind: WorkerKind,
+        worker_name: &'static str,
+        clears_busy: bool,
+        clears_daemon_stopping: bool,
+        details: String,
+    },
+    RamFlushed {
+        trimmed: usize,
+        process_memory_mb: (f64, f64),
+    },
+    AdminRelaunchComplete {
+        succeeded: bool,
     },
 }
 
@@ -671,6 +849,51 @@ fn tr_text_wrapped(lang: AppLang, ar: &str, en: &str, max_chars: usize) -> Local
     }
 }
 
+struct CatalogSearchEntry {
+    def: &'static TweakDefinition,
+    key_norm: String,
+    name_en_norm: String,
+    name_ar_norm: String,
+    description_en_norm: String,
+    description_ar_norm: String,
+}
+
+impl CatalogSearchEntry {
+    fn matches_normalized_query(&self, normalized_query: &str) -> bool {
+        normalized_query.is_empty()
+            || self.key_norm.contains(normalized_query)
+            || self.name_en_norm.contains(normalized_query)
+            || self.name_ar_norm.contains(normalized_query)
+            || self.description_en_norm.contains(normalized_query)
+            || self.description_ar_norm.contains(normalized_query)
+    }
+}
+
+fn catalog_search_index() -> &'static [CatalogSearchEntry] {
+    static INDEX: OnceLock<Vec<CatalogSearchEntry>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        catalog_slice()
+            .iter()
+            .map(|def| CatalogSearchEntry {
+                def,
+                key_norm: bidi::normalize_search_text(def.key),
+                name_en_norm: bidi::normalize_search_text(def.name_en),
+                name_ar_norm: bidi::normalize_search_text(def.name_ar),
+                description_en_norm: bidi::normalize_search_text(def.description_en),
+                description_ar_norm: bidi::normalize_search_text(def.description_ar),
+            })
+            .collect()
+    })
+}
+
+#[derive(Default)]
+struct SearchFilterCache {
+    trimmed_query: String,
+    risk_filter: RiskFilter,
+    matches: Vec<&'static TweakDefinition>,
+    valid: bool,
+}
+
 fn raw_text<'a>(lang: AppLang, ar: &'a str, en: &'a str) -> &'a str {
     if lang == AppLang::Arabic {
         ar
@@ -679,9 +902,37 @@ fn raw_text<'a>(lang: AppLang, ar: &'a str, en: &'a str) -> &'a str {
     }
 }
 
-fn inline_requirement_note(ui: &mut egui::Ui, palette: &ThemePalette, text: &str) {
-    let note = LocalizedText::plain(text);
-    localized_label_styled(ui, &note, true, |rt| rt.small().color(palette.text_muted));
+pub fn latency_rating_text(lang: AppLang, rating: &LatencyRating) -> &'static str {
+    match rating {
+        LatencyRating::Optimal => raw_text(lang, "ممتاز", "Optimal"),
+        LatencyRating::Good => raw_text(lang, "جيد", "Good"),
+        LatencyRating::Acceptable => raw_text(lang, "مقبول", "Acceptable"),
+        LatencyRating::HighLatency => raw_text(lang, "تأخير مرتفع", "High Latency"),
+        LatencyRating::SevereStutter => raw_text(lang, "تقطيع شديد", "Severe Stutter"),
+    }
+}
+
+pub fn latency_rating_label(lang: AppLang, rating: &LatencyRating) -> LocalizedText {
+    tr_text(
+        lang,
+        latency_rating_text(AppLang::Arabic, rating),
+        latency_rating_text(AppLang::English, rating),
+    )
+}
+
+fn inline_requirement_note(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    lang: AppLang,
+    ar: &str,
+    en: &str,
+) {
+    let text = if lang == AppLang::Arabic && !ar.is_empty() {
+        ar
+    } else {
+        en
+    };
+    localized_wrapped_label_styled(ui, text, |rt| rt.small().color(palette.text_muted));
 }
 
 fn disabled_reason_caption(
@@ -691,9 +942,7 @@ fn disabled_reason_caption(
     ar: &str,
     en: &str,
 ) {
-    let max_chars = ((ui.available_width() - 16.0) / 8.5).max(26.0) as usize;
-    let caption = tr_text_wrapped(lang, ar, en, max_chars);
-    localized_label_styled(ui, &caption, true, |rt| {
+    localized_wrapped_label_styled(ui, raw_text(lang, ar, en), |rt| {
         rt.small().color(palette.text_muted)
     });
 }
@@ -715,11 +964,21 @@ fn format_snapshot_timestamp(raw: Option<&str>) -> String {
     let Some(s) = raw else {
         return "--".to_string();
     };
+    if s.is_empty() {
+        return "--".to_string();
+    }
     let bytes = s.as_bytes();
-    if bytes.len() >= 16 && bytes[4] == b'-' && bytes[7] == b'-' && bytes[10] == b'T' {
+    let has_valid_iso_prefix = bytes.len() >= 16
+        && s.is_char_boundary(16)
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
+            .into_iter()
+            .all(|i| bytes[i].is_ascii_digit());
+    if has_valid_iso_prefix {
         format!("{} {} UTC", &s[0..10], &s[11..16])
-    } else if s.is_empty() {
-        "--".to_string()
     } else {
         s.to_string()
     }
@@ -759,6 +1018,20 @@ fn render_status_pill(ui: &mut egui::Ui, text: &LocalizedText, accent: egui::Col
         });
 }
 
+/// Default initial logical window size (preserved for standard 100% desktop launches).
+pub const DEFAULT_WINDOW_INNER_SIZE: [f32; 2] = [1040.0, 720.0];
+/// Minimum logical window size allowing comfortable fit at 150%–200% Windows DPI scaling.
+pub const MIN_WINDOW_INNER_SIZE: [f32; 2] = [480.0, 320.0];
+/// Logical viewport width threshold below which compact chrome mode activates.
+pub const COMPACT_WIDTH_THRESHOLD: f32 = 760.0;
+/// Logical viewport height threshold below which compact chrome mode activates.
+pub const COMPACT_HEIGHT_THRESHOLD: f32 = 540.0;
+
+/// Returns `true` when the logical viewport should use compact chrome layout.
+pub fn is_compact_viewport(screen_size: egui::Vec2) -> bool {
+    screen_size.x < COMPACT_WIDTH_THRESHOLD || screen_size.y < COMPACT_HEIGHT_THRESHOLD
+}
+
 pub struct TweakToolApp {
     journal: Arc<Journal>,
     is_admin: bool,
@@ -768,8 +1041,9 @@ pub struct TweakToolApp {
     active_tab: ActiveTab,
     selected_keys: HashSet<String>,
     search_query: String,
+    search_cache: SearchFilterCache,
     risk_filter: RiskFilter,
-    system: System,
+    telemetry: SystemTelemetrySampler,
     status_message: String,
     status_bilingual: Option<(String, String)>,
     status_is_error: bool,
@@ -779,12 +1053,16 @@ pub struct TweakToolApp {
     show_batch_results_modal: bool,
     batch_report_copied_at: Option<std::time::Instant>,
     last_telemetry_refresh: std::time::Instant,
-    cpu_banner: String,
+    was_minimized: bool,
+    was_unfocused: bool,
+    cpu_banner_ar: String,
+    cpu_banner_en: String,
     recommendation: PresetRecommendation,
     dpc_report: Option<DpcLatencyReport>,
     dns_benchmarks: Option<Vec<DnsBenchmarkResult>>,
     anticheat_report: Option<AntiCheatComplianceReport>,
     anticheat_probing: bool,
+    anticheat_generation: u64,
     timer_info: Option<TimerResolutionInfo>,
     daemon: DaemonController,
     daemon_stopping: bool,
@@ -797,19 +1075,30 @@ pub struct TweakToolApp {
     startup_selected_idx: Option<usize>,
     snapshots: Option<Vec<SnapshotSummary>>,
     snapshots_loading: bool,
+    snapshots_generation: u64,
+    pending_snapshots_load: Option<bool>,
     selected_snapshot_path: Option<std::path::PathBuf>,
     snapshot_checked_keys: HashSet<String>,
     apps_selected: HashSet<String>,
     live_states: HashMap<String, TweakLiveState>,
     live_state_probing: bool,
+    live_state_generation: u64,
+    pending_live_state_probe: Option<bool>,
     live_state_filter: LiveStateFilter,
+    last_live_scan_at: Option<String>,
     last_apply_blocks: HashMap<String, (WriteBlockCause, String)>,
     active_modal: Option<ActiveModal>,
     next_plan_request_id: u64,
     pending_restart_keys: Vec<String>,
     profile_diff_modal: Option<ProfileDiffModalState>,
+    modal_focus: ModalFocusController,
+    sidebar_open: bool,
+    last_compact_mode: Option<bool>,
+    compact_tools_open: bool,
+    compact_more_actions_open: bool,
     worker_tx: mpsc::Sender<WorkerMessage>,
     worker_rx: mpsc::Receiver<WorkerMessage>,
+    lang_pref_writer: Option<LangPrefWriter>,
 }
 
 fn lang_pref_path() -> Option<std::path::PathBuf> {
@@ -840,17 +1129,148 @@ fn load_lang_pref() -> AppLang {
         })
 }
 
-fn save_lang_pref(lang: AppLang) {
+fn save_lang_pref_to(path: &std::path::Path, lang: AppLang) {
     // Best-effort: a failed write only means the default language is used next launch.
-    if let Some(path) = lang_pref_path() {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let code = match lang {
+        AppLang::English => "en",
+        AppLang::Arabic => "ar",
+    };
+    let _ = std::fs::write(path, code);
+}
+
+enum LangPrefCommand {
+    Save(AppLang),
+    Flush(mpsc::Sender<()>),
+}
+
+struct LangPrefWriter {
+    tx: Option<mpsc::Sender<LangPrefCommand>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LangPrefWriter {
+    fn spawn_with<F>(mut write_fn: F) -> Option<Self>
+    where
+        F: FnMut(AppLang) + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<LangPrefCommand>();
+        let handle = std::thread::Builder::new()
+            .name("win-tweak-lang-pref".to_string())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut latest = None;
+                    let mut command = Some(first);
+                    while let Some(item) = command {
+                        match item {
+                            LangPrefCommand::Save(lang) => latest = Some(lang),
+                            LangPrefCommand::Flush(done) => {
+                                if let Some(lang) = latest.take() {
+                                    write_fn(lang);
+                                }
+                                let _ = done.send(());
+                            }
+                        }
+                        command = rx.try_recv().ok();
+                    }
+                    if let Some(lang) = latest {
+                        write_fn(lang);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    fn spawn_for_path(path: std::path::PathBuf) -> Option<Self> {
+        Self::spawn_with(move |lang| save_lang_pref_to(&path, lang))
+    }
+
+    fn send(&self, lang: AppLang) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(LangPrefCommand::Save(lang)).is_ok())
+    }
+}
+
+impl Drop for LangPrefWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
-        let code = match lang {
-            AppLang::English => "en",
-            AppLang::Arabic => "ar",
-        };
-        let _ = std::fs::write(path, code);
+    }
+}
+
+fn theme_pref_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|d| {
+        std::path::PathBuf::from(d)
+            .join("WindowsTweakTool")
+            .join("theme.txt")
+    })
+}
+
+fn parse_theme_pref(s: &str) -> Option<AppTheme> {
+    match s.trim() {
+        "system" => Some(AppTheme::System),
+        "fluent_light" => Some(AppTheme::FluentLight),
+        "dark_obsidian" => Some(AppTheme::DarkObsidian),
+        "midnight_oled" => Some(AppTheme::MidnightOled),
+        "cyber_neon" => Some(AppTheme::CyberNeon),
+        _ => None,
+    }
+}
+
+fn theme_pref_code(theme: AppTheme) -> &'static str {
+    match theme {
+        AppTheme::System => "system",
+        AppTheme::FluentLight => "fluent_light",
+        AppTheme::DarkObsidian => "dark_obsidian",
+        AppTheme::MidnightOled => "midnight_oled",
+        AppTheme::CyberNeon => "cyber_neon",
+    }
+}
+
+fn load_theme_pref_from(path: &std::path::Path) -> AppTheme {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| parse_theme_pref(&s))
+        .unwrap_or(AppTheme::System)
+}
+
+/// Saved choice first; otherwise follow the Windows system light/dark theme.
+fn load_theme_pref() -> AppTheme {
+    theme_pref_path()
+        .map(|p| load_theme_pref_from(&p))
+        .unwrap_or(AppTheme::System)
+}
+
+fn save_theme_pref_to(path: &std::path::Path, theme: AppTheme) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, theme_pref_code(theme));
+}
+
+fn save_theme_pref(theme: AppTheme) {
+    // Best-effort: a failed write only means the default System theme is used next launch.
+    if let Some(path) = theme_pref_path() {
+        save_theme_pref_to(&path, theme);
+    }
+}
+
+fn theme_display_label(lang: AppLang, theme: AppTheme) -> LocalizedText {
+    match theme {
+        AppTheme::System => tr_text(lang, "النظام", "System"),
+        AppTheme::FluentLight => tr_text(lang, "فاتح فلوينت", "Fluent Light"),
+        AppTheme::DarkObsidian => tr_text(lang, "أوبسيديان داكن", "Dark Obsidian"),
+        AppTheme::MidnightOled => tr_text(lang, "داكن منتصف الليل", "Midnight OLED"),
+        AppTheme::CyberNeon => tr_text(lang, "سايبر نيون", "Cyber Neon"),
     }
 }
 
@@ -949,31 +1369,61 @@ fn dirs_or_desktop() -> std::path::PathBuf {
     std::env::temp_dir()
 }
 
-fn format_cpu_banner(hw: &HardwareProfile) -> String {
+pub fn format_cpu_banner(hw: &HardwareProfile, lang: AppLang) -> String {
     if hw.cpu.is_intel_hybrid {
-        format!(
-            "Intel Hybrid (P: {}, E: {})",
-            hw.cpu.p_cores, hw.cpu.e_cores
-        )
+        match lang {
+            AppLang::Arabic => format!(
+                "معالج Intel هجين (P: {}, E: {})",
+                hw.cpu.p_cores, hw.cpu.e_cores
+            ),
+            AppLang::English => format!(
+                "Intel Hybrid (P: {}, E: {})",
+                hw.cpu.p_cores, hw.cpu.e_cores
+            ),
+        }
     } else if hw.cpu.is_amd_x3d {
-        "AMD 3D V-Cache (Gaming)".to_string()
+        match lang {
+            AppLang::Arabic => "معالج AMD 3D V-Cache (للألعاب)".to_string(),
+            AppLang::English => "AMD 3D V-Cache (Gaming)".to_string(),
+        }
     } else if !hw.cpu.brand_name.is_empty() {
         hw.cpu.brand_name.clone()
     } else {
-        format!("{:?} ({} Cores)", hw.cpu.vendor, hw.cpu.logical_cores)
+        let vendor_name = match &hw.cpu.vendor {
+            CpuVendor::Intel => "Intel",
+            CpuVendor::Amd => "AMD",
+            CpuVendor::Other(name) if !name.is_empty() => name.as_str(),
+            CpuVendor::Other(_) => match lang {
+                AppLang::Arabic => "معالج",
+                AppLang::English => "CPU",
+            },
+        };
+        match lang {
+            AppLang::Arabic => format!("{} ({} نواة)", vendor_name, hw.cpu.logical_cores),
+            AppLang::English => format!("{} ({} Cores)", vendor_name, hw.cpu.logical_cores),
+        }
     }
 }
 
-impl Default for TweakToolApp {
-    fn default() -> Self {
+impl TweakToolApp {
+    pub fn new(ctx: Option<egui::Context>) -> Self {
+        Self::with_journal_and_ctx(Arc::new(Journal::default()), ctx)
+    }
+
+    /// Creates a `TweakToolApp` backed by a caller-supplied `Journal`
+    /// (e.g., an isolated temporary snapshot directory for headless tests and benchmarks).
+    pub fn with_journal(journal: Arc<Journal>) -> Self {
+        Self::with_journal_and_ctx(journal, None)
+    }
+
+    fn with_journal_and_ctx(journal: Arc<Journal>, ctx: Option<egui::Context>) -> Self {
         let is_admin = is_elevated();
-        let journal = Arc::new(Journal::default());
-        let mut sys = System::new();
-        sys.refresh_cpu_usage();
-        sys.refresh_memory();
+        let mut telemetry = SystemTelemetrySampler::new();
+        telemetry.refresh();
 
         let hardware_profile = get_hardware_profile();
-        let cpu_banner = format_cpu_banner(&hardware_profile);
+        let cpu_banner_ar = format_cpu_banner(&hardware_profile, AppLang::Arabic);
+        let cpu_banner_en = format_cpu_banner(&hardware_profile, AppLang::English);
         let recommendation = recommend_preset(&hardware_profile);
         let timer_info = Some(query_timer_resolution());
         let process_memory_mb = get_current_process_memory_mb();
@@ -986,33 +1436,39 @@ impl Default for TweakToolApp {
         let default_en = "Ready to apply or rollback tweaks safely.".to_string();
 
         let (worker_tx, worker_rx) = mpsc::channel();
-        let init_tx = worker_tx.clone();
-        let anticheat_probing = std::thread::Builder::new()
-            .name("win-tweak-init-anticheat".to_string())
-            .spawn(move || {
+        let anticheat_generation = 0u64;
+        let anticheat_probing = spawn_worker(
+            &worker_tx,
+            ctx.as_ref(),
+            WorkerSpec::new("win-tweak-init-anticheat", WorkerKind::AntiCheat, false),
+            move |tx| {
                 let report = audit_anticheat_compliance();
                 let timer = query_timer_resolution();
-                let _ = init_tx.send(WorkerMessage::AntiCheatAudit {
+                let _ = tx.send(WorkerMessage::AntiCheatAudit {
+                    generation: anticheat_generation,
                     report,
                     timer,
                     announce: false,
                     clears_busy: false,
                 });
-            })
-            .is_ok();
+            },
+        );
 
-        let live_tx = worker_tx.clone();
-        let live_state_probing = std::thread::Builder::new()
-            .name("win-tweak-init-live-state".to_string())
-            .spawn(move || {
+        let live_state_generation = 0u64;
+        let live_state_probing = spawn_worker(
+            &worker_tx,
+            ctx.as_ref(),
+            WorkerSpec::new("win-tweak-init-live-state", WorkerKind::LiveState, false),
+            move |tx| {
                 let report = probe_all_tweaks();
-                let _ = live_tx.send(WorkerMessage::LiveStateProbed {
+                let _ = tx.send(WorkerMessage::LiveStateProbed {
+                    generation: live_state_generation,
                     report,
                     announce: false,
                     clears_busy: false,
                 });
-            })
-            .is_ok();
+            },
+        );
 
         Self {
             journal,
@@ -1023,8 +1479,9 @@ impl Default for TweakToolApp {
             active_tab: ActiveTab::Security,
             selected_keys: default_keys,
             search_query: String::new(),
+            search_cache: SearchFilterCache::default(),
             risk_filter: RiskFilter::All,
-            system: sys,
+            telemetry,
             status_message: default_ar.clone(),
             status_bilingual: Some((default_ar.clone(), default_en)),
             status_is_error: false,
@@ -1034,12 +1491,16 @@ impl Default for TweakToolApp {
             show_batch_results_modal: false,
             batch_report_copied_at: None,
             last_telemetry_refresh: std::time::Instant::now(),
-            cpu_banner,
+            was_minimized: false,
+            was_unfocused: false,
+            cpu_banner_ar,
+            cpu_banner_en,
             recommendation,
             dpc_report: None,
             dns_benchmarks: None,
             anticheat_report: None,
             anticheat_probing,
+            anticheat_generation,
             timer_info,
             daemon: DaemonController::default(),
             daemon_stopping: false,
@@ -1052,20 +1513,37 @@ impl Default for TweakToolApp {
             startup_selected_idx: None,
             snapshots: None,
             snapshots_loading: false,
+            snapshots_generation: 0,
+            pending_snapshots_load: None,
             selected_snapshot_path: None,
             snapshot_checked_keys: HashSet::new(),
             apps_selected: HashSet::new(),
             live_states: HashMap::new(),
             live_state_probing,
+            live_state_generation,
+            pending_live_state_probe: None,
             live_state_filter: LiveStateFilter::All,
+            last_live_scan_at: None,
             last_apply_blocks: HashMap::new(),
             active_modal: None,
             next_plan_request_id: 0,
             pending_restart_keys: Vec::new(),
             profile_diff_modal: None,
+            modal_focus: ModalFocusController::default(),
+            sidebar_open: true,
+            last_compact_mode: None,
+            compact_tools_open: false,
+            compact_more_actions_open: false,
             worker_tx,
             worker_rx,
+            lang_pref_writer: None,
         }
+    }
+}
+
+impl Default for TweakToolApp {
+    fn default() -> Self {
+        Self::new(None)
     }
 }
 
@@ -1142,6 +1620,16 @@ impl TweakToolApp {
         self.active_tab
     }
 
+    /// Returns the snapshot directory used by this app's restore journal.
+    pub fn journal_dir(&self) -> &std::path::Path {
+        self.journal.snapshot_dir()
+    }
+
+    /// Returns the loaded snapshot summaries for the Restore tab, if loaded.
+    pub fn loaded_snapshots(&self) -> Option<&[SnapshotSummary]> {
+        self.snapshots.as_deref()
+    }
+
     /// Sets the search query filter text.
     pub fn set_search_query(&mut self, query: impl Into<String>) {
         self.search_query = query.into();
@@ -1179,14 +1667,120 @@ impl TweakToolApp {
         matches!(self.active_modal, Some(ActiveModal::PlanReview(_)))
     }
 
+    fn active_modal_kind(&self) -> Option<ModalKind> {
+        if self.profile_diff_modal.is_some() {
+            Some(ModalKind::ProfileDiff)
+        } else if self.show_batch_results_modal && self.last_batch_result.is_some() {
+            Some(ModalKind::BatchResults)
+        } else {
+            match self.active_modal {
+                Some(ActiveModal::PlanReview(_)) => Some(ModalKind::PlanReview),
+                Some(ActiveModal::RestoreConfirm(_)) => Some(ModalKind::RestoreConfirm),
+                None => None,
+            }
+        }
+    }
+
+    /// Returns true while any modal dialog is open.
+    pub fn has_active_modal(&self) -> bool {
+        self.active_modal_kind().is_some()
+    }
+
+    /// Opens the rollback confirmation modal.
+    pub fn open_restore_confirm_modal(&mut self) {
+        self.open_restore_confirm();
+    }
+
+    /// Populates a batch execution result and opens the BatchResults modal.
+    pub fn open_batch_results_modal(&mut self, result: BatchResult) {
+        self.last_batch_result = Some(result);
+        self.show_batch_results_modal = true;
+    }
+
+    /// Opens the ProfileDiff preview modal with the supplied report and validated keys.
+    pub fn open_profile_diff_modal(
+        &mut self,
+        report: ProfileDiffReport,
+        validated_keys: Vec<String>,
+        profile_version: u32,
+    ) {
+        self.profile_diff_modal = Some(ProfileDiffModalState {
+            payload: ProfileDiffPayload {
+                report,
+                validated_keys,
+                profile_version,
+            },
+            changes_only: false,
+            filter_query: String::new(),
+        });
+    }
+
+    /// Closes all active modal dialogs.
+    pub fn close_active_modals(&mut self) {
+        self.active_modal = None;
+        self.show_batch_results_modal = false;
+        self.profile_diff_modal = None;
+    }
+
     /// Sets whether a background worker operation is currently marked busy.
     pub fn set_is_busy(&mut self, busy: bool) {
         self.is_busy = busy;
     }
 
+    /// Sets the active visual theme.
+    pub fn set_theme(&mut self, theme: AppTheme) {
+        self.theme = theme;
+    }
+
+    /// Returns whether the category navigation sidebar is currently expanded.
+    pub fn is_sidebar_open(&self) -> bool {
+        self.sidebar_open
+    }
+
+    /// Expands or collapses the category navigation sidebar.
+    pub fn set_sidebar_open(&mut self, open: bool) {
+        self.sidebar_open = open;
+    }
+
     /// Sets the live state filter chip selection.
     pub fn set_live_state_filter(&mut self, filter: LiveStateFilter) {
         self.live_state_filter = filter;
+    }
+
+    /// Updates cached Arabic and English CPU banner strings from a hardware profile.
+    pub fn set_cpu_banner_from_profile(&mut self, hw: &HardwareProfile) {
+        self.cpu_banner_ar = format_cpu_banner(hw, AppLang::Arabic);
+        self.cpu_banner_en = format_cpu_banner(hw, AppLang::English);
+    }
+
+    /// Sets the DPC latency report displayed in the Gaming tab.
+    pub fn set_dpc_report(&mut self, report: Option<DpcLatencyReport>) {
+        self.dpc_report = report;
+    }
+
+    /// Sets the DNS benchmark results displayed in the Network tab.
+    pub fn set_dns_benchmarks(&mut self, benchmarks: Option<Vec<DnsBenchmarkResult>>) {
+        self.dns_benchmarks = benchmarks;
+    }
+
+    /// Sets the Anti-Cheat compliance report displayed in the Security tab.
+    pub fn set_anticheat_report(&mut self, report: Option<AntiCheatComplianceReport>) {
+        self.anticheat_generation = self.anticheat_generation.wrapping_add(1);
+        self.anticheat_report = report;
+        self.anticheat_probing = false;
+    }
+
+    /// Opens the Profile Diff modal for a given report.
+    pub fn open_profile_diff_report(&mut self, report: ProfileDiffReport) {
+        self.profile_diff_modal = Some(ProfileDiffModalState {
+            payload: ProfileDiffPayload {
+                report,
+                validated_keys: Vec::new(),
+                profile_version: 2,
+            },
+            changes_only: false,
+            filter_query: String::new(),
+        });
     }
 
     /// Returns the effective live status for a tweak key, factoring in any recent
@@ -1198,10 +1792,46 @@ impl TweakToolApp {
         self.live_states.get(key).map(|s| s.status)
     }
 
+    /// Recomputes `(active, partial, inactive, blocked)` status bar counts across the
+    /// catalog using each tweak's effective live status so `last_apply_blocks` overrides
+    /// move tweaks out of their probed bucket instead of double-counting them.
+    fn effective_live_state_counts(&self) -> (usize, usize, usize, usize) {
+        let mut active = 0usize;
+        let mut partial = 0usize;
+        let mut inactive = 0usize;
+        let mut blocked = 0usize;
+        for def in catalog_slice() {
+            match self.effective_live_status(def.key) {
+                Some(TweakLiveStatus::Active) => active += 1,
+                Some(TweakLiveStatus::Partial) => partial += 1,
+                Some(TweakLiveStatus::Inactive) => inactive += 1,
+                Some(TweakLiveStatus::Blocked) => blocked += 1,
+                Some(TweakLiveStatus::ActionOnly | TweakLiveStatus::Error) | None => {}
+            }
+        }
+        (active, partial, inactive, blocked)
+    }
+
+    fn spawn_worker(
+        &self,
+        ctx: Option<&egui::Context>,
+        spec: WorkerSpec,
+        work: impl FnOnce(mpsc::Sender<WorkerMessage>) + Send + 'static,
+    ) -> bool {
+        spawn_worker(&self.worker_tx, ctx, spec, work)
+    }
+
     fn start_live_state_probe(&mut self, ctx: Option<&egui::Context>, announce: bool) {
-        if self.live_state_probing || (announce && self.is_busy) {
+        if announce && self.is_busy {
             return;
         }
+        self.live_state_generation = self.live_state_generation.wrapping_add(1);
+        if self.live_state_probing {
+            let merged_announce = self.pending_live_state_probe.unwrap_or(false) || announce;
+            self.pending_live_state_probe = Some(merged_announce);
+            return;
+        }
+        let generation = self.live_state_generation;
         self.live_state_probing = true;
         if announce {
             self.is_busy = true;
@@ -1211,23 +1841,23 @@ impl TweakToolApp {
                 false,
             );
         }
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.cloned();
-        if std::thread::Builder::new()
-            .name("win-tweak-live-state-probe".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            ctx,
+            WorkerSpec::new(
+                "win-tweak-live-state-probe",
+                WorkerKind::LiveState,
+                announce,
+            ),
+            move |tx| {
                 let report = probe_all_tweaks();
                 let _ = tx.send(WorkerMessage::LiveStateProbed {
+                    generation,
                     report,
                     announce,
                     clears_busy: announce,
                 });
-                if let Some(c) = ctx_clone {
-                    c.request_repaint();
-                }
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.live_state_probing = false;
             if announce {
                 self.is_busy = false;
@@ -1236,6 +1866,7 @@ impl TweakToolApp {
     }
 
     pub fn refresh_anticheat_audit(&mut self) {
+        self.anticheat_generation = self.anticheat_generation.wrapping_add(1);
         self.anticheat_report = Some(audit_anticheat_compliance());
         self.timer_info = Some(query_timer_resolution());
         self.anticheat_probing = false;
@@ -1249,11 +1880,15 @@ impl TweakToolApp {
                     self.winget_probing = false;
                 }
                 WorkerMessage::AntiCheatAudit {
+                    generation,
                     report,
                     timer,
                     announce,
                     clears_busy,
                 } => {
+                    if generation != self.anticheat_generation {
+                        continue;
+                    }
                     let score = report.compliance_score;
                     let safe = report.is_safe_to_play;
                     self.anticheat_report = Some(report);
@@ -1310,6 +1945,7 @@ impl TweakToolApp {
                     enable_auto_booster,
                     enable_auto_ram,
                     restore_point_notice,
+                    restore_daemon_on_failure,
                 } => {
                     self.is_busy = false;
                     self.daemon_stopping = false;
@@ -1319,11 +1955,7 @@ impl TweakToolApp {
                                 self.last_snapshot = Some(p.display().to_string());
                                 self.selected_snapshot_path = Some(p.clone());
                             }
-                            if let Some(ctx) = ctx {
-                                self.start_snapshots_load(ctx, false);
-                            } else {
-                                self.snapshots = None;
-                            }
+                            self.invalidate_and_refresh_snapshots(ctx);
                             for item in &res.results {
                                 if item.success {
                                     self.last_apply_blocks.remove(&item.key);
@@ -1398,17 +2030,21 @@ impl TweakToolApp {
                                 let verified = res.verified_count;
                                 let total = res.results.len();
                                 let blocked = res.blocked_count;
-                                self.set_status(
-                                    format!(
-                                        "تم التحقق من {} من {} تعديلات. تم حظر {} بواسطة سياسة النظام:\n{}",
-                                        verified, total, blocked, res.message
-                                    ),
-                                    format!(
-                                        "Verified {} of {} writes. {} blocked:\n{}",
-                                        verified, total, blocked, res.message
-                                    ),
-                                    true,
+                                let mut ar_msg = format!(
+                                    "تم التحقق من {} من {} تعديلات. تم حظر {} بواسطة سياسة النظام:\n{}",
+                                    verified, total, blocked, res.message
                                 );
+                                let mut en_msg = format!(
+                                    "Verified {} of {} writes. {} blocked:\n{}",
+                                    verified, total, blocked, res.message
+                                );
+                                self.restore_daemon_after_apply_failure(
+                                    ctx,
+                                    restore_daemon_on_failure,
+                                    &mut ar_msg,
+                                    &mut en_msg,
+                                );
+                                self.set_status(ar_msg, en_msg, true);
                             } else {
                                 self.show_batch_results_modal = true;
                                 let applied = res.applied_count();
@@ -1427,24 +2063,35 @@ impl TweakToolApp {
                                             .unwrap_or_else(|| (item.key.clone(), item.key.clone()))
                                     })
                                     .unwrap_or_else(|| ("تعديل".to_string(), "tweak".to_string()));
-                                self.set_status(
-                                    format!(
-                                        "توقف تطبيق الدفعة: تم تطبيق {}، فشل {} ({})، تم تخطي {}. راجع نافذة النتائج للتفاصيل.",
-                                        applied, failed, failed_ar, skipped
-                                    ),
-                                    format!(
-                                        "Batch execution halted: {} applied, {} failed ({}), {} skipped. See results modal for details.",
-                                        applied, failed, failed_en, skipped
-                                    ),
-                                    true,
+                                let mut ar_msg = format!(
+                                    "توقف تطبيق الدفعة: تم تطبيق {}، فشل {} ({})، تم تخطي {}. راجع نافذة النتائج للتفاصيل.",
+                                    applied, failed, failed_ar, skipped
                                 );
+                                let mut en_msg = format!(
+                                    "Batch execution halted: {} applied, {} failed ({}), {} skipped. See results modal for details.",
+                                    applied, failed, failed_en, skipped
+                                );
+                                self.restore_daemon_after_apply_failure(
+                                    ctx,
+                                    restore_daemon_on_failure,
+                                    &mut ar_msg,
+                                    &mut en_msg,
+                                );
+                                self.set_status(ar_msg, en_msg, true);
                             }
                             self.start_live_state_probe(ctx, false);
                         }
                         Err(e) => {
-                            let ar_msg =
+                            let mut ar_msg =
                                 error_ar.unwrap_or_else(|| format!("خطأ أثناء التطبيق:\n{}", e));
-                            self.set_status(ar_msg, format!("Error while applying:\n{}", e), true);
+                            let mut en_msg = format!("Error while applying:\n{}", e);
+                            self.restore_daemon_after_apply_failure(
+                                ctx,
+                                restore_daemon_on_failure,
+                                &mut ar_msg,
+                                &mut en_msg,
+                            );
+                            self.set_status(ar_msg, en_msg, true);
                         }
                     }
                 }
@@ -1453,11 +2100,7 @@ impl TweakToolApp {
                     self.daemon_stopping = false;
                     self.timer_info = Some(timer);
                     self.snapshot_checked_keys.clear();
-                    if let Some(ctx) = ctx {
-                        self.start_snapshots_load(ctx, false);
-                    } else {
-                        self.snapshots = None;
-                    }
+                    self.invalidate_and_refresh_snapshots(ctx);
                     match result {
                         Ok(count) => {
                             self.last_apply_blocks.clear();
@@ -1511,6 +2154,30 @@ impl TweakToolApp {
                     self.dns_benchmarks = Some(results);
                     if let Some((ar, en, is_err)) = fastest_status {
                         self.set_status(ar, en, is_err);
+                    }
+                }
+                WorkerMessage::RamFlushed {
+                    trimmed,
+                    process_memory_mb,
+                } => {
+                    self.is_busy = false;
+                    self.process_memory_mb = process_memory_mb;
+                    let (ws, _priv_b) = process_memory_mb;
+                    self.set_status(
+                        format!(
+                            "تم تحرير ذاكرة العمل لـ {} عملية بنجاح ({:.2} MB). لم يتم تفريغ Standby list.",
+                            trimmed, ws
+                        ),
+                        format!(
+                            "Trimmed working sets of {} processes successfully ({:.2} MB). Standby list was not purged.",
+                            trimmed, ws
+                        ),
+                        false,
+                    );
+                }
+                WorkerMessage::AdminRelaunchComplete { succeeded } => {
+                    if self.handle_admin_relaunch_complete(succeeded) {
+                        std::process::exit(0);
                     }
                 }
                 WorkerMessage::DiskHealthChecked(res) => {
@@ -1610,12 +2277,14 @@ impl TweakToolApp {
                 }
                 WorkerMessage::DaemonStopped { timer } => {
                     self.daemon_stopping = false;
-                    self.timer_info = Some(timer);
-                    self.set_status(
-                        "تم إيقاف المحسّن التلقائي واستعادة أولوية العمليات والمؤقت.",
-                        "Auto-Boost daemon stopped and process/timer state restored.",
-                        false,
-                    );
+                    if !self.is_busy && !self.status_is_error {
+                        self.timer_info = Some(timer);
+                        self.set_status(
+                            "تم إيقاف المحسّن التلقائي واستعادة أولوية العمليات والمؤقت.",
+                            "Auto-Boost daemon stopped and process/timer state restored.",
+                            false,
+                        );
+                    }
                 }
                 WorkerMessage::StartupProgramsLoaded {
                     result,
@@ -1728,6 +2397,7 @@ impl TweakToolApp {
                     }
                 }
                 WorkerMessage::LiveStateProbed {
+                    generation,
                     report,
                     announce,
                     clears_busy,
@@ -1736,23 +2406,28 @@ impl TweakToolApp {
                     if clears_busy {
                         self.is_busy = false;
                     }
-                    let active = report.active_count;
-                    let partial = report.partial_count;
-                    let inactive = report.inactive_count;
-                    let blocked = report.blocked_count + self.last_apply_blocks.len();
-                    self.live_states = report.states.into_iter().collect();
-                    if announce {
-                        self.set_status(
-                            format!(
-                                "تم تحديث حالة النظام: {} نشط، {} جزئي، {} غير نشط، {} محظور.",
-                                active, partial, inactive, blocked
-                            ),
-                            format!(
-                                "System state refreshed: {} active, {} partial, {} inactive, {} blocked.",
-                                active, partial, inactive, blocked
-                            ),
-                            false,
-                        );
+                    if generation >= self.live_state_generation {
+                        self.live_states = report.states.into_iter().collect();
+                        self.last_live_scan_at = Some(Self::current_scan_timestamp());
+                        if announce {
+                            let (active, partial, inactive, blocked) =
+                                self.effective_live_state_counts();
+                            self.set_status(
+                                format!(
+                                    "تم تحديث حالة النظام: {} نشط، {} جزئي، {} غير نشط، {} محظور.",
+                                    active, partial, inactive, blocked
+                                ),
+                                format!(
+                                    "System state refreshed: {} active, {} partial, {} inactive, {} blocked.",
+                                    active, partial, inactive, blocked
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    if let Some(pending_announce) = self.pending_live_state_probe.take() {
+                        let announce = pending_announce && !self.is_busy;
+                        self.start_live_state_probe(ctx, announce);
                     }
                 }
                 WorkerMessage::ProfileExported(outcome) => {
@@ -1829,6 +2504,7 @@ impl TweakToolApp {
                     }
                 }
                 WorkerMessage::SnapshotsLoaded {
+                    generation,
                     result,
                     announce,
                     clears_busy,
@@ -1837,45 +2513,56 @@ impl TweakToolApp {
                     if clears_busy {
                         self.is_busy = false;
                     }
-                    match result {
-                        Ok(list) => {
-                            let count = list.len();
-                            let selection_valid = self
-                                .selected_snapshot_path
-                                .as_ref()
-                                .is_some_and(|p| list.iter().any(|s| &s.path == p));
-                            if !selection_valid {
-                                self.selected_snapshot_path = list.first().map(|s| s.path.clone());
-                                self.snapshot_checked_keys.clear();
-                            } else if let Some(sel_path) = self.selected_snapshot_path.as_ref() {
-                                if let Some(sel) = list.iter().find(|s| &s.path == sel_path) {
-                                    if sel.supports_selective_restore() {
-                                        self.snapshot_checked_keys
-                                            .retain(|k| sel.pending_keys.contains(k));
-                                    } else {
-                                        self.snapshot_checked_keys.clear();
+                    if generation >= self.snapshots_generation {
+                        match result {
+                            Ok(list) => {
+                                let count = list.len();
+                                let selection_valid = self
+                                    .selected_snapshot_path
+                                    .as_ref()
+                                    .is_some_and(|p| list.iter().any(|s| &s.path == p));
+                                if !selection_valid {
+                                    self.selected_snapshot_path =
+                                        list.first().map(|s| s.path.clone());
+                                    self.snapshot_checked_keys.clear();
+                                } else if let Some(sel_path) = self.selected_snapshot_path.as_ref()
+                                {
+                                    if let Some(sel) = list.iter().find(|s| &s.path == sel_path) {
+                                        if sel.supports_selective_restore() {
+                                            self.snapshot_checked_keys
+                                                .retain(|k| sel.pending_keys.contains(k));
+                                        } else {
+                                            self.snapshot_checked_keys.clear();
+                                        }
                                     }
                                 }
+                                self.snapshots = Some(list);
+                                if announce {
+                                    self.set_status(
+                                        format!("تم تحديث سجل اللقطات ({} لقطة).", count),
+                                        format!(
+                                            "Snapshot timeline refreshed ({} snapshot(s)).",
+                                            count
+                                        ),
+                                        false,
+                                    );
+                                }
                             }
-                            self.snapshots = Some(list);
-                            if announce {
+                            Err(e) => {
+                                if self.snapshots.is_none() {
+                                    self.snapshots = Some(Vec::new());
+                                }
                                 self.set_status(
-                                    format!("تم تحديث سجل اللقطات ({} لقطة).", count),
-                                    format!("Snapshot timeline refreshed ({} snapshot(s)).", count),
-                                    false,
+                                    format!("فشل قراءة سجل اللقطات: {}", e),
+                                    format!("Failed to load saved snapshots: {}", e),
+                                    true,
                                 );
                             }
                         }
-                        Err(e) => {
-                            if self.snapshots.is_none() {
-                                self.snapshots = Some(Vec::new());
-                            }
-                            self.set_status(
-                                format!("فشل قراءة سجل اللقطات: {}", e),
-                                format!("Failed to load saved snapshots: {}", e),
-                                true,
-                            );
-                        }
+                    }
+                    if let Some(pending_announce) = self.pending_snapshots_load.take() {
+                        let announce = pending_announce && !self.is_busy;
+                        self.start_snapshots_load_opt(ctx, announce);
                     }
                 }
                 WorkerMessage::SnapshotRestoreComplete {
@@ -1920,11 +2607,7 @@ impl TweakToolApp {
                                     false,
                                 );
                             }
-                            if let Some(ctx) = ctx {
-                                self.start_snapshots_load(ctx, false);
-                            } else {
-                                self.snapshots = None;
-                            }
+                            self.invalidate_and_refresh_snapshots(ctx);
                             self.start_live_state_probe(ctx, false);
                         }
                         Err(e) => {
@@ -1936,6 +2619,75 @@ impl TweakToolApp {
                         }
                     }
                 }
+                WorkerMessage::WorkerPanicked {
+                    kind,
+                    worker_name,
+                    clears_busy,
+                    clears_daemon_stopping,
+                    details,
+                } => {
+                    match kind {
+                        WorkerKind::Busy => {}
+                        WorkerKind::AntiCheat => {
+                            self.anticheat_probing = false;
+                        }
+                        WorkerKind::LiveState => {
+                            self.live_state_probing = false;
+                            self.pending_live_state_probe = None;
+                        }
+                        WorkerKind::Winget => {
+                            self.winget_probing = false;
+                            if self.winget_available.is_none() {
+                                self.winget_available = Some(false);
+                            }
+                        }
+                        WorkerKind::StartupLoad => {
+                            self.startup_loading = false;
+                            if self.startup_programs.is_none() {
+                                self.startup_programs = Some(Vec::new());
+                            }
+                        }
+                        WorkerKind::StartupToggle => {
+                            self.startup_loading = false;
+                        }
+                        WorkerKind::Snapshots => {
+                            self.snapshots_loading = false;
+                            self.pending_snapshots_load = None;
+                            if self.snapshots.is_none() {
+                                self.snapshots = Some(Vec::new());
+                            }
+                        }
+                        WorkerKind::DaemonStop => {
+                            self.daemon_stopping = false;
+                        }
+                        WorkerKind::PlanReview { request_id } => {
+                            if matches!(
+                                self.active_modal,
+                                Some(ActiveModal::PlanReview(ref modal))
+                                    if modal.loading && modal.request_id == request_id
+                            ) {
+                                self.active_modal = None;
+                            }
+                        }
+                    }
+                    if clears_busy {
+                        self.is_busy = false;
+                    }
+                    if clears_daemon_stopping {
+                        self.daemon_stopping = false;
+                    }
+                    self.set_status(
+                        format!(
+                            "توقفت مهمة الخلفية ({}) بشكل غير متوقع: {}",
+                            worker_name, details
+                        ),
+                        format!(
+                            "Background worker ({}) failed unexpectedly: {}",
+                            worker_name, details
+                        ),
+                        true,
+                    );
+                }
             }
         }
     }
@@ -1945,17 +2697,14 @@ impl TweakToolApp {
             return;
         }
         self.winget_probing = true;
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-winget-probe".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-winget-probe", WorkerKind::Winget, false),
+            move |tx| {
                 let ok = test_winget_available();
                 let _ = tx.send(WorkerMessage::WingetProbed(ok));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.winget_probing = false;
             self.winget_available = Some(false);
         }
@@ -1966,6 +2715,8 @@ impl TweakToolApp {
             return;
         }
         self.anticheat_probing = true;
+        self.anticheat_generation = self.anticheat_generation.wrapping_add(1);
+        let generation = self.anticheat_generation;
         if announce {
             self.is_busy = true;
             self.set_status(
@@ -1974,23 +2725,21 @@ impl TweakToolApp {
                 false,
             );
         }
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-anticheat-audit".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-anticheat-audit", WorkerKind::AntiCheat, announce),
+            move |tx| {
                 let report = audit_anticheat_compliance();
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::AntiCheatAudit {
+                    generation,
                     report,
                     timer,
                     announce,
                     clears_busy: announce,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.anticheat_probing = false;
             if announce {
                 self.is_busy = false;
@@ -2011,21 +2760,18 @@ impl TweakToolApp {
                 false,
             );
         }
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-startup-load".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-startup-load", WorkerKind::StartupLoad, announce),
+            move |tx| {
                 let result = get_startup_programs().map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::StartupProgramsLoaded {
                     result,
                     announce,
                     clears_busy: announce,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.startup_loading = false;
             if announce {
                 self.is_busy = false;
@@ -2075,11 +2821,10 @@ impl TweakToolApp {
             );
         }
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-startup-toggle".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-startup-toggle", WorkerKind::StartupToggle, true),
+            move |tx| {
                 let outcome = execute_startup_program_toggle(
                     || set_startup_program_state(&target, enable, &journal),
                     get_startup_programs,
@@ -2089,10 +2834,8 @@ impl TweakToolApp {
                     enable,
                     outcome,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.startup_loading = false;
             self.set_status(
@@ -2103,8 +2846,30 @@ impl TweakToolApp {
         }
     }
 
+    fn restore_daemon_after_apply_failure(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        prior_config: Option<DaemonConfig>,
+        ar_msg: &mut String,
+        en_msg: &mut String,
+    ) {
+        if let Some(config) = prior_config {
+            self.daemon.config = config;
+            if let Err(daemon_err) = self.daemon.start(ctx.cloned()) {
+                ar_msg.push_str(&format!(
+                    "\nتحذير: تعذّر إعادة تشغيل المحسّن التلقائي: {}",
+                    daemon_err
+                ));
+                en_msg.push_str(&format!(
+                    "\nWarning: failed to restart Auto-Boost daemon: {}",
+                    daemon_err
+                ));
+            }
+        }
+    }
+
     fn stop_daemon_async(&mut self, ctx: &egui::Context) {
-        if self.daemon_stopping {
+        if self.daemon_stopping || self.is_busy {
             return;
         }
         self.daemon_stopping = true;
@@ -2115,11 +2880,10 @@ impl TweakToolApp {
             "Stopping Auto-Boost daemon and restoring state...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-daemon-stop".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new("win-tweak-daemon-stop", WorkerKind::DaemonStop, false),
+            move |tx| {
                 if let Some(h) = handle {
                     let _ = h.join();
                 }
@@ -2131,10 +2895,8 @@ impl TweakToolApp {
                 }
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::DaemonStopped { timer });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.daemon_stopping = false;
         }
     }
@@ -2149,17 +2911,14 @@ impl TweakToolApp {
             "Measuring system responsiveness and DPC latency...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-dpc-bench".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-dpc-bench"),
+            move |tx| {
                 let report = measure_system_responsiveness(1000);
                 let _ = tx.send(WorkerMessage::DpcMeasured(report));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2174,18 +2933,46 @@ impl TweakToolApp {
             "Benchmarking DNS provider latencies...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-dns-bench".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-dns-bench"),
+            move |tx| {
                 let results = benchmark_dns_providers(1200);
                 let _ = tx.send(WorkerMessage::DnsBenchmarked(results));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
+        }
+    }
+
+    fn start_flush_ram(&mut self, ctx: &egui::Context) {
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        self.set_status(
+            "جارٍ تفريغ ذاكرة العمل للعمليات في الخلفية...",
+            "Flushing background process working sets...",
+            false,
+        );
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-flush-ram"),
+            move |tx| {
+                let trimmed = trim_all_background_working_sets();
+                let process_memory_mb = get_current_process_memory_mb();
+                let _ = tx.send(WorkerMessage::RamFlushed {
+                    trimmed,
+                    process_memory_mb,
+                });
+            },
+        ) {
+            self.is_busy = false;
+            self.set_status(
+                "تعذر بدء مهمة تفريغ الرام في الخلفية.",
+                "Failed to start background RAM flush worker.",
+                true,
+            );
         }
     }
 
@@ -2199,17 +2986,14 @@ impl TweakToolApp {
             "Checking physical disk health...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-disk-health".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-disk-health"),
+            move |tx| {
                 let res = test_disk_health().map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::DiskHealthChecked(res));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2224,18 +3008,15 @@ impl TweakToolApp {
             "Creating Windows System Restore Point...",
             false,
         );
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-restore-point".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-restore-point"),
+            move |tx| {
                 let res = create_system_restore_point("Manual Restore Point from Win10-Tweak-Tool")
                     .map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::RestorePointCreated(res));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2260,11 +3041,10 @@ impl TweakToolApp {
         }
         let out_dir = dirs_or_desktop();
         let english = self.lang == AppLang::English;
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-report-export".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-report-export"),
+            move |tx| {
                 let result = if is_html {
                     export_html_benchmark_report(&out_dir, english)
                 } else {
@@ -2272,10 +3052,8 @@ impl TweakToolApp {
                 }
                 .map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::ReportExported { is_html, result });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
@@ -2292,31 +3070,89 @@ impl TweakToolApp {
         }
         self.is_busy = true;
         self.set_status(busy_ar, busy_en, false);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-bg-action".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-bg-action"),
+            move |tx| {
                 let (ar, en, is_error) = work();
                 let _ = tx.send(WorkerMessage::ActionStatus { ar, en, is_error });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
         }
     }
 
+    fn resolved_theme(&self) -> AppTheme {
+        match self.theme {
+            AppTheme::System => self.applied_theme.unwrap_or(AppTheme::DarkObsidian),
+            concrete => concrete,
+        }
+    }
+
     fn palette(&self) -> ThemePalette {
-        self.theme.palette()
+        self.resolved_theme().palette()
+    }
+
+    fn current_scan_timestamp() -> String {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let day_secs = secs % 86_400;
+        let hours = day_secs / 3_600;
+        let mins = (day_secs % 3_600) / 60;
+        let rem_secs = day_secs % 60;
+        format!("{:02}:{:02}:{:02} UTC", hours, mins, rem_secs)
+    }
+
+    /// Returns the formatted timestamp of the most recent completed live-state scan, if any.
+    pub fn last_live_scan_at(&self) -> Option<&str> {
+        self.last_live_scan_at.as_deref()
+    }
+
+    fn can_skip_active_tweaks(&self) -> bool {
+        !self.is_busy && !self.live_state_probing
+    }
+
+    /// Unchecks all currently selected tweaks whose live status is `TweakLiveStatus::Active`.
+    /// Returns the number of tweaks unchecked.
+    pub fn skip_already_active_tweaks(&mut self) -> usize {
+        if !self.can_skip_active_tweaks() {
+            return 0;
+        }
+        let active_selected: Vec<String> = self
+            .selected_keys
+            .iter()
+            .filter(|k| self.effective_live_status(k) == Some(TweakLiveStatus::Active))
+            .cloned()
+            .collect();
+        let removed = active_selected.len();
+        for key in active_selected {
+            self.selected_keys.remove(&key);
+        }
+        removed
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
-        if self.applied_theme == Some(self.theme) {
+        let resolved = self.theme.resolve(ctx.system_theme());
+        let has_fluent_styles = ctx
+            .style()
+            .text_styles
+            .contains_key(&named_text_style(theme::TEXT_STYLE_TITLE));
+        if self.applied_theme == Some(resolved) && has_fluent_styles {
             return;
         }
-        ctx.set_visuals(self.palette().to_visuals());
-        self.applied_theme = Some(self.theme);
+        // egui picks a style slot as OS appearance changes. Populate both so
+        // a concrete app theme cannot briefly pick up egui's default colors
+        // or miss the centralized Fluent type ramp.
+        let palette = resolved.palette();
+        ctx.style_mut_of(egui::Theme::Light, |style| {
+            palette.apply_to_style(style);
+        });
+        ctx.style_mut_of(egui::Theme::Dark, |style| {
+            palette.apply_to_style(style);
+        });
+        self.applied_theme = Some(resolved);
     }
 
     fn capture_relaunch_session(&self, saved_at_unix_secs: u64) -> RelaunchSession {
@@ -2373,37 +3209,101 @@ impl TweakToolApp {
         self.restore_relaunch_session_from(&path, unix_timestamp_now())
     }
 
-    fn relaunch_as_admin_with<F>(&mut self, session_path: Option<&std::path::Path>, relaunch: F)
-    where
-        F: FnOnce(&str) -> bool,
-    {
-        let saved = session_path
-            .map(|path| {
-                let session = self.capture_relaunch_session(unix_timestamp_now());
-                save_relaunch_session_to(path, &session)
-            })
-            .unwrap_or(false);
-
-        if relaunch(RELAUNCH_ADMIN_ARGS) {
-            self.daemon.stop();
-            std::process::exit(0);
-        } else {
-            if saved {
-                if let Some(path) = session_path {
-                    remove_relaunch_session_at(path);
+    fn save_lang_pref_async(&mut self, lang: AppLang) {
+        if let Some(writer) = &self.lang_pref_writer {
+            if writer.send(lang) {
+                return;
+            }
+            self.lang_pref_writer = None;
+        }
+        if let Some(path) = lang_pref_path() {
+            if let Some(writer) = LangPrefWriter::spawn_for_path(path) {
+                if writer.send(lang) {
+                    self.lang_pref_writer = Some(writer);
                 }
             }
+        }
+    }
+
+    fn handle_admin_relaunch_complete(&mut self, succeeded: bool) -> bool {
+        self.is_busy = false;
+        if succeeded {
+            self.daemon.stop();
+            true
+        } else {
             self.set_status(
                 "تم إلغاء أو فشل طلب الترقية لمسؤول (UAC).",
                 "UAC elevation was cancelled or failed.",
                 true,
             );
+            false
         }
     }
 
-    fn relaunch_as_admin(&mut self) {
-        self.relaunch_as_admin_with(
-            relaunch_session_path().as_deref(),
+    fn start_relaunch_as_admin_with<F>(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        session_path: Option<std::path::PathBuf>,
+        relaunch: F,
+    ) where
+        F: FnOnce(&str) -> bool + Send + 'static,
+    {
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        self.set_status(
+            "جارٍ طلب صلاحيات المسؤول (UAC)...",
+            "Requesting Administrator privileges (UAC)...",
+            false,
+        );
+        let session = self.capture_relaunch_session(unix_timestamp_now());
+        let lang_pref_tx = self
+            .lang_pref_writer
+            .as_ref()
+            .and_then(|writer| writer.tx.clone());
+        if !self.spawn_worker(
+            ctx,
+            WorkerSpec::busy("win-tweak-admin-relaunch"),
+            move |tx| {
+                if let Some(tx) = lang_pref_tx {
+                    let (done_tx, done_rx) = mpsc::channel();
+                    if tx.send(LangPrefCommand::Flush(done_tx)).is_ok() {
+                        let _ = done_rx.recv();
+                    }
+                }
+                let saved = session_path
+                    .as_deref()
+                    .map(|path| save_relaunch_session_to(path, &session))
+                    .unwrap_or(false);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    relaunch(RELAUNCH_ADMIN_ARGS)
+                }));
+                if !matches!(&outcome, Ok(true)) && saved {
+                    if let Some(path) = session_path.as_deref() {
+                        remove_relaunch_session_at(path);
+                    }
+                }
+                let succeeded = match outcome {
+                    Ok(succeeded) => succeeded,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                };
+                let _ = tx.send(WorkerMessage::AdminRelaunchComplete { succeeded });
+            },
+        ) {
+            self.is_busy = false;
+            self.set_status(
+                "تعذر بدء مهمة الترقية لمسؤول في الخلفية.",
+                "Failed to start background UAC elevation worker.",
+                true,
+            );
+        }
+    }
+
+    fn start_relaunch_as_admin(&mut self, ctx: &egui::Context) {
+        self.start_relaunch_as_admin_with(
+            Some(ctx),
+            relaunch_session_path(),
             win_tweak_core::relaunch_as_admin_with_args,
         );
     }
@@ -2498,12 +3398,14 @@ impl TweakToolApp {
             PlanReviewModalState::loading(request_id, confirm_mode, ordered_keys.clone()),
         )));
 
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-
-        if std::thread::Builder::new()
-            .name("win-tweak-plan-preview".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::new(
+                "win-tweak-plan-preview",
+                WorkerKind::PlanReview { request_id },
+                false,
+            ),
+            move |tx| {
                 let catalog = catalog_slice();
                 let catalog_keys: Vec<&str> = catalog.iter().map(|t| t.key).collect();
                 let plan = get_tweak_plan(&ordered_keys, &catalog_keys, true);
@@ -2517,10 +3419,8 @@ impl TweakToolApp {
                     plan,
                     diff,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.active_modal = None;
             self.set_status(
                 "تعذر تشغيل مهمة فحص الخطة في الخلفية.",
@@ -2557,11 +3457,10 @@ impl TweakToolApp {
             false,
         );
         let initial_dir = dirs_or_desktop();
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-profile-export".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-profile-export"),
+            move |tx| {
                 let picked = rfd::FileDialog::new()
                     .add_filter("JSON Profile", &["json"])
                     .set_file_name("win-tweak-profile.json")
@@ -2569,10 +3468,8 @@ impl TweakToolApp {
                     .save_file();
                 let outcome = picked.map(|path| export_profile_to_path(&path, &keys));
                 let _ = tx.send(WorkerMessage::ProfileExported(outcome));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.set_status(
                 "تعذّر بدء عملية تصدير ملف التعديلات في الخلفية.",
@@ -2593,21 +3490,18 @@ impl TweakToolApp {
             false,
         );
         let initial_dir = dirs_or_desktop();
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-profile-diff".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy("win-tweak-profile-diff"),
+            move |tx| {
                 let picked = rfd::FileDialog::new()
                     .add_filter("JSON Profile", &["json"])
                     .set_directory(initial_dir)
                     .pick_file();
                 let outcome = picked.map(|path| load_and_diff_profile_for_gui(&path));
                 let _ = tx.send(WorkerMessage::ProfileDiffLoaded(outcome));
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.set_status(
                 "تعذّر بدء عملية استيراد وفحص ملف التعديلات في الخلفية.",
@@ -2680,7 +3574,7 @@ impl TweakToolApp {
         ordered_keys: Vec<String>,
         create_restore_point: bool,
     ) {
-        if self.is_busy {
+        if self.is_busy || self.daemon_stopping {
             return;
         }
 
@@ -2696,11 +3590,12 @@ impl TweakToolApp {
             && self.daemon.is_running()
             && ((enable_auto_booster && !self.daemon.config.boost_priority)
                 || (enable_auto_ram && !self.daemon.config.trim_working_sets));
-        let old_daemon_handle = if needs_restart {
+        let (old_daemon_handle, restore_daemon_on_failure) = if needs_restart {
+            let prior_config = self.daemon.config.clone();
             self.daemon_stopping = true;
-            self.daemon.begin_stop()
+            (self.daemon.begin_stop(), Some(prior_config))
         } else {
-            None
+            (None, None)
         };
         let daemon_snap = Arc::clone(&self.daemon.snapshot);
 
@@ -2719,12 +3614,12 @@ impl TweakToolApp {
         }
 
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
+        let stopping_daemon = old_daemon_handle.is_some();
 
-        if std::thread::Builder::new()
-            .name("win-tweak-apply-batch".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy_with_daemon("win-tweak-apply-batch", stopping_daemon),
+            move |tx| {
                 if let Some(h) = old_daemon_handle {
                     let _ = h.join();
                     let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
@@ -2753,8 +3648,8 @@ impl TweakToolApp {
                                 enable_auto_booster,
                                 enable_auto_ram,
                                 restore_point_notice: None,
+                                restore_daemon_on_failure,
                             });
-                            ctx_clone.request_repaint();
                             return;
                         }
                         Err(e) => {
@@ -2771,8 +3666,8 @@ impl TweakToolApp {
                                 enable_auto_booster,
                                 enable_auto_ram,
                                 restore_point_notice: None,
+                                restore_daemon_on_failure,
                             });
-                            ctx_clone.request_repaint();
                             return;
                         }
                     }
@@ -2786,11 +3681,10 @@ impl TweakToolApp {
                     enable_auto_booster,
                     enable_auto_ram,
                     restore_point_notice,
+                    restore_daemon_on_failure,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.daemon_stopping = false;
         }
@@ -2803,7 +3697,7 @@ impl TweakToolApp {
     }
 
     fn retry_remaining_batch(&mut self, ctx: &egui::Context) {
-        if self.is_busy || !self.is_admin {
+        if self.is_busy || self.daemon_stopping || !self.is_admin {
             return;
         }
         let Some(remaining) = self
@@ -2820,7 +3714,7 @@ impl TweakToolApp {
     }
 
     fn rollback_applied_batch(&mut self, ctx: &egui::Context) {
-        if self.is_busy || !self.is_admin {
+        if self.is_busy || self.daemon_stopping || !self.is_admin {
             return;
         }
         let Some(batch) = self.last_batch_result.as_ref() else {
@@ -2849,11 +3743,11 @@ impl TweakToolApp {
         );
 
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-batch-rollback".to_string())
-            .spawn(move || {
+        let stopping_daemon = daemon_handle.is_some();
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy_with_daemon("win-tweak-batch-rollback", stopping_daemon),
+            move |tx| {
                 if let Some(h) = daemon_handle {
                     let _ = h.join();
                     let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
@@ -2867,10 +3761,8 @@ impl TweakToolApp {
                     .map_err(|e| e.to_string());
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::RestoreComplete { result, timer });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.daemon_stopping = false;
         }
@@ -2908,10 +3800,42 @@ impl TweakToolApp {
         )));
     }
 
+    fn invalidate_and_refresh_snapshots(&mut self, ctx: Option<&egui::Context>) {
+        if let Some(ctx) = ctx {
+            self.start_snapshots_load(ctx, false);
+        } else {
+            self.snapshots = None;
+            self.snapshots_generation = self.snapshots_generation.wrapping_add(1);
+            if self.snapshots_loading {
+                let merged_announce = self.pending_snapshots_load.unwrap_or(false);
+                self.pending_snapshots_load = Some(merged_announce);
+            }
+        }
+    }
+
+    fn refresh_snapshots_on_restore_entry(&mut self, ctx: &egui::Context) {
+        // An in-flight refresh already covers this tab. Do not invalidate its
+        // generation or suppress the completion notice for a manual refresh.
+        if !self.snapshots_loading {
+            self.start_snapshots_load(ctx, false);
+        }
+    }
+
     fn start_snapshots_load(&mut self, ctx: &egui::Context, announce: bool) {
-        if self.snapshots_loading || (announce && self.is_busy) {
+        self.start_snapshots_load_opt(Some(ctx), announce);
+    }
+
+    fn start_snapshots_load_opt(&mut self, ctx: Option<&egui::Context>, announce: bool) {
+        if announce && self.is_busy {
             return;
         }
+        self.snapshots_generation = self.snapshots_generation.wrapping_add(1);
+        if self.snapshots_loading {
+            let merged_announce = self.pending_snapshots_load.unwrap_or(false) || announce;
+            self.pending_snapshots_load = Some(merged_announce);
+            return;
+        }
+        let generation = self.snapshots_generation;
         self.snapshots_loading = true;
         if announce {
             self.is_busy = true;
@@ -2922,21 +3846,19 @@ impl TweakToolApp {
             );
         }
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-snapshots-load".to_string())
-            .spawn(move || {
+        if !self.spawn_worker(
+            ctx,
+            WorkerSpec::new("win-tweak-snapshots-load", WorkerKind::Snapshots, announce),
+            move |tx| {
                 let result = journal.list_snapshots().map_err(|e| e.to_string());
                 let _ = tx.send(WorkerMessage::SnapshotsLoaded {
+                    generation,
                     result,
                     announce,
                     clears_busy: announce,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.snapshots_loading = false;
             if announce {
                 self.is_busy = false;
@@ -2951,7 +3873,7 @@ impl TweakToolApp {
         snapshot_filename: String,
         keys: Vec<String>,
     ) {
-        if !self.is_admin || self.is_busy {
+        if !self.is_admin || self.is_busy || self.daemon_stopping {
             return;
         }
         self.is_busy = true;
@@ -2981,11 +3903,11 @@ impl TweakToolApp {
         }
 
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-snapshot-restore".to_string())
-            .spawn(move || {
+        let stopping_daemon = daemon_handle.is_some();
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy_with_daemon("win-tweak-snapshot-restore", stopping_daemon),
+            move |tx| {
                 if let Some(h) = daemon_handle {
                     let _ = h.join();
                     let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
@@ -3003,17 +3925,15 @@ impl TweakToolApp {
                     result,
                     timer,
                 });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.daemon_stopping = false;
         }
     }
 
     fn restore_defaults(&mut self, ctx: &egui::Context) {
-        if self.is_busy {
+        if self.is_busy || self.daemon_stopping {
             return;
         }
         self.is_busy = true;
@@ -3031,11 +3951,11 @@ impl TweakToolApp {
         );
 
         let journal = Arc::clone(&self.journal);
-        let tx = self.worker_tx.clone();
-        let ctx_clone = ctx.clone();
-        if std::thread::Builder::new()
-            .name("win-tweak-restore".to_string())
-            .spawn(move || {
+        let stopping_daemon = daemon_handle.is_some();
+        if !self.spawn_worker(
+            Some(ctx),
+            WorkerSpec::busy_with_daemon("win-tweak-restore", stopping_daemon),
+            move |tx| {
                 if let Some(h) = daemon_handle {
                     let _ = h.join();
                     let mut s = daemon_snap.lock().unwrap_or_else(|p| p.into_inner());
@@ -3046,12 +3966,63 @@ impl TweakToolApp {
                 let result = journal.revert(&[]).map_err(|e| e.to_string());
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::RestoreComplete { result, timer });
-                ctx_clone.request_repaint();
-            })
-            .is_err()
-        {
+            },
+        ) {
             self.is_busy = false;
             self.daemon_stopping = false;
+        }
+    }
+
+    fn refresh_telemetry(&mut self, force_timer: bool) {
+        self.telemetry.refresh();
+        self.process_memory_mb = get_current_process_memory_mb();
+        if force_timer
+            || self.active_tab == ActiveTab::Security
+            || self.active_tab == ActiveTab::Gaming
+        {
+            self.timer_info = Some(query_timer_resolution());
+        }
+        self.last_telemetry_refresh = std::time::Instant::now();
+    }
+
+    /// Returns `true` only when one of the 5 `ui.spinner()` call sites is actively visible.
+    fn has_visible_spinner(&self) -> bool {
+        let in_search = !self.search_query.trim().is_empty();
+        // 1. Bottom status bar busy spinner (a11y.rs)
+        self.is_busy
+            // 2. Plan Review dry-run loading modal spinner (review_modal.rs)
+            || self.is_plan_review_loading()
+            // 3. Initial live-state scan spinner (render_live_state_toolbar; hidden on Restore tab or cached refresh)
+            || (self.active_tab != ActiveTab::Restore
+                && self.live_state_probing
+                && self.live_states.is_empty())
+            // 4. Initial anti-cheat compliance audit spinner (render_anticheat_widget on Security/Gaming)
+            || (!in_search
+                && matches!(self.active_tab, ActiveTab::Security | ActiveTab::Gaming)
+                && self.anticheat_probing
+                && self.anticheat_report.is_none())
+            // 5. Initial snapshots list loading spinner (render_snapshots_view on Restore tab)
+            || (!in_search
+                && self.active_tab == ActiveTab::Restore
+                && self.snapshots_loading
+                && self.snapshots.is_none())
+    }
+
+    const TELEMETRY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+
+    fn periodic_repaint_delay(
+        minimized: bool,
+        focused: bool,
+        has_spinner: bool,
+    ) -> Option<std::time::Duration> {
+        if minimized {
+            None
+        } else if has_spinner {
+            Some(std::time::Duration::from_millis(50))
+        } else if focused {
+            Some(Self::TELEMETRY_REFRESH_INTERVAL)
+        } else {
+            None
         }
     }
 
@@ -3059,31 +4030,42 @@ impl TweakToolApp {
         self.poll_worker_results(Some(ctx));
         self.apply_theme(ctx);
         set_root_language(ctx, self.lang.bcp47_code());
-        if self.last_telemetry_refresh.elapsed() >= std::time::Duration::from_secs(3) {
-            self.system.refresh_cpu_usage();
-            self.system.refresh_memory();
-            self.process_memory_mb = get_current_process_memory_mb();
-            if self.active_tab == ActiveTab::Security || self.active_tab == ActiveTab::Gaming {
-                self.timer_info = Some(query_timer_resolution());
-            }
-            self.last_telemetry_refresh = std::time::Instant::now();
-        }
-        if self.is_busy
-            || self.anticheat_probing
-            || self.live_state_probing
-            || self.winget_probing
-            || self.startup_loading
-            || self.snapshots_loading
-            || self.daemon_stopping
-            || self.is_plan_review_loading()
+        let (is_minimized, is_focused) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
+        });
+        let just_restored_or_focused =
+            !is_minimized && (self.was_minimized || (is_focused && self.was_unfocused));
+        self.was_minimized = is_minimized;
+        self.was_unfocused = !is_focused;
+
+        if !is_minimized
+            && (just_restored_or_focused
+                || (is_focused
+                    && self.last_telemetry_refresh.elapsed() >= Self::TELEMETRY_REFRESH_INTERVAL))
         {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_secs(3));
+            self.refresh_telemetry(just_restored_or_focused);
+        }
+
+        self.modal_focus
+            .sync_before_frame(ctx, self.active_modal_kind());
+        let any_modal_open = self.has_active_modal();
+        let screen_size = ctx.screen_rect().size();
+        let is_compact = is_compact_viewport(screen_size);
+        if self.last_compact_mode != Some(is_compact) {
+            self.last_compact_mode = Some(is_compact);
+            self.sidebar_open = !is_compact;
+            if is_compact {
+                self.compact_tools_open = false;
+                self.compact_more_actions_open = false;
+            }
         }
 
         // ---------------- TOP PANEL: Header, Controls & Telemetry ----------------
         egui::TopBottomPanel::top("top_header").show(ctx, |ui| {
+            if any_modal_open {
+                ui.disable();
+            }
             let banner_name = raw_text(
                 self.lang,
                 "رأس التطبيق وأدوات التحكم والقياس",
@@ -3095,11 +4077,47 @@ impl TweakToolApp {
                 Role::Banner,
                 banner_name,
                 |ui| {
-                    ui.add_space(6.0);
-                    let header_title = self.tr_fmt(
-                        "🚀 أداة تحسين ويندوز 10 و 11 (نسخة Rust الأصلية)",
-                        "🚀 Windows 10 & 11 Tweak Tool (Native Rust Edition)",
-                    );
+                    ui.add_space(if is_compact { 4.0 } else { 6.0 });
+                    let header_title = if is_compact {
+                        self.tr_fmt("🚀 أداة تحسين ويندوز", "🚀 Win10/11 Tweak Tool")
+                    } else {
+                        self.tr_fmt(
+                            "🚀 أداة تحسين ويندوز 10 و 11 (نسخة Rust الأصلية)",
+                            "🚀 Windows 10 & 11 Tweak Tool (Native Rust Edition)",
+                        )
+                    };
+
+                    let render_sidebar_toggle =
+                        |ui: &mut egui::Ui, lang: AppLang, sidebar_open: bool| -> bool {
+                            let toggle_label = if sidebar_open {
+                                LocalizedText::new(
+                                    if lang == AppLang::Arabic {
+                                        shape_arabic("☰ الفئات")
+                                    } else {
+                                        "☰ Categories".to_string()
+                                    },
+                                    raw_text(lang, "إخفاء قائمة الفئات", "Hide categories"),
+                                )
+                            } else {
+                                LocalizedText::new(
+                                    if lang == AppLang::Arabic {
+                                        shape_arabic("☰ الفئات")
+                                    } else {
+                                        "☰ Categories".to_string()
+                                    },
+                                    raw_text(lang, "إظهار قائمة الفئات", "Show categories"),
+                                )
+                            };
+                            let resp = localized_button(ui, &toggle_label);
+                            ui.ctx().accesskit_node_builder(resp.id, |builder| {
+                                builder.set_expanded(sidebar_open);
+                            });
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(egui::Id::new("sidebar_toggle_btn_id"), resp.id);
+                            });
+                            resp.clicked()
+                        };
+
                     let render_header_controls = |ui: &mut egui::Ui, this: &mut Self| {
                         // Language Toggle
                         let lang_btn_label = if this.lang == AppLang::Arabic {
@@ -3110,78 +4128,116 @@ impl TweakToolApp {
                                 "Switch to Arabic (العربية)",
                             )
                         };
-                        if localized_button(ui, &lang_btn_label).clicked() {
+                        if ui
+                            .add_enabled_ui(!this.is_busy, |ui| {
+                                localized_button(ui, &lang_btn_label)
+                            })
+                            .inner
+                            .clicked()
+                        {
                             let next = match this.lang {
                                 AppLang::Arabic => AppLang::English,
                                 AppLang::English => AppLang::Arabic,
                             };
                             this.set_lang(next);
                             set_root_language(ui.ctx(), next.bcp47_code());
-                            save_lang_pref(next);
+                            this.save_lang_pref_async(next);
                         }
 
                         // Theme selector
                         let theme_label = this.tr_fmt("المظهر:", "Theme:");
-                        let selected_theme_text = match this.theme {
-                            AppTheme::DarkObsidian => "Dark Obsidian",
-                            AppTheme::MidnightOled => "Midnight OLED",
-                            AppTheme::CyberNeon => "Cyber Neon",
-                        };
-                        localized_labeled_combo_box(
+                        let selected_theme_label = theme_display_label(this.lang, this.theme);
+                        let prev_theme = this.theme;
+                        localized_labeled_combo_box_text(
                             ui,
                             "theme_selector",
                             &theme_label,
-                            selected_theme_text,
+                            &selected_theme_label,
                             |ui| {
-                                ui.selectable_value(
-                                    &mut this.theme,
-                                    AppTheme::DarkObsidian,
-                                    "Dark Obsidian",
-                                );
-                                ui.selectable_value(
-                                    &mut this.theme,
-                                    AppTheme::MidnightOled,
-                                    "Midnight OLED",
-                                );
-                                ui.selectable_value(
-                                    &mut this.theme,
-                                    AppTheme::CyberNeon,
-                                    "Cyber Neon",
-                                );
+                                for option in AppTheme::ALL_OPTIONS {
+                                    let option_label = theme_display_label(this.lang, option);
+                                    localized_selectable_value(
+                                        ui,
+                                        &mut this.theme,
+                                        option,
+                                        &option_label,
+                                    );
+                                }
                             },
                         );
+                        if this.theme != prev_theme {
+                            save_theme_pref(this.theme);
+                            this.apply_theme(ui.ctx());
+                        }
 
-                        // Admin / Privilege Indicator
+                        // Admin / Privilege Indicator (always visible without hover)
                         let palette = this.palette();
                         if this.is_admin {
-                            let badge = this.tr_fmt("🛡️ كامل الصلاحيات (مسؤول)", "🛡️ Administrator");
+                            let badge = if is_compact {
+                                this.tr_fmt("🛡️ مسؤول", "🛡️ Admin")
+                            } else {
+                                this.tr_fmt("🛡️ كامل الصلاحيات (مسؤول)", "🛡️ Administrator")
+                            };
                             localized_colored_label(ui, palette.success_fg, &badge);
                         } else {
                             let badge = this.tr_fmt("⚠️ قراءة فقط", "⚠️ Read Only");
                             localized_colored_label(ui, palette.danger_fg, &badge);
 
                             let elevate_btn = this.tr_fmt("🛡️ الترقية لمسؤول", "🛡️ Run as Admin");
-                            if localized_button_styled(ui, &elevate_btn, true, |rt| {
+                            if localized_button_styled(ui, &elevate_btn, !this.is_busy, |rt| {
                                 rt.color(palette.warning_fg)
                             })
                             .clicked()
                             {
-                                this.relaunch_as_admin();
+                                this.start_relaunch_as_admin(ui.ctx());
+                            }
+                        }
+
+                        if is_compact {
+                            let drawer_label = if this.compact_tools_open {
+                                this.tr_fmt("📊 الأدوات ▾", "📊 Tools ▾")
+                            } else {
+                                this.tr_fmt("📊 الأدوات ▸", "📊 Tools ▸")
+                            };
+                            let resp = localized_button(ui, &drawer_label);
+                            ui.ctx().accesskit_node_builder(resp.id, |builder| {
+                                builder.set_expanded(this.compact_tools_open);
+                            });
+                            if resp.clicked() {
+                                this.compact_tools_open = !this.compact_tools_open;
                             }
                         }
                     };
 
-                    if ui.available_width() < 920.0 {
-                        localized_heading(ui, &header_title);
+                    let rtl = self.lang.is_rtl();
+                    let sidebar_lang = self.lang;
+                    let sidebar_open = self.sidebar_open;
+                    let mut sidebar_toggled = false;
+                    if is_compact {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                            sidebar_toggled |=
+                                render_sidebar_toggle(ui, sidebar_lang, sidebar_open);
+                            localized_strong(ui, &header_title);
+                            render_header_controls(ui, self);
+                        });
+                    } else if ui.available_width() < 1160.0 {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                            sidebar_toggled |=
+                                render_sidebar_toggle(ui, sidebar_lang, sidebar_open);
+                            localized_heading(ui, &header_title);
+                        });
                         ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             render_header_controls(ui, self);
                         });
                     } else {
-                        split_header_row(
+                        layout::split_header_row(
                             ui,
                             "top_header_row",
+                            rtl,
                             |ui| {
+                                sidebar_toggled |=
+                                    render_sidebar_toggle(ui, sidebar_lang, sidebar_open);
                                 localized_heading(ui, &header_title);
                             },
                             |ui| {
@@ -3189,359 +4245,205 @@ impl TweakToolApp {
                             },
                         );
                     }
+                    if sidebar_toggled {
+                        self.sidebar_open = !self.sidebar_open;
+                    }
 
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
+                    let show_secondary_header = !is_compact || self.compact_tools_open;
+                    if show_secondary_header {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
 
-                    // Telemetry & Quick Presets Bar
-                    let total_ram_gb =
-                        self.system.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
-                    let used_ram_gb = self.system.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
-                    let ram_percent = if total_ram_gb > 0.0 {
-                        (used_ram_gb / total_ram_gb) * 100.0
-                    } else {
-                        0.0
-                    };
-                    let cpu_usage = self.system.global_cpu_usage();
+                        // Telemetry & Quick Presets Bar
+                        let total_ram_gb =
+                            self.telemetry.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                        let used_ram_gb =
+                            self.telemetry.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                        let ram_percent = if total_ram_gb > 0.0 {
+                            (used_ram_gb / total_ram_gb) * 100.0
+                        } else {
+                            0.0
+                        };
+                        let cpu_usage = self.telemetry.cpu_usage();
 
-                    let ram_str = self.tr_lazy(
-                        || {
-                            format!(
-                                "🧠 الذاكرة: {:.1} / {:.1} جيجابايت ({:.0}%)",
-                                used_ram_gb, total_ram_gb, ram_percent
-                            )
-                        },
-                        || {
-                            format!(
-                                "🧠 RAM: {:.1} / {:.1} GB ({:.0}%)",
-                                used_ram_gb, total_ram_gb, ram_percent
-                            )
-                        },
-                    );
-                    let cpu_str = self.tr_lazy(
-                        || format!("⚡ المعالج: {:.1}%", cpu_usage),
-                        || format!("⚡ CPU: {:.1}%", cpu_usage),
-                    );
-                    let count = self.selected_keys.len();
-                    let count_str = self.tr_lazy(
-                        || format!("📦 المحدد: {} خيار", count),
-                        || format!("📦 Selected: {} tweaks", count),
-                    );
+                        let ram_str = self.tr_lazy(
+                            || {
+                                format!(
+                                    "🧠 الذاكرة: {:.1} / {:.1} جيجابايت ({:.0}%)",
+                                    used_ram_gb, total_ram_gb, ram_percent
+                                )
+                            },
+                            || {
+                                format!(
+                                    "🧠 RAM: {:.1} / {:.1} GB ({:.0}%)",
+                                    used_ram_gb, total_ram_gb, ram_percent
+                                )
+                            },
+                        );
+                        let cpu_str = self.tr_lazy(
+                            || format!("⚡ المعالج: {:.1}%", cpu_usage),
+                            || format!("⚡ CPU: {:.1}%", cpu_usage),
+                        );
+                        let count = self.selected_keys.len();
+                        let count_str = self.tr_lazy(
+                            || format!("📦 المحدد: {} خيار", count),
+                            || format!("📦 Selected: {} tweaks", count),
+                        );
 
-                    let render_telemetry = |ui: &mut egui::Ui| {
-                        localized_label(ui, &ram_str);
-                        ui.label(" | ");
-                        localized_label(ui, &cpu_str);
-                        ui.label(" | ");
-                        localized_label(ui, &count_str);
-                    };
+                        let render_telemetry = |ui: &mut egui::Ui| {
+                            localized_label(ui, &ram_str);
+                            ui.add(egui::Label::new(" | ").extend());
+                            localized_label(ui, &cpu_str);
+                            ui.add(egui::Label::new(" | ").extend());
+                            localized_label(ui, &count_str);
+                        };
 
-                    let palette = self.palette();
-                    let render_profile_buttons = |ui: &mut egui::Ui, this: &mut Self| {
-                        let import_label = this.tr_fmt("استيراد ملف", "Import Profile");
-                        let export_label = this.tr_fmt("تصدير ملف", "Export Profile");
-                        let diff_label = this.tr_fmt("فحص الفروق", "Diff Profile");
-                        let can_open = !this.is_busy;
-                        let can_export = !this.selected_keys.is_empty() && !this.is_busy;
+                        let palette = self.palette();
+                        let render_profile_buttons = |ui: &mut egui::Ui, this: &mut Self| {
+                            let import_label = this.tr_fmt("استيراد ملف", "Import Profile");
+                            let export_label = this.tr_fmt("تصدير ملف", "Export Profile");
+                            let diff_label = this.tr_fmt("فحص الفروق", "Diff Profile");
+                            let can_open = !this.is_busy;
+                            let can_export = !this.selected_keys.is_empty() && !this.is_busy;
 
-                        if localized_button_styled(ui, &import_label, can_open, |rt| rt).clicked() {
-                            this.start_profile_open_and_diff(ui.ctx());
+                            if localized_button_styled(ui, &import_label, can_open, |rt| rt)
+                                .clicked()
+                            {
+                                this.start_profile_open_and_diff(ui.ctx());
+                            }
+                            if localized_button_styled(ui, &export_label, can_export, |rt| rt)
+                                .clicked()
+                            {
+                                this.start_profile_export(ui.ctx());
+                            }
+                            if localized_button_styled(ui, &diff_label, can_open, |rt| {
+                                rt.color(palette.info_fg)
+                            })
+                            .clicked()
+                            {
+                                this.start_profile_open_and_diff(ui.ctx());
+                            }
+                        };
+
+                        let render_presets = |ui: &mut egui::Ui, this: &mut Self| {
+                            let presets = presets_map();
+                            let lang = this.lang;
+                            for name in [
+                                "Safe",
+                                "Balanced",
+                                "Gaming",
+                                "Performance",
+                                "Privacy",
+                                "Max",
+                            ] {
+                                if let Some(p) = presets.get(name) {
+                                    let label = this.tr_fmt(&p.name_ar, &p.name_en);
+                                    let preset_count = p.keys.len();
+                                    let tooltip = || match lang {
+                                        AppLang::Arabic => {
+                                            format!("{} ({} خيار)", p.description_ar, preset_count)
+                                        }
+                                        AppLang::English => {
+                                            format!(
+                                                "{} ({} tweaks)",
+                                                p.description_en, preset_count
+                                            )
+                                        }
+                                    };
+                                    let resp = localized_button(ui, &label);
+                                    ui.ctx().accesskit_node_builder(resp.id, |builder| {
+                                        builder.set_description(tooltip());
+                                    });
+                                    if resp.clicked() {
+                                        this.close_plan_preview();
+                                        this.selected_keys = p.keys.iter().cloned().collect();
+                                        this.set_status(
+                                            format!("تم اختيار تجهيز: {}", p.name_ar),
+                                            format!("Selected preset: {}", p.name_en),
+                                            false,
+                                        );
+                                    }
+                                    resp.on_hover_ui(|ui| {
+                                        localized_wrapped_label_styled(ui, &tooltip(), |rt| rt);
+                                    });
+                                }
+                            }
+                            ui.separator();
+                            render_profile_buttons(ui, this);
+                        };
+
+                        let rtl = self.lang.is_rtl();
+                        if ui.available_width() < 1180.0 {
+                            layout::horizontal_wrapped_dir(ui, rtl, render_telemetry);
+                            ui.add_space(2.0);
+                            layout::horizontal_wrapped_dir(ui, rtl, |ui| render_presets(ui, self));
+                        } else {
+                            layout::split_header_row(
+                                ui,
+                                "telemetry_presets_row",
+                                rtl,
+                                render_telemetry,
+                                |ui| {
+                                    render_presets(ui, self);
+                                },
+                            );
                         }
-                        if localized_button_styled(ui, &export_label, can_export, |rt| rt).clicked()
-                        {
-                            this.start_profile_export(ui.ctx());
-                        }
-                        if localized_button_styled(ui, &diff_label, can_open, |rt| {
-                            rt.color(palette.info_fg)
-                        })
-                        .clicked()
-                        {
-                            this.start_profile_open_and_diff(ui.ctx());
-                        }
-                    };
 
-                    let render_presets = |ui: &mut egui::Ui, this: &mut Self| {
-                        let presets = presets_map();
-                        for name in [
-                            "Safe",
-                            "Balanced",
-                            "Gaming",
-                            "Performance",
-                            "Privacy",
-                            "Max",
-                        ] {
-                            if let Some(p) = presets.get(name) {
-                                let label = this.tr_fmt(&p.name_ar, &p.name_en);
-                                let preset_count = p.keys.len();
-                                let tooltip_ar =
-                                    format!("{} ({} خيار)", p.description_ar, preset_count);
-                                let tooltip_en =
-                                    format!("{} ({} tweaks)", p.description_en, preset_count);
-                                let tooltip = this.tr_wrapped(&tooltip_ar, &tooltip_en, 42);
-                                let resp = localized_button(ui, &label);
-                                ui.ctx().accesskit_node_builder(resp.id, |builder| {
-                                    builder.set_description(tooltip.logical().to_owned());
-                                });
-                                if resp.clicked() {
-                                    this.close_plan_preview();
-                                    this.selected_keys = p.keys.iter().cloned().collect();
-                                    this.set_status(
-                                        format!("تم اختيار تجهيز: {}", p.name_ar),
-                                        format!("Selected preset: {}", p.name_en),
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Hardware Architecture & Auto-Tuning Banner
+                        let palette = self.palette();
+                        layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
+                            let hw_label = self.tr_lazy(
+                                || format!("🖥️ العتاد: {}", self.cpu_banner_ar),
+                                || format!("🖥️ CPU: {}", self.cpu_banner_en),
+                            );
+                            localized_colored_label(ui, palette.info_fg, &hw_label);
+
+                            ui.add(egui::Label::new(" | ").extend());
+
+                            // One-click Auto-Tune Preset Recommendation
+                            let rec_btn_text = self.tr_lazy(
+                                || {
+                                    format!(
+                                        "⚡ التجهيز الموصى به: {} (تطبيق سريع)",
+                                        self.recommendation.name_ar
+                                    )
+                                },
+                                || {
+                                    format!(
+                                        "⚡ Recommended Preset: {} (Auto-Select)",
+                                        self.recommendation.name_en
+                                    )
+                                },
+                            );
+
+                            if localized_button_styled(ui, &rec_btn_text, true, |rt| {
+                                rt.color(palette.success_fg).strong()
+                            })
+                            .clicked()
+                            {
+                                let presets = presets_map();
+                                if let Some(p) = presets.get(&self.recommendation.preset_id) {
+                                    self.selected_keys = p.keys.iter().cloned().collect();
+                                    self.set_status(
+                                        format!("تم اختيار التجهيز الموصى به: {}", p.name_ar),
+                                        format!("Selected recommended preset: {}", p.name_en),
                                         false,
                                     );
                                 }
-                                resp.on_hover_ui(|ui| {
-                                    localized_wrapped_label(ui, &tooltip);
-                                });
-                            }
-                        }
-                        ui.separator();
-                        render_profile_buttons(ui, this);
-                    };
-
-                    if ui.available_width() < 1180.0 {
-                        ui.horizontal_wrapped(render_telemetry);
-                        ui.add_space(2.0);
-                        ui.horizontal_wrapped(|ui| render_presets(ui, self));
-                    } else {
-                        split_header_row(ui, "telemetry_presets_row", render_telemetry, |ui| {
-                            render_presets(ui, self);
-                        });
-                    }
-
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    // Hardware Architecture & Auto-Tuning Banner
-                    let palette = self.palette();
-                    ui.horizontal_wrapped(|ui| {
-                        let hw_label = self.tr_lazy(
-                            || format!("🖥️ العتاد: {}", self.cpu_banner),
-                            || format!("🖥️ CPU: {}", self.cpu_banner),
-                        );
-                        localized_colored_label(ui, palette.info_fg, &hw_label);
-
-                        ui.label(" | ");
-
-                        // One-click Auto-Tune Preset Recommendation
-                        let rec_btn_text = self.tr_lazy(
-                            || {
-                                format!(
-                                    "⚡ التجهيز الموصى به: {} (تطبيق سريع)",
-                                    self.recommendation.name_ar
-                                )
-                            },
-                            || {
-                                format!(
-                                    "⚡ Recommended Preset: {} (Auto-Select)",
-                                    self.recommendation.name_en
-                                )
-                            },
-                        );
-
-                        if localized_button_styled(ui, &rec_btn_text, true, |rt| {
-                            rt.color(palette.success_fg).strong()
-                        })
-                        .clicked()
-                        {
-                            let presets = presets_map();
-                            if let Some(p) = presets.get(&self.recommendation.preset_id) {
-                                self.selected_keys = p.keys.iter().cloned().collect();
-                                self.set_status(
-                                    format!("تم اختيار التجهيز الموصى به: {}", p.name_ar),
-                                    format!("Selected recommended preset: {}", p.name_en),
-                                    false,
-                                );
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                },
-            );
-        });
-
-        // ---------------- BOTTOM PANEL: Action Bar & Live Status ----------------
-        egui::TopBottomPanel::bottom("bottom_actions").show(ctx, |ui| {
-            let toolbar_name = raw_text(
-                self.lang,
-                "شريط الإجراءات والحالة",
-                "Action Toolbar & Status",
-            );
-            a11y::landmark_region(
-                ui,
-                "a11y_landmark_toolbar",
-                Role::Toolbar,
-                toolbar_name,
-                |ui| {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        // Apply Button
-                        let sel_len = self.selected_keys.len();
-                        let apply_label = self.tr_lazy(
-                            || format!("🚀 تطبيق التعديلات المختارة ({})", sel_len),
-                            || format!("🚀 Apply Selected ({})", sel_len),
-                        );
-                        let can_apply =
-                            self.is_admin && !self.selected_keys.is_empty() && !self.is_busy;
-                        let apply_btn =
-                            localized_button_styled(ui, &apply_label, can_apply, |rt| rt);
-                        if apply_btn.clicked() {
-                            self.open_plan_review(ctx, true);
-                        }
-
-                        // If not admin, show prominent Run as Admin button right next to Apply
-                        let palette = self.palette();
-                        if !self.is_admin {
-                            let elevate_label = self.tr_fmt(
-                                "🛡️ تشغيل كمسؤول لتطبيق التعديلات",
-                                "🛡️ Run as Admin to Apply",
-                            );
-                            if localized_button_styled(ui, &elevate_label, true, |rt| {
-                                rt.color(palette.warning_fg)
-                            })
-                            .clicked()
-                            {
-                                self.relaunch_as_admin();
-                            }
-                        }
-
-                        // Plan Preview Button
-                        let plan_label = self.tr_fmt("📋 معاينة الخطة", "📋 Preview Plan");
-                        if localized_button(ui, &plan_label).clicked() {
-                            self.open_plan_review(ctx, false);
-                        }
-
-                        // Rollback / Restore Button
-                        let rollback_label = self.tr_fmt(
-                            "⏮️ استرجاع الإعدادات (Rollback)",
-                            "⏮️ Restore Defaults (Rollback)",
-                        );
-                        let restore_btn = localized_button_styled(
-                            ui,
-                            &rollback_label,
-                            self.is_admin && !self.is_busy,
-                            |rt| rt,
-                        );
-                        if restore_btn.clicked() {
-                            self.open_restore_confirm();
-                        }
-
-                        // Quick Flush RAM
-                        let flush_label =
-                            self.tr_fmt("🧹 تفريغ الرام (Flush RAM)", "🧹 Flush RAM");
-                        if localized_button_styled(ui, &flush_label, !self.is_busy, |rt| rt)
-                            .clicked()
-                        {
-                            let trimmed = trim_all_background_working_sets();
-                            let (ws, _priv_b) = get_current_process_memory_mb();
-                            self.set_status(
-                                format!(
-                                    "تم تحرير ذاكرة العمل لـ {} عملية بنجاح ({:.2} MB). لم يتم تفريغ Standby list.",
-                                    trimmed, ws
-                                ),
-                                format!(
-                                    "Trimmed working sets of {} processes successfully ({:.2} MB). Standby list was not purged.",
-                                    trimmed, ws
-                                ),
-                                false,
-                            );
-                        }
-
-                        // Quick Disk Health
-                        let disk_label =
-                            self.tr_fmt("💾 صحة القرص (Disk Health)", "💾 Disk Health");
-                        if localized_button_styled(ui, &disk_label, !self.is_busy, |rt| rt)
-                            .clicked()
-                        {
-                            self.start_disk_health_check(ctx);
-                        }
-
-                        // Quick HTML Report
-                        let html_label = self.tr_fmt("📊 تقرير HTML", "📊 HTML Report");
-                        if localized_button_styled(ui, &html_label, !self.is_busy, |rt| rt)
-                            .clicked()
-                        {
-                            self.start_report_export(ctx, true);
-                        }
-
-                        // Quick Text Report
-                        let txt_label = self.tr_fmt("📄 تقرير نصي", "📄 Text Report");
-                        if localized_button_styled(ui, &txt_label, !self.is_busy, |rt| rt)
-                            .clicked()
-                        {
-                            self.start_report_export(ctx, false);
-                        }
-                    });
-
-                    ui.add_space(4.0);
-
-                    // Dedicated full-width Status Message Strip — shaped ONCE here from raw unshaped `status_message`
-                    let palette = self.palette();
-                    let color = if self.status_is_error {
-                        palette.danger_fg
-                    } else {
-                        palette.success_fg
-                    };
-                    let has_batch_errors = self
-                        .last_batch_result
-                        .as_ref()
-                        .is_some_and(|res| !res.success);
-                    if has_batch_errors {
-                        let status_max_chars =
-                            ((ui.available_width() - 180.0) / 8.0).max(32.0) as usize;
-                        let shaped_status =
-                            shape_arabic_wrapped(&self.status_message, status_max_chars);
-                        let view_btn_label =
-                            self.tr_fmt("📋 عرض نتائج الدفعة", "📋 View Batch Results");
-                        ui.horizontal_wrapped(|ui| {
-                            a11y::accessible_status_region(
-                                ui,
-                                "a11y_status_region",
-                                &mut self.status_a11y,
-                                &self.status_message,
-                                shaped_status,
-                                self.status_is_error,
-                                self.is_busy,
-                                color,
-                            );
-                            if localized_button_styled(ui, &view_btn_label, true, |rt| {
-                                rt.color(egui::Color32::from_rgb(255, 179, 173))
-                            })
-                            .clicked()
-                            {
-                                self.show_batch_results_modal = true;
                             }
                         });
-                    } else {
-                        let status_max_chars =
-                            ((ui.available_width() - 16.0) / 8.0).max(32.0) as usize;
-                        let shaped_status =
-                            shape_arabic_wrapped(&self.status_message, status_max_chars);
-                        a11y::accessible_status_region(
-                            ui,
-                            "a11y_status_region",
-                            &mut self.status_a11y,
-                            &self.status_message,
-                            shaped_status,
-                            self.status_is_error,
-                            self.is_busy,
-                            color,
-                        );
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(if is_compact { 4.0 } else { 6.0 });
                 },
             );
-        });
 
-        // ---------------- LEFT SIDEBAR: 12 Category Tabs ----------------
-        egui::SidePanel::left("tabs_panel")
-            .resizable(true)
-            .default_width(235.0)
-            .width_range(180.0..=360.0)
-            .show(ctx, |ui| {
+            // Preserve AccessKit Navigation + TabList landmarks when sidebar is collapsed
+            if !self.sidebar_open {
                 let nav_name = raw_text(self.lang, "التنقل بين الفئات", "Category Navigation");
                 let tablist_name = raw_text(self.lang, "قائمة فئات التعديلات", "Tweak Categories");
                 a11y::landmark_region(
@@ -3555,270 +4457,592 @@ impl TweakToolApp {
                             "a11y_landmark_tablist",
                             Role::TabList,
                             tablist_name,
-                            |ui| {
-                                ui.add_space(8.0);
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-
-                                egui::ScrollArea::vertical()
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        let mut tab_ids = [egui::Id::NULL; ActiveTab::ALL.len()];
-                                        let mut tab_rects =
-                                            [egui::Rect::NOTHING; ActiveTab::ALL.len()];
-                                        let mut focused_tab_idx: Option<usize> = None;
-
-                                        let tab_max_chars = ((ui.available_width() - 16.0) / 7.5)
-                                            .max(16.0)
-                                            as usize;
-
-                                        for (idx, tab) in ActiveTab::ALL.iter().copied().enumerate()
-                                        {
-                                            let is_active = self.active_tab == tab;
-                                            let raw_title = tab.title(self.lang);
-
-                                            // Show selected count badge for category
-                                            let tab_keys = tab.keys();
-                                            let selected_in_tab = tab_keys
-                                                .iter()
-                                                .filter(|k| self.selected_keys.contains(**k))
-                                                .count();
-
-                                            let label_text = if self.lang == AppLang::Arabic {
-                                                if !tab_keys.is_empty() && selected_in_tab > 0 {
-                                                    LocalizedText::shaped_wrapped(
-                                                        format!(
-                                                            "{} ({})",
-                                                            raw_title, selected_in_tab
-                                                        ),
-                                                        tab_max_chars,
-                                                    )
-                                                } else {
-                                                    LocalizedText::shaped_wrapped(
-                                                        raw_title,
-                                                        tab_max_chars,
-                                                    )
-                                                }
-                                            } else if !tab_keys.is_empty() && selected_in_tab > 0 {
-                                                LocalizedText::plain(format!(
-                                                    "{} ({})",
-                                                    raw_title, selected_in_tab
-                                                ))
-                                            } else {
-                                                LocalizedText::plain(raw_title)
-                                            };
-
-                                            let resp = localized_tab(ui, is_active, &label_text);
-                                            tab_ids[idx] = resp.id;
-                                            tab_rects[idx] = resp.rect;
-                                            ui.ctx().data_mut(|d| {
-                                                d.insert_temp(
-                                                    egui::Id::new(("sidebar_tab_id", idx)),
-                                                    resp.id,
-                                                );
-                                            });
-
-                                            if resp.has_focus() {
-                                                focused_tab_idx = Some(idx);
-                                                ui.memory_mut(|mem| {
-                                                    mem.set_focus_lock_filter(
-                                                        resp.id,
-                                                        egui::EventFilter {
-                                                            vertical_arrows: true,
-                                                            ..Default::default()
-                                                        },
-                                                    );
-                                                });
-                                            }
-
-                                            if resp.clicked() {
-                                                let entering_restore = tab == ActiveTab::Restore
-                                                    && self.active_tab != ActiveTab::Restore;
-                                                self.active_tab = tab;
-                                                self.search_query.clear();
-                                                if entering_restore {
-                                                    self.start_snapshots_load(ctx, false);
-                                                }
-                                            }
-                                            ui.add_space(2.0);
-                                        }
-
-                                        if let Some(focused_idx) = focused_tab_idx {
-                                            let nav_key = ui.input_mut(|input| {
-                                                [
-                                                    egui::Key::ArrowUp,
-                                                    egui::Key::ArrowDown,
-                                                    egui::Key::Home,
-                                                    egui::Key::End,
-                                                ]
-                                                .into_iter()
-                                                .find(|&key| {
-                                                    input.consume_key(egui::Modifiers::NONE, key)
-                                                })
-                                            });
-
-                                            if let Some(next_idx) = nav_key.and_then(|key| {
-                                                ActiveTab::navigate_index(focused_idx, key)
-                                            }) {
-                                                let next_tab = ActiveTab::ALL[next_idx];
-                                                let entering_restore = next_tab
-                                                    == ActiveTab::Restore
-                                                    && self.active_tab != ActiveTab::Restore;
-                                                self.active_tab = next_tab;
-                                                self.search_query.clear();
-                                                if entering_restore {
-                                                    self.start_snapshots_load(ctx, false);
-                                                }
-                                                ui.memory_mut(|mem| {
-                                                    mem.request_focus(tab_ids[next_idx]);
-                                                });
-                                                ui.scroll_to_rect(tab_rects[next_idx], None);
-                                                ui.ctx().request_repaint();
-                                            }
-                                        }
-                                    });
-                            },
+                            |_ui| {},
                         );
                     },
                 );
-            });
+            }
+        });
+
+        // ---------------- BOTTOM PANEL: Action Bar & Live Status ----------------
+        egui::TopBottomPanel::bottom("bottom_actions").show(ctx, |ui| {
+            if any_modal_open {
+                ui.disable();
+            }
+            let toolbar_name = raw_text(
+                self.lang,
+                "شريط الإجراءات والحالة",
+                "Action Toolbar & Status",
+            );
+            a11y::landmark_region(
+                ui,
+                "a11y_landmark_toolbar",
+                Role::Toolbar,
+                toolbar_name,
+                |ui| {
+                    ui.add_space(if is_compact { 4.0 } else { 6.0 });
+                    let rtl = self.lang.is_rtl();
+                    let render_secondary_actions = |ui: &mut egui::Ui, this: &mut Self| {
+                        // Quick Flush RAM
+                        let flush_label = this.tr_fmt("🧹 تفريغ الرام (Flush RAM)", "🧹 Flush RAM");
+                        if localized_secondary_button(
+                            ui,
+                            &flush_label,
+                            !this.is_busy,
+                            &this.palette(),
+                        )
+                        .clicked()
+                        {
+                            this.start_flush_ram(ctx);
+                        }
+
+                        // Quick Disk Health
+                        let disk_label =
+                            this.tr_fmt("💾 صحة القرص (Disk Health)", "💾 Disk Health");
+                        if localized_secondary_button(
+                            ui,
+                            &disk_label,
+                            !this.is_busy,
+                            &this.palette(),
+                        )
+                        .clicked()
+                        {
+                            this.start_disk_health_check(ctx);
+                        }
+
+                        // Quick HTML Report
+                        let html_label = this.tr_fmt("📊 تقرير HTML", "📊 HTML Report");
+                        if localized_secondary_button(
+                            ui,
+                            &html_label,
+                            !this.is_busy,
+                            &this.palette(),
+                        )
+                        .clicked()
+                        {
+                            this.start_report_export(ctx, true);
+                        }
+
+                        // Quick Text Report
+                        let txt_label = this.tr_fmt("📄 تقرير نصي", "📄 Text Report");
+                        if localized_secondary_button(
+                            ui,
+                            &txt_label,
+                            !this.is_busy,
+                            &this.palette(),
+                        )
+                        .clicked()
+                        {
+                            this.start_report_export(ctx, false);
+                        }
+                    };
+
+                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                        let palette = self.palette();
+                        // Apply Button (Primary Fluent Accent)
+                        let sel_len = self.selected_keys.len();
+                        let apply_label = if is_compact {
+                            self.tr_lazy(
+                                || format!("🚀 تطبيق ({})", sel_len),
+                                || format!("🚀 Apply ({})", sel_len),
+                            )
+                        } else {
+                            self.tr_lazy(
+                                || format!("🚀 تطبيق التعديلات المختارة ({})", sel_len),
+                                || format!("🚀 Apply Selected ({})", sel_len),
+                            )
+                        };
+                        let can_apply = self.is_admin
+                            && !self.selected_keys.is_empty()
+                            && !self.is_busy
+                            && !self.daemon_stopping;
+                        let apply_btn =
+                            localized_primary_button(ui, &apply_label, can_apply, &palette);
+                        if apply_btn.clicked() {
+                            self.open_plan_review(ctx, true);
+                        }
+
+                        // If not admin, show prominent Run as Admin warning button right next to Apply
+                        if !self.is_admin {
+                            let elevate_label = if is_compact {
+                                self.tr_fmt("🛡️ كمسؤول", "🛡️ Run as Admin")
+                            } else {
+                                self.tr_fmt(
+                                    "🛡️ تشغيل كمسؤول لتطبيق التعديلات",
+                                    "🛡️ Run as Admin to Apply",
+                                )
+                            };
+                            if localized_warning_button(ui, &elevate_label, !self.is_busy, &palette)
+                                .clicked()
+                            {
+                                self.start_relaunch_as_admin(ctx);
+                            }
+                        }
+
+                        // Plan Preview Button (Secondary)
+                        let plan_label = self.tr_fmt("📋 معاينة الخطة", "📋 Preview Plan");
+                        if localized_secondary_button(ui, &plan_label, true, &palette).clicked() {
+                            self.open_plan_review(ctx, false);
+                        }
+
+                        // Rollback / Restore Button
+                        let rollback_label = if is_compact {
+                            self.tr_fmt("⏮️ استرجاع", "⏮️ Restore")
+                        } else {
+                            self.tr_fmt(
+                                "⏮️ استرجاع الإعدادات (Rollback)",
+                                "⏮️ Restore Defaults (Rollback)",
+                            )
+                        };
+                        let restore_btn = localized_warning_button(
+                            ui,
+                            &rollback_label,
+                            self.is_admin && !self.is_busy && !self.daemon_stopping,
+                            &palette,
+                        );
+                        if restore_btn.clicked() {
+                            self.open_restore_confirm();
+                        }
+
+                        if is_compact {
+                            let more_label = if self.compact_more_actions_open {
+                                self.tr_fmt("⋯ المزيد ▾", "⋯ More ▾")
+                            } else {
+                                self.tr_fmt("⋯ المزيد ▸", "⋯ More ▸")
+                            };
+                            let resp = localized_button(ui, &more_label);
+                            ui.ctx().accesskit_node_builder(resp.id, |builder| {
+                                builder.set_expanded(self.compact_more_actions_open);
+                            });
+                            if resp.clicked() {
+                                self.compact_more_actions_open = !self.compact_more_actions_open;
+                            }
+                        } else {
+                            render_secondary_actions(ui, self);
+                        }
+                    });
+
+                    if is_compact && self.compact_more_actions_open {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            render_secondary_actions(ui, self);
+                        });
+                    }
+
+                    ui.add_space(if is_compact { 2.0 } else { 4.0 });
+
+                    // Dedicated full-width Status Message Strip — shaped ONCE here from raw unshaped `status_message`
+                    let palette = self.palette();
+                    let color = if self.status_is_error {
+                        palette.danger_fg
+                    } else {
+                        palette.success_fg
+                    };
+                    let has_batch_errors = self
+                        .last_batch_result
+                        .as_ref()
+                        .is_some_and(|res| !res.success);
+                    a11y::accessible_status_region(
+                        ui,
+                        "a11y_status_region",
+                        &mut self.status_a11y,
+                        &self.status_message,
+                        self.status_is_error,
+                        self.is_busy,
+                        color,
+                    );
+                    if has_batch_errors {
+                        ui.add_space(2.0);
+                        let view_btn_label =
+                            self.tr_fmt("📋 عرض نتائج الدفعة", "📋 View Batch Results");
+                        layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
+                            if localized_button_styled(ui, &view_btn_label, true, |rt| {
+                                rt.color(palette.danger_fg)
+                            })
+                            .clicked()
+                            {
+                                self.show_batch_results_modal = true;
+                            }
+                        });
+                    }
+                    ui.add_space(if is_compact { 4.0 } else { 6.0 });
+                },
+            );
+        });
+
+        // ---------------- CATEGORY SIDEBAR: 12 Category Tabs (Right in Arabic, Left in English) ----------------
+        if self.sidebar_open {
+            let (sidebar_default_w, sidebar_range) = if is_compact {
+                let max_w = (screen_size.x * 0.55).max(160.0);
+                let def_w = (screen_size.x * 0.42).clamp(150.0, 210.0).min(max_w);
+                (def_w, 140.0..=max_w)
+            } else {
+                (235.0, 180.0..=360.0)
+            };
+            layout::side_panel("tabs_panel", self.lang.is_rtl())
+                .resizable(true)
+                .default_width(sidebar_default_w)
+                .width_range(sidebar_range)
+                .show(ctx, |ui| {
+                    if any_modal_open {
+                        ui.disable();
+                    }
+                    let nav_name = raw_text(self.lang, "التنقل بين الفئات", "Category Navigation");
+                    let tablist_name =
+                        raw_text(self.lang, "قائمة فئات التعديلات", "Tweak Categories");
+                    a11y::landmark_region(
+                        ui,
+                        "a11y_landmark_navigation",
+                        Role::Navigation,
+                        nav_name,
+                        |ui| {
+                            a11y::landmark_region(
+                                ui,
+                                "a11y_landmark_tablist",
+                                Role::TabList,
+                                tablist_name,
+                                |ui| {
+                                    ui.add_space(8.0);
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+
+                                    egui::ScrollArea::vertical()
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            let mut tab_ids =
+                                                [egui::Id::NULL; ActiveTab::ALL.len()];
+                                            let mut tab_rects =
+                                                [egui::Rect::NOTHING; ActiveTab::ALL.len()];
+                                            let mut focused_tab_idx: Option<usize> = None;
+
+                                            for (idx, tab) in
+                                                ActiveTab::ALL.iter().copied().enumerate()
+                                            {
+                                                let is_active = self.active_tab == tab;
+                                                let raw_title = tab.title(self.lang);
+
+                                                // Show selected count badge for category
+                                                let tab_keys = tab.keys();
+                                                let selected_in_tab = tab_keys
+                                                    .iter()
+                                                    .filter(|k| self.selected_keys.contains(**k))
+                                                    .count();
+
+                                                let label_text = if self.lang == AppLang::Arabic {
+                                                    if !tab_keys.is_empty() && selected_in_tab > 0 {
+                                                        LocalizedText::shaped(format!(
+                                                            "{} ({})",
+                                                            raw_title, selected_in_tab
+                                                        ))
+                                                    } else {
+                                                        LocalizedText::shaped(raw_title)
+                                                    }
+                                                } else if !tab_keys.is_empty()
+                                                    && selected_in_tab > 0
+                                                {
+                                                    LocalizedText::plain(format!(
+                                                        "{} ({})",
+                                                        raw_title, selected_in_tab
+                                                    ))
+                                                } else {
+                                                    LocalizedText::plain(raw_title)
+                                                };
+
+                                                let resp = localized_tab(
+                                                    ui,
+                                                    is_active,
+                                                    self.lang.is_rtl(),
+                                                    &self.palette(),
+                                                    &label_text,
+                                                );
+                                                tab_ids[idx] = resp.id;
+                                                tab_rects[idx] = resp.rect;
+                                                ui.ctx().data_mut(|d| {
+                                                    d.insert_temp(
+                                                        egui::Id::new(("sidebar_tab_id", idx)),
+                                                        resp.id,
+                                                    );
+                                                });
+
+                                                if resp.has_focus() {
+                                                    focused_tab_idx = Some(idx);
+                                                    ui.memory_mut(|mem| {
+                                                        mem.set_focus_lock_filter(
+                                                            resp.id,
+                                                            egui::EventFilter {
+                                                                vertical_arrows: true,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                    });
+                                                }
+
+                                                if resp.clicked() {
+                                                    let entering_restore = tab
+                                                        == ActiveTab::Restore
+                                                        && self.active_tab != ActiveTab::Restore;
+                                                    self.active_tab = tab;
+                                                    self.search_query.clear();
+                                                    if entering_restore {
+                                                        self.refresh_snapshots_on_restore_entry(
+                                                            ctx,
+                                                        );
+                                                    }
+                                                }
+                                                ui.add_space(2.0);
+                                            }
+
+                                            if let Some(focused_idx) = focused_tab_idx {
+                                                let nav_key = ui.input_mut(|input| {
+                                                    [
+                                                        egui::Key::ArrowUp,
+                                                        egui::Key::ArrowDown,
+                                                        egui::Key::Home,
+                                                        egui::Key::End,
+                                                    ]
+                                                    .into_iter()
+                                                    .find(|&key| {
+                                                        input
+                                                            .consume_key(egui::Modifiers::NONE, key)
+                                                    })
+                                                });
+
+                                                if let Some(next_idx) = nav_key.and_then(|key| {
+                                                    ActiveTab::navigate_index(focused_idx, key)
+                                                }) {
+                                                    let next_tab = ActiveTab::ALL[next_idx];
+                                                    let entering_restore = next_tab
+                                                        == ActiveTab::Restore
+                                                        && self.active_tab != ActiveTab::Restore;
+                                                    self.active_tab = next_tab;
+                                                    self.search_query.clear();
+                                                    if entering_restore {
+                                                        self.refresh_snapshots_on_restore_entry(
+                                                            ctx,
+                                                        );
+                                                    }
+                                                    ui.memory_mut(|mem| {
+                                                        mem.request_focus(tab_ids[next_idx]);
+                                                    });
+                                                    ui.scroll_to_rect(tab_rects[next_idx], None);
+                                                    ui.ctx().request_repaint();
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                        },
+                    );
+                });
+        }
 
         // ---------------- CENTRAL PANEL: Search & Tweak Cards ----------------
         egui::CentralPanel::default().show(ctx, |ui| {
+            if any_modal_open {
+                ui.disable();
+            }
             let main_name = raw_text(self.lang, "المحتوى الرئيسي والتعديلات", "Main Tweak Content");
             a11y::landmark_region(ui, "a11y_landmark_main", Role::Main, main_name, |ui| {
-                render_pending_restart_banner(
-                    ui,
-                    self.lang,
-                    self.theme,
-                    &mut self.pending_restart_keys,
-                );
-                // Top Toolbar: Search Bar + Select All / Deselect All
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    let search_label = self.tr_fmt("البحث:", "Search:");
-                    let search_hint = self.tr_fmt("🔍 ابحث في التعديلات...", "🔍 Search tweaks...");
-                    localized_labeled_text_edit_singleline(
+                let render_central_controls = |ui: &mut egui::Ui, this: &mut Self| {
+                    render_pending_restart_banner(
                         ui,
-                        &mut self.search_query,
-                        &search_label,
-                        &search_hint,
-                        220.0,
+                        this.lang,
+                        this.palette(),
+                        &mut this.pending_restart_keys,
                     );
-
-                    if !self.search_query.is_empty() {
-                        let clear_btn = LocalizedText::new(
-                            "✖",
-                            raw_text(self.lang, "مسح البحث", "Clear search"),
-                        );
-                        if localized_icon_button(ui, &clear_btn).clicked() {
-                            self.search_query.clear();
-                        }
-                    }
-
-                    if self.active_tab != ActiveTab::Restore && self.search_query.is_empty() {
-                        let tab_keys = self.active_tab.keys();
-
-                        let sel_all_text = self.tr_fmt("تحديد الكل", "Select All");
-                        if localized_button(ui, &sel_all_text).clicked() {
-                            self.select_all_in_tab(self.active_tab);
-                        }
-
-                        let desel_all_text = self.tr_fmt("إلغاء التحديد", "Deselect All");
-                        if localized_button(ui, &desel_all_text).clicked() {
-                            for k in tab_keys {
-                                self.selected_keys.remove(*k);
-                            }
-                        }
-
-                        let selected_in_tab = tab_keys
-                            .iter()
-                            .filter(|k| self.selected_keys.contains(**k))
-                            .count();
-                        let tab_len = tab_keys.len();
-                        let stats_badge = self.tr_lazy(
-                            || format!("({} من {} خيار)", selected_in_tab, tab_len),
-                            || format!("({} of {} tweaks)", selected_in_tab, tab_len),
-                        );
-                        localized_colored_label(ui, self.palette().text_muted, &stats_badge);
-                    }
-                });
-
-                // Dedicated Risk-tier filter bar (All / Safe / Caution / Advanced)
-                if self.active_tab != ActiveTab::Restore || !self.search_query.is_empty() {
-                    ui.add_space(4.0);
+                    // Top Toolbar: Search Bar + Select All / Deselect All
+                    ui.add_space(if is_compact { 2.0 } else { 6.0 });
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let filter_lbl = self.tr_fmt("مستوى الخطورة:", "Risk Filter:");
-                        localized_colored_label(ui, self.palette().text_muted, &filter_lbl);
-                        for (variant, ar, en) in [
-                            (RiskFilter::All, "الكل", "All"),
-                            (RiskFilter::Safe, "آمن", "Safe"),
-                            (RiskFilter::Caution, "حذر", "Caution"),
-                            (RiskFilter::Advanced, "متقدم", "Advanced"),
-                        ] {
-                            let chip_label = self.tr_fmt(ar, en);
-                            if localized_selectable_label(
-                                ui,
-                                self.risk_filter == variant,
-                                &chip_label,
-                            )
-                            .clicked()
-                            {
-                                self.risk_filter = variant;
+                        let search_label = this.tr_fmt("البحث:", "Search:");
+                        let search_hint =
+                            this.tr_fmt("🔍 ابحث في التعديلات...", "🔍 Search tweaks...");
+                        let search_w = if is_compact {
+                            (ui.available_width() - 96.0).clamp(110.0, 200.0)
+                        } else {
+                            220.0
+                        };
+                        localized_labeled_text_edit_singleline(
+                            ui,
+                            &mut this.search_query,
+                            &search_label,
+                            &search_hint,
+                            search_w,
+                        );
+
+                        if !this.search_query.is_empty() {
+                            let clear_btn = LocalizedText::new(
+                                "✖",
+                                raw_text(this.lang, "مسح البحث", "Clear search"),
+                            );
+                            if localized_icon_button(ui, &clear_btn).clicked() {
+                                this.search_query.clear();
                             }
+                        }
+
+                        if this.active_tab != ActiveTab::Restore && this.search_query.is_empty() {
+                            let tab_keys = this.active_tab.keys();
+
+                            let sel_all_text = this.tr_fmt("تحديد الكل", "Select All");
+                            if localized_button(ui, &sel_all_text).clicked() {
+                                this.select_all_in_tab(this.active_tab);
+                            }
+
+                            let desel_all_text = this.tr_fmt("إلغاء التحديد", "Deselect All");
+                            if localized_button(ui, &desel_all_text).clicked() {
+                                for k in tab_keys {
+                                    this.selected_keys.remove(*k);
+                                }
+                            }
+
+                            let selected_in_tab = tab_keys
+                                .iter()
+                                .filter(|k| this.selected_keys.contains(**k))
+                                .count();
+                            let tab_len = tab_keys.len();
+                            let stats_badge = this.tr_lazy(
+                                || format!("({} من {} خيار)", selected_in_tab, tab_len),
+                                || format!("({} of {} tweaks)", selected_in_tab, tab_len),
+                            );
+                            localized_colored_label(ui, this.palette().text_muted, &stats_badge);
+                        } else if !this.search_query.trim().is_empty() {
+                            this.sync_search_cache();
+                            let match_count = this
+                                .search_cache
+                                .matches
+                                .iter()
+                                .filter(|t| {
+                                    this.live_state_filter
+                                        .matches(this.effective_live_status(t.key))
+                                })
+                                .count();
+                            let total_count = catalog_slice().len();
+                            let match_badge = this.tr_lazy(
+                                || format!("({} مطابقة من {})", match_count, total_count),
+                                || {
+                                    if match_count == 1 {
+                                        format!("(1 match of {})", total_count)
+                                    } else {
+                                        format!("({} matches of {})", match_count, total_count)
+                                    }
+                                },
+                            );
+                            localized_colored_label(ui, this.palette().text_muted, &match_badge);
                         }
                     });
+
+                    // Dedicated Risk-tier filter bar (All / Safe / Caution / Advanced)
+                    if this.active_tab != ActiveTab::Restore || !this.search_query.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let filter_lbl = this.tr_fmt("مستوى الخطورة:", "Risk Filter:");
+                            localized_colored_label(ui, this.palette().text_muted, &filter_lbl);
+                            for (variant, ar, en) in [
+                                (RiskFilter::All, "الكل", "All"),
+                                (RiskFilter::Safe, "آمن", "Safe"),
+                                (RiskFilter::Caution, "حذر", "Caution"),
+                                (RiskFilter::Advanced, "متقدم", "Advanced"),
+                            ] {
+                                let chip_label = this.tr_fmt(ar, en);
+                                if localized_selectable_label(
+                                    ui,
+                                    this.risk_filter == variant,
+                                    &chip_label,
+                                )
+                                .clicked()
+                                {
+                                    this.risk_filter = variant;
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(if is_compact { 4.0 } else { 6.0 });
+                    if this.active_tab != ActiveTab::Restore || !this.search_query.trim().is_empty()
+                    {
+                        this.render_live_state_toolbar(ui);
+                    }
+                    ui.separator();
+                    ui.add_space(if is_compact { 4.0 } else { 6.0 });
+                };
+
+                if !is_compact {
+                    render_central_controls(ui, self);
                 }
 
-                ui.add_space(6.0);
-                if self.active_tab != ActiveTab::Restore {
-                    self.render_live_state_toolbar(ui);
-                }
-                ui.separator();
-                ui.add_space(6.0);
-
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let scroll_out = egui::ScrollArea::vertical().show(ui, |ui| {
+                    if is_compact {
+                        render_central_controls(ui, self);
+                    }
                     self.render_content(ui);
+                });
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new("tweak_list_scroll_rect"),
+                        scroll_out.inner_rect,
+                    );
                 });
             });
         });
 
         // ---------------- MODAL OVERLAYS: Plan Review, Rollback Confirm & Profile Diff ----------------
-        let modal_action = if let Some(ref mut modal) = self.active_modal {
-            render_active_modal(
-                ctx,
-                modal,
-                self.lang,
-                self.theme,
-                self.is_admin,
-                self.is_busy,
-            )
-        } else {
-            ModalAction::None
-        };
+        let modal_palette = self.palette();
+        // Render the top dialog once. If it closes, the dialog underneath
+        // receives input starting on the next frame.
+        match self.active_modal_kind() {
+            Some(ModalKind::ProfileDiff) => self.render_profile_diff_modal(ctx),
+            Some(ModalKind::BatchResults) => self.render_batch_results_modal(ctx),
+            Some(ModalKind::PlanReview | ModalKind::RestoreConfirm) => {
+                let modal_action = if let Some(ref mut modal) = self.active_modal {
+                    render_active_modal(
+                        ctx,
+                        modal,
+                        &mut self.modal_focus,
+                        self.lang,
+                        modal_palette,
+                        self.is_admin,
+                        self.is_busy || self.daemon_stopping,
+                    )
+                } else {
+                    ModalAction::None
+                };
 
-        match modal_action {
-            ModalAction::None => {}
-            ModalAction::Close => {
-                self.active_modal = None;
+                match modal_action {
+                    ModalAction::None => {}
+                    ModalAction::Close => {
+                        self.active_modal = None;
+                    }
+                    ModalAction::ConfirmApply {
+                        keys,
+                        create_restore_point,
+                    } => {
+                        self.active_modal = None;
+                        self.apply_selected_keys(ctx, keys, create_restore_point);
+                    }
+                    ModalAction::ConfirmRestore => {
+                        self.active_modal = None;
+                        self.restore_defaults(ctx);
+                    }
+                }
             }
-            ModalAction::ConfirmApply {
-                keys,
-                create_restore_point,
-            } => {
-                self.active_modal = None;
-                self.apply_selected_keys(ctx, keys, create_restore_point);
-            }
-            ModalAction::ConfirmRestore => {
-                self.active_modal = None;
-                self.restore_defaults(ctx);
-            }
+            None => {}
         }
-        // Floating Batch Execution Results Modal
-        self.render_batch_results_modal(ctx);
 
-        // Floating Profile Diff Preview Modal
-        self.render_profile_diff_modal(ctx);
+        self.modal_focus
+            .sync_after_frame(ctx, self.active_modal_kind());
+
+        // Update daemon visibility flag and schedule next repaint only when visible
+        let gaming_panel_visible = !is_minimized
+            && self.active_tab == ActiveTab::Gaming
+            && self.search_query.trim().is_empty();
+        self.daemon.set_gaming_panel_visible(gaming_panel_visible);
+
+        if let Some(delay) = Self::periodic_repaint_delay(
+            is_minimized,
+            is_focused,
+            !is_minimized && self.has_visible_spinner(),
+        ) {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     fn format_batch_diagnostic_report(res: &BatchResult, lang: AppLang) -> String {
@@ -3867,6 +5091,31 @@ impl TweakToolApp {
         report
     }
 
+    const BATCH_BADGE_BG_ALPHA: u8 = 36;
+
+    fn batch_status_badge_style(
+        palette: ThemePalette,
+        status: BatchItemStatus,
+    ) -> (egui::Color32, egui::Color32, egui::Color32) {
+        match status {
+            BatchItemStatus::Applied => (
+                palette.success_fg,
+                ThemePalette::tint(palette.success_fg, Self::BATCH_BADGE_BG_ALPHA),
+                palette.success_fg,
+            ),
+            BatchItemStatus::Failed => (
+                palette.danger_fg,
+                ThemePalette::tint(palette.danger_fg, Self::BATCH_BADGE_BG_ALPHA),
+                palette.danger_fg,
+            ),
+            BatchItemStatus::Skipped => (
+                palette.warning_fg,
+                ThemePalette::tint(palette.warning_fg, Self::BATCH_BADGE_BG_ALPHA),
+                palette.warning_fg,
+            ),
+        }
+    }
+
     fn render_batch_results_modal(&mut self, ctx: &egui::Context) {
         if !self.show_batch_results_modal {
             return;
@@ -3876,28 +5125,9 @@ impl TweakToolApp {
             return;
         };
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_batch_results_modal = false;
-            return;
-        }
-
         let lang = self.lang;
+        let palette = self.palette();
         let screen_rect = ctx.screen_rect();
-
-        // Dimmed Dark Obsidian backdrop behind the modal
-        egui::Area::new(egui::Id::new("batch_results_modal_backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen_rect.min)
-            .interactable(true)
-            .show(ctx, |ui| {
-                let (rect, _response) =
-                    ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(12, 14, 17, 178),
-                );
-            });
 
         let applied_count = res.applied_count();
         let failed_count = res.failed_count();
@@ -3907,17 +5137,28 @@ impl TweakToolApp {
         let can_rollback = res.snapshot_path.is_some()
             && !rollback_keys.is_empty()
             && !self.is_busy
+            && !self.daemon_stopping
             && self.is_admin;
-        let can_retry = !remaining_keys.is_empty() && !self.is_busy && self.is_admin;
+        let can_retry =
+            !remaining_keys.is_empty() && !self.is_busy && !self.daemon_stopping && self.is_admin;
 
-        let modal_width = (screen_rect.width() - 32.0).clamp(480.0, 760.0);
+        let modal_bounds = review_modal::viewport_modal_bounds(
+            screen_rect.size(),
+            egui::vec2(24.0, 24.0),
+            egui::vec2(760.0, 640.0),
+        );
+        let modal_width = modal_bounds.x;
+        let modal_max_height = modal_bounds.y;
+        let rtl = lang.is_rtl();
+        let is_compact_modal = modal_width < 680.0 || modal_max_height < 480.0;
+        let pad_x = if is_compact_modal { 10.0 } else { 16.0 };
+        let pad_y = if is_compact_modal { 8.0 } else { 12.0 };
         let modal_frame = egui::Frame::window(&ctx.style())
-            .fill(egui::Color32::from_rgb(30, 32, 35))
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 74, 66)))
+            .fill(palette.modal_surface)
+            .stroke(egui::Stroke::new(1.0, palette.modal_border))
             .rounding(egui::Rounding::same(8.0))
             .inner_margin(egui::Margin::same(0.0));
 
-        let mut close_clicked = false;
         let mut copy_clicked = false;
         let mut rollback_clicked = false;
         let mut retry_clicked = false;
@@ -3926,55 +5167,50 @@ impl TweakToolApp {
             .batch_report_copied_at
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
 
-        egui::Window::new("Batch Execution Results")
-            .id(egui::Id::new("batch_execution_results_modal"))
-            .order(egui::Order::Foreground)
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .min_width(modal_width)
-            .max_width(modal_width)
-            .frame(modal_frame)
-            .show(ctx, |ui| {
-                // Header bar
-                egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(26, 28, 31))
-                    .inner_margin(egui::Margin::symmetric(16.0, 12.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let title =
-                                tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
-                            localized_label_styled(ui, &title, false, |rt| {
-                                rt.strong()
-                                    .size(16.0)
-                                    .color(egui::Color32::from_rgb(226, 226, 230))
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let close_text =
-                                        LocalizedText::new("✕", raw_text(lang, "إغلاق", "Close"));
-                                    if localized_button_styled(ui, &close_text, true, |rt| {
-                                        rt.color(egui::Color32::from_rgb(187, 202, 191))
-                                    })
-                                    .clicked()
-                                    {
-                                        close_clicked = true;
-                                    }
-                                },
-                            );
-                        });
-                    });
+        let dialog_name = raw_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
 
+        let shell_resp = ModalShell::show(
+            ctx,
+            &mut self.modal_focus,
+            ModalShellConfig {
+                kind: ModalKind::BatchResults,
+                window_id: egui::Id::new("batch_execution_results_modal"),
+                window_name: "Batch Execution Results",
+                backdrop_id: egui::Id::new("batch_results_modal_backdrop"),
+                a11y_id_salt: "a11y_batch_results_dialog",
+                header_id_salt: "batch_results_modal_header",
+                dialog_name: dialog_name.to_owned(),
+                close_label: ModalShellConfig::default_close_label(lang),
+                backdrop_color: palette.modal_backdrop,
+                window_frame: Some(modal_frame),
+                header_frame: Some(
+                    egui::Frame::none()
+                        .fill(palette.modal_header_fill)
+                        .inner_margin(egui::Margin::symmetric(pad_x, pad_y)),
+                ),
+                viewport_bounds: modal_bounds,
+            },
+            |ui| {
+                let title = tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
+                localized_label_styled(ui, &title, false, |rt| {
+                    rt.strong()
+                        .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
+                        .size(if is_compact_modal { 14.5 } else { 16.0 })
+                        .color(palette.text_primary)
+                });
+            },
+            |ui| {
                 ui.separator();
 
                 // Summary bar
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(30, 32, 35))
-                    .inner_margin(egui::Margin::symmetric(16.0, 10.0))
+                    .fill(palette.modal_surface)
+                    .inner_margin(egui::Margin::symmetric(
+                        pad_x,
+                        if is_compact_modal { 6.0 } else { 10.0 },
+                    ))
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             let applied_lbl = tr_text_lazy(
                                 lang,
                                 || format!("{} تم تطبيقها", applied_count),
@@ -3991,219 +5227,305 @@ impl TweakToolApp {
                                 || format!("{} Skipped", skipped_count),
                             );
                             localized_label_styled(ui, &applied_lbl, false, |rt| {
-                                rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
+                                rt.strong().color(palette.success_fg)
                             });
-                            ui.colored_label(egui::Color32::from_rgb(187, 202, 191), "·");
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("·").color(palette.text_muted),
+                                )
+                                .extend(),
+                            );
                             localized_label_styled(ui, &failed_lbl, false, |rt| {
-                                rt.strong().color(egui::Color32::from_rgb(255, 179, 173))
+                                rt.strong().color(palette.danger_fg)
                             });
-                            ui.colored_label(egui::Color32::from_rgb(187, 202, 191), "·");
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("·").color(palette.text_muted),
+                                )
+                                .extend(),
+                            );
                             localized_label_styled(ui, &skipped_lbl, false, |rt| {
-                                rt.strong().color(egui::Color32::from_rgb(255, 185, 95))
+                                rt.strong().color(palette.warning_fg)
                             });
 
+                            if !is_compact_modal && modal_width >= 700.0 {
+                                if let Some(snap_path) = &res.snapshot_path {
+                                    let filename = snap_path
+                                        .file_name()
+                                        .and_then(|f| f.to_str())
+                                        .unwrap_or("snapshot.json");
+                                    let snap_lbl = tr_text_lazy(
+                                        lang,
+                                        || format!("تم حفظ اللقطة: {}", filename),
+                                        || format!("Snapshot saved: {}", filename),
+                                    );
+                                    layout::trailing_controls_row(ui, rtl, |ui| {
+                                        localized_label_styled(ui, &snap_lbl, false, |rt| {
+                                            rt.small().color(palette.text_muted)
+                                        });
+                                    });
+                                }
+                            }
+                        });
+                        if is_compact_modal || modal_width < 700.0 {
                             if let Some(snap_path) = &res.snapshot_path {
                                 let filename = snap_path
                                     .file_name()
                                     .and_then(|f| f.to_str())
                                     .unwrap_or("snapshot.json");
-                                let snap_lbl = tr_text_lazy(
+                                let snap_max_chars =
+                                    ((modal_width - pad_x * 2.0 - 16.0) / 9.5).max(20.0) as usize;
+                                let snap_lbl = tr_text_wrapped(
                                     lang,
-                                    || format!("تم حفظ اللقطة: {}", filename),
-                                    || format!("Snapshot saved: {}", filename),
+                                    &format!("تم حفظ اللقطة: {}", filename),
+                                    &format!("Snapshot saved: {}", filename),
+                                    snap_max_chars,
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        localized_label_styled(ui, &snap_lbl, false, |rt| {
-                                            rt.small().color(egui::Color32::from_rgb(187, 202, 191))
-                                        });
-                                    },
-                                );
+                                localized_label_styled(ui, &snap_lbl, true, |rt| {
+                                    rt.small().color(palette.text_muted)
+                                });
                             }
-                        });
+                        }
                     });
 
                 ui.separator();
 
-                // 3-column per-tweak table
+                // 3-column per-tweak table (dynamic height + horizontal scroll on narrow viewports)
+                let footer_reserved = if is_compact_modal { 84.0 } else { 58.0 };
+                let chrome_reserved = if is_compact_modal { 224.0 } else { 196.0 };
+                let table_max_h = (ui.available_height() - footer_reserved - pad_y * 2.0 - 28.0)
+                    .min(modal_max_height - chrome_reserved)
+                    .clamp(56.0, 320.0);
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(30, 32, 35))
-                    .inner_margin(egui::Margin::same(16.0))
+                    .fill(palette.modal_surface)
+                    .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                     .show(ui, |ui| {
                         egui::Frame::none()
-                            .fill(egui::Color32::from_rgb(26, 28, 31))
-                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 74, 66)))
+                            .fill(palette.inner_card_fill)
+                            .stroke(egui::Stroke::new(1.0, palette.modal_border))
                             .rounding(egui::Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                             .show(ui, |ui| {
-                                let detail_col_width = (modal_width - 360.0).max(180.0);
-                                let detail_max_chars = (detail_col_width / 7.5).max(24.0) as usize;
-                                egui::ScrollArea::vertical()
-                                    .id_salt("batch_results_table_scroll")
-                                    .max_height(300.0)
-                                    .show(ui, |ui| {
-                                        egui::Grid::new("batch_results_table_grid")
-                                            .num_columns(3)
-                                            .spacing([14.0, 10.0])
-                                            .striped(true)
-                                            .min_col_width(90.0)
-                                            .show(ui, |ui| {
-                                                // Header row
-                                                let col_tweak = tr_text(lang, "التعديل", "Tweak");
-                                                let col_status = tr_text(lang, "الحالة", "Status");
-                                                let col_details =
-                                                    tr_text(lang, "التفاصيل", "Details");
-                                                localized_label_styled(
-                                                    ui,
-                                                    &col_tweak,
-                                                    false,
-                                                    |rt| {
-                                                        rt.strong().color(egui::Color32::from_rgb(
-                                                            187, 202, 191,
-                                                        ))
-                                                    },
-                                                );
-                                                localized_label_styled(
-                                                    ui,
-                                                    &col_status,
-                                                    false,
-                                                    |rt| {
-                                                        rt.strong().color(egui::Color32::from_rgb(
-                                                            187, 202, 191,
-                                                        ))
-                                                    },
-                                                );
-                                                localized_label_styled(
-                                                    ui,
-                                                    &col_details,
-                                                    false,
-                                                    |rt| {
-                                                        rt.strong().color(egui::Color32::from_rgb(
-                                                            187, 202, 191,
-                                                        ))
-                                                    },
-                                                );
-                                                ui.end_row();
+                                let inner_table_w = (modal_width - pad_x * 2.0 - 40.0).max(240.0);
+                                let tweak_col_width = 180.0_f32;
+                                let detail_col_width =
+                                    (inner_table_w - tweak_col_width - 130.0).max(180.0);
+                                if is_compact_modal {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("batch_results_table_scroll")
+                                        .max_height(table_max_h)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            for item in &res.results {
+                                                let tweak_logical = find_tweak(&item.key)
+                                                    .map(|def| {
+                                                        raw_text(lang, def.name_ar, def.name_en)
+                                                    })
+                                                    .unwrap_or(item.key.as_str());
+                                                let badge_text = match item.status {
+                                                    BatchItemStatus::Applied => {
+                                                        tr_text(lang, "تم التطبيق", "Applied")
+                                                    }
+                                                    BatchItemStatus::Failed => {
+                                                        tr_text(lang, "فشل", "Failed")
+                                                    }
+                                                    BatchItemStatus::Skipped => {
+                                                        tr_text(lang, "تم التخطي", "Skipped")
+                                                    }
+                                                };
+                                                let (fg, bg, border) =
+                                                    Self::batch_status_badge_style(
+                                                        palette,
+                                                        item.status,
+                                                    );
+                                                let (detail_logical, detail_color) = match item
+                                                    .status
+                                                {
+                                                    BatchItemStatus::Applied => (
+                                                        raw_text(
+                                                            lang,
+                                                            "تم التطبيق بنجاح",
+                                                            "Applied successfully",
+                                                        ),
+                                                        palette.text_muted,
+                                                    ),
+                                                    BatchItemStatus::Failed => {
+                                                        (item.message.as_str(), palette.danger_fg)
+                                                    }
+                                                    BatchItemStatus::Skipped => (
+                                                        raw_text(
+                                                            lang,
+                                                            "تم التخطي بعد فشل سابق",
+                                                            &item.message,
+                                                        ),
+                                                        palette.text_muted,
+                                                    ),
+                                                };
 
-                                                // Data rows
-                                                for item in &res.results {
-                                                    let tweak_name = find_tweak(&item.key)
-                                                        .map(|def| {
-                                                            tr_text(lang, def.name_ar, def.name_en)
-                                                        })
-                                                        .unwrap_or_else(|| {
-                                                            LocalizedText::plain(item.key.clone())
-                                                        });
+                                                localized_wrapped_label_styled(
+                                                    ui,
+                                                    tweak_logical,
+                                                    |rt| rt.strong().color(palette.text_primary),
+                                                );
+                                                egui::Frame::none()
+                                                    .fill(bg)
+                                                    .stroke(egui::Stroke::new(1.0, border))
+                                                    .rounding(egui::Rounding::same(4.0))
+                                                    .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                                                    .show(ui, |ui| {
+                                                        localized_label_styled(
+                                                            ui,
+                                                            &badge_text,
+                                                            false,
+                                                            |rt| rt.small().color(fg),
+                                                        );
+                                                    });
+                                                localized_wrapped_label_styled(
+                                                    ui,
+                                                    detail_logical,
+                                                    |rt| rt.small().color(detail_color),
+                                                );
+                                                ui.separator();
+                                            }
+                                        });
+                                } else {
+                                    egui::ScrollArea::both()
+                                        .id_salt("batch_results_table_scroll")
+                                        .max_height(table_max_h)
+                                        .show(ui, |ui| {
+                                            egui::Grid::new("batch_results_table_grid")
+                                                .num_columns(3)
+                                                .spacing([14.0, 10.0])
+                                                .striped(true)
+                                                .min_col_width(90.0)
+                                                .show(ui, |ui| {
+                                                    // Header row
+                                                    let col_tweak =
+                                                        tr_text(lang, "التعديل", "Tweak");
+                                                    let col_status =
+                                                        tr_text(lang, "الحالة", "Status");
+                                                    let col_details =
+                                                        tr_text(lang, "التفاصيل", "Details");
                                                     localized_label_styled(
                                                         ui,
-                                                        &tweak_name,
+                                                        &col_tweak,
                                                         false,
-                                                        |rt| {
-                                                            rt.strong().color(
-                                                                egui::Color32::from_rgb(
-                                                                    226, 226, 230,
-                                                                ),
-                                                            )
-                                                        },
+                                                        |rt| rt.strong().color(palette.text_muted),
                                                     );
+                                                    localized_label_styled(
+                                                        ui,
+                                                        &col_status,
+                                                        false,
+                                                        |rt| rt.strong().color(palette.text_muted),
+                                                    );
+                                                    localized_label_styled(
+                                                        ui,
+                                                        &col_details,
+                                                        false,
+                                                        |rt| rt.strong().color(palette.text_muted),
+                                                    );
+                                                    ui.end_row();
 
-                                                    // Status badge pill
-                                                    let (badge_text, fg, bg, border) = match item
-                                                        .status
-                                                    {
-                                                        BatchItemStatus::Applied => (
-                                                            tr_text(lang, "تم التطبيق", "Applied"),
-                                                            egui::Color32::from_rgb(78, 222, 163),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                16, 185, 129, 38,
-                                                            ),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                78, 222, 163, 77,
-                                                            ),
-                                                        ),
-                                                        BatchItemStatus::Failed => (
-                                                            tr_text(lang, "فشل", "Failed"),
-                                                            egui::Color32::from_rgb(255, 179, 173),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                147, 0, 10, 77,
-                                                            ),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                255, 179, 173, 102,
-                                                            ),
-                                                        ),
-                                                        BatchItemStatus::Skipped => (
-                                                            tr_text(lang, "تم التخطي", "Skipped"),
-                                                            egui::Color32::from_rgb(255, 185, 95),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                238, 152, 0, 38,
-                                                            ),
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                255, 185, 95, 77,
-                                                            ),
-                                                        ),
-                                                    };
-
-                                                    egui::Frame::none()
-                                                        .fill(bg)
-                                                        .stroke(egui::Stroke::new(1.0, border))
-                                                        .rounding(egui::Rounding::same(4.0))
-                                                        .inner_margin(egui::Margin::symmetric(
-                                                            8.0, 2.0,
-                                                        ))
-                                                        .show(ui, |ui| {
-                                                            localized_label_styled(
+                                                    // Data rows
+                                                    for item in &res.results {
+                                                        let tweak_logical = find_tweak(&item.key)
+                                                            .map(|def| {
+                                                                raw_text(
+                                                                    lang,
+                                                                    def.name_ar,
+                                                                    def.name_en,
+                                                                )
+                                                            })
+                                                            .unwrap_or(item.key.as_str());
+                                                        ui.scope(|ui| {
+                                                            ui.set_max_width(tweak_col_width);
+                                                            localized_wrapped_label_styled(
                                                                 ui,
-                                                                &badge_text,
-                                                                false,
-                                                                |rt| rt.small().color(fg),
+                                                                tweak_logical,
+                                                                |rt| {
+                                                                    rt.strong()
+                                                                        .color(palette.text_primary)
+                                                                },
                                                             );
                                                         });
 
-                                                    // Details column
-                                                    let (detail_text, detail_color) = match item
-                                                        .status
-                                                    {
-                                                        BatchItemStatus::Applied => (
-                                                            tr_text_wrapped(
+                                                        // Status badge pill
+                                                        let badge_text = match item.status {
+                                                            BatchItemStatus::Applied => tr_text(
                                                                 lang,
-                                                                "تم التطبيق بنجاح",
-                                                                "Applied successfully",
-                                                                detail_max_chars,
+                                                                "تم التطبيق",
+                                                                "Applied",
                                                             ),
-                                                            egui::Color32::from_rgb(187, 202, 191),
-                                                        ),
-                                                        BatchItemStatus::Failed => (
-                                                            LocalizedText::plain(
-                                                                item.message.clone(),
-                                                            ),
-                                                            egui::Color32::from_rgb(255, 179, 173),
-                                                        ),
-                                                        BatchItemStatus::Skipped => (
-                                                            tr_text_wrapped(
+                                                            BatchItemStatus::Failed => {
+                                                                tr_text(lang, "فشل", "Failed")
+                                                            }
+                                                            BatchItemStatus::Skipped => tr_text(
                                                                 lang,
-                                                                "تم التخطي بعد فشل سابق",
-                                                                &item.message,
-                                                                detail_max_chars,
+                                                                "تم التخطي",
+                                                                "Skipped",
                                                             ),
-                                                            egui::Color32::from_rgb(187, 202, 191),
-                                                        ),
-                                                    };
+                                                        };
+                                                        let (fg, bg, border) =
+                                                            Self::batch_status_badge_style(
+                                                                palette,
+                                                                item.status,
+                                                            );
 
-                                                    ui.scope(|ui| {
-                                                        ui.set_max_width(detail_col_width);
-                                                        localized_label_styled(
-                                                            ui,
-                                                            &detail_text,
-                                                            true,
-                                                            |rt| rt.color(detail_color),
-                                                        );
-                                                    });
+                                                        egui::Frame::none()
+                                                            .fill(bg)
+                                                            .stroke(egui::Stroke::new(1.0, border))
+                                                            .rounding(egui::Rounding::same(4.0))
+                                                            .inner_margin(egui::Margin::symmetric(
+                                                                8.0, 2.0,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                localized_label_styled(
+                                                                    ui,
+                                                                    &badge_text,
+                                                                    false,
+                                                                    |rt| rt.small().color(fg),
+                                                                );
+                                                            });
 
-                                                    ui.end_row();
-                                                }
-                                            });
-                                    });
+                                                        // Details column
+                                                        let (detail_logical, detail_color) =
+                                                            match item.status {
+                                                                BatchItemStatus::Applied => (
+                                                                    raw_text(
+                                                                        lang,
+                                                                        "تم التطبيق بنجاح",
+                                                                        "Applied successfully",
+                                                                    ),
+                                                                    palette.text_muted,
+                                                                ),
+                                                                BatchItemStatus::Failed => (
+                                                                    item.message.as_str(),
+                                                                    palette.danger_fg,
+                                                                ),
+                                                                BatchItemStatus::Skipped => (
+                                                                    raw_text(
+                                                                        lang,
+                                                                        "تم التخطي بعد فشل سابق",
+                                                                        &item.message,
+                                                                    ),
+                                                                    palette.text_muted,
+                                                                ),
+                                                            };
+
+                                                        ui.scope(|ui| {
+                                                            ui.set_max_width(detail_col_width);
+                                                            localized_wrapped_label_styled(
+                                                                ui,
+                                                                detail_logical,
+                                                                |rt| rt.color(detail_color),
+                                                            );
+                                                        });
+
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                        });
+                                }
                             });
                     });
 
@@ -4211,63 +5533,91 @@ impl TweakToolApp {
 
                 // Footer action bar
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(26, 28, 31))
-                    .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+                    .fill(palette.modal_header_fill)
+                    .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let copy_label = if recently_copied {
-                                tr_text(lang, "✓ تم النسخ إلى الحافظة", "✓ Copied to Clipboard")
-                            } else {
-                                tr_text(lang, "📋 نسخ تقرير التشخيص", "📋 Copy Diagnostic Report")
-                            };
-                            if localized_button_styled(ui, &copy_label, true, |rt| {
-                                rt.color(egui::Color32::from_rgb(226, 226, 230))
-                            })
-                            .clicked()
-                            {
-                                copy_clicked = true;
-                            }
+                        let copy_label = if recently_copied {
+                            tr_text(lang, "✓ تم النسخ إلى الحافظة", "✓ Copied to Clipboard")
+                        } else {
+                            tr_text(lang, "📋 نسخ تقرير التشخيص", "📋 Copy Diagnostic Report")
+                        };
+                        let retry_count = remaining_keys.len();
+                        let retry_label = tr_text_lazy(
+                            lang,
+                            || format!("إعادة محاولة المتبقي ({})", retry_count),
+                            || format!("Retry Remaining ({})", retry_count),
+                        );
+                        let rollback_count = rollback_keys.len();
+                        let rollback_label = tr_text_lazy(
+                            lang,
+                            || format!("التراجع عن التغييرات ({})", rollback_count),
+                            || format!("Undo Changes ({})", rollback_count),
+                        );
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let retry_count = remaining_keys.len();
-                                    let retry_label = tr_text_lazy(
-                                        lang,
-                                        || format!("إعادة محاولة المتبقي ({})", retry_count),
-                                        || format!("Retry Remaining ({})", retry_count),
-                                    );
+                        if is_compact_modal {
+                            layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                                if localized_button_styled(ui, &copy_label, true, |rt| {
+                                    rt.color(palette.text_primary)
+                                })
+                                .clicked()
+                                {
+                                    copy_clicked = true;
+                                }
+                                if localized_button_styled(
+                                    ui,
+                                    &rollback_label,
+                                    can_rollback,
+                                    |rt| rt.color(palette.danger_fg),
+                                )
+                                .clicked()
+                                {
+                                    rollback_clicked = true;
+                                }
+                                if localized_button_styled(ui, &retry_label, can_retry, |rt| {
+                                    rt.strong().color(palette.success_fg)
+                                })
+                                .clicked()
+                                {
+                                    retry_clicked = true;
+                                }
+                            });
+                        } else {
+                            layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                                if localized_button_styled(ui, &copy_label, true, |rt| {
+                                    rt.color(palette.text_primary)
+                                })
+                                .clicked()
+                                {
+                                    copy_clicked = true;
+                                }
+
+                                layout::trailing_controls_row(ui, rtl, |ui| {
                                     if localized_button_styled(ui, &retry_label, can_retry, |rt| {
-                                        rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
+                                        rt.strong().color(palette.success_fg)
                                     })
                                     .clicked()
                                     {
                                         retry_clicked = true;
                                     }
 
-                                    let rollback_count = rollback_keys.len();
-                                    let rollback_label = tr_text_lazy(
-                                        lang,
-                                        || format!("التراجع عن التغييرات ({})", rollback_count),
-                                        || format!("Undo Changes ({})", rollback_count),
-                                    );
                                     if localized_button_styled(
                                         ui,
                                         &rollback_label,
                                         can_rollback,
-                                        |rt| rt.color(egui::Color32::from_rgb(255, 179, 173)),
+                                        |rt| rt.color(palette.danger_fg),
                                     )
                                     .clicked()
                                     {
                                         rollback_clicked = true;
                                     }
-                                },
-                            );
-                        });
+                                });
+                            });
+                        }
                     });
-            });
+            },
+        );
 
-        if close_clicked {
+        if shell_resp.closed {
             self.show_batch_results_modal = false;
         }
         if copy_clicked {
@@ -4287,372 +5637,359 @@ impl TweakToolApp {
         if self.profile_diff_modal.is_none() {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.profile_diff_modal = None;
-            return;
-        }
-
         let lang = self.lang;
         let palette = self.palette();
         let screen = ctx.screen_rect();
-        let modal_w = (screen.width() - 32.0).clamp(360.0, 920.0);
-        let modal_h = (screen.height() - 48.0).clamp(320.0, 680.0);
+        let modal_bounds = review_modal::viewport_modal_bounds(
+            screen.size(),
+            egui::vec2(24.0, 24.0),
+            egui::vec2(920.0, 680.0),
+        );
+        let modal_w = modal_bounds.x;
+        let modal_h = modal_bounds.y;
+        let is_compact_modal = modal_w < 700.0 || modal_h < 520.0;
 
         let mut close_requested = false;
         let mut load_requested = false;
 
         if let Some(state) = self.profile_diff_modal.as_mut() {
             let dialog_name = raw_text(lang, "معاينة فروق ملف التعديلات", "Profile Diff Preview");
-            egui::Window::new("profile_diff_preview_window")
-                .id(egui::Id::new("profile_diff_preview_modal"))
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size(egui::vec2(modal_w, modal_h))
-                .show(ctx, |ui| {
-                    a11y::landmark_region(
-                        ui,
-                        "a11y_profile_diff_dialog",
-                        Role::Dialog,
-                        dialog_name,
-                        |ui| {
-                            // Header row: title + close button in LTR order
-                            split_header_row(
+            let shell_resp = ModalShell::show(
+                ctx,
+                &mut self.modal_focus,
+                ModalShellConfig {
+                    kind: ModalKind::ProfileDiff,
+                    window_id: egui::Id::new("profile_diff_preview_modal"),
+                    window_name: "profile_diff_preview_window",
+                    backdrop_id: egui::Id::new("profile_diff_modal_backdrop"),
+                    a11y_id_salt: "a11y_profile_diff_dialog",
+                    header_id_salt: "profile_diff_modal_header",
+                    dialog_name: dialog_name.to_owned(),
+                    close_label: ModalShellConfig::default_close_label(lang),
+                    backdrop_color: palette.modal_backdrop,
+                    window_frame: Some(
+                        egui::Frame::window(&ctx.style())
+                            .fill(palette.modal_surface)
+                            .stroke(egui::Stroke::new(1.0, palette.modal_border)),
+                    ),
+                    header_frame: Some(
+                        egui::Frame::none()
+                            .fill(palette.modal_header_fill)
+                            .inner_margin(egui::Margin::same(8.0)),
+                    ),
+                    viewport_bounds: modal_bounds,
+                },
+                |ui| {
+                    let title = raw_text(lang, "معاينة فروق ملف التعديلات", "Profile Diff Preview");
+                    ui.set_max_width((modal_w - 60.0).max(1.0));
+                    localized_wrapped_label_styled(ui, title, |rt| rt.strong());
+                },
+                |ui| {
+                    let outer_body_h = (ui.available_height() - 68.0)
+                        .min(modal_h - 116.0)
+                        .max(72.0);
+                    let mut render_profile_diff_body = |ui: &mut egui::Ui| {
+                        // Profile path + SHA-256 verification badge + summary stats
+                        let report = &state.payload.report;
+                        let path_str = report
+                            .profile_path
+                            .as_deref()
+                            .unwrap_or("<in-memory profile>");
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(path_str)
+                                    .monospace()
+                                    .color(palette.info_fg),
+                            )
+                            .wrap(),
+                        );
+
+                        let (badge_text, badge_color) = match report.checksum_verified {
+                            Some(true) => (
+                                tr_text(lang, "✓ تم التحقق من SHA-256", "✓ SHA-256 Verified"),
+                                palette.success_fg,
+                            ),
+                            None => (
+                                tr_text_lazy(
+                                    lang,
+                                    || {
+                                        format!(
+                                            "⚠ ملف قديم غير موقّع (v{})",
+                                            state.payload.profile_version
+                                        )
+                                    },
+                                    || {
+                                        format!(
+                                            "⚠ Unsigned Legacy Profile (v{})",
+                                            state.payload.profile_version
+                                        )
+                                    },
+                                ),
+                                palette.warning_fg,
+                            ),
+                            Some(false) => (
+                                tr_text(
+                                    lang,
+                                    "✖ فشل التحقق من SHA-256",
+                                    "✖ SHA-256 Verification Failed",
+                                ),
+                                palette.danger_fg,
+                            ),
+                        };
+                        localized_colored_label(ui, badge_color, &badge_text);
+
+                        ui.add_space(2.0);
+                        let summary = tr_text_lazy(
+                            lang,
+                            || {
+                                format!(
+                                    "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
+                                    report.total_options,
+                                    report.changes_count,
+                                    report.unchanged_count
+                                )
+                            },
+                            || {
+                                format!(
+                                    "{} options | {} registry changes | {} already match",
+                                    report.total_options,
+                                    report.changes_count,
+                                    report.unchanged_count
+                                )
+                            },
+                        );
+                        localized_colored_label(ui, palette.text_muted, &summary);
+
+                        let retired_count = state
+                            .payload
+                            .validated_keys
+                            .iter()
+                            .filter(|k| Self::is_retired_key(k))
+                            .count();
+                        if retired_count > 0 {
+                            let notice_ar = format!(
+                                "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
+                                retired_count
+                            );
+                            let notice_en = format!(
+                                "Note: {} retired option(s) will be skipped when loading into selection.",
+                                retired_count
+                            );
+                            localized_wrapped_label_styled(
                                 ui,
-                                "profile_diff_modal_header",
-                                |ui| {
-                                    let title = tr_text(
-                                        lang,
-                                        "معاينة فروق ملف التعديلات",
-                                        "Profile Diff Preview",
-                                    );
-                                    localized_heading(ui, &title);
-                                },
-                                |ui| {
-                                    let close_icon = LocalizedText::new(
-                                        "✖",
-                                        raw_text(lang, "إغلاق النافذة", "Close modal"),
-                                    );
-                                    if localized_icon_button(ui, &close_icon).clicked() {
-                                        close_requested = true;
-                                    }
-                                },
+                                raw_text(lang, &notice_ar, &notice_en),
+                                |rt| rt.color(palette.warning_fg),
                             );
+                        }
 
-                            ui.add_space(4.0);
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
 
-                            // Profile path + SHA-256 verification badge + summary stats
-                            let report = &state.payload.report;
-                            let path_str = report
-                                .profile_path
-                                .as_deref()
-                                .unwrap_or("<in-memory profile>");
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(path_str)
-                                            .monospace()
-                                            .color(palette.info_fg),
-                                    )
-                                    .wrap(),
-                                );
-
-                                let (badge_text, badge_color) = match report.checksum_verified {
-                                    Some(true) => (
-                                        tr_text(
-                                            lang,
-                                            "✓ تم التحقق من SHA-256",
-                                            "✓ SHA-256 Verified",
-                                        ),
-                                        palette.success_fg,
-                                    ),
-                                    None => (
-                                        tr_text_lazy(
-                                            lang,
-                                            || {
-                                                format!(
-                                                    "⚠ ملف قديم غير موقّع (v{})",
-                                                    state.payload.profile_version
-                                                )
-                                            },
-                                            || {
-                                                format!(
-                                                    "⚠ Unsigned Legacy Profile (v{})",
-                                                    state.payload.profile_version
-                                                )
-                                            },
-                                        ),
-                                        palette.warning_fg,
-                                    ),
-                                    Some(false) => (
-                                        tr_text(
-                                            lang,
-                                            "✖ فشل التحقق من SHA-256",
-                                            "✖ SHA-256 Verification Failed",
-                                        ),
-                                        palette.danger_fg,
-                                    ),
-                                };
-                                localized_colored_label(ui, badge_color, &badge_text);
-                            });
-
-                            ui.add_space(2.0);
-                            let summary = tr_text_lazy(
-                                lang,
-                                || {
-                                    format!(
-                                        "{} خيار | {} تغيير بالسجل | {} مطابق حالياً",
-                                        report.total_options,
-                                        report.changes_count,
-                                        report.unchanged_count
-                                    )
-                                },
-                                || {
-                                    format!(
-                                        "{} options | {} registry changes | {} already match",
-                                        report.total_options,
-                                        report.changes_count,
-                                        report.unchanged_count
-                                    )
-                                },
-                            );
-                            localized_colored_label(ui, palette.text_muted, &summary);
-
-                            let retired_count = state
-                                .payload
-                                .validated_keys
-                                .iter()
-                                .filter(|k| Self::is_retired_key(k))
-                                .count();
-                            if retired_count > 0 {
-                                let max_chars = ((modal_w - 48.0) / 8.0).max(32.0) as usize;
-                                let notice_ar = format!(
-                                    "ملاحظة: سيتم تجاوز {} خيار متقاعد عند التحميل إلى التحديد.",
-                                    retired_count
-                                );
-                                let notice_en = format!(
-                                    "Note: {} retired option(s) will be skipped when loading into selection.",
-                                    retired_count
-                                );
-                                let notice =
-                                    tr_text_wrapped(lang, &notice_ar, &notice_en, max_chars);
-                                localized_label_styled(ui, &notice, true, |rt| {
-                                    rt.color(palette.warning_fg)
-                                });
+                        // Compact filter toolbar: Changes Only / All toggle + search input
+                        ui.horizontal_wrapped(|ui| {
+                            let changes_only_lbl = tr_text(lang, "التغييرات فقط", "Changes Only");
+                            if localized_selectable_label(ui, state.changes_only, &changes_only_lbl)
+                                .clicked()
+                            {
+                                state.changes_only = true;
                             }
 
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-
-                            // Compact filter toolbar: Changes Only / All toggle + search input
-                            ui.horizontal_wrapped(|ui| {
-                                let changes_only_lbl =
-                                    tr_text(lang, "التغييرات فقط", "Changes Only");
-                                if localized_selectable_label(
-                                    ui,
-                                    state.changes_only,
-                                    &changes_only_lbl,
-                                )
+                            let all_lbl = tr_text(lang, "الكل", "All");
+                            if localized_selectable_label(ui, !state.changes_only, &all_lbl)
                                 .clicked()
-                                {
-                                    state.changes_only = true;
+                            {
+                                state.changes_only = false;
+                            }
+
+                            ui.add_space(8.0);
+
+                            let filter_label = tr_text(lang, "تصفية:", "Filter:");
+                            let filter_hint = tr_text(
+                                lang,
+                                "تصفية باسم التعديل أو المفتاح أو المسار...",
+                                "Filter by tweak name, key, or path...",
+                            );
+                            let search_w = (modal_w - 260.0).clamp(110.0, 260.0);
+                            localized_labeled_text_edit_singleline(
+                                ui,
+                                &mut state.filter_query,
+                                &filter_label,
+                                &filter_hint,
+                                search_w,
+                            );
+                            if !state.filter_query.is_empty() {
+                                let clear_lbl = LocalizedText::new(
+                                    "✖",
+                                    raw_text(lang, "مسح التصفية", "Clear filter"),
+                                );
+                                if localized_icon_button(ui, &clear_lbl).clicked() {
+                                    state.filter_query.clear();
                                 }
+                            }
+                        });
 
-                                let all_lbl = tr_text(lang, "الكل", "All");
-                                if localized_selectable_label(ui, !state.changes_only, &all_lbl)
-                                    .clicked()
-                                {
-                                    state.changes_only = false;
-                                }
+                        ui.add_space(6.0);
 
-                                ui.add_space(8.0);
-
-                                let filter_hint = tr_text(
+                        // Keep #68's normalized bilingual predicate in both viewport layouts.
+                        let reserved_h = if retired_count > 0 { 260.0 } else { 230.0 };
+                        let scroll_max_h = (modal_h - reserved_h).max(56.0);
+                        let filtered_items = review_modal::filter_diff_items(
+                            report,
+                            state.changes_only,
+                            &state.filter_query,
+                        );
+                        let render_rows = |ui: &mut egui::Ui| {
+                            let shown_rows = filtered_items.len();
+                            for item in &filtered_items {
+                                let diff_value_text = tr_text_lazy(
                                     lang,
-                                    "تصفية حسب المفتاح أو مسار السجل...",
-                                    "Filter by key or registry path...",
-                                );
-                                let search_w = (modal_w - 280.0).clamp(160.0, 280.0);
-                                localized_text_edit_singleline(
-                                    ui,
-                                    &mut state.filter_query,
-                                    &filter_hint,
-                                    search_w,
-                                );
-                                if !state.filter_query.is_empty() {
-                                    let clear_lbl = LocalizedText::new(
-                                        "✖",
-                                        raw_text(lang, "مسح التصفية", "Clear filter"),
-                                    );
-                                    if localized_icon_button(ui, &clear_lbl).clicked() {
-                                        state.filter_query.clear();
-                                    }
-                                }
-                            });
-
-                            ui.add_space(6.0);
-
-                            // Scrollable diff rows + Non-Registry Operations
-                            let scroll_max_h = (modal_h - 240.0).max(110.0);
-                            let query_lower = state.filter_query.trim().to_ascii_lowercase();
-                            egui::ScrollArea::vertical()
-                                .id_salt("profile_diff_scroll")
-                                .max_height(scroll_max_h)
-                                .show(ui, |ui| {
-                                    let mut shown_rows = 0usize;
-                                    for item in &report.items {
-                                        if state.changes_only && !item.will_change {
-                                            continue;
-                                        }
-                                        if !query_lower.is_empty() {
-                                            let matches = item
-                                                .tweak_key
-                                                .to_ascii_lowercase()
-                                                .contains(&query_lower)
-                                                || item
-                                                    .path
-                                                    .to_ascii_lowercase()
-                                                    .contains(&query_lower)
-                                                || item
-                                                    .name
-                                                    .to_ascii_lowercase()
-                                                    .contains(&query_lower);
-                                            if !matches {
-                                                continue;
-                                            }
-                                        }
-                                        shown_rows += 1;
-                                        let cur_str = match &item.current_value {
+                                    || {
+                                        let cur = match &item.current_value {
+                                            Some(v) => v.to_string(),
+                                            None => "<غير محدد>".to_string(),
+                                        };
+                                        format!("{} -> {}", cur, item.proposed_value)
+                                    },
+                                    || {
+                                        let cur = match &item.current_value {
                                             Some(v) => v.to_string(),
                                             None => "<Not Set>".to_string(),
                                         };
-                                        let val_name = if item.name.is_empty() {
-                                            "(Default)"
-                                        } else {
-                                            item.name.as_str()
-                                        };
-                                        let (tag, accent) = if item.will_change {
-                                            ("[CHANGE]", palette.warning_fg)
-                                        } else {
-                                            ("[OK]", palette.success_fg)
-                                        };
+                                        format!("{} -> {}", cur, item.proposed_value)
+                                    },
+                                );
+                                let val_name_text = if item.name.is_empty() {
+                                    tr_text(lang, "(افتراضي)", "(Default)")
+                                } else {
+                                    LocalizedText::plain(item.name.as_str())
+                                };
+                                let (tag_text, accent) = if item.will_change {
+                                    (tr_text(lang, "[تغيير]", "[CHANGE]"), palette.warning_fg)
+                                } else {
+                                    (tr_text(lang, "[متطابق]", "[OK]"), palette.success_fg)
+                                };
 
-                                        sub_card_frame(&palette).show(ui, |ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(tag)
-                                                        .monospace()
-                                                        .strong()
-                                                        .color(accent),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(&item.tweak_key)
-                                                        .monospace()
-                                                        .strong(),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} -> {}",
-                                                        cur_str, item.proposed_value
-                                                    ))
+                                sub_card_frame(&palette).show(ui, |ui| {
+                                    layout::horizontal_wrapped_dir(ui, lang.is_rtl(), |ui| {
+                                        localized_label_styled(ui, &tag_text, true, |rt| {
+                                            rt.monospace().strong().color(accent)
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&item.tweak_key)
                                                     .monospace()
-                                                    .color(accent),
-                                                );
-                                            });
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&item.path)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(val_name)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.info_fg),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            });
-                                        });
-                                        ui.add_space(4.0);
-                                    }
-
-                                    if shown_rows == 0 {
-                                        let max_chars = ((modal_w - 64.0) / 8.0).max(28.0) as usize;
-                                        let empty_lbl = tr_text_wrapped(
-                                            lang,
-                                            "لا توجد تغييرات سجل تطابق التصفية الحالية.",
-                                            "No registry entries match the current filter.",
-                                            max_chars,
+                                                    .strong(),
+                                            )
+                                            .wrap(),
                                         );
-                                        localized_label_styled(ui, &empty_lbl, true, |rt| {
-                                            rt.color(palette.text_muted)
+                                        localized_label_styled(ui, &diff_value_text, true, |rt| {
+                                            rt.monospace().color(accent)
                                         });
-                                    }
+                                    });
+                                    layout::horizontal_wrapped_dir(ui, lang.is_rtl(), |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&item.path)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                        localized_label_styled(ui, &val_name_text, true, |rt| {
+                                            rt.monospace().small().color(palette.info_fg)
+                                        });
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
 
-                                    if !report.uncovered_operations.is_empty() {
-                                        ui.add_space(6.0);
-                                        panel_card_frame(ui, &palette).show(ui, |ui| {
-                                            let ops_count = report.uncovered_operations.len();
-                                            let non_reg_title = tr_text_lazy(
-                                                lang,
-                                                || format!("عمليات غير متعلقة بالسجل ({})", ops_count),
-                                                || format!("Non-Registry Operations ({})", ops_count),
-                                            );
-                                            localized_strong(ui, &non_reg_title);
-                                            ui.add_space(4.0);
-                                            for op in &report.uncovered_operations {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!("• {}", op))
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            }
-                                        });
+                            if shown_rows == 0 {
+                                let empty_lbl = raw_text(
+                                    lang,
+                                    "لا توجد تغييرات سجل تطابق التصفية الحالية.",
+                                    "No registry entries match the current filter.",
+                                );
+                                localized_wrapped_label_styled(ui, empty_lbl, |rt| {
+                                    rt.color(palette.text_muted)
+                                });
+                            }
+
+                            if !report.uncovered_operations.is_empty() {
+                                ui.add_space(6.0);
+                                panel_card_frame(ui, &palette).show(ui, |ui| {
+                                    let ops_count = report.uncovered_operations.len();
+                                    let non_reg_title = tr_text_lazy(
+                                        lang,
+                                        || format!("عمليات غير متعلقة بالسجل ({})", ops_count),
+                                        || format!("Non-Registry Operations ({})", ops_count),
+                                    );
+                                    localized_strong(ui, &non_reg_title);
+                                    ui.add_space(4.0);
+                                    for op in &report.uncovered_operations {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("• {}", op))
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
                                     }
                                 });
+                            }
+                        };
 
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(6.0);
+                        if is_compact_modal {
+                            render_rows(ui);
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("profile_diff_scroll")
+                                .max_height(scroll_max_h)
+                                .show(ui, render_rows);
+                        }
+                    };
 
-                            // Footer actions: Close + Load Into Selection in LTR order
-                            split_header_row(
-                                ui,
-                                "profile_diff_modal_footer",
-                                |_| {},
-                                |ui| {
-                                    let close_lbl = tr_text(lang, "إغلاق", "Close");
-                                    if localized_button(ui, &close_lbl).clicked() {
-                                        close_requested = true;
-                                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("profile_diff_outer_body_scroll")
+                        .max_height(outer_body_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            render_profile_diff_body(ui);
+                        });
 
-                                    let load_lbl =
-                                        tr_text(lang, "تحميل إلى التحديد", "Load Into Selection");
-                                    if localized_button_styled(ui, &load_lbl, true, |rt| {
-                                        rt.color(palette.success_fg).strong()
-                                    })
-                                    .clicked()
-                                    {
-                                        load_requested = true;
-                                    }
-                                },
-                            );
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Footer actions: Close + Load Into Selection in active reading direction
+                    layout::split_header_row(
+                        ui,
+                        "profile_diff_modal_footer",
+                        lang.is_rtl(),
+                        |_| {},
+                        |ui| {
+                            let close_lbl = tr_text(lang, "إغلاق", "Close");
+                            if localized_button(ui, &close_lbl).clicked() {
+                                close_requested = true;
+                            }
+
+                            let load_lbl =
+                                tr_text(lang, "تحميل إلى التحديد", "Load Into Selection");
+                            if localized_button_styled(ui, &load_lbl, true, |rt| {
+                                rt.color(palette.success_fg).strong()
+                            })
+                            .clicked()
+                            {
+                                load_requested = true;
+                            }
                         },
                     );
-                });
+                },
+            );
+            close_requested |= shell_resp.closed;
         }
 
         if load_requested {
@@ -4674,38 +6011,230 @@ impl eframe::App for TweakToolApp {
 }
 
 impl TweakToolApp {
-    fn render_content(&mut self, ui: &mut egui::Ui) {
-        let catalog = catalog_slice();
+    /// Updates `self.search_cache` using the pre-normalized catalog index when the trimmed
+    /// search query or risk filter changed, so the header badge, `render_live_state_toolbar`,
+    /// and `render_content` share a single filtered result without repeated full-catalog scans.
+    fn sync_search_cache(&mut self) {
+        let trimmed = self.search_query.trim();
+        if self.search_cache.valid
+            && self.search_cache.risk_filter == self.risk_filter
+            && self.search_cache.trimmed_query == trimmed
+        {
+            return;
+        }
 
-        // 1. Search Mode: display matching tweaks across all categories
-        if !self.search_query.trim().is_empty() {
-            let query = self.search_query.trim().to_lowercase();
-            let matches: Vec<_> = catalog
-                .iter()
-                .filter(|t| {
-                    self.risk_filter.matches(t.risk_tier)
+        self.search_cache.trimmed_query.clear();
+        self.search_cache.trimmed_query.push_str(trimmed);
+        self.search_cache.risk_filter = self.risk_filter;
+        self.search_cache.matches.clear();
+
+        if !trimmed.is_empty() {
+            let normalized_query = bidi::normalize_search_text(trimmed);
+            let risk_filter = self.risk_filter;
+            for entry in catalog_search_index() {
+                if risk_filter.matches(entry.def.risk_tier)
+                    && entry.matches_normalized_query(&normalized_query)
+                {
+                    self.search_cache.matches.push(entry.def);
+                }
+            }
+        }
+        self.search_cache.valid = true;
+    }
+
+    /// Returns catalog tweaks matching `search_query` and `risk_filter` (before `live_state_filter`),
+    /// shared by both search rendering and the live-state toolbar counters.
+    #[cfg(test)]
+    pub(crate) fn search_matches_before_live_filter(&self) -> Vec<&'static TweakDefinition> {
+        let normalized_query = bidi::normalize_search_text(&self.search_query);
+        catalog_search_index()
+            .iter()
+            .filter(|entry| {
+                self.risk_filter.matches(entry.def.risk_tier)
+                    && entry.matches_normalized_query(&normalized_query)
+            })
+            .map(|entry| entry.def)
+            .collect()
+    }
+
+    /// Returns catalog tweaks matching `search_query`, `risk_filter`, and `live_state_filter`.
+    #[cfg(test)]
+    pub(crate) fn search_matches(&self) -> Vec<&'static TweakDefinition> {
+        self.search_matches_before_live_filter()
+            .into_iter()
+            .filter(|t| {
+                self.live_state_filter
+                    .matches(self.effective_live_status(t.key))
+            })
+            .collect()
+    }
+
+    /// Resets search query, risk filter, and live-state filter back to defaults.
+    pub fn reset_all_filters(&mut self) {
+        self.search_query.clear();
+        self.risk_filter = RiskFilter::All;
+        self.live_state_filter = LiveStateFilter::All;
+        self.search_cache.valid = false;
+    }
+
+    /// Counts tweaks matching active `risk_filter` and `live_state_filter` across tabs other than `self.active_tab`.
+    pub fn count_matching_tweaks_in_other_tabs(&self) -> usize {
+        ActiveTab::ALL
+            .iter()
+            .filter(|&&tab| tab != self.active_tab && tab != ActiveTab::Restore)
+            .flat_map(|tab| tab.keys().iter().copied())
+            .filter(|key| {
+                find_tweak(key).is_some_and(|def| {
+                    self.risk_filter.matches(def.risk_tier)
                         && self
                             .live_state_filter
-                            .matches(self.effective_live_status(t.key))
-                        && (t.key.to_lowercase().contains(&query)
-                            || t.name_en.to_lowercase().contains(&query)
-                            || t.name_ar.contains(&query)
-                            || t.description_en.to_lowercase().contains(&query)
-                            || t.description_ar.contains(&query))
+                            .matches(self.effective_live_status(def.key))
                 })
-                .collect();
+            })
+            .count()
+    }
 
-            if matches.is_empty() {
-                let no_results = self.tr_fmt(
-                    "لم يتم العثور على أي تعديل يطابق بحثك أو الفلتر المحدد.",
-                    "No tweaks matching your search or selected status filter.",
-                );
-                localized_label(ui, &no_results);
-                return;
+    fn active_filters_summary(&self) -> String {
+        let mut parts_ar: Vec<String> = Vec::new();
+        let mut parts_en: Vec<String> = Vec::new();
+
+        let trimmed_query = self.search_query.trim();
+        if !trimmed_query.is_empty() {
+            parts_ar.push(format!("البحث: \"{}\"", trimmed_query));
+            parts_en.push(format!("Search: \"{}\"", trimmed_query));
+        }
+
+        if self.risk_filter != RiskFilter::All {
+            let (ar, en) = match self.risk_filter {
+                RiskFilter::All => ("الكل", "All"),
+                RiskFilter::Safe => ("آمن", "Safe"),
+                RiskFilter::Caution => ("حذر", "Caution"),
+                RiskFilter::Advanced => ("متقدم", "Advanced"),
+            };
+            parts_ar.push(format!("الخطورة: {}", ar));
+            parts_en.push(format!("Risk: {}", en));
+        }
+
+        if self.live_state_filter != LiveStateFilter::All {
+            let (ar, en) = match self.live_state_filter {
+                LiveStateFilter::All => ("الكل", "All"),
+                LiveStateFilter::Active => ("مطبّق", "Active"),
+                LiveStateFilter::Inactive => ("غير مطبّق", "Inactive"),
+                LiveStateFilter::Blocked => ("محظور/خطأ", "Blocked"),
+                LiveStateFilter::ActionOnly => ("إجراء فقط", "Action Only"),
+                LiveStateFilter::Unscanned => ("غير مفحوص", "Unscanned"),
+            };
+            parts_ar.push(format!("الحالة: {}", ar));
+            parts_en.push(format!("Status: {}", en));
+        }
+
+        let ar_summary = if parts_ar.is_empty() {
+            "الفلاتر النشطة: لا يوجد".to_string()
+        } else {
+            format!("الفلاتر النشطة: {}", parts_ar.join(" • "))
+        };
+        let en_summary = if parts_en.is_empty() {
+            "Active filters: None".to_string()
+        } else {
+            format!("Active filters: {}", parts_en.join(" • "))
+        };
+
+        if self.lang == AppLang::Arabic {
+            ar_summary
+        } else {
+            en_summary
+        }
+    }
+
+    fn render_empty_filter_state(&mut self, ui: &mut egui::Ui, is_search_mode: bool) {
+        let palette = self.palette();
+        let mut reset_clicked = false;
+
+        egui::Frame::none()
+            .fill(palette.card_fill)
+            .stroke(egui::Stroke::new(1.0, palette.inactive_border))
+            .rounding(egui::Rounding::same(8.0))
+            .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width().max(240.0));
+
+                let headline = if is_search_mode {
+                    raw_text(
+                        self.lang,
+                        "لم يتم العثور على أي تعديل يطابق بحثك والفلاتر المحددة.",
+                        "No tweaks match your search and active filters.",
+                    )
+                } else {
+                    raw_text(
+                        self.lang,
+                        "لا توجد تعديلات تطابق الفلاتر المحددة في هذه الفئة.",
+                        "No tweaks match the selected filters in this category.",
+                    )
+                };
+                localized_wrapped_label_styled(ui, headline, |rt| {
+                    rt.strong().color(palette.text_primary)
+                });
+
+                ui.add_space(4.0);
+                let summary = self.active_filters_summary();
+                localized_wrapped_label_styled(ui, &summary, |rt| rt.color(palette.text_muted));
+
+                if !is_search_mode {
+                    let other_matches = self.count_matching_tweaks_in_other_tabs();
+                    let cross_tab_ar = if other_matches > 0 {
+                        format!(
+                            "يوجد {} تعديل يطابق هذه الفلاتر في التبويبات الأخرى.",
+                            other_matches
+                        )
+                    } else {
+                        "لا توجد تعديلات مطابقة في التبويبات الأخرى أيضاً.".to_string()
+                    };
+                    let cross_tab_en = if other_matches == 1 {
+                        "1 matching tweak exists in other tabs.".to_string()
+                    } else if other_matches > 1 {
+                        format!("{} matching tweaks exist in other tabs.", other_matches)
+                    } else {
+                        "No matching tweaks exist in other tabs either.".to_string()
+                    };
+                    let cross_tab_msg = raw_text(self.lang, &cross_tab_ar, &cross_tab_en);
+                    ui.add_space(4.0);
+                    localized_wrapped_label_styled(ui, cross_tab_msg, |rt| {
+                        rt.color(palette.info_fg)
+                    });
+                }
+
+                ui.add_space(8.0);
+                let reset_btn = self.tr_fmt("إعادة تعيين جميع الفلاتر", "Reset All Filters");
+                if localized_button(ui, &reset_btn).clicked() {
+                    reset_clicked = true;
+                }
+            });
+
+        if reset_clicked {
+            self.reset_all_filters();
+        }
+    }
+
+    fn render_content(&mut self, ui: &mut egui::Ui) {
+        // 1. Search Mode: display matching tweaks across all categories
+        if !self.search_query.trim().is_empty() {
+            self.sync_search_cache();
+
+            let mut rendered = 0usize;
+            let match_count = self.search_cache.matches.len();
+            for i in 0..match_count {
+                let def = self.search_cache.matches[i];
+                if self
+                    .live_state_filter
+                    .matches(self.effective_live_status(def.key))
+                {
+                    self.render_tweak_card(ui, def);
+                    rendered += 1;
+                }
             }
 
-            for def in matches {
-                self.render_tweak_card(ui, def);
+            if rendered == 0 {
+                self.render_empty_filter_state(ui, true);
             }
             return;
         }
@@ -4760,11 +6289,7 @@ impl TweakToolApp {
             }
         }
         if !target_keys.is_empty() && rendered_count == 0 {
-            let empty_msg = self.tr_fmt(
-                "لا توجد تعديلات تطابق الفلتر المحدد في هذه الفئة.",
-                "No tweaks match the selected filter in this category.",
-            );
-            localized_colored_label(ui, self.palette().text_muted, &empty_msg);
+            self.render_empty_filter_state(ui, false);
         }
     }
 
@@ -4773,46 +6298,54 @@ impl TweakToolApp {
         let can_refresh = !self.live_state_probing && !self.is_busy;
 
         // Compute counts for the currently visible scope (search or active tab)
-        let scope_keys: Vec<&'static str> = if !self.search_query.trim().is_empty() {
-            let query = self.search_query.trim().to_lowercase();
-            catalog_slice()
-                .iter()
-                .filter(|t| {
-                    self.risk_filter.matches(t.risk_tier)
-                        && (t.key.to_lowercase().contains(&query)
-                            || t.name_en.to_lowercase().contains(&query)
-                            || t.name_ar.contains(&query)
-                            || t.description_en.to_lowercase().contains(&query)
-                            || t.description_ar.contains(&query))
-                })
-                .map(|t| t.key)
-                .collect()
-        } else {
-            self.active_tab
-                .keys()
-                .iter()
-                .copied()
-                .filter(|k| {
-                    find_tweak(k)
-                        .map(|d| self.risk_filter.matches(d.risk_tier))
-                        .unwrap_or(true)
-                })
-                .collect()
-        };
-
         let mut active_cnt = 0usize;
         let mut partial_cnt = 0usize;
+        let mut inactive_cnt = 0usize;
         let mut blocked_cnt = 0usize;
-        for &k in &scope_keys {
-            match self.effective_live_status(k) {
-                Some(TweakLiveStatus::Active) => active_cnt += 1,
-                Some(TweakLiveStatus::Partial) => partial_cnt += 1,
-                Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error) => blocked_cnt += 1,
-                _ => {}
+        let mut action_only_cnt = 0usize;
+        let mut unscanned_cnt = 0usize;
+        let mut total_cnt = 0usize;
+
+        if !self.search_query.trim().is_empty() {
+            self.sync_search_cache();
+            total_cnt = self.search_cache.matches.len();
+            for def in &self.search_cache.matches {
+                match self.effective_live_status(def.key) {
+                    Some(TweakLiveStatus::Active) => active_cnt += 1,
+                    Some(TweakLiveStatus::Partial) => partial_cnt += 1,
+                    Some(TweakLiveStatus::Inactive) => inactive_cnt += 1,
+                    Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error) => blocked_cnt += 1,
+                    Some(TweakLiveStatus::ActionOnly) => action_only_cnt += 1,
+                    None => unscanned_cnt += 1,
+                }
+            }
+        } else {
+            for &k in self.active_tab.keys() {
+                let risk_matches = find_tweak(k)
+                    .map(|d| self.risk_filter.matches(d.risk_tier))
+                    .unwrap_or(true);
+                if !risk_matches {
+                    continue;
+                }
+                total_cnt += 1;
+                match self.effective_live_status(k) {
+                    Some(TweakLiveStatus::Active) => active_cnt += 1,
+                    Some(TweakLiveStatus::Partial) => partial_cnt += 1,
+                    Some(TweakLiveStatus::Inactive) => inactive_cnt += 1,
+                    Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error) => blocked_cnt += 1,
+                    Some(TweakLiveStatus::ActionOnly) => action_only_cnt += 1,
+                    None => unscanned_cnt += 1,
+                }
             }
         }
-        let total_cnt = scope_keys.len();
-
+        let active_or_partial_cnt = active_cnt + partial_cnt;
+        let checked_active_cnt = self
+            .selected_keys
+            .iter()
+            .filter(|k| self.effective_live_status(k) == Some(TweakLiveStatus::Active))
+            .count();
+        let mut skip_active_clicked = false;
+        let palette = self.palette();
         let toolbar_name = raw_text(
             self.lang,
             "شريط حالة النظام والفلترة",
@@ -4824,57 +6357,61 @@ impl TweakToolApp {
             Role::Region,
             toolbar_name,
             |ui| {
-                ui.horizontal(|ui| {
+                let rtl = self.lang.is_rtl();
+                layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                     if self.live_state_probing && self.live_states.is_empty() {
                         ui.spinner();
                         let scanning =
                             self.tr_fmt("جارٍ فحص حالة النظام...", "Scanning system state...");
-                        localized_colored_label(
-                            ui,
-                            egui::Color32::from_rgb(148, 163, 184),
-                            &scanning,
-                        );
+                        localized_colored_label(ui, palette.text_muted, &scanning);
                     } else {
-                        let summary_text = self.tr_lazy(
-                            || {
-                                format!(
-                                    "حالة النظام: {} نشط، {} جزئي، {} محظور",
-                                    active_cnt, partial_cnt, blocked_cnt
-                                )
-                            },
-                            || {
-                                format!(
-                                    "System State: {} Active, {} Partial, {} Blocked",
-                                    active_cnt, partial_cnt, blocked_cnt
-                                )
-                            },
+                        let hdr_lbl = self.tr_fmt("حالة النظام:", "System State:");
+                        localized_colored_label(ui, palette.text_primary, &hdr_lbl);
+
+                        let active_seg = self.tr_lazy(
+                            || format!("{} نشط", active_cnt),
+                            || format!("{} Active", active_cnt),
                         );
-                        localized_colored_label(
-                            ui,
-                            egui::Color32::from_rgb(187, 202, 191),
-                            &summary_text,
+                        localized_colored_label(ui, palette.success_fg, &active_seg);
+
+                        let partial_seg = self.tr_lazy(
+                            || format!("{} جزئي", partial_cnt),
+                            || format!("{} Partial", partial_cnt),
                         );
+                        localized_colored_label(ui, palette.warning_fg, &partial_seg);
+
+                        let inactive_seg = self.tr_lazy(
+                            || format!("{} غير نشط", inactive_cnt),
+                            || format!("{} Inactive", inactive_cnt),
+                        );
+                        localized_colored_label(ui, palette.text_muted, &inactive_seg);
+
+                        let blocked_seg = self.tr_lazy(
+                            || format!("{} محظور", blocked_cnt),
+                            || format!("{} Blocked", blocked_cnt),
+                        );
+                        localized_colored_label(ui, palette.danger_fg, &blocked_seg);
+
+                        let action_seg = self.tr_lazy(
+                            || format!("{} إجراء فوري", action_only_cnt),
+                            || format!("{} Action Only", action_only_cnt),
+                        );
+                        localized_colored_label(ui, palette.info_fg, &action_seg);
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let refresh_lbl = if self.live_state_probing {
-                            self.tr_fmt("⏳ جارٍ التحديث...", "⏳ Scanning...")
-                        } else {
-                            self.tr_fmt("🔄 تحديث الحالة", "🔄 Refresh State")
-                        };
-                        if localized_button_styled(ui, &refresh_lbl, can_refresh, |rt| {
-                            rt.color(egui::Color32::from_rgb(56, 189, 248))
-                        })
-                        .clicked()
-                        {
-                            refresh_clicked = true;
-                        }
-                    });
+                    let scan_ts_lbl = match self.last_live_scan_at.as_deref() {
+                        Some(ts) => self.tr_lazy(
+                            || format!("• آخر فحص: {}", ts),
+                            || format!("• Last scan: {}", ts),
+                        ),
+                        None => self.tr_fmt("• لم يتم الفحص بعد", "• Not scanned yet"),
+                    };
+                    localized_colored_label(ui, palette.text_muted, &scan_ts_lbl);
                 });
 
                 ui.add_space(4.0);
 
-                ui.horizontal_wrapped(|ui| {
+                layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                     let all_lbl = self.tr_lazy(
                         || format!("الكل ({})", total_cnt),
                         || format!("All ({})", total_cnt),
@@ -4889,7 +6426,10 @@ impl TweakToolApp {
                         self.live_state_filter = LiveStateFilter::All;
                     }
 
-                    let active_lbl = self.tr_fmt("نشط", "Active");
+                    let active_lbl = self.tr_lazy(
+                        || format!("نشط ({})", active_or_partial_cnt),
+                        || format!("Active ({})", active_or_partial_cnt),
+                    );
                     if localized_selectable_label(
                         ui,
                         self.live_state_filter == LiveStateFilter::Active,
@@ -4900,7 +6440,10 @@ impl TweakToolApp {
                         self.live_state_filter = LiveStateFilter::Active;
                     }
 
-                    let inactive_lbl = self.tr_fmt("غير نشط", "Inactive");
+                    let inactive_lbl = self.tr_lazy(
+                        || format!("غير نشط ({})", inactive_cnt),
+                        || format!("Inactive ({})", inactive_cnt),
+                    );
                     if localized_selectable_label(
                         ui,
                         self.live_state_filter == LiveStateFilter::Inactive,
@@ -4911,7 +6454,10 @@ impl TweakToolApp {
                         self.live_state_filter = LiveStateFilter::Inactive;
                     }
 
-                    let blocked_lbl = self.tr_fmt("محظور", "Blocked");
+                    let blocked_lbl = self.tr_lazy(
+                        || format!("محظور ({})", blocked_cnt),
+                        || format!("Blocked ({})", blocked_cnt),
+                    );
                     if localized_selectable_label(
                         ui,
                         self.live_state_filter == LiveStateFilter::Blocked,
@@ -4921,10 +6467,74 @@ impl TweakToolApp {
                     {
                         self.live_state_filter = LiveStateFilter::Blocked;
                     }
+
+                    let action_only_lbl = self.tr_lazy(
+                        || format!("إجراء فوري ({})", action_only_cnt),
+                        || format!("Action Only ({})", action_only_cnt),
+                    );
+                    if localized_selectable_label(
+                        ui,
+                        self.live_state_filter == LiveStateFilter::ActionOnly,
+                        &action_only_lbl,
+                    )
+                    .clicked()
+                    {
+                        self.live_state_filter = LiveStateFilter::ActionOnly;
+                    }
+
+                    let unscanned_lbl = self.tr_lazy(
+                        || format!("غير مفحوص ({})", unscanned_cnt),
+                        || format!("Unscanned ({})", unscanned_cnt),
+                    );
+                    if localized_selectable_label(
+                        ui,
+                        self.live_state_filter == LiveStateFilter::Unscanned,
+                        &unscanned_lbl,
+                    )
+                    .clicked()
+                    {
+                        self.live_state_filter = LiveStateFilter::Unscanned;
+                    }
+
+                    let skip_lbl = self.tr_lazy(
+                        || format!("⏭ تخطي النشطة ({})", checked_active_cnt),
+                        || format!("⏭ Skip Active ({})", checked_active_cnt),
+                    );
+                    if localized_secondary_button(
+                        ui,
+                        &skip_lbl,
+                        checked_active_cnt > 0 && self.can_skip_active_tweaks(),
+                        &palette,
+                    )
+                    .clicked()
+                    {
+                        skip_active_clicked = true;
+                    }
+
+                    let refresh_lbl = if self.live_state_probing {
+                        self.tr_fmt("⏳ جارٍ التحديث...", "⏳ Scanning...")
+                    } else {
+                        self.tr_fmt("🔄 تحديث الحالة", "🔄 Refresh State")
+                    };
+                    if localized_secondary_button(ui, &refresh_lbl, can_refresh, &palette).clicked()
+                    {
+                        refresh_clicked = true;
+                    }
                 });
             },
         );
         ui.add_space(4.0);
+
+        if skip_active_clicked {
+            let removed = self.skip_already_active_tweaks();
+            if removed > 0 {
+                self.set_status(
+                    format!("تم إلغاء تحديد {} تعديل نشط بالفعل على النظام.", removed),
+                    format!("Unchecked {} tweak(s) already active on Windows.", removed),
+                    false,
+                );
+            }
+        }
 
         if refresh_clicked {
             self.start_live_state_probe(Some(ui.ctx()), true);
@@ -4942,21 +6552,24 @@ impl TweakToolApp {
 
         let Some(report) = self.anticheat_report.as_ref() else {
             panel_card_frame(ui, &palette).show(ui, |ui| {
-                let title = tr_text(
+                let loading_max_chars = ((ui.available_width() - 28.0) / 9.5).max(20.0) as usize;
+                let title = tr_text_wrapped(
                     lang,
                     "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
                     "🛡️ Anti-Cheat Compliance Audit",
+                    loading_max_chars,
                 );
-                localized_strong(ui, &title);
+                localized_label_styled(ui, &title, true, |rt| rt.strong());
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    let loading = tr_text(
+                    let loading = tr_text_wrapped(
                         lang,
                         "جارٍ فحص حالة الإقلاع الآمن ومكافحة الغش في الخلفية...",
                         "Scanning SecureBoot and Anti-Cheat compliance in background...",
+                        loading_max_chars.saturating_sub(4).max(18),
                     );
-                    localized_colored_label(ui, palette.text_muted, &loading);
+                    localized_label_styled(ui, &loading, false, |rt| rt.color(palette.text_muted));
                 });
             });
             ui.add_space(8.0);
@@ -4965,7 +6578,11 @@ impl TweakToolApp {
         let timer = self.timer_info.as_ref();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
+            let title_raw = raw_text(
+                lang,
+                "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
+                "🛡️ Anti-Cheat Compliance Audit",
+            );
             let title = tr_text(
                 lang,
                 "🛡️ فحص توافق مكافحة الغش (Anti-Cheat Compliance)",
@@ -4993,8 +6610,9 @@ impl TweakToolApp {
             );
             let btn_text = tr_text(lang, "🔄 فحص التوافق الآن", "🔄 Run Audit");
 
-            if ui.available_width() < 640.0 {
-                localized_strong(ui, &title);
+            let header_wrap_threshold = if lang.is_rtl() { 760.0 } else { 640.0 };
+            if ui.available_width() < header_wrap_threshold {
+                localized_wrapped_label_styled(ui, title_raw, |rt| rt.strong());
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     localized_label_styled(ui, &score_label, false, |rt| {
@@ -5012,9 +6630,10 @@ impl TweakToolApp {
                     }
                 });
             } else {
-                split_header_row(
+                layout::split_header_row(
                     ui,
                     "anticheat_header_row",
+                    lang.is_rtl(),
                     |ui| {
                         localized_strong(ui, &title);
                     },
@@ -5037,47 +6656,82 @@ impl TweakToolApp {
             }
 
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
+            if ui.available_width() < 640.0 {
                 if let Some(t) = timer {
                     let timer_color = if t.is_high_resolution {
                         palette.success_fg
                     } else {
                         palette.text_muted
                     };
-                    let timer_str = tr_text_lazy(
-                        lang,
-                        || {
-                            format!(
-                                "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
-                                t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
-                            )
-                        },
-                        || {
-                            format!(
-                                "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
-                                t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
-                            )
-                        },
+                    let timer_ar = format!(
+                        "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
+                        t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
                     );
-                    localized_label_styled(ui, &timer_str, false, |rt| {
-                        rt.small().color(timer_color)
-                    });
-                    ui.label(" | ");
+                    let timer_en = format!(
+                        "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
+                        t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
+                    );
+                    localized_wrapped_label_styled(
+                        ui,
+                        raw_text(lang, &timer_ar, &timer_en),
+                        |rt| rt.small().color(timer_color),
+                    );
                 }
 
-                let engines_str = tr_text(
+                let engines_str = raw_text(
                     lang,
                     "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
                     "Targets: Vanguard • EAC • BattlEye • Ricochet",
                 );
-                localized_label_styled(ui, &engines_str, false, |rt| {
+                localized_wrapped_label_styled(ui, engines_str, |rt| {
                     rt.small().color(palette.text_muted)
                 });
-            });
+            } else {
+                layout::horizontal_wrapped_dir(ui, lang.is_rtl(), |ui| {
+                    if let Some(t) = timer {
+                        let timer_color = if t.is_high_resolution {
+                            palette.success_fg
+                        } else {
+                            palette.text_muted
+                        };
+                        let timer_str = tr_text_lazy(
+                            lang,
+                            || {
+                                format!(
+                                    "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
+                                    t.current_resolution_ms,
+                                    t.min_resolution_ms,
+                                    t.max_resolution_ms
+                                )
+                            },
+                            || {
+                                format!(
+                                    "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
+                                    t.current_resolution_ms,
+                                    t.min_resolution_ms,
+                                    t.max_resolution_ms
+                                )
+                            },
+                        );
+                        localized_label_styled(ui, &timer_str, false, |rt| {
+                            rt.small().color(timer_color)
+                        });
+                        ui.add(egui::Label::new(" | ").extend());
+                    }
+
+                    let engines_str = tr_text(
+                        lang,
+                        "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
+                        "Targets: Vanguard • EAC • BattlEye • Ricochet",
+                    );
+                    localized_label_styled(ui, &engines_str, false, |rt| {
+                        rt.small().color(palette.text_muted)
+                    });
+                });
+            }
 
             ui.add_space(6.0);
             sub_card_frame(&palette).show(ui, |ui| {
-                let inner_max_chars = ((ui.available_width() - 12.0) / 8.0).max(30.0) as usize;
                 for (idx, item) in report.checks.iter().enumerate() {
                     if idx > 0 {
                         ui.add_space(4.0);
@@ -5117,47 +6771,59 @@ impl TweakToolApp {
                         _ => LocalizedText::shaped(&item.name),
                     };
 
-                    if ui.available_width() < 580.0 {
+                    let current_value_text =
+                        if lang == AppLang::Arabic && !item.current_value_ar.is_empty() {
+                            LocalizedText::shaped(&item.current_value_ar)
+                        } else {
+                            LocalizedText::plain(&item.current_value)
+                        };
+
+                    if ui.available_width() < 620.0 {
                         ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(
-                                badge_color,
-                                egui::RichText::new(badge_str).monospace().strong(),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(badge_str)
+                                        .monospace()
+                                        .strong()
+                                        .color(badge_color),
+                                )
+                                .extend(),
                             );
                             localized_strong(ui, &check_title);
                         });
-                        ui.colored_label(
-                            badge_color,
-                            egui::RichText::new(&item.current_value).small().monospace(),
-                        );
+                        localized_label_styled(ui, &current_value_text, false, |rt| {
+                            rt.small().monospace().color(badge_color)
+                        });
                     } else {
-                        ui.horizontal(|ui| {
+                        let rtl = lang.is_rtl();
+                        layout::horizontal_dir(ui, rtl, |ui| {
                             ui.colored_label(
                                 badge_color,
                                 egui::RichText::new(badge_str).monospace().strong(),
                             );
                             localized_strong(ui, &check_title);
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.colored_label(
-                                        badge_color,
-                                        egui::RichText::new(&item.current_value)
-                                            .small()
-                                            .monospace(),
-                                    );
-                                },
-                            );
+                            layout::trailing_controls_row(ui, rtl, |ui| {
+                                localized_label_styled(ui, &current_value_text, false, |rt| {
+                                    rt.small().monospace().color(badge_color)
+                                });
+                            });
                         });
                     }
 
-                    inline_requirement_note(ui, &palette, &item.requirement);
+                    inline_requirement_note(
+                        ui,
+                        &palette,
+                        lang,
+                        &item.requirement_ar,
+                        &item.requirement,
+                    );
 
-                    let details =
-                        tr_text_wrapped(lang, &item.details_ar, &item.details_en, inner_max_chars);
-                    localized_label_styled(ui, &details, true, |rt| {
-                        rt.small().color(palette.text_muted)
-                    });
+                    localized_wrapped_label_styled(
+                        ui,
+                        raw_text(lang, &item.details_ar, &item.details_en),
+                        |rt| rt.small().color(palette.text_muted),
+                    );
                 }
             });
 
@@ -5169,13 +6835,11 @@ impl TweakToolApp {
             } else {
                 palette.danger_fg
             };
-            let summary = tr_text_wrapped(
-                lang,
-                &report.summary_ar,
-                &report.summary_en,
-                outer_max_chars,
+            localized_wrapped_label_styled(
+                ui,
+                raw_text(lang, &report.summary_ar, &report.summary_en),
+                |rt| rt.small().color(summary_color),
             );
-            localized_label_styled(ui, &summary, true, |rt| rt.small().color(summary_color));
         });
         ui.add_space(8.0);
 
@@ -5194,7 +6858,11 @@ impl TweakToolApp {
         let mut toggle_clicked = false;
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
+            let title_raw = raw_text(
+                self.lang,
+                "⚡ محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
+                "⚡ Auto-Boost Background Optimizer",
+            );
             let title = self.tr_fmt(
                 "⚡ محسن الألعاب التلقائي بالخلفية (Auto-Boost Daemon)",
                 "⚡ Auto-Boost Background Optimizer",
@@ -5227,14 +6895,16 @@ impl TweakToolApp {
                 )
             };
 
+            let can_toggle_daemon = !is_stopping && !self.is_busy;
+
             if ui.available_width() < 640.0 {
-                localized_strong(ui, &title);
+                localized_wrapped_label_styled(ui, title_raw, |rt| rt.strong());
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     localized_label_styled(ui, &state_badge, false, |rt| {
                         rt.color(state_color).monospace().strong()
                     });
-                    if localized_button_styled(ui, &btn_label, !is_stopping, |rt| {
+                    if localized_button_styled(ui, &btn_label, can_toggle_daemon, |rt| {
                         rt.color(btn_color).strong()
                     })
                     .clicked()
@@ -5243,9 +6913,10 @@ impl TweakToolApp {
                     }
                 });
             } else {
-                split_header_row(
+                layout::split_header_row(
                     ui,
                     "auto_boost_header_row",
+                    self.lang.is_rtl(),
                     |ui| {
                         localized_strong(ui, &title);
                     },
@@ -5253,7 +6924,7 @@ impl TweakToolApp {
                         localized_label_styled(ui, &state_badge, false, |rt| {
                             rt.color(state_color).monospace().strong()
                         });
-                        if localized_button_styled(ui, &btn_label, !is_stopping, |rt| {
+                        if localized_button_styled(ui, &btn_label, can_toggle_daemon, |rt| {
                             rt.color(btn_color).strong()
                         })
                         .clicked()
@@ -5276,14 +6947,14 @@ impl TweakToolApp {
                     },
                 );
                 localized_label_styled(ui, &ram_text, false, |rt| rt.small());
-                ui.label(" | ");
+                ui.add(egui::Label::new(" | ").extend());
 
                 let games_text = self.tr_lazy(
                     || format!("🎮 ألعاب مراقبة: {}", monitored_count),
                     || format!("🎮 Monitored: {} titles", monitored_count),
                 );
                 localized_label_styled(ui, &games_text, false, |rt| rt.small());
-                ui.label(" | ");
+                ui.add(egui::Label::new(" | ").extend());
 
                 let timer_res_ms = self.daemon.config.timer_resolution_ms;
                 let (timer_text, timer_color) = if snap.timer_locked {
@@ -5301,7 +6972,7 @@ impl TweakToolApp {
                     )
                 };
                 localized_label_styled(ui, &timer_text, false, |rt| rt.small().color(timer_color));
-                ui.label(" | ");
+                ui.add(egui::Label::new(" | ").extend());
 
                 let cycles = snap.cycles_completed;
                 let cycles_text = self.tr_lazy(
@@ -5335,27 +7006,24 @@ impl TweakToolApp {
             if !snap.active_games.is_empty() {
                 ui.add_space(4.0);
                 let active_list = snap.active_games.join(", ");
-                ui.horizontal_wrapped(|ui| {
-                    let prefix = self.tr_fmt("🚀 ألعاب معززة حالياً:", "🚀 Active Boosted Games:");
-                    localized_label_styled(ui, &prefix, false, |rt| {
-                        rt.small().strong().color(palette.success_fg)
-                    });
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(active_list)
-                                .small()
-                                .monospace()
-                                .color(palette.success_fg),
-                        )
-                        .wrap(),
-                    );
+                let prefix = self.tr_fmt("🚀 ألعاب معززة حالياً:", "🚀 Active Boosted Games:");
+                localized_label_styled(ui, &prefix, false, |rt| {
+                    rt.small().strong().color(palette.success_fg)
                 });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(active_list)
+                            .small()
+                            .monospace()
+                            .color(palette.success_fg),
+                    )
+                    .wrap(),
+                );
             }
 
             if let (Some(ar_ev), Some(en_ev)) = (&snap.last_event_ar, &snap.last_event_en) {
                 ui.add_space(4.0);
-                let ev_text = self.tr_wrapped(ar_ev, en_ev, outer_max_chars);
-                localized_label_styled(ui, &ev_text, true, |rt| {
+                localized_wrapped_label_styled(ui, raw_text(self.lang, ar_ev, en_ev), |rt| {
                     rt.small().color(palette.text_muted)
                 });
             }
@@ -5393,7 +7061,6 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let outer_max_chars = ((ui.available_width() - 12.0) / 8.0).max(32.0) as usize;
             let title = tr_text(
                 lang,
                 "⚡ فحص استجابة النظام وتأخير النواة (DPC Latency Monitor)",
@@ -5402,7 +7069,7 @@ impl TweakToolApp {
             let btn_text = tr_text(lang, "⚡ بدء القياس الآن", "⚡ Run Test Now");
 
             if ui.available_width() < 600.0 {
-                localized_strong(ui, &title);
+                localized_label_styled(ui, &title, true, |rt| rt.strong());
                 ui.add_space(4.0);
                 if localized_button_styled(ui, &btn_text, can_run, |rt| rt.color(palette.info_fg))
                     .clicked()
@@ -5410,9 +7077,10 @@ impl TweakToolApp {
                     run_clicked = true;
                 }
             } else {
-                split_header_row(
+                layout::split_header_row(
                     ui,
                     "dpc_latency_header_row",
+                    lang.is_rtl(),
                     |ui| {
                         localized_strong(ui, &title);
                     },
@@ -5443,37 +7111,45 @@ impl TweakToolApp {
                         lang,
                         || {
                             format!(
-                                "التقييم: {}/100 ({:?})",
-                                report.responsiveness_score, report.rating
+                                "التقييم: {}/100 ({})",
+                                report.responsiveness_score,
+                                latency_rating_text(AppLang::Arabic, &report.rating)
                             )
                         },
                         || {
                             format!(
-                                "Score: {}/100 ({:?})",
-                                report.responsiveness_score, report.rating
+                                "Score: {}/100 ({})",
+                                report.responsiveness_score,
+                                latency_rating_text(AppLang::English, &report.rating)
                             )
                         },
                     );
                     localized_colored_label(ui, score_color, &score_text);
 
-                    ui.label(" | ");
+                    ui.add(egui::Label::new(" | ").extend());
 
-                    let max_text = format!("Max Spike: {:.1} µs", report.max_latency_us);
-                    ui.label(max_text);
+                    let max_text = tr_text_lazy(
+                        lang,
+                        || format!("أقصى ارتفاع: {:.1} µs", report.max_latency_us),
+                        || format!("Max Spike: {:.1} µs", report.max_latency_us),
+                    );
+                    localized_label(ui, &max_text);
 
-                    ui.label(" | ");
+                    ui.add(egui::Label::new(" | ").extend());
 
-                    let avg_text = format!("Avg: {:.1} µs", report.avg_latency_us);
-                    ui.label(avg_text);
+                    let avg_text = tr_text_lazy(
+                        lang,
+                        || format!("المتوسط: {:.1} µs", report.avg_latency_us),
+                        || format!("Avg: {:.1} µs", report.avg_latency_us),
+                    );
+                    localized_label(ui, &avg_text);
                 });
 
-                let msg = tr_text_wrapped(
-                    lang,
-                    &report.message_ar,
-                    &report.message_en,
-                    outer_max_chars,
+                localized_wrapped_label_styled(
+                    ui,
+                    raw_text(lang, &report.message_ar, &report.message_en),
+                    |rt| rt.small().color(palette.text_muted),
                 );
-                localized_label_styled(ui, &msg, true, |rt| rt.small().color(palette.text_muted));
             }
         });
         ui.add_space(8.0);
@@ -5490,15 +7166,17 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let title = tr_text(
+            let dns_max_chars = ((ui.available_width() - 24.0) / 10.5).max(18.0) as usize;
+            let title = tr_text_wrapped(
                 lang,
                 "🌐 اختبار سرعة استجابة سيرفرات DNS (DNS Latency Benchmark)",
                 "🌐 DNS Latency & Ping Benchmark",
+                dns_max_chars,
             );
             let btn_text = tr_text(lang, "🌐 فحص واختيار الأسرع", "🌐 Benchmark All DNS");
 
             if ui.available_width() < 620.0 {
-                localized_strong(ui, &title);
+                localized_label_styled(ui, &title, true, |rt| rt.strong());
                 ui.add_space(4.0);
                 if localized_button_styled(ui, &btn_text, can_bench, |rt| rt.color(palette.info_fg))
                     .clicked()
@@ -5506,9 +7184,10 @@ impl TweakToolApp {
                     bench_clicked = true;
                 }
             } else {
-                split_header_row(
+                layout::split_header_row(
                     ui,
                     "dns_bench_header_row",
+                    lang.is_rtl(),
                     |ui| {
                         localized_strong(ui, &title);
                     },
@@ -5529,10 +7208,6 @@ impl TweakToolApp {
                 ui.horizontal_wrapped(|ui| {
                     for (i, r) in bench.iter().enumerate() {
                         let is_fastest = i == 0 && r.reachable;
-                        let ping_str = match r.ping_ms {
-                            Some(ms) => format!("{:.1} ms", ms),
-                            None => "Offline".to_string(),
-                        };
                         let badge_color = if is_fastest {
                             palette.success_fg
                         } else if r.reachable {
@@ -5541,9 +7216,16 @@ impl TweakToolApp {
                             palette.danger_fg
                         };
 
-                        let label = format!("{}: {}", r.name, ping_str);
-                        ui.colored_label(badge_color, label);
-                        ui.label("  ");
+                        let label = match r.ping_ms {
+                            Some(ms) => LocalizedText::plain(format!("{}: {:.1} ms", r.name, ms)),
+                            None => tr_text_lazy(
+                                lang,
+                                || format!("{}: غير متصل", r.name),
+                                || format!("{}: Offline", r.name),
+                            ),
+                        };
+                        localized_colored_label(ui, badge_color, &label);
+                        ui.add_space(6.0);
                     }
                 });
             }
@@ -5555,8 +7237,12 @@ impl TweakToolApp {
         }
     }
 
+    #[cfg(test)]
+    const LIVE_BADGE_BG_ALPHA: u8 = 36;
+
     fn format_live_badge(
         lang: AppLang,
+        palette: ThemePalette,
         state: Option<&TweakLiveState>,
         apply_block: Option<&(WriteBlockCause, String)>,
         probing: bool,
@@ -5567,7 +7253,7 @@ impl TweakToolApp {
                 || format!("محظور ({})", cause.short_label_ar()),
                 || format!("Blocked ({})", cause.short_label_en()),
             );
-            return (lbl, egui::Color32::from_rgb(239, 68, 68));
+            return (lbl, palette.danger_fg);
         }
 
         let Some(st) = state else {
@@ -5576,7 +7262,7 @@ impl TweakToolApp {
             } else {
                 tr_text(lang, "غير مفحوص", "Not Scanned")
             };
-            return (lbl, egui::Color32::from_rgb(148, 163, 184));
+            return (lbl, palette.text_muted);
         };
 
         let scope = st.scope.as_label();
@@ -5587,7 +7273,7 @@ impl TweakToolApp {
                     || format!("نشط ({})", scope),
                     || format!("Active ({})", scope),
                 ),
-                egui::Color32::from_rgb(16, 185, 129),
+                palette.success_fg,
             ),
             TweakLiveStatus::Partial => (
                 tr_text_lazy(
@@ -5595,7 +7281,7 @@ impl TweakToolApp {
                     || format!("جزئي ({}/{})", st.matched_checks, st.total_checks),
                     || format!("Partial ({}/{} keys)", st.matched_checks, st.total_checks),
                 ),
-                egui::Color32::from_rgb(245, 158, 11),
+                palette.warning_fg,
             ),
             TweakLiveStatus::Inactive => (
                 tr_text_lazy(
@@ -5603,12 +7289,11 @@ impl TweakToolApp {
                     || format!("غير نشط ({})", scope),
                     || format!("Inactive ({})", scope),
                 ),
-                egui::Color32::from_rgb(148, 163, 184),
+                palette.text_muted,
             ),
-            TweakLiveStatus::ActionOnly => (
-                tr_text(lang, "إجراء فوري", "Action Only"),
-                egui::Color32::from_rgb(56, 189, 248),
-            ),
+            TweakLiveStatus::ActionOnly => {
+                (tr_text(lang, "إجراء فوري", "Action Only"), palette.info_fg)
+            }
             TweakLiveStatus::Blocked => {
                 let cause = st
                     .block_cause
@@ -5619,13 +7304,10 @@ impl TweakToolApp {
                         || format!("محظور ({})", cause.short_label_ar()),
                         || format!("Blocked ({})", cause.short_label_en()),
                     ),
-                    egui::Color32::from_rgb(239, 68, 68),
+                    palette.danger_fg,
                 )
             }
-            TweakLiveStatus::Error => (
-                tr_text(lang, "خطأ فحص", "Probe Error"),
-                egui::Color32::from_rgb(239, 68, 68),
-            ),
+            TweakLiveStatus::Error => (tr_text(lang, "خطأ فحص", "Probe Error"), palette.danger_fg),
         }
     }
 
@@ -5678,12 +7360,14 @@ impl TweakToolApp {
         };
 
         let lang = self.lang;
-        let live_state = self.live_states.get(def.key).cloned();
-        let apply_block = self.last_apply_blocks.get(def.key).cloned();
+        let palette = self.palette();
+        let live_state = self.live_states.get(def.key);
+        let apply_block = self.last_apply_blocks.get(def.key);
         let (live_badge, live_color) = Self::format_live_badge(
             lang,
-            live_state.as_ref(),
-            apply_block.as_ref(),
+            palette,
+            live_state,
+            apply_block,
             self.live_state_probing,
         );
 
@@ -5694,40 +7378,26 @@ impl TweakToolApp {
             AppLang::English => def.advisory_en,
         };
 
-        let (risk_label, risk_fg, risk_bg) = self.risk_tier_badge(def.risk_tier);
-        let restart_label = self.tr_fmt("[إعادة تشغيل]", "[Restart]");
-        let unsupp_label = self.tr_fmt("[غير متاح]", "[Unsupported]");
+        let queued_label = checked.then(|| self.tr_fmt("[محدد للتطبيق]", "[Queued]"));
+        let (risk_label, risk_fg, _) = self.risk_tier_badge(def.risk_tier);
+        let restart_label = def
+            .requires_restart
+            .then(|| self.tr_fmt("[إعادة تشغيل]", "[Restart]"));
+        let unsupp_label = is_unsupported.then(|| self.tr_fmt("[غير متاح]", "[Unsupported]"));
         let rev_label = if !def.reversible {
             self.tr_fmt("[غير قابل للتراجع]", "[Irreversible]")
         } else {
             self.tr_fmt("[قابل للتراجع]", "[Reversible]")
         };
-        let gui_label = self.tr_fmt("[واجهة فقط]", "[GUI Only]");
+        let gui_label = def
+            .gui_only
+            .then(|| self.tr_fmt("[واجهة فقط]", "[GUI Only]"));
 
-        let mut badge_parts: Vec<&str> = Vec::with_capacity(7);
-        badge_parts.push(live_badge.logical());
-        badge_parts.push(risk_label.logical());
-        if def.requires_restart {
-            badge_parts.push(restart_label.logical());
-        }
-        if is_unsupported {
-            badge_parts.push(unsupp_label.logical());
-        }
-        badge_parts.push(rev_label.logical());
-        if def.gui_only {
-            badge_parts.push(gui_label.logical());
-        }
-        let mut accessible_description = format!("{} — {}", badge_parts.join(" "), raw_desc);
-        if let Some(adv) = raw_advisory {
-            accessible_description.push_str(" — ");
-            accessible_description.push_str(adv);
-        }
-
-        let blocked_banner_detail: Option<String> = if let Some((_, ref msg)) = apply_block {
-            Some(msg.clone())
-        } else if let Some(ref st) = live_state {
+        let blocked_banner_detail: Option<&str> = if let Some((_, msg)) = apply_block {
+            Some(msg.as_str())
+        } else if let Some(st) = live_state {
             if st.status == TweakLiveStatus::Blocked {
-                st.detail.clone()
+                st.detail.as_deref()
             } else {
                 None
             }
@@ -5735,63 +7405,103 @@ impl TweakToolApp {
             None
         };
 
-        a11y::tweak_card_group(ui, ("a11y_tweak_card", def.key), raw_title, |ui| {
-            let max_chars = ((ui.available_width() - 64.0) / 10.0).max(18.0) as usize;
-            let title = if lang == AppLang::Arabic {
-                LocalizedText::shaped_wrapped(def.name_ar, max_chars)
-            } else {
-                LocalizedText::new(wrap_plain_words(def.name_en, max_chars), def.name_en)
-            };
+        let mut selection_toggled: Option<bool> = None;
 
-            let palette = self.palette();
-            // Row 1: Checkbox + Title (full card width to avoid overlap/clipping at narrow widths)
-            ui.horizontal(|ui| {
-                if is_unsupported {
-                    localized_checkbox_with_description(
+        let card_state = if apply_block.is_some()
+            || matches!(
+                live_state.map(|s| s.status),
+                Some(TweakLiveStatus::Blocked | TweakLiveStatus::Error)
+            ) {
+            CardVisualState::Blocked
+        } else if checked {
+            CardVisualState::Queued
+        } else if matches!(live_state.map(|s| s.status), Some(TweakLiveStatus::Active)) {
+            CardVisualState::Active
+        } else {
+            CardVisualState::Idle
+        };
+
+        let badge_bg = |fg| palette.card_badge_fill(card_state, fg);
+
+        a11y::tweak_card_group(
+            ui,
+            ("a11y_tweak_card", def.key),
+            raw_title,
+            &palette,
+            card_state,
+            |ui| {
+                let max_chars = ((ui.available_width() - 64.0) / 11.0).max(16.0) as usize;
+                let title = if lang == AppLang::Arabic {
+                    LocalizedText::shaped_wrapped(def.name_ar, max_chars)
+                } else {
+                    LocalizedText::new(wrap_plain_words(def.name_en, max_chars), def.name_en)
+                };
+
+                let rtl = lang.is_rtl();
+                // Row 1: Checkbox + Title (full card width to avoid overlap/clipping at narrow widths)
+                layout::horizontal_dir(ui, rtl, |ui| {
+                    let build_accessible_description = || {
+                        let mut desc = String::with_capacity(raw_desc.len() + 80);
+                        desc.push_str(live_badge.logical());
+                        if let Some(ref lbl) = queued_label {
+                            desc.push(' ');
+                            desc.push_str(lbl.logical());
+                        }
+                        desc.push(' ');
+                        desc.push_str(risk_label.logical());
+                        if let Some(ref lbl) = restart_label {
+                            desc.push(' ');
+                            desc.push_str(lbl.logical());
+                        }
+                        if let Some(ref lbl) = unsupp_label {
+                            desc.push(' ');
+                            desc.push_str(lbl.logical());
+                        }
+                        desc.push(' ');
+                        desc.push_str(rev_label.logical());
+                        if let Some(ref lbl) = gui_label {
+                            desc.push(' ');
+                            desc.push_str(lbl.logical());
+                        }
+                        desc.push_str(" — ");
+                        desc.push_str(raw_desc);
+                        if let Some(adv) = raw_advisory {
+                            desc.push_str(" — ");
+                            desc.push_str(adv);
+                        }
+                        desc
+                    };
+                    if is_unsupported {
+                        localized_checkbox_with_lazy_description(
+                            ui,
+                            false,
+                            &mut checked,
+                            &title,
+                            build_accessible_description,
+                        );
+                    } else if localized_checkbox_with_lazy_description(
                         ui,
-                        false,
+                        true,
                         &mut checked,
                         &title,
-                        Some(&accessible_description),
-                    );
-                } else if localized_checkbox_with_description(
-                    ui,
-                    true,
-                    &mut checked,
-                    &title,
-                    Some(&accessible_description),
-                )
-                .changed()
-                {
-                    if checked {
-                        self.select_key(def.key);
-                    } else {
-                        self.selected_keys.remove(def.key);
+                        build_accessible_description,
+                    )
+                    .changed()
+                    {
+                        selection_toggled = Some(checked);
                     }
-                }
-            });
+                });
 
-            // Row 2: Indented badge strip + wrapped localized description + optional inline advisory, disabled, & blocked callouts
-            ui.add_space(3.0);
-            let wrap_label = lang != AppLang::Arabic;
-            egui::Frame::none()
-                .inner_margin(egui::Margin {
-                    left: 22.0,
-                    right: 0.0,
-                    top: 0.0,
-                    bottom: 0.0,
-                })
+                // Row 2: Indented badge strip + wrapped localized description + optional inline advisory, disabled, & blocked callouts
+                ui.add_space(3.0);
+                egui::Frame::none()
+                    .inner_margin(layout::start_indent_margin(22.0, rtl))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         ui.spacing_mut().item_spacing.y = 3.0;
 
-                        let live_bg = egui::Color32::from_rgba_unmultiplied(
-                            live_color.r(),
-                            live_color.g(),
-                            live_color.b(),
-                            36,
-                        );
+                        let live_bg = badge_bg(live_color);
                         let live_frame = egui::Frame::none()
                             .fill(live_bg)
                             .rounding(egui::Rounding::same(10.0))
@@ -5801,11 +7511,14 @@ impl TweakToolApp {
                                     rt.small().strong().monospace().color(live_color)
                                 })
                             });
-                        if let Some(ref st) = live_state {
+                        if let Some(st) = live_state {
                             live_frame
                                 .response
                                 .union(live_frame.inner)
                                 .on_hover_ui(|ui| {
+                                    ui.set_max_width(
+                                        ui.available_width().min(ui.spacing().tooltip_width),
+                                    );
                                     let hdr = tr_text_lazy(
                                         lang,
                                         || {
@@ -5828,78 +7541,119 @@ impl TweakToolApp {
                                     localized_strong(ui, &hdr);
                                     if let Some(ref detail) = st.detail {
                                         let d = tr_text(lang, detail, detail);
-                                        localized_label(ui, &d);
+                                        localized_wrapped_label(ui, &d);
                                     }
                                     for entry in &st.entries {
                                         let mark = if entry.matched { "✓" } else { "✗" };
-                                        let cur = entry.current.as_deref().unwrap_or("<missing>");
-                                        let line = format!(
-                                            "{} [{}] {} = {} (target: {})",
-                                            mark, entry.scope, entry.target, cur, entry.expected
+                                        let line = tr_text_lazy(
+                                            lang,
+                                            || {
+                                                let cur = entry
+                                                    .current
+                                                    .as_deref()
+                                                    .unwrap_or("<غير موجود>");
+                                                format!(
+                                                    "{} [{}] {} = {} (المستهدف: {})",
+                                                    mark,
+                                                    entry.scope,
+                                                    entry.target,
+                                                    cur,
+                                                    entry.expected
+                                                )
+                                            },
+                                            || {
+                                                let cur =
+                                                    entry.current.as_deref().unwrap_or("<missing>");
+                                                format!(
+                                                    "{} [{}] {} = {} (target: {})",
+                                                    mark,
+                                                    entry.scope,
+                                                    entry.target,
+                                                    cur,
+                                                    entry.expected
+                                                )
+                                            },
                                         );
                                         let color = if entry.matched {
-                                            egui::Color32::from_rgb(16, 185, 129)
+                                            palette.success_fg
                                         } else {
-                                            egui::Color32::from_rgb(245, 158, 11)
+                                            palette.warning_fg
                                         };
-                                        ui.colored_label(
-                                            color,
-                                            egui::RichText::new(line).monospace().small(),
-                                        );
+                                        localized_label_styled(ui, &line, true, |rt| {
+                                            rt.monospace().small().color(color)
+                                        });
                                     }
                                 });
                         }
 
-                        Self::render_badge_pill(ui, &risk_label, risk_fg, risk_bg);
+                        if checked {
+                            if let Some(ref queued_label) = queued_label {
+                                Self::render_badge_pill(
+                                    ui,
+                                    queued_label,
+                                    palette.info_fg,
+                                    badge_bg(palette.info_fg),
+                                );
+                            } else {
+                                let freshly_queued = tr_text(lang, "[محدد للتطبيق]", "[Queued]");
+                                Self::render_badge_pill(
+                                    ui,
+                                    &freshly_queued,
+                                    palette.info_fg,
+                                    badge_bg(palette.info_fg),
+                                );
+                            }
+                        }
 
-                        if def.requires_restart {
+                        Self::render_badge_pill(ui, &risk_label, risk_fg, badge_bg(risk_fg));
+
+                        if let Some(ref restart_label) = restart_label {
                             Self::render_badge_pill(
                                 ui,
-                                &restart_label,
+                                restart_label,
                                 palette.info_fg,
-                                ThemePalette::tint(palette.info_fg, 36),
+                                badge_bg(palette.info_fg),
                             );
                         }
 
                         let (rev_fg, rev_bg) = if !def.reversible {
                             (
                                 palette.warning_fg,
-                                ThemePalette::tint(palette.warning_fg, 36),
+                                badge_bg(palette.warning_fg),
                             )
                         } else {
                             (
                                 palette.success_fg,
-                                ThemePalette::tint(palette.success_fg, 36),
+                                badge_bg(palette.success_fg),
                             )
                         };
                         Self::render_badge_pill(ui, &rev_label, rev_fg, rev_bg);
 
-                        if def.gui_only {
+                        if let Some(ref gui_label) = gui_label {
                             Self::render_badge_pill(
                                 ui,
-                                &gui_label,
+                                gui_label,
                                 palette.info_fg,
-                                ThemePalette::tint(palette.info_fg, 36),
+                                badge_bg(palette.info_fg),
                             );
                         }
 
-                        if is_unsupported {
+                        if let Some(ref unsupp_label) = unsupp_label {
                             Self::render_badge_pill(
                                 ui,
-                                &unsupp_label,
+                                unsupp_label,
                                 palette.danger_fg,
-                                ThemePalette::tint(palette.danger_fg, 40),
+                                badge_bg(palette.danger_fg),
                             );
                         }
                     });
 
                     ui.add_space(3.0);
-                    let desc_max_chars = ((ui.available_width() - 32.0) / 10.0).max(18.0) as usize;
-                    let desc_text =
-                        self.tr_wrapped(def.description_ar, def.description_en, desc_max_chars);
-                    localized_label_styled(ui, &desc_text, wrap_label, |rt| {
-                        rt.color(palette.text_muted)
-                    });
+                    localized_wrapped_label_styled(
+                        ui,
+                        raw_text(self.lang, def.description_ar, def.description_en),
+                        |rt| rt.color(palette.text_muted),
+                    );
 
                     if is_unsupported {
                         ui.add_space(4.0);
@@ -5912,60 +7666,54 @@ impl TweakToolApp {
                         );
                     }
 
-                    if let (Some(adv_ar), Some(adv_en)) = (def.advisory_ar, def.advisory_en) {
-                        ui.add_space(5.0);
-                        let adv_ar_prefixed = format!("⚠ {}", adv_ar);
-                        let adv_en_prefixed = format!("⚠ {}", adv_en);
-                        egui::Frame::none()
-                            .fill(ThemePalette::tint(palette.warning_fg, 28))
-                            .stroke(egui::Stroke::new(
-                                1.0,
-                                ThemePalette::tint(palette.warning_fg, 96),
-                            ))
-                            .rounding(egui::Rounding::same(6.0))
-                            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-                            .show(ui, |ui| {
-                                let adv_max_chars =
-                                    ((ui.available_width() - 28.0) / 10.0).max(16.0) as usize;
-                                let adv_text = self.tr_wrapped(
-                                    &adv_ar_prefixed,
-                                    &adv_en_prefixed,
-                                    adv_max_chars,
-                                );
-                                localized_label_styled(ui, &adv_text, wrap_label, |rt| {
-                                    rt.small().color(palette.warning_fg)
+                    if def.advisory_ar.is_some() && def.advisory_en.is_some() {
+                        if let Some(adv) = raw_advisory {
+                            ui.add_space(5.0);
+                            let adv_prefixed = format!("⚠ {}", adv);
+                            egui::Frame::none()
+                                .fill(ThemePalette::tint(palette.warning_fg, 28))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    ThemePalette::tint(palette.warning_fg, 96),
+                                ))
+                                .rounding(egui::Rounding::same(6.0))
+                                .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                .show(ui, |ui| {
+                                    localized_wrapped_label_styled(ui, &adv_prefixed, |rt| {
+                                        rt.small().color(palette.warning_fg)
+                                    });
                                 });
-                            });
+                        }
                     }
 
                     if let Some(detail) = blocked_banner_detail {
                         ui.add_space(5.0);
                         egui::Frame::none()
-                            .fill(egui::Color32::from_rgba_unmultiplied(147, 0, 10, 64))
+                            .fill(palette.danger_fill)
                             .stroke(egui::Stroke::new(
                                 1.0,
-                                egui::Color32::from_rgba_unmultiplied(239, 68, 68, 110),
+                                ThemePalette::tint(palette.danger_border, 120),
                             ))
                             .rounding(egui::Rounding::same(4.0))
                             .inner_margin(egui::Margin::symmetric(8.0, 4.0))
                             .show(ui, |ui| {
-                                let alert_max =
-                                    ((ui.available_width() - 16.0) / 7.5).max(32.0) as usize;
-                                let alert_text = tr_text_wrapped(
-                                    lang,
-                                    &format!("⚠ {}", detail),
-                                    &format!("⚠ {}", detail),
-                                    alert_max,
-                                );
-                                localized_label_styled(ui, &alert_text, wrap_label, |rt| {
-                                    rt.small()
-                                        .monospace()
-                                        .color(egui::Color32::from_rgb(255, 180, 171))
+                                let alert_text = format!("⚠ {}", detail);
+                                localized_wrapped_label_styled(ui, &alert_text, |rt| {
+                                    rt.small().monospace().color(palette.danger_fg)
                                 });
                             });
                     }
                 });
-        });
+            },
+        );
+
+        if let Some(new_checked) = selection_toggled {
+            if new_checked {
+                self.select_key(def.key);
+            } else {
+                self.selected_keys.remove(def.key);
+            }
+        }
 
         ui.add_space(5.0);
     }
@@ -5977,7 +7725,7 @@ impl TweakToolApp {
 
         let lang = self.lang;
         let palette = self.palette();
-        let can_mutate = self.is_admin && !self.is_busy;
+        let can_mutate = self.is_admin && !self.is_busy && !self.daemon_stopping;
         let can_refresh = !self.is_busy && !self.snapshots_loading;
         let snapshots_loading = self.snapshots_loading;
         let is_loaded = self.snapshots.is_some();
@@ -5989,21 +7737,19 @@ impl TweakToolApp {
         let mut newly_selected_path: Option<std::path::PathBuf> = None;
 
         // Top Header: Title, Subtitle, Refresh & Restore Point actions
-        let max_chars = ((ui.available_width() - 24.0) / 8.5).max(24.0) as usize;
-        let heading = tr_text(
+        let heading = raw_text(
             lang,
             "💾 نظام اللقطات والاسترجاع الآمن (Snapshots & Rollback)",
             "💾 Safe Snapshots & System Rollback",
         );
-        let subtitle = tr_text_wrapped(
+        let subtitle = raw_text(
             lang,
             "استعرض اللقطات المحفوظة للسجل والخدمات، أو استرجع تعديلات محددة بشكل انتقائي.",
             "Inspect recorded registry & service states, or selectively roll back applied tweaks.",
-            max_chars,
         );
 
-        localized_heading(ui, &heading);
-        localized_label_styled(ui, &subtitle, true, |rt| rt.color(palette.text_muted));
+        localized_wrapped_label_styled(ui, heading, |rt| rt.heading());
+        localized_wrapped_label_styled(ui, subtitle, |rt| rt.color(palette.text_muted));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             let refresh_btn = tr_text(lang, "🔄 تحديث", "🔄 Refresh");
@@ -6031,17 +7777,18 @@ impl TweakToolApp {
 
         ui.add_space(10.0);
 
-        let snaps: Vec<SnapshotSummary> = self.snapshots.clone().unwrap_or_default();
-        let selected_path = self.selected_snapshot_path.clone();
-        let selected_snap = selected_path
-            .as_ref()
-            .and_then(|p| snaps.iter().find(|s| &s.path == p))
-            .or_else(|| snaps.first());
+        {
+            let snaps: &[SnapshotSummary] = self.snapshots.as_deref().unwrap_or(&[]);
+            let selected_path = self.selected_snapshot_path.as_deref();
+            let selected_snap = selected_path
+                .and_then(|p| snaps.iter().find(|s| s.path.as_path() == p))
+                .or_else(|| snaps.first());
+            let last_snapshot = self.last_snapshot.as_deref();
+            let snapshot_checked_keys = &mut self.snapshot_checked_keys;
 
-        let render_left_pane =
-            |ui: &mut egui::Ui, newly_selected_path: &mut Option<std::path::PathBuf>| {
-                panel_card_frame(ui, &palette).show(ui, |ui| {
-                    let left_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
+            let render_left_pane =
+                |ui: &mut egui::Ui, newly_selected_path: &mut Option<std::path::PathBuf>| {
+                    panel_card_frame(ui, &palette).show(ui, |ui| {
                     let count = snaps.len();
                     let list_title = tr_text_lazy(
                         lang,
@@ -6064,27 +7811,25 @@ impl TweakToolApp {
                     if !is_loaded && snapshots_loading {
                         ui.horizontal_wrapped(|ui| {
                             ui.spinner();
-                            let loading_txt = tr_text_wrapped(
+                            let loading_txt = raw_text(
                                 lang,
                                 "جارٍ قراءة اللقطات المحفوظة...",
                                 "Loading saved snapshots...",
-                                left_max_chars.saturating_sub(4).max(16),
                             );
-                            localized_label_styled(ui, &loading_txt, true, |rt| {
+                            localized_wrapped_label_styled(ui, loading_txt, |rt| {
                                 rt.color(palette.text_muted)
                             });
                         });
                     } else if snaps.is_empty() {
-                        let empty_txt = tr_text_wrapped(
+                        let empty_txt = raw_text(
                             lang,
                             "لا توجد لقطات محفوظة على القرص بعد. قم بتطبيق أي تعديل لإنشاء لقطة استرجاع تلقائية.",
                             "No saved snapshots found on disk yet. Apply tweaks to create an automatic rollback snapshot.",
-                            left_max_chars,
                         );
-                        localized_label_styled(ui, &empty_txt, true, |rt| {
+                        localized_wrapped_label_styled(ui, empty_txt, |rt| {
                             rt.color(palette.text_muted)
                         });
-                        if let Some(last) = self.last_snapshot.as_deref() {
+                        if let Some(last) = last_snapshot {
                             ui.add_space(6.0);
                             ui.add(
                                 egui::Label::new(
@@ -6173,11 +7918,14 @@ impl TweakToolApp {
                                                 };
 
                                                 ui.horizontal_wrapped(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(&ts)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(palette.text_muted),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&ts)
+                                                                .monospace()
+                                                                .small()
+                                                                .color(palette.text_muted),
+                                                        )
+                                                        .extend(),
                                                     );
                                                     ui.add_space(6.0);
                                                     localized_label_styled(
@@ -6199,28 +7947,32 @@ impl TweakToolApp {
                             });
                     }
                 });
-            };
+                };
 
-        let render_right_pane = |ui: &mut egui::Ui,
-                                 checked_keys: &mut HashSet<String>,
-                                 restore_snapshot_action: &mut Option<(
-            std::path::PathBuf,
-            String,
-            Vec<String>,
-        )>,
-                                 restore_all_clicked: &mut bool| {
-            panel_card_frame(ui, &palette).show(ui, |ui| {
-                let right_max_chars = ((ui.available_width() - 24.0) / 8.5).max(18.0) as usize;
+            let render_right_pane =
+                |ui: &mut egui::Ui,
+                 checked_keys: &mut HashSet<String>,
+                 restore_snapshot_action: &mut Option<(
+                    std::path::PathBuf,
+                    String,
+                    Vec<String>,
+                )>,
+                 restore_all_clicked: &mut bool| {
+                    panel_card_frame(ui, &palette).show(ui, |ui| {
                 if let Some(snap) = selected_snap {
                     let (badge_text, badge_color) = snapshot_status_badge(lang, snap, &palette);
 
                     // Detail Header
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(&snap.filename)
-                                .monospace()
-                                .strong()
-                                .color(palette.info_fg),
+                    let rtl = lang.is_rtl();
+                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&snap.filename)
+                                    .monospace()
+                                    .strong()
+                                    .color(palette.info_fg),
+                            )
+                            .extend(),
                         );
                         ui.add_space(6.0);
                         if snap.is_corrupt() {
@@ -6236,13 +7988,12 @@ impl TweakToolApp {
                         }
                     });
                     if snap.is_corrupt() {
-                        let corrupt_sub = tr_text_wrapped(
+                        let corrupt_sub = raw_text(
                             lang,
                             "تعذر تحليل ملف اللقطة — يمكنك استرجاع اللقطات السليمة الأخرى.",
                             "Snapshot file could not be parsed — other valid snapshots remain restorable.",
-                            right_max_chars,
                         );
-                        localized_label_styled(ui, &corrupt_sub, true, |rt| {
+                        localized_wrapped_label_styled(ui, corrupt_sub, |rt| {
                             rt.small().color(palette.danger_fg)
                         });
                     } else {
@@ -6252,18 +8003,19 @@ impl TweakToolApp {
                             .unwrap_or_else(|| "v?".to_string());
                         let active_n = snap.pending_keys.len();
                         let restored_n = snap.restored_keys.len();
-                        let meta_ar = format!(
-                            "مخطط {} · {} نشط · {} مسترجع",
-                            ver_str, active_n, restored_n
+                        let meta = match lang {
+                            AppLang::Arabic => format!(
+                                "مخطط {} · {} نشط · {} مسترجع", ver_str, active_n, restored_n
+                            ),
+                            AppLang::English => format!(
+                                "Schema {} · {} Active · {} Restored", ver_str, active_n, restored_n
+                            ),
+                        };
+                        localized_wrapped_label_styled(
+                            ui,
+                            &meta,
+                            |rt| rt.small().color(palette.text_muted),
                         );
-                        let meta_en = format!(
-                            "Schema {} · {} Active · {} Restored",
-                            ver_str, active_n, restored_n
-                        );
-                        let meta = tr_text_wrapped(lang, &meta_ar, &meta_en, right_max_chars);
-                        localized_label_styled(ui, &meta, true, |rt| {
-                            rt.small().color(palette.text_muted)
-                        });
                     }
 
                     ui.add_space(6.0);
@@ -6303,27 +8055,35 @@ impl TweakToolApp {
                                     palette.warning_fg.gamma_multiply(0.5),
                                 ))
                                 .show(ui, |ui| {
-                                    let legacy_notice = tr_text_wrapped(
+                                    let legacy_notice = raw_text(
                                         lang,
                                         "لقطة قديمة (Schema v2): الاسترجاع الانتقائي غير مدعوم لهذا الإصدار. استخدم زر «استرجاع اللقطة بالكامل».",
                                         "Legacy Schema v2 snapshot: selective tweak rollback is disabled. Use Restore Full Snapshot instead.",
-                                        right_max_chars.saturating_sub(4).max(18),
                                     );
-                                    localized_label_styled(ui, &legacy_notice, true, |rt| {
+                                    localized_wrapped_label_styled(ui, legacy_notice, |rt| {
                                         rt.small().color(palette.warning_fg)
                                     });
                                 });
                             ui.add_space(6.0);
                         }
 
-                        if snap.options.is_empty() {
-                            let no_opts = tr_text_wrapped(
+                        if snap.has_pending_ownerless {
+                            let ownerless_notice = raw_text(
+                                lang,
+                                "تحتوي هذه اللقطة على تغييرات لا تُستعاد إلا باسترجاعها بالكامل.",
+                                "This snapshot contains changes that can only be restored together.",
+                            );
+                            localized_wrapped_label_styled(ui, ownerless_notice, |rt| {
+                                rt.color(palette.text_muted)
+                            });
+                        }
+                        if snap.options.is_empty() && !snap.has_pending_ownerless {
+                            let no_opts = raw_text(
                                 lang,
                                 "لا توجد تعديلات مسجلة داخل هذه اللقطة.",
                                 "No tweak options recorded in this snapshot.",
-                                right_max_chars,
                             );
-                            localized_label_styled(ui, &no_opts, true, |rt| {
+                            localized_wrapped_label_styled(ui, no_opts, |rt| {
                                 rt.color(palette.text_muted)
                             });
                         } else {
@@ -6359,7 +8119,7 @@ impl TweakToolApp {
                                             is_active && checked_keys.contains(key);
 
                                         ui.push_id((idx, key.as_str()), |ui| {
-                                            ui.horizontal_wrapped(|ui| {
+                                            layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                                                 let resp = localized_checkbox_enabled(
                                                     ui,
                                                     checkbox_enabled,
@@ -6404,21 +8164,13 @@ impl TweakToolApp {
                     ui.add_space(8.0);
 
                     // Footer Actions
-                    let checked_in_snap: Vec<String> = snap
-                        .pending_keys
-                        .iter()
-                        .filter(|k| checked_keys.contains(*k))
-                        .cloned()
-                        .collect();
-                    let checked_count = checked_in_snap.len();
+                    let checked_count =
+                        snap.pending_keys.iter().filter(|k| checked_keys.contains(*k)).count();
                     let can_restore_selected =
                         can_mutate && snap.supports_selective_restore() && checked_count > 0;
-                    let can_restore_full = can_mutate
-                        && !snap.is_corrupt()
-                        && (!snap.pending_keys.is_empty()
-                            || (snap.version == Some(2) && snap.status != "Restored"));
+                    let can_restore_full = can_mutate && snap.can_restore_full();
 
-                    ui.horizontal_wrapped(|ui| {
+                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         let restore_sel_text = tr_text_lazy(
                             lang,
                             || format!("استرجاع التعديلات المحددة ({})", checked_count),
@@ -6435,7 +8187,9 @@ impl TweakToolApp {
                             *restore_snapshot_action = Some((
                                 snap.path.clone(),
                                 snap.filename.clone(),
-                                checked_in_snap,
+                                snap.pending_keys
+                                    .iter().filter(|k| checked_keys.contains(*k))
+                                    .cloned().collect(),
                             ));
                         }
 
@@ -6471,13 +8225,12 @@ impl TweakToolApp {
                         }
                     });
                 } else {
-                    let placeholder = tr_text_wrapped(
+                    let placeholder = raw_text(
                         lang,
                         "اختر لقطة من القائمة لعرض تفاصيل التعديلات واسترجاعها بشكل انتقائي.",
                         "Select a saved snapshot from the timeline to inspect tweaks and perform selective rollback.",
-                        right_max_chars,
                     );
-                    localized_label_styled(ui, &placeholder, true, |rt| {
+                    localized_wrapped_label_styled(ui, placeholder, |rt| {
                         rt.color(palette.text_muted)
                     });
                     ui.add_space(12.0);
@@ -6493,43 +8246,40 @@ impl TweakToolApp {
                     }
                 }
             });
-        };
+                };
 
-        let avail_w = ui.available_width();
-        if avail_w >= 680.0 {
-            let left_w = (avail_w * 0.38).clamp(240.0, 380.0);
-            let right_w = (avail_w - left_w - 12.0).max(260.0);
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(left_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
+            let avail_w = ui.available_width();
+            if avail_w >= 680.0 {
+                let left_w = (avail_w * 0.38).clamp(240.0, 380.0);
+                let right_w = (avail_w - left_w - 12.0).max(260.0);
+                layout::master_detail_panes(
+                    ui,
+                    lang.is_rtl(),
+                    left_w,
+                    right_w,
+                    8.0,
                     |ui| {
                         render_left_pane(ui, &mut newly_selected_path);
                     },
-                );
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(right_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         render_right_pane(
                             ui,
-                            &mut self.snapshot_checked_keys,
+                            snapshot_checked_keys,
                             &mut restore_snapshot_action,
                             &mut restore_all_clicked,
                         );
                     },
                 );
-            });
-        } else {
-            render_left_pane(ui, &mut newly_selected_path);
-            ui.add_space(10.0);
-            render_right_pane(
-                ui,
-                &mut self.snapshot_checked_keys,
-                &mut restore_snapshot_action,
-                &mut restore_all_clicked,
-            );
+            } else {
+                render_left_pane(ui, &mut newly_selected_path);
+                ui.add_space(10.0);
+                render_right_pane(
+                    ui,
+                    snapshot_checked_keys,
+                    &mut restore_snapshot_action,
+                    &mut restore_all_clicked,
+                );
+            }
         }
 
         if let Some(path) = newly_selected_path {
@@ -6572,12 +8322,17 @@ impl TweakToolApp {
             let disabled_count = total.saturating_sub(enabled_count);
 
             panel_card_frame(ui, &palette).show(ui, |ui| {
-                let title = tr_text(
+                let startup_title_max = ((ui.available_width() - 20.0) / 10.5).max(18.0) as usize;
+                let title = tr_text_wrapped(
                     lang,
                     "🚀 إدارة برامج بدء التشغيل (Startup Programs)",
                     "🚀 Startup Programs & Auto-Run Management",
+                    startup_title_max,
                 );
-                localized_label_styled(ui, &title, false, |rt| rt.strong().size(16.0));
+                localized_label_styled(ui, &title, true, |rt| {
+                    rt.strong()
+                        .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
+                });
                 ui.add_space(4.0);
 
                 let summary = tr_text_lazy(
@@ -6673,6 +8428,7 @@ impl TweakToolApp {
                     );
                     localized_label(ui, &empty_text);
                 } else {
+                    let startup_row_max = ((ui.available_width() - 28.0) / 10.0).max(18.0) as usize;
                     egui::ScrollArea::vertical()
                         .max_height(250.0)
                         .show(ui, |ui| {
@@ -6687,7 +8443,7 @@ impl TweakToolApp {
                                 let row_text =
                                     format!("{}  {} ({})", status_badge, prog.name, prog.location);
                                 let row_label = if lang == AppLang::Arabic {
-                                    LocalizedText::shaped(row_text)
+                                    LocalizedText::shaped_wrapped(row_text, startup_row_max)
                                 } else {
                                     LocalizedText::plain(row_text)
                                 };
@@ -6742,11 +8498,16 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-            let title = self.tr_fmt(
+            let apps_title_max = ((ui.available_width() - 20.0) / 10.5).max(18.0) as usize;
+            let title = self.tr_wrapped(
                 "📦 إدارة وتثبيت حزم التطبيقات والمكتبات البرمجية",
                 "📦 Application & Runtime Management",
+                apps_title_max,
             );
-            localized_label_styled(ui, &title, false, |rt| rt.strong().size(16.0));
+            localized_label_styled(ui, &title, true, |rt| {
+                rt.strong()
+                    .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
+            });
             ui.add_space(4.0);
 
             let (winget_status, winget_color) = match self.winget_available {
@@ -6778,11 +8539,16 @@ impl TweakToolApp {
             ui.add_space(8.0);
 
             // Section 1: Runtimes
-            let runtimes_header = self.tr_fmt(
+            let apps_hdr_max = ((ui.available_width() - 20.0) / 10.0).max(18.0) as usize;
+            let runtimes_header = tr_text_wrapped(
+                self.lang,
                 "🧱 حزم التشغيل الأساسية (Essential Runtimes):",
                 "🧱 Essential Runtimes:",
+                apps_hdr_max,
             );
-            localized_label_styled(ui, &runtimes_header, false, |rt| rt.heading().size(14.0));
+            localized_label_styled(ui, &runtimes_header, true, |rt| {
+                rt.strong().text_style(named_text_style(TEXT_STYLE_SECTION))
+            });
             ui.add_space(4.0);
 
             ui.horizontal_wrapped(|ui| {
@@ -6806,11 +8572,15 @@ impl TweakToolApp {
             ui.add_space(12.0);
 
             // Section 2: Popular WinGet Apps Checklist
-            let apps_header = self.tr_fmt(
+            let apps_header = tr_text_wrapped(
+                self.lang,
                 "📥 حزم وتطبيقات ويندوز الشائعة (WinGet):",
                 "📥 Popular Applications (WinGet):",
+                apps_hdr_max,
             );
-            localized_label_styled(ui, &apps_header, false, |rt| rt.heading().size(14.0));
+            localized_label_styled(ui, &apps_header, true, |rt| {
+                rt.strong().text_style(named_text_style(TEXT_STYLE_SECTION))
+            });
             ui.add_space(4.0);
 
             let available_apps = [
@@ -6856,12 +8626,12 @@ impl TweakToolApp {
                 ),
             ];
 
+            let app_row_max_chars = ((ui.available_width() - 48.0) / 11.0).max(16.0) as usize;
             for (app_id, desc_ar, desc_en) in &available_apps {
                 let mut selected = self.apps_selected.contains(*app_id);
-                let label = self.tr_lazy(
-                    || format!("{} - {}", app_id, desc_ar),
-                    || format!("{} - {}", app_id, desc_en),
-                );
+                let ar_line = format!("{} - {}", app_id, desc_ar);
+                let en_line = format!("{} - {}", app_id, desc_en);
+                let label = tr_text_wrapped(self.lang, &ar_line, &en_line, app_row_max_chars);
                 if localized_checkbox(ui, &mut selected, &label).changed() {
                     if selected {
                         self.apps_selected.insert((*app_id).to_string());
@@ -6976,20 +8746,23 @@ impl TweakToolApp {
         let palette = self.palette();
 
         panel_card_frame(ui, &palette).show(ui, |ui| {
-                let title = self.tr_fmt(
+                let repair_title_max = ((ui.available_width() - 20.0) / 10.5).max(18.0) as usize;
+                let title = self.tr_wrapped(
                     "🔧 أدوات الصيانة وإصلاح مشاكل النظام (System Repair)",
                     "🔧 System Repair & Maintenance Tools",
+                    repair_title_max,
                 );
-                localized_label_styled(ui, &title, false, |rt| rt.strong().size(16.0));
+                localized_label_styled(ui, &title, true, |rt| {
+                    rt.strong().text_style(named_text_style(TEXT_STYLE_SUBTITLE))
+                });
                 ui.add_space(4.0);
 
-                let outer_max_chars = ((ui.available_width() - 16.0) / 8.5).max(30.0) as usize;
-                let desc = self.tr_wrapped(
+                let desc = raw_text(
+                    self.lang,
                     "أدوات إصلاح سريعة وشاملة للمكونات الحيوية في ويندوز مع التحقق الدقيق واستعادة الخدمات عند أي تعثر.",
                     "Quick and safe repair operations for vital Windows subsystems with service state preservation.",
-                    outer_max_chars,
                 );
-                localized_label_styled(ui, &desc, true, |rt| rt.color(palette.text_muted));
+                localized_wrapped_label_styled(ui, desc, |rt| rt.color(palette.text_muted));
                 ui.add_space(10.0);
 
                 let repair_actions = [
@@ -7041,12 +8814,11 @@ impl TweakToolApp {
                             clicked_action = Some(action_id);
                         }
                         ui.add_space(2.0);
-                        let inner_max_chars =
-                            ((ui.available_width() - 12.0) / 8.5).max(28.0) as usize;
-                        let desc_text = self.tr_wrapped(desc_ar, desc_en, inner_max_chars);
-                        localized_label_styled(ui, &desc_text, true, |rt| {
-                            rt.small().color(palette.text_muted)
-                        });
+                        localized_wrapped_label_styled(
+                            ui,
+                            raw_text(self.lang, desc_ar, desc_en),
+                            |rt| rt.small().color(palette.text_muted),
+                        );
                     });
                     ui.add_space(4.0);
                 }
@@ -7162,11 +8934,117 @@ fn wrap_plain_words(text: &str, max_chars: usize) -> String {
     lines.join("\n")
 }
 
+const PRIMARY_FONT_CANDIDATES: &[(&str, &str)] = &[
+    ("segoe_ui", "segoeui.ttf"),
+    ("arial", "arial.ttf"),
+    ("tahoma", "tahoma.ttf"),
+];
+
+const MONOSPACE_FONT_CANDIDATES: &[(&str, &str)] = &[
+    ("consolas", "consola.ttf"),
+    ("lucida_console", "lucon.ttf"),
+    ("courier_new", "cour.ttf"),
+];
+
+/// Loads a single primary Windows proportional font from `fonts_dir` into an
+/// empty `FontDefinitions`, assigning it to both `Proportional` and `Monospace`
+/// so Arabic and English text render cleanly on frame zero without bundled defaults.
+fn load_primary_windows_fonts(fonts_dir: &std::path::Path) -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::empty();
+
+    for &(font_name, file_name) in PRIMARY_FONT_CANDIDATES {
+        if let Ok(font_bytes) = std::fs::read(fonts_dir.join(file_name)) {
+            fonts
+                .font_data
+                .insert(font_name.to_owned(), egui::FontData::from_owned(font_bytes));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push(font_name.to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push(font_name.to_owned());
+            return fonts;
+        }
+    }
+
+    egui::FontDefinitions::default()
+}
+
+/// Loads secondary Windows symbol, emoji, and monospace fonts from `fonts_dir`
+/// and merges them into `fonts` while preserving primary fallback entries.
+/// Returns `true` if at least one secondary font was loaded.
+fn merge_secondary_windows_fonts(
+    fonts: &mut egui::FontDefinitions,
+    fonts_dir: &std::path::Path,
+) -> bool {
+    let mut loaded_any = false;
+
+    // Load Segoe UI Symbol as fallback for system symbols and icons
+    if let Ok(font_bytes) = std::fs::read(fonts_dir.join("seguisym.ttf")) {
+        fonts.font_data.insert(
+            "segoe_symbol".to_owned(),
+            egui::FontData::from_owned(font_bytes),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push("segoe_symbol".to_owned());
+        loaded_any = true;
+    }
+
+    // Load Segoe UI Emoji as fallback for emoji rendering
+    if let Ok(font_bytes) = std::fs::read(fonts_dir.join("seguiemj.ttf")) {
+        fonts.font_data.insert(
+            "segoe_emoji".to_owned(),
+            egui::FontData::from_owned(font_bytes),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push("segoe_emoji".to_owned());
+        loaded_any = true;
+    }
+
+    // Load Consolas (or fallback monospace font) ahead of the primary fallback
+    for &(font_name, file_name) in MONOSPACE_FONT_CANDIDATES {
+        if let Ok(font_bytes) = std::fs::read(fonts_dir.join(file_name)) {
+            fonts
+                .font_data
+                .insert(font_name.to_owned(), egui::FontData::from_owned(font_bytes));
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .insert(0, font_name.to_owned());
+            loaded_any = true;
+            break;
+        }
+    }
+
+    loaded_any
+}
+
+/// Installs the post-startup production font set before headless timing.
+#[doc(hidden)]
+pub fn install_steady_state_windows_fonts(ctx: &egui::Context) {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let fonts_dir = std::path::PathBuf::from(sys_root).join("Fonts");
+    let mut fonts = load_primary_windows_fonts(&fonts_dir);
+    merge_secondary_windows_fonts(&mut fonts, &fonts_dir);
+    ctx.set_fonts(fonts);
+}
+
 pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1040.0, 720.0])
-            .with_min_inner_size([800.0, 520.0])
+            .with_inner_size(DEFAULT_WINDOW_INNER_SIZE)
+            .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
             .with_title("Windows 10 & 11 Tweak Tool (Rust Native)"),
         ..Default::default()
     };
@@ -7175,67 +9053,29 @@ pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
         "Windows 10 & 11 Tweak Tool",
         native_options,
         Box::new(|cc| {
-            let mut fonts = egui::FontDefinitions::default();
-
             let sys_root =
                 std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
             let fonts_dir = std::path::PathBuf::from(sys_root).join("Fonts");
 
-            // Load Segoe UI as primary font for native Windows look & Arabic glyphs
-            if let Ok(font_bytes) = std::fs::read(fonts_dir.join("segoeui.ttf")) {
-                fonts.font_data.insert(
-                    "segoe_ui".to_owned(),
-                    egui::FontData::from_owned(font_bytes),
-                );
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Proportional)
-                    .or_default()
-                    .insert(0, "segoe_ui".to_owned());
-            }
+            // Load only the primary Windows font synchronously before frame zero
+            let primary_fonts = load_primary_windows_fonts(&fonts_dir);
+            cc.egui_ctx.set_fonts(primary_fonts.clone());
 
-            // Load Segoe UI Symbol as fallback for system symbols and icons
-            if let Ok(font_bytes) = std::fs::read(fonts_dir.join("seguisym.ttf")) {
-                fonts.font_data.insert(
-                    "segoe_symbol".to_owned(),
-                    egui::FontData::from_owned(font_bytes),
-                );
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Proportional)
-                    .or_default()
-                    .push("segoe_symbol".to_owned());
-            }
+            // Load secondary symbol, emoji, and monospace fonts off the UI thread
+            let font_ctx = cc.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("win-tweak-init-fonts".to_string())
+                .spawn(move || {
+                    let mut merged_fonts = primary_fonts;
+                    if merge_secondary_windows_fonts(&mut merged_fonts, &fonts_dir) {
+                        font_ctx.set_fonts(merged_fonts);
+                        font_ctx.request_repaint();
+                    }
+                });
 
-            // Load Segoe UI Emoji as fallback for emoji rendering
-            if let Ok(font_bytes) = std::fs::read(fonts_dir.join("seguiemj.ttf")) {
-                fonts.font_data.insert(
-                    "segoe_emoji".to_owned(),
-                    egui::FontData::from_owned(font_bytes),
-                );
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Proportional)
-                    .or_default()
-                    .push("segoe_emoji".to_owned());
-            }
-
-            // Load Consolas for Monospace
-            if let Ok(font_bytes) = std::fs::read(fonts_dir.join("consola.ttf")) {
-                fonts.font_data.insert(
-                    "consolas".to_owned(),
-                    egui::FontData::from_owned(font_bytes),
-                );
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Monospace)
-                    .or_default()
-                    .insert(0, "consolas".to_owned());
-            }
-
-            cc.egui_ctx.set_fonts(fonts);
-            let mut app = TweakToolApp::default();
+            let mut app = TweakToolApp::new(Some(cc.egui_ctx.clone()));
             app.set_lang(load_lang_pref());
+            app.theme = load_theme_pref();
             if restore_session {
                 app.restore_relaunch_session();
             }
@@ -7245,48 +9085,102 @@ pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
     )
 }
 
-/// Aligns left content and right-side interactive controls on a single row while
-/// submitting all widgets strictly left-to-right (WCAG 2.2 SC 2.4.3 / Technique G59).
+/// Aligns primary content and trailing controls on a single row in the requested
+/// reading direction, preserving LTR focus order in English and RTL focus order in Arabic.
+#[cfg(test)]
 fn split_header_row(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
     add_left: impl FnOnce(&mut egui::Ui),
     add_right: impl FnOnce(&mut egui::Ui),
 ) {
-    let width_id = ui
-        .make_persistent_id(id_salt)
-        .with("split_header_row_right_w");
-    let prev_right_width: Option<f32> = ui.ctx().data(|d| d.get_temp(width_id));
-
-    ui.horizontal(|ui| {
-        add_left(ui);
-
-        if let Some(right_w) = prev_right_width {
-            let gap = (ui.available_width() - right_w).max(0.0);
-            if gap > 0.0 {
-                ui.add_space(gap);
-            }
-        }
-
-        let right_resp = ui.horizontal(|ui| {
-            add_right(ui);
-        });
-        let measured_w = right_resp.response.rect.width();
-        if prev_right_width.is_none() {
-            ui.ctx().data_mut(|d| d.insert_temp(width_id, measured_w));
-            ui.ctx()
-                .request_discard("split_header_row initial measurement");
-        } else if prev_right_width.is_some_and(|prev| (prev - measured_w).abs() > 0.5) {
-            ui.ctx().data_mut(|d| d.insert_temp(width_id, measured_w));
-            ui.ctx().request_repaint();
-        }
-    });
+    layout::split_header_row(ui, id_salt, false, add_left, add_right);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use eframe::App;
+
+    #[test]
+    fn format_snapshot_timestamp_handles_valid_and_invalid_inputs() {
+        // Valid RFC3339 / ISO-8601 timestamps
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:30:00Z")),
+            "2026-04-12 14:30 UTC"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:30:45.123456Z")),
+            "2026-04-12 14:30 UTC"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:30")),
+            "2026-04-12 14:30 UTC"
+        );
+
+        // None and empty strings
+        assert_eq!(format_snapshot_timestamp(None), "--");
+        assert_eq!(format_snapshot_timestamp(Some("")), "--");
+
+        // Short strings
+        assert_eq!(format_snapshot_timestamp(Some("2026-04-12")), "2026-04-12");
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:3")),
+            "2026-04-12T14:3"
+        );
+
+        // Malformed ASCII strings (missing ':', non-digits, wrong separators)
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14-30:00Z")),
+            "2026-04-12T14-30:00Z"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("abcd-ef-ghTij:klZ")),
+            "abcd-ef-ghTij:klZ"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026/04/12T14:30:00Z")),
+            "2026/04/12T14:30:00Z"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12 14:30:00Z")),
+            "2026-04-12 14:30:00Z"
+        );
+    }
+
+    #[test]
+    fn format_snapshot_timestamp_handles_multibyte_utf8_without_panicking() {
+        // Arabic-Indic digits after 'T' where byte 16 lands inside a multi-byte char
+        let arabic_mid_char = "2026-04-12T١٢٣";
+        assert!(!arabic_mid_char.is_char_boundary(16));
+        assert_eq!(
+            format_snapshot_timestamp(Some(arabic_mid_char)),
+            arabic_mid_char
+        );
+
+        let arabic_mixed = "2026-04-12T1١:٣٠";
+        assert!(!arabic_mixed.is_char_boundary(16));
+        assert_eq!(format_snapshot_timestamp(Some(arabic_mixed)), arabic_mixed);
+
+        // Arabic-Indic digits after 'T' where byte 16 happens to be a char boundary
+        let arabic_boundary = "2026-04-12T١٤:٣٠Z";
+        assert_eq!(
+            format_snapshot_timestamp(Some(arabic_boundary)),
+            arabic_boundary
+        );
+
+        // Multi-byte emoji after 'T' where byte 16 lands inside a 4-byte char
+        let emoji_mid_char = "2026-04-12T😀😀";
+        assert!(!emoji_mid_char.is_char_boundary(16));
+        assert_eq!(
+            format_snapshot_timestamp(Some(emoji_mid_char)),
+            emoji_mid_char
+        );
+
+        // Multi-byte UTF-8 in date slots where '-', '-', 'T' still align with offsets 4, 7, 10
+        let arabic_date = "٢٢-04-12T14:30Z";
+        assert_eq!(format_snapshot_timestamp(Some(arabic_date)), arabic_date);
+    }
 
     #[test]
     fn lang_pref_parses_saved_codes_only() {
@@ -7315,8 +9209,10 @@ mod tests {
         while (app.is_busy
             || app.anticheat_probing
             || app.live_state_probing
+            || app.pending_live_state_probe.is_some()
             || app.startup_loading
             || app.snapshots_loading
+            || app.pending_snapshots_load.is_some()
             || app.daemon_stopping)
             && start.elapsed() < timeout
         {
@@ -7509,6 +9405,99 @@ mod tests {
         assert!(!dropped_snap.running);
     }
 
+    #[test]
+    fn test_daemon_repaint_gating_and_prompt_stop() {
+        let mut snap = DaemonUiSnapshot::default();
+        let state = DaemonState::default();
+
+        // Idle CycleCompleted increments cycles_completed without requesting a repaint
+        let repaint = apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![DaemonEvent::CycleCompleted {
+                active_games_count: 0,
+            }],
+        );
+        assert!(!repaint);
+        assert_eq!(snap.cycles_completed, 1);
+
+        // State-changing events still request repaints
+        assert!(apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![
+                DaemonEvent::GameDetectedAndBoosted {
+                    pid: 4242,
+                    name: "cs2.exe".to_string(),
+                    original_priority: 32,
+                    new_priority: 128,
+                },
+                DaemonEvent::CycleCompleted {
+                    active_games_count: 1,
+                },
+            ],
+        ));
+        assert_eq!(snap.cycles_completed, 2);
+
+        assert!(apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![DaemonEvent::GameExited {
+                pid: 4242,
+                name: "cs2.exe".to_string(),
+            }],
+        ));
+        assert!(apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![DaemonEvent::TimerResolutionLocked { period_ms: 0.5 }],
+        ));
+        assert!(apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![DaemonEvent::TimerResolutionRestored],
+        ));
+        assert!(apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![DaemonEvent::WorkingSetsTrimmed { trimmed_count: 3 }],
+        ));
+        assert_eq!(snap.total_trimmed, 3);
+        assert!(apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![DaemonEvent::PriorityRestoreFailed {
+                pid: 4242,
+                name: "cs2.exe".to_string(),
+                reason: "access denied".to_string(),
+            }],
+        ));
+
+        // Stopping a daemon configured with a long poll interval should wake promptly via Condvar
+        let mut ctrl = DaemonController::default();
+        ctrl.config.poll_interval_ms = 10_000;
+        ctrl.config.known_games = vec!["nonexistent_test_game_xyz.exe".to_string()];
+        ctrl.config.trim_working_sets = false;
+        ctrl.config.lock_timer_resolution = false;
+        ctrl.start(None).expect("daemon should start");
+
+        let wait_start = std::time::Instant::now();
+        while ctrl.snapshot().cycles_completed == 0
+            && wait_start.elapsed() < std::time::Duration::from_secs(2)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ctrl.snapshot().cycles_completed >= 1);
+
+        let stop_start = std::time::Instant::now();
+        ctrl.stop();
+        assert!(
+            stop_start.elapsed() < std::time::Duration::from_secs(1),
+            "DaemonController::stop should wake Condvar promptly"
+        );
+        assert!(!ctrl.is_running());
+    }
+
     fn load_windows_fonts(ctx: &egui::Context) {
         let mut fonts = egui::FontDefinitions::default();
         let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
@@ -7540,6 +9529,81 @@ mod tests {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn raw_input_for_dpi(phys_w: f32, phys_h: f32, pixels_per_point: f32) -> egui::RawInput {
+        let logical_size = egui::vec2(phys_w / pixels_per_point, phys_h / pixels_per_point);
+        let mut raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical_size)),
+            ..Default::default()
+        };
+        raw_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(pixels_per_point);
+        raw_input
+    }
+
+    fn collect_layout_issues(
+        context_label: &str,
+        lang: AppLang,
+        shapes: &[egui::epaint::ClippedShape],
+        issues: &mut Vec<String>,
+    ) {
+        let mut texts = Vec::new();
+        for clipped in shapes {
+            collect_shape_rec(clipped.clip_rect, &clipped.shape, &mut texts);
+        }
+
+        for (clip, ts) in &texts {
+            let txt = ts.galley.text();
+            let expected_lines = txt.lines().count().max(1);
+            let actual_rows = ts.galley.rows.len();
+            if lang == AppLang::Arabic
+                && contains_presentation_forms(txt)
+                && actual_rows > expected_lines
+            {
+                issues.push(format!(
+                    "[WRAPPED_RTL] {}: rows={} > lines={} text={:?}",
+                    context_label, actual_rows, expected_lines, txt
+                ));
+            }
+
+            let bounds = ts.visual_bounding_rect();
+            if bounds.max.x > clip.max.x + 2.0 || bounds.min.x < clip.min.x - 2.0 {
+                issues.push(format!(
+                    "[CLIPPED_X] {}: text_bounds={:?} clip={:?} text={:?}",
+                    context_label, bounds, clip, txt
+                ));
+            }
+        }
+
+        for (i, &(clip_i, ts_i)) in texts.iter().enumerate() {
+            let ri = ts_i.visual_bounding_rect().shrink(1.0);
+            if ri.width() <= 0.0 || ri.height() <= 0.0 {
+                continue;
+            }
+            for &(clip_j, ts_j) in texts.iter().skip(i + 1) {
+                if clip_i != clip_j {
+                    continue;
+                }
+                let rj = ts_j.visual_bounding_rect().shrink(1.0);
+                if rj.width() <= 0.0 || rj.height() <= 0.0 {
+                    continue;
+                }
+                if ri.intersects(rj) {
+                    issues.push(format!(
+                        "[OVERLAP] {}: {:?} ({:?}) vs {:?} ({:?})",
+                        context_label,
+                        ts_i.galley.text(),
+                        ri,
+                        ts_j.galley.text(),
+                        rj
+                    ));
+                }
+            }
         }
     }
 
@@ -7601,98 +9665,51 @@ mod tests {
         let ctx = egui::Context::default();
         load_windows_fonts(&ctx);
 
-        let all_tabs = [
-            ActiveTab::Security,
-            ActiveTab::Gaming,
-            ActiveTab::CpuTune,
-            ActiveTab::Cleanup,
-            ActiveTab::Network,
-            ActiveTab::Win11Ui,
-            ActiveTab::Debloat,
-            ActiveTab::Apps,
-            ActiveTab::Startup,
-            ActiveTab::Repair,
-            ActiveTab::Hardening,
-            ActiveTab::Restore,
+        let all_tabs = ActiveTab::ALL;
+        let resolutions = [
+            (1024.0_f32, 768.0_f32),
+            (1280.0, 720.0),
+            (1366.0, 768.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+        ];
+        let scales = [1.0_f32, 1.25, 1.5, 2.0];
+        let themes = [
+            AppTheme::DarkObsidian,
+            AppTheme::MidnightOled,
+            AppTheme::CyberNeon,
         ];
 
         let mut issues = Vec::new();
-        for (w, h) in [(800.0, 520.0), (1040.0, 720.0), (800.0, 2600.0)] {
-            let raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(w, h),
-                )),
-                ..Default::default()
-            };
+        for (phys_w, phys_h) in resolutions {
+            for scale in scales {
+                ctx.set_pixels_per_point(scale);
+                let raw_input = raw_input_for_dpi(phys_w, phys_h, scale);
+                let logical_w = phys_w / scale;
+                let logical_h = phys_h / scale;
 
-            for lang in [AppLang::Arabic, AppLang::English] {
-                app.lang = lang;
-                if let Some((ref ar, ref en)) = app.status_bilingual {
-                    app.status_message = match app.lang {
-                        AppLang::Arabic => ar.clone(),
-                        AppLang::English => en.clone(),
-                    };
-                }
-                for tab in all_tabs {
-                    app.active_tab = tab;
-                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
-                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                for theme in themes {
+                    app.set_theme(theme);
+                    for lang in [AppLang::Arabic, AppLang::English] {
+                        app.set_lang(lang);
+                        for tab in all_tabs {
+                            app.active_tab = tab;
+                            // Warmup frame so TopBottomPanel::bottom caches its height
+                            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                            let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
 
-                    let mut texts = Vec::new();
-                    for clipped in &out.shapes {
-                        collect_shape_rec(clipped.clip_rect, &clipped.shape, &mut texts);
-                    }
-
-                    for (clip, ts) in &texts {
-                        let txt = ts.galley.text();
-                        let expected_lines = txt.lines().count().max(1);
-                        let actual_rows = ts.galley.rows.len();
-                        if lang == AppLang::Arabic
-                            && contains_presentation_forms(txt)
-                            && actual_rows > expected_lines
-                        {
-                            issues.push(format!(
-                                "[WRAPPED_RTL] {}x{} {:?} {:?}: rows={} > lines={} text={:?}",
-                                w, h, lang, tab, actual_rows, expected_lines, txt
-                            ));
-                        }
-
-                        let bounds = ts.visual_bounding_rect();
-                        if bounds.max.x > clip.max.x + 2.0 || bounds.min.x < clip.min.x - 2.0 {
-                            issues.push(format!(
-                                "[CLIPPED_X] {}x{} {:?} {:?}: text_bounds={:?} clip={:?} text={:?}",
-                                w, h, lang, tab, bounds, clip, txt
-                            ));
-                        }
-                    }
-
-                    for (i, &(clip_i, ts_i)) in texts.iter().enumerate() {
-                        let ri = ts_i.visual_bounding_rect().shrink(1.0);
-                        if ri.width() <= 0.0 || ri.height() <= 0.0 {
-                            continue;
-                        }
-                        for &(clip_j, ts_j) in texts.iter().skip(i + 1) {
-                            if clip_i != clip_j {
-                                continue;
-                            }
-                            let rj = ts_j.visual_bounding_rect().shrink(1.0);
-                            if rj.width() <= 0.0 || rj.height() <= 0.0 {
-                                continue;
-                            }
-                            if ri.intersects(rj) {
-                                issues.push(format!(
-                                    "[OVERLAP] {}x{} {:?} {:?}: {:?} ({:?}) vs {:?} ({:?})",
-                                    w,
-                                    h,
-                                    lang,
-                                    tab,
-                                    ts_i.galley.text(),
-                                    ri,
-                                    ts_j.galley.text(),
-                                    rj
-                                ));
-                            }
+                            let label = format!(
+                                "{}x{}@{}% ({:.0}x{:.0}) {:?} {:?} {:?}",
+                                phys_w as u32,
+                                phys_h as u32,
+                                (scale * 100.0) as u32,
+                                logical_w,
+                                logical_h,
+                                theme,
+                                lang,
+                                tab
+                            );
+                            collect_layout_issues(&label, lang, &out.shapes, &mut issues);
                         }
                     }
                 }
@@ -7700,10 +9717,13 @@ mod tests {
         }
 
         if !issues.is_empty() {
-            for iss in &issues {
+            for iss in issues.iter().take(40) {
                 eprintln!("{}", iss);
             }
-            panic!("Found {} GUI layout/BiDi rendering issue(s)", issues.len());
+            panic!(
+                "Found {} GUI layout/BiDi rendering issue(s) across DPI matrix",
+                issues.len()
+            );
         }
     }
 
@@ -7882,6 +9902,8 @@ mod tests {
         let flush_pos = find_text_center(&out.shapes, "Flush RAM")
             .expect("Flush RAM button must be present in bottom panel");
         let _ = click_at(&ctx, &mut app, size, flush_pos);
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(10));
+        assert!(!app.is_busy, "Flush RAM timed out: {}", app.status_message);
         assert!(app.status_message.contains("Standby list was not purged"));
 
         // The new status can reflow the bottom panel after the first click.
@@ -8755,7 +10777,7 @@ mod tests {
 
     fn unique_test_session_path(label: &str) -> std::path::PathBuf {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::env::temp_dir()
             .join(format!(
                 "win_tweak_gui_session_{}_{}_{}",
@@ -8901,17 +10923,29 @@ mod tests {
         app.active_tab = ActiveTab::Cleanup;
         app.search_query = "cache".to_string();
 
-        let mut saw_file_during_relaunch = false;
-        let mut captured_args = String::new();
-        app.relaunch_as_admin_with(Some(&path), |args| {
-            captured_args = args.to_string();
-            saw_file_during_relaunch = path.exists();
+        let saw_file_during_relaunch =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let captured_args = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let saw_flag = std::sync::Arc::clone(&saw_file_during_relaunch);
+        let args_slot = std::sync::Arc::clone(&captured_args);
+        let check_path = path.clone();
+
+        app.start_relaunch_as_admin_with(None, Some(path.clone()), move |args| {
+            *args_slot.lock().unwrap() = args.to_string();
+            saw_flag.store(check_path.exists(), std::sync::atomic::Ordering::SeqCst);
             false
         });
-
-        assert_eq!(captured_args, RELAUNCH_ADMIN_ARGS);
         assert!(
-            saw_file_during_relaunch,
+            app.is_busy,
+            "relaunch worker must mark UI busy while UAC runs"
+        );
+
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+
+        assert!(!app.is_busy, "AdminRelaunchComplete must clear busy state");
+        assert_eq!(*captured_args.lock().unwrap(), RELAUNCH_ADMIN_ARGS);
+        assert!(
+            saw_file_during_relaunch.load(std::sync::atomic::Ordering::SeqCst),
             "session file must be persisted before ShellExecuteW"
         );
         assert!(
@@ -8920,6 +10954,154 @@ mod tests {
         );
         assert!(app.status_is_error);
         assert_eq!(app.status_message, "UAC elevation was cancelled or failed.");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_worker_message_ram_flushed_updates_state_and_status() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_busy = true;
+
+        app.worker_tx
+            .send(WorkerMessage::RamFlushed {
+                trimmed: 17,
+                process_memory_mb: (42.5, 18.25),
+            })
+            .unwrap();
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert_eq!(app.process_memory_mb, (42.5, 18.25));
+        assert!(!app.status_is_error);
+        assert_eq!(
+            app.status_message,
+            "Trimmed working sets of 17 processes successfully (42.50 MB). Standby list was not purged."
+        );
+
+        app.set_lang(AppLang::Arabic);
+        assert_eq!(
+            app.status_message,
+            "تم تحرير ذاكرة العمل لـ 17 عملية بنجاح (42.50 MB). لم يتم تفريغ Standby list."
+        );
+    }
+
+    #[test]
+    fn test_worker_message_admin_relaunch_complete_handles_failure_and_success() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_busy = true;
+
+        app.worker_tx
+            .send(WorkerMessage::AdminRelaunchComplete { succeeded: false })
+            .unwrap();
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert_eq!(app.status_message, "UAC elevation was cancelled or failed.");
+
+        app.set_lang(AppLang::Arabic);
+        assert_eq!(
+            app.status_message,
+            "تم إلغاء أو فشل طلب الترقية لمسؤول (UAC)."
+        );
+
+        app.is_busy = true;
+        assert!(app.handle_admin_relaunch_complete(true));
+        assert!(!app.is_busy);
+    }
+
+    #[test]
+    fn test_admin_relaunch_waits_for_pending_language_preference() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let writer_observed = observed.clone();
+        let writer = LangPrefWriter::spawn_with(move |lang| {
+            *writer_observed.lock().unwrap() = Some(lang);
+        })
+        .expect("LangPrefWriter should spawn");
+        assert!(writer.send(AppLang::Arabic));
+        app.lang_pref_writer = Some(writer);
+        let (seen_tx, seen_rx) = mpsc::channel();
+
+        app.start_relaunch_as_admin_with(None, None, move |_| {
+            let _ = seen_tx.send(*observed.lock().unwrap());
+            false
+        });
+
+        assert_eq!(
+            seen_rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(Some(AppLang::Arabic))
+        );
+        assert!(app.lang_pref_writer.is_some());
+    }
+
+    #[test]
+    fn test_lang_pref_writer_persists_latest_click_in_order() {
+        let path = unique_test_session_path("lang_pref_order")
+            .parent()
+            .unwrap()
+            .join("language.txt");
+
+        {
+            let writer =
+                LangPrefWriter::spawn_for_path(path.clone()).expect("LangPrefWriter should spawn");
+            for lang in [
+                AppLang::English,
+                AppLang::Arabic,
+                AppLang::English,
+                AppLang::Arabic,
+                AppLang::English,
+            ] {
+                assert!(writer.send(lang));
+            }
+        }
+        let saved = std::fs::read_to_string(&path).expect("language.txt should be written");
+        assert_eq!(parse_lang_pref(&saved), Some(AppLang::English));
+
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_clone = std::sync::Arc::clone(&observed);
+        let (first_started_tx, first_started_rx) = mpsc::channel();
+        let (release_first_tx, release_first_rx) = mpsc::channel();
+        let first_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_done_clone = std::sync::Arc::clone(&first_done);
+
+        {
+            let writer = LangPrefWriter::spawn_with(move |lang| {
+                observed_clone.lock().unwrap().push(lang);
+                if !first_done_clone.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = first_started_tx.send(());
+                    let _ = release_first_rx.recv();
+                }
+            })
+            .expect("LangPrefWriter should spawn");
+            // Drop the sender before the writer joins if an assertion fails.
+            let release_first_tx = release_first_tx;
+
+            assert!(writer.send(AppLang::English));
+            first_started_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("first write should start on background thread");
+            // Rapidly toggle while the first write is in flight; final write must be Arabic.
+            assert!(writer.send(AppLang::Arabic));
+            assert!(writer.send(AppLang::English));
+            assert!(writer.send(AppLang::Arabic));
+            let _ = release_first_tx.send(());
+        }
+
+        let writes = observed.lock().unwrap();
+        assert_eq!(writes.first(), Some(&AppLang::English));
+        assert_eq!(writes.last(), Some(&AppLang::Arabic));
+        assert_eq!(
+            writes.len(),
+            2,
+            "queued rapid toggles should coalesce to latest"
+        );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -9186,6 +11368,7 @@ mod tests {
             enable_auto_booster: false,
             enable_auto_ram: false,
             restore_point_notice: None,
+            restore_daemon_on_failure: None,
         });
         app.poll_worker_results(None);
         assert_eq!(app.pending_restart_keys, vec!["fast_startup".to_string()]);
@@ -9242,11 +11425,7 @@ mod tests {
             ..Default::default()
         };
 
-        let themes = [
-            AppTheme::DarkObsidian,
-            AppTheme::MidnightOled,
-            AppTheme::CyberNeon,
-        ];
+        let themes = AppTheme::ALL;
         let langs = [AppLang::Arabic, AppLang::English];
 
         for theme in themes {
@@ -9320,9 +11499,130 @@ mod tests {
     }
 
     #[test]
+    fn test_arabic_modal_banners_and_status_disable_ltr_rewrap_across_resolutions() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::Arabic);
+        app.pending_restart_keys = vec![
+            "telemetry".to_string(),
+            "debloat".to_string(),
+            "hags".to_string(),
+        ];
+        app.set_status(
+            "فشل تطبيق بعض التعديلات (Testsigning). يرجى مراجعة تفاصيل الدفعة قبل إعادة المحاولة.",
+            "Some tweaks failed (Testsigning). Review batch details before retrying.",
+            true,
+        );
+
+        let keys = vec!["telemetry".to_string(), "debloat".to_string()];
+        let catalog_keys: Vec<&str> = catalog_slice().iter().map(|d| d.key).collect();
+        let plan = get_tweak_plan(&keys, &catalog_keys, true);
+
+        let viewports = [
+            (1024.0_f32, 768.0_f32, 1.0_f32),
+            (1024.0, 768.0, 1.5),
+            (1280.0, 720.0, 1.25),
+            (1366.0, 768.0, 1.5),
+            (1920.0, 1080.0, 1.5),
+            (2560.0, 1440.0, 2.0),
+        ];
+
+        fn collect_text_shapes<'a>(
+            shape: &'a egui::Shape,
+            out: &mut Vec<&'a egui::epaint::TextShape>,
+        ) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_text_shapes(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let assert_no_arabic_ltr_rewrap = |out: &egui::FullOutput, label: &str| {
+            let mut shapes = Vec::new();
+            for clipped in &out.shapes {
+                collect_text_shapes(&clipped.shape, &mut shapes);
+            }
+            for ts in shapes {
+                let text = ts.galley.text();
+                if contains_presentation_forms(text) {
+                    let explicit_lines = text.split('\n').count();
+                    assert_eq!(
+                        ts.galley.rows.len(),
+                        explicit_lines,
+                        "{}: egui LTR re-wrapped shaped Arabic ({} rows vs {} explicit lines): {:?}",
+                        label,
+                        ts.galley.rows.len(),
+                        explicit_lines,
+                        text
+                    );
+                }
+            }
+            if let Some(update) = &out.platform_output.accesskit_update {
+                for (_, node) in &update.nodes {
+                    if let Some(name) = node.name() {
+                        assert!(
+                            !contains_presentation_forms(name),
+                            "{}: AccessKit leaked presentation forms: {:?}",
+                            label,
+                            name
+                        );
+                    }
+                }
+            }
+        };
+
+        for (phys_w, phys_h, scale) in viewports {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(phys_w / scale, phys_h / scale),
+                )),
+                ..Default::default()
+            };
+            raw_input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(scale);
+
+            // 1. Loading modal notice + pending restart banner + status region
+            app.active_modal = Some(ActiveModal::PlanReview(Box::new(
+                PlanReviewModalState::loading(1, true, keys.clone()),
+            )));
+            let out_loading = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            assert_no_arabic_ltr_rewrap(
+                &out_loading,
+                &format!("loading {}x{}@{}x", phys_w, phys_h, scale),
+            );
+
+            // 2. Plan warning banner + registry diff error notice
+            let mut err_state = PlanReviewModalState::loading(2, true, keys.clone());
+            err_state.apply_result(
+                plan.clone(),
+                Err("Access denied reading HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection".to_string()),
+            );
+            err_state.active_tab = review_modal::ReviewModalTab::Diffs;
+            app.active_modal = Some(ActiveModal::PlanReview(Box::new(err_state)));
+            let out_diff_err = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+            assert_no_arabic_ltr_rewrap(
+                &out_diff_err,
+                &format!("diff_err {}x{}@{}x", phys_w, phys_h, scale),
+            );
+        }
+    }
+
+    #[test]
     fn test_theme_palettes_meet_wcag_aa_contrast() {
         for theme in AppTheme::ALL {
             let p = theme.palette();
+            let visuals = p.to_visuals();
             let surfaces = [
                 ("panel_fill", p.panel_fill),
                 ("window_fill", p.window_fill),
@@ -9330,6 +11630,8 @@ mod tests {
                 ("inner_card_fill", p.inner_card_fill),
                 ("inactive_bg", p.inactive_bg),
                 ("hovered_bg", p.hovered_bg),
+                ("modal_surface", p.modal_surface),
+                ("modal_header_fill", p.modal_header_fill),
             ];
 
             // WCAG 2.2 AA 1.4.3: Normal text >= 4.5:1 across all surfaces
@@ -9358,6 +11660,7 @@ mod tests {
                     ("inactive_border", p.inactive_border),
                     ("hovered_border", p.hovered_border),
                     ("focus_stroke", p.focus_stroke),
+                    ("modal_border", p.modal_border),
                 ] {
                     let ratio = theme::contrast_ratio(stroke_color, bg);
                     assert!(
@@ -9379,6 +11682,529 @@ mod tests {
                 theme,
                 active_ratio
             );
+
+            // Card state surfaces (Idle, Queued, Active, Blocked) meet WCAG 2.2 AA
+            for state in [
+                CardVisualState::Idle,
+                CardVisualState::Queued,
+                CardVisualState::Active,
+                CardVisualState::Blocked,
+            ] {
+                let (card_bg, border_color, _) = p.card_surface_colors(state);
+                for (fg_name, fg) in [
+                    ("text_primary", p.text_primary),
+                    ("text_muted", p.text_muted),
+                    ("danger_fg", p.danger_fg),
+                    ("success_fg", p.success_fg),
+                    ("warning_fg", p.warning_fg),
+                    ("info_fg", p.info_fg),
+                ] {
+                    let ratio = theme::contrast_ratio(fg, card_bg);
+                    assert!(
+                        theme::contrast_ratio(fg, p.card_badge_fill(state, fg)) >= 4.5,
+                        "{theme:?}: {fg_name} badge on {state:?} card",
+                    );
+                    assert!(
+                        ratio >= 4.5,
+                        "{:?}: {} on {:?} card fill contrast {:.2} < 4.5",
+                        theme,
+                        fg_name,
+                        state,
+                        ratio
+                    );
+                }
+                let border_ratio = theme::contrast_ratio(border_color, p.panel_fill);
+                assert!(
+                    border_ratio >= 3.0,
+                    "{:?}: {:?} card border on panel_fill contrast {:.2} < 3.0",
+                    theme,
+                    state,
+                    border_ratio
+                );
+            }
+
+            // Fluent navigation tab active surface & leading 3px accent pill
+            let nav_bg = p.nav_tab_active_fill();
+            let nav_text_ratio = theme::contrast_ratio(p.text_primary, nav_bg);
+            assert!(
+                nav_text_ratio >= 4.5,
+                "{:?}: text_primary on nav_tab_active_fill contrast {:.2} < 4.5",
+                theme,
+                nav_text_ratio
+            );
+            let nav_pill_ratio = theme::contrast_ratio(p.active_bg, nav_bg);
+            assert!(
+                nav_pill_ratio >= 3.0,
+                "{:?}: active_bg pill on nav_tab_active_fill contrast {:.2} < 3.0",
+                theme,
+                nav_pill_ratio
+            );
+
+            // Warning button surface tokens
+            for (name, bg) in [
+                ("warning_button_fill", p.warning_button_fill()),
+                (
+                    "warning_button_hovered_fill",
+                    p.warning_button_hovered_fill(),
+                ),
+            ] {
+                let ratio = theme::contrast_ratio(p.warning_fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{:?}: warning_fg on {} contrast {:.2} < 4.5",
+                    theme,
+                    name,
+                    ratio
+                );
+            }
+
+            // egui uses the selection stroke for the focused text input frame as well.
+            let input_bg = visuals.extreme_bg_color;
+            let text = visuals.widgets.inactive.fg_stroke.color;
+            let selection = visuals.selection.bg_fill;
+            assert!(
+                theme::contrast_ratio(text, selection) >= 4.5,
+                "{theme:?} selected text"
+            );
+            assert!(
+                theme::contrast_ratio(selection, input_bg) >= 3.0,
+                "{theme:?} selection highlight"
+            );
+            assert!(
+                theme::contrast_ratio(visuals.selection.stroke.color, input_bg) >= 3.0,
+                "{theme:?} focused input frame"
+            );
+            let selection_stroke_ratio =
+                theme::contrast_ratio(visuals.selection.stroke.color, visuals.selection.bg_fill);
+            assert!(
+                selection_stroke_ratio >= 3.0,
+                "{:?}: selection.stroke on selection.bg_fill contrast {:.2} < 3.0",
+                theme,
+                selection_stroke_ratio
+            );
+            let active_stroke_ratio = theme::contrast_ratio(
+                visuals.widgets.active.bg_stroke.color,
+                visuals.widgets.active.bg_fill,
+            );
+            assert!(
+                active_stroke_ratio >= 3.0,
+                "{:?}: widgets.active.bg_stroke on widgets.active.bg_fill contrast {:.2} < 3.0",
+                theme,
+                active_stroke_ratio
+            );
+
+            // WCAG 2.2 AA 1.4.3: Modal CTA confirmation buttons >= 4.5:1
+            let primary_cta_ratio = theme::contrast_ratio(p.primary_btn_fg, p.primary_btn_fill);
+            assert!(
+                primary_cta_ratio >= 4.5,
+                "{:?}: primary_btn_fg on primary_btn_fill contrast {:.2} < 4.5",
+                theme,
+                primary_cta_ratio
+            );
+            let warn_cta_ratio = theme::contrast_ratio(p.warn_btn_fg, p.warn_btn_fill);
+            assert!(
+                warn_cta_ratio >= 4.5,
+                "{:?}: warn_btn_fg on warn_btn_fill contrast {:.2} < 4.5",
+                theme,
+                warn_cta_ratio
+            );
+
+            // WCAG 2.2 AA 1.4.3: Alpha-composited badge pills on panel_fill and card_fill >= 4.5:1
+            for (surface_name, surface) in
+                [("panel_fill", p.panel_fill), ("card_fill", p.card_fill)]
+            {
+                for (fg_name, fg) in [
+                    ("danger_fg", p.danger_fg),
+                    ("success_fg", p.success_fg),
+                    ("warning_fg", p.warning_fg),
+                    ("info_fg", p.info_fg),
+                    ("text_muted", p.text_muted),
+                ] {
+                    for alpha in [36_u8, 40_u8] {
+                        let composited_bg =
+                            theme::composite_over(ThemePalette::tint(fg, alpha), surface);
+                        let ratio = theme::contrast_ratio(fg, composited_bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{:?}: {} on alpha-{} pill over {} contrast {:.2} < 4.5",
+                            theme,
+                            fg_name,
+                            alpha,
+                            surface_name,
+                            ratio
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_format_live_badge_uses_theme_palette_tokens_with_aa_contrast() {
+        let block_cause = (
+            WriteBlockCause::InsufficientPrivileges,
+            "Access denied".to_string(),
+        );
+        let mk_state = |status: TweakLiveStatus| TweakLiveState {
+            key: "telemetry".to_string(),
+            status,
+            scope: win_tweak_core::TweakScope::Hklm,
+            total_checks: 2,
+            matched_checks: 1,
+            mismatched_checks: 1,
+            block_cause: Some(WriteBlockCause::InsufficientPrivileges),
+            detail: None,
+            entries: Vec::new(),
+        };
+
+        for theme in AppTheme::ALL {
+            let p = theme.palette();
+            let cases = [
+                ("apply_block", None, Some(&block_cause), p.danger_fg),
+                ("not_scanned", None, None, p.text_muted),
+                (
+                    "active",
+                    Some(mk_state(TweakLiveStatus::Active)),
+                    None,
+                    p.success_fg,
+                ),
+                (
+                    "partial",
+                    Some(mk_state(TweakLiveStatus::Partial)),
+                    None,
+                    p.warning_fg,
+                ),
+                (
+                    "inactive",
+                    Some(mk_state(TweakLiveStatus::Inactive)),
+                    None,
+                    p.text_muted,
+                ),
+                (
+                    "action_only",
+                    Some(mk_state(TweakLiveStatus::ActionOnly)),
+                    None,
+                    p.info_fg,
+                ),
+                (
+                    "blocked",
+                    Some(mk_state(TweakLiveStatus::Blocked)),
+                    None,
+                    p.danger_fg,
+                ),
+                (
+                    "probe_error",
+                    Some(mk_state(TweakLiveStatus::Error)),
+                    None,
+                    p.danger_fg,
+                ),
+            ];
+
+            for (case_name, state, apply_block, expected_fg) in cases {
+                let (_label, fg) = TweakToolApp::format_live_badge(
+                    AppLang::English,
+                    p,
+                    state.as_ref(),
+                    apply_block,
+                    false,
+                );
+                assert_eq!(
+                    fg, expected_fg,
+                    "{:?}: format_live_badge({}) must use ThemePalette semantic token",
+                    theme, case_name
+                );
+
+                for (surface_name, surface) in
+                    [("panel_fill", p.panel_fill), ("card_fill", p.card_fill)]
+                {
+                    let composited_bg = theme::composite_over(ThemePalette::tint(fg, 36), surface);
+                    let ratio = theme::contrast_ratio(fg, composited_bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{:?}: live badge '{}' over {} contrast {:.2} < 4.5",
+                        theme,
+                        case_name,
+                        surface_name,
+                        ratio
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_modal_palette_meets_wcag_aa_contrast() {
+        for theme in AppTheme::ALL {
+            let p = theme.palette();
+
+            // Primary action button ("Confirm & Apply") >= 4.5:1
+            let apply_ratio = theme::contrast_ratio(p.primary_btn_fg, p.primary_btn_fill);
+            assert!(
+                apply_ratio >= 4.5,
+                "{:?}: Confirm & Apply button contrast {:.2} < 4.5",
+                theme,
+                apply_ratio
+            );
+
+            // Warning confirmation button ("Confirm & Restore") >= 4.5:1
+            let restore_ratio = theme::contrast_ratio(p.warn_btn_fg, p.warn_btn_fill);
+            assert!(
+                restore_ratio >= 4.5,
+                "{:?}: Confirm & Restore button contrast {:.2} < 4.5",
+                theme,
+                restore_ratio
+            );
+
+            let modal_surfaces = [
+                ("window_fill", p.window_fill),
+                ("modal_header_fill", p.modal_header_fill),
+                ("card_fill", p.card_fill),
+                ("inner_card_fill", p.inner_card_fill),
+            ];
+
+            // WCAG 2.2 AA 1.4.11: Modal & callout borders >= 3.0:1 across modal surfaces
+            for (surface_name, bg) in modal_surfaces {
+                for (border_name, border) in [
+                    ("modal_border", p.modal_border),
+                    ("warning_border", p.warning_border),
+                    ("danger_border", p.danger_border),
+                    ("success_border", p.success_border),
+                    ("info_border", p.info_border),
+                ] {
+                    let ratio = theme::contrast_ratio(border, bg);
+                    assert!(
+                        ratio >= 3.0,
+                        "{:?}: ThemePalette.{} on {} contrast {:.2} < 3.0",
+                        theme,
+                        border_name,
+                        surface_name,
+                        ratio
+                    );
+                }
+
+                // Modal text tokens on modal surfaces >= 4.5:1
+                for (fg_name, fg) in [
+                    ("success_fg", p.success_fg),
+                    ("info_fg", p.info_fg),
+                    ("text_muted", p.text_muted),
+                    ("warning_fg", p.warning_fg),
+                    ("danger_fg", p.danger_fg),
+                ] {
+                    let ratio = theme::contrast_ratio(fg, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{:?}: ThemePalette.{} on {} contrast {:.2} < 4.5",
+                        theme,
+                        fg_name,
+                        surface_name,
+                        ratio
+                    );
+                }
+            }
+
+            // Text rendered over translucent banner/pill fills composited onto modal surfaces
+            for (label, fg, fill, base) in [
+                (
+                    "warning_fg on warning_fill/window_fill",
+                    p.warning_fg,
+                    p.warning_fill,
+                    p.window_fill,
+                ),
+                (
+                    "warning_fg on warning_fill/panel_fill",
+                    p.warning_fg,
+                    p.warning_fill,
+                    p.panel_fill,
+                ),
+                (
+                    "text_muted on warning_fill/panel_fill",
+                    p.text_muted,
+                    p.warning_fill,
+                    p.panel_fill,
+                ),
+                (
+                    "danger_fg on danger_fill/window_fill",
+                    p.danger_fg,
+                    p.danger_fill,
+                    p.window_fill,
+                ),
+                (
+                    "success_fg on success_fill/inner_card_fill",
+                    p.success_fg,
+                    p.success_fill,
+                    p.inner_card_fill,
+                ),
+            ] {
+                for (pipeline, blended_bg) in [
+                    ("gamma", theme::composite_over(fill, base)),
+                    ("linear", theme::composite_over_linear(fill, base)),
+                ] {
+                    let ratio = theme::contrast_ratio(fg, blended_bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{:?}: {} ({} framebuffer) contrast {:.2} < 4.5",
+                        theme,
+                        label,
+                        pipeline,
+                        ratio
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_format_live_badge_meets_wcag_aa_contrast() {
+        let make_state =
+            |status: TweakLiveStatus, block_cause: Option<WriteBlockCause>| TweakLiveState {
+                key: "test_tweak".to_string(),
+                status,
+                scope: win_tweak_core::models::TweakScope::System,
+                matched_checks: 1,
+                mismatched_checks: 1,
+                total_checks: 2,
+                detail: None,
+                block_cause,
+                entries: Vec::new(),
+            };
+
+        let apply_block = (
+            WriteBlockCause::InsufficientPrivileges,
+            "Admin required".to_string(),
+        );
+        let states: Vec<(&str, Option<TweakLiveState>, bool, bool)> = vec![
+            ("apply_block", None, true, false),
+            ("probing", None, false, true),
+            ("not_scanned", None, false, false),
+            (
+                "active",
+                Some(make_state(TweakLiveStatus::Active, None)),
+                false,
+                false,
+            ),
+            (
+                "partial",
+                Some(make_state(TweakLiveStatus::Partial, None)),
+                false,
+                false,
+            ),
+            (
+                "inactive",
+                Some(make_state(TweakLiveStatus::Inactive, None)),
+                false,
+                false,
+            ),
+            (
+                "action_only",
+                Some(make_state(TweakLiveStatus::ActionOnly, None)),
+                false,
+                false,
+            ),
+            (
+                "blocked",
+                Some(make_state(
+                    TweakLiveStatus::Blocked,
+                    Some(WriteBlockCause::InsufficientPrivileges),
+                )),
+                false,
+                false,
+            ),
+            (
+                "error",
+                Some(make_state(TweakLiveStatus::Error, None)),
+                false,
+                false,
+            ),
+        ];
+
+        for theme in AppTheme::ALL {
+            let p = theme.palette();
+            for (case_name, state, has_block, probing) in &states {
+                let (_, fg) = TweakToolApp::format_live_badge(
+                    AppLang::English,
+                    p,
+                    state.as_ref(),
+                    if *has_block { Some(&apply_block) } else { None },
+                    *probing,
+                );
+                for alpha in [24_u8, TweakToolApp::LIVE_BADGE_BG_ALPHA] {
+                    let tint = ThemePalette::tint(fg, alpha);
+                    for (pipeline, pill_bg) in [
+                        ("gamma", theme::composite_over(tint, p.card_fill)),
+                        ("linear", theme::composite_over_linear(tint, p.card_fill)),
+                    ] {
+                        let ratio = theme::contrast_ratio(fg, pill_bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{:?}: live badge '{}' (alpha {}, {} framebuffer) contrast {:.2} < 4.5",
+                            theme,
+                            case_name,
+                            alpha,
+                            pipeline,
+                            ratio
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_batch_results_modal_tokens_meet_wcag_aa_contrast() {
+        let statuses = [
+            ("Applied", BatchItemStatus::Applied),
+            ("Failed", BatchItemStatus::Failed),
+            ("Skipped", BatchItemStatus::Skipped),
+        ];
+
+        for theme in AppTheme::ALL {
+            let p = theme.palette();
+
+            // Modal frame and table borders >= 3.0:1 against modal backgrounds
+            for (surface_name, bg) in [
+                ("window_fill", p.window_fill),
+                ("panel_fill", p.panel_fill),
+                ("inner_card_fill", p.inner_card_fill),
+            ] {
+                let border_ratio = theme::contrast_ratio(p.inactive_border, bg);
+                assert!(
+                    border_ratio >= 3.0,
+                    "{:?}: batch results border on {} contrast {:.2} < 3.0",
+                    theme,
+                    surface_name,
+                    border_ratio
+                );
+            }
+
+            // Status badge pills over inner_card_fill (text >= 4.5:1, border >= 3.0:1)
+            for (status_name, status) in statuses {
+                let (fg, bg, border) = TweakToolApp::batch_status_badge_style(p, status);
+                for (pipeline, blended_bg) in [
+                    ("gamma", theme::composite_over(bg, p.inner_card_fill)),
+                    (
+                        "linear",
+                        theme::composite_over_linear(bg, p.inner_card_fill),
+                    ),
+                ] {
+                    let text_ratio = theme::contrast_ratio(fg, blended_bg);
+                    assert!(
+                        text_ratio >= 4.5,
+                        "{:?}: batch status '{}' badge text ({} framebuffer) contrast {:.2} < 4.5",
+                        theme,
+                        status_name,
+                        pipeline,
+                        text_ratio
+                    );
+                }
+                let border_ratio = theme::contrast_ratio(border, p.inner_card_fill);
+                assert!(
+                    border_ratio >= 3.0,
+                    "{:?}: batch status '{}' badge border contrast {:.2} < 3.0",
+                    theme,
+                    status_name,
+                    border_ratio
+                );
+            }
         }
     }
 
@@ -9392,8 +12218,10 @@ mod tests {
             app.theme = theme;
             app.apply_theme(&ctx);
             let p = theme.palette();
-            let visuals = ctx.style().visuals.clone();
+            let style = ctx.style();
+            let visuals = style.visuals.clone();
 
+            assert_eq!(visuals.dark_mode, !p.is_light);
             assert_eq!(visuals.panel_fill, p.panel_fill);
             assert_eq!(visuals.window_fill, p.window_fill);
             assert_eq!(visuals.extreme_bg_color, p.inner_card_fill);
@@ -9405,11 +12233,311 @@ mod tests {
             assert_eq!(visuals.widgets.active.bg_fill, p.active_bg);
             assert_eq!(visuals.widgets.active.fg_stroke.color, p.active_fg);
             assert_eq!(visuals.widgets.active.bg_stroke.width, 2.0_f32);
-            assert_eq!(visuals.widgets.active.bg_stroke.color, p.focus_stroke);
-            assert_eq!(visuals.selection.bg_fill, p.active_bg);
+            assert_eq!(visuals.widgets.active.bg_stroke.color, p.active_stroke);
+            assert_eq!(visuals.widgets.open.bg_stroke.color, p.focus_stroke);
+            assert_eq!(visuals.selection.bg_fill, p.selection_fill);
             assert_eq!(visuals.selection.stroke.width, 2.0_f32);
-            assert_eq!(visuals.selection.stroke.color, p.focus_stroke);
+            assert_eq!(visuals.selection.stroke.color, p.text_primary);
+
+            // Verify centralized Fluent type ramp is installed in egui::Style::text_styles
+            for expected_style in [
+                egui::TextStyle::Heading,
+                egui::TextStyle::Body,
+                egui::TextStyle::Button,
+                egui::TextStyle::Small,
+                egui::TextStyle::Monospace,
+                named_text_style(theme::TEXT_STYLE_TITLE),
+                named_text_style(theme::TEXT_STYLE_SUBTITLE),
+                named_text_style(theme::TEXT_STYLE_SECTION),
+                named_text_style(theme::TEXT_STYLE_CAPTION),
+                named_text_style(theme::TEXT_STYLE_MONO_SMALL),
+            ] {
+                assert!(
+                    style.text_styles.contains_key(&expected_style),
+                    "{:?}: missing Fluent text style {:?}",
+                    theme,
+                    expected_style
+                );
+            }
         }
+    }
+
+    #[test]
+    fn test_system_theme_resolution_and_runtime_switching() {
+        assert_eq!(
+            AppTheme::System.resolve(Some(egui::Theme::Light)),
+            AppTheme::FluentLight
+        );
+        assert_eq!(
+            AppTheme::System.resolve(Some(egui::Theme::Dark)),
+            AppTheme::DarkObsidian
+        );
+        assert_eq!(AppTheme::System.resolve(None), AppTheme::DarkObsidian);
+
+        for concrete in AppTheme::ALL {
+            assert_eq!(concrete.resolve(Some(egui::Theme::Light)), concrete);
+            assert_eq!(concrete.resolve(Some(egui::Theme::Dark)), concrete);
+            assert_eq!(concrete.resolve(None), concrete);
+        }
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.theme = AppTheme::System;
+        let ctx = egui::Context::default();
+
+        // Headless default (None) resolves to DarkObsidian
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.apply_theme(ctx));
+        assert_eq!(app.applied_theme, Some(AppTheme::DarkObsidian));
+        assert!(ctx.style().visuals.dark_mode);
+
+        // Switching OS theme to Light updates visuals to FluentLight
+        let light_input = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        let _ = ctx.run(light_input, |ctx| app.apply_theme(ctx));
+        assert_eq!(app.applied_theme, Some(AppTheme::FluentLight));
+        assert!(!ctx.style().visuals.dark_mode);
+        assert_eq!(
+            ctx.style().visuals.panel_fill,
+            AppTheme::FluentLight.palette().panel_fill
+        );
+
+        // Switching OS theme back to Dark updates visuals to DarkObsidian
+        let dark_input = egui::RawInput {
+            system_theme: Some(egui::Theme::Dark),
+            ..Default::default()
+        };
+        let _ = ctx.run(dark_input, |ctx| app.apply_theme(ctx));
+        assert_eq!(app.applied_theme, Some(AppTheme::DarkObsidian));
+        assert!(ctx.style().visuals.dark_mode);
+        assert_eq!(
+            ctx.style().visuals.panel_fill,
+            AppTheme::DarkObsidian.palette().panel_fill
+        );
+    }
+
+    #[test]
+    fn test_system_and_explicit_theme_keep_distinct_accessible_input_roles() {
+        let mut app = TweakToolApp::default();
+        let ctx = egui::Context::default();
+
+        for option in AppTheme::ALL_OPTIONS {
+            app.theme = option;
+            for os in [egui::Theme::Light, egui::Theme::Dark, egui::Theme::Light] {
+                let input = egui::RawInput {
+                    system_theme: Some(os),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    app.apply_theme(ctx);
+                    let expected = option.palette_for(Some(os));
+                    let style = ctx.style();
+                    let visuals = &style.visuals;
+                    let selection = visuals.selection.bg_fill;
+                    let input_bg = visuals.extreme_bg_color;
+                    let input_text = visuals.widgets.inactive.fg_stroke.color;
+                    assert_eq!(selection, expected.selection_fill);
+                    assert_eq!(visuals.selection.stroke.color, expected.text_primary);
+                    assert_eq!(visuals.widgets.active.bg_fill, expected.active_bg);
+                    assert_eq!(
+                        visuals.widgets.active.bg_stroke.color,
+                        expected.active_stroke
+                    );
+                    assert_ne!(selection, expected.active_bg);
+                    assert!(theme::contrast_ratio(input_text, selection) >= 4.5);
+                    assert!(theme::contrast_ratio(selection, input_bg) >= 3.0);
+                    assert!(theme::contrast_ratio(expected.text_primary, input_bg) >= 3.0);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn test_theme_pref_save_load_and_relaunch_session_round_trip_all_variants() {
+        let pref_path = unique_test_session_path("theme_pref").with_file_name("theme.txt");
+        assert_eq!(load_theme_pref_from(&pref_path), AppTheme::System);
+
+        for theme in AppTheme::ALL_OPTIONS {
+            save_theme_pref_to(&pref_path, theme);
+            assert_eq!(load_theme_pref_from(&pref_path), theme);
+            assert_eq!(parse_theme_pref(theme_pref_code(theme)), Some(theme));
+        }
+
+        std::fs::write(&pref_path, "invalid_theme").unwrap();
+        assert_eq!(load_theme_pref_from(&pref_path), AppTheme::System);
+        let _ = std::fs::remove_dir_all(pref_path.parent().unwrap());
+
+        for theme in AppTheme::ALL_OPTIONS {
+            let session = RelaunchSession {
+                selected_keys: vec!["telemetry".to_string()],
+                active_tab: ActiveTab::Gaming,
+                theme,
+                search_query: String::new(),
+                apps_selected: Vec::new(),
+                saved_at_unix_secs: 1_700_000_000,
+            };
+            let json = serde_json::to_string(&session).expect("serialize RelaunchSession");
+            let parsed: RelaunchSession =
+                serde_json::from_str(&json).expect("deserialize RelaunchSession");
+            assert_eq!(parsed.theme, theme);
+        }
+    }
+
+    #[test]
+    fn test_queued_badge_skip_active_and_extended_live_filters() {
+        use egui::accesskit::Role;
+        use win_tweak_core::TweakScope;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.active_tab = ActiveTab::Security;
+        app.live_states.clear();
+        app.last_apply_blocks.clear();
+
+        // Populate distinct live states on Security tab keys:
+        // safe (Active), telemetry (Inactive), privacysensors (ActionOnly), coreisolation (Blocked), copilot (Unscanned)
+        app.live_states.insert(
+            "safe".to_string(),
+            TweakLiveState {
+                key: "safe".to_string(),
+                status: TweakLiveStatus::Active,
+                scope: TweakScope::Hklm,
+                matched_checks: 1,
+                mismatched_checks: 0,
+                total_checks: 1,
+                block_cause: None,
+                detail: None,
+                entries: Vec::new(),
+            },
+        );
+        app.live_states.insert(
+            "telemetry".to_string(),
+            TweakLiveState {
+                key: "telemetry".to_string(),
+                status: TweakLiveStatus::Inactive,
+                scope: TweakScope::Hklm,
+                matched_checks: 0,
+                mismatched_checks: 1,
+                total_checks: 1,
+                block_cause: None,
+                detail: None,
+                entries: Vec::new(),
+            },
+        );
+        app.live_states.insert(
+            "privacysensors".to_string(),
+            TweakLiveState {
+                key: "privacysensors".to_string(),
+                status: TweakLiveStatus::ActionOnly,
+                scope: TweakScope::System,
+                matched_checks: 0,
+                mismatched_checks: 0,
+                total_checks: 0,
+                block_cause: None,
+                detail: None,
+                entries: Vec::new(),
+            },
+        );
+        app.live_states.insert(
+            "coreisolation".to_string(),
+            TweakLiveState {
+                key: "coreisolation".to_string(),
+                status: TweakLiveStatus::Blocked,
+                scope: TweakScope::Hklm,
+                matched_checks: 0,
+                mismatched_checks: 1,
+                total_checks: 1,
+                block_cause: Some(WriteBlockCause::GroupPolicy),
+                detail: Some("Blocked by policy".to_string()),
+                entries: Vec::new(),
+            },
+        );
+        app.last_live_scan_at = Some("12:34:56 UTC".to_string());
+
+        // Check both an active tweak and an inactive tweak
+        app.selected_keys.clear();
+        app.selected_keys.insert("safe".to_string());
+        app.selected_keys.insert("telemetry".to_string());
+
+        // Verify LiveStateFilter::ActionOnly and LiveStateFilter::Unscanned matching
+        assert!(LiveStateFilter::ActionOnly.matches(Some(TweakLiveStatus::ActionOnly)));
+        assert!(!LiveStateFilter::ActionOnly.matches(Some(TweakLiveStatus::Active)));
+        assert!(LiveStateFilter::Unscanned.matches(None));
+        assert!(!LiveStateFilter::Unscanned.matches(Some(TweakLiveStatus::Inactive)));
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+
+        // English: queued badge renders visually and in AccessKit checkbox description,
+        // and live-state toolbar displays per-chip counts + last-scanned timestamp.
+        app.set_lang(AppLang::English);
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let out_en = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out_en.shapes, "[Queued]").is_some());
+        assert!(find_text_center(&out_en.shapes, "12:34:56 UTC").is_some());
+        assert!(find_text_center(&out_en.shapes, "Action Only (1)").is_some());
+        assert!(find_text_center(&out_en.shapes, "Unscanned (1)").is_some());
+        assert!(find_text_center(&out_en.shapes, "Skip Active (1)").is_some());
+
+        let update_en = out_en
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let has_queued_desc_en = update_en.nodes.iter().any(|(_, n)| {
+            n.role() == Role::CheckBox && n.description().is_some_and(|d| d.contains("[Queued]"))
+        });
+        assert!(
+            has_queued_desc_en,
+            "Checked tweak checkbox must expose [Queued] in AccessKit description"
+        );
+
+        // Arabic: queued badge exposes logical Arabic in AccessKit without Presentation Forms
+        app.set_lang(AppLang::Arabic);
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let out_ar = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        let update_ar = out_ar
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let has_queued_desc_ar = update_ar.nodes.iter().any(|(_, n)| {
+            n.role() == Role::CheckBox
+                && n.description().is_some_and(|d| {
+                    d.contains("[محدد للتطبيق]") && !contains_presentation_forms(d)
+                })
+        });
+        assert!(
+            has_queued_desc_ar,
+            "Checked tweak checkbox must expose logical Arabic queued badge in AccessKit description"
+        );
+
+        app.is_busy = false;
+        app.live_state_probing = true;
+        assert!(!app.can_skip_active_tweaks());
+        assert_eq!(app.skip_already_active_tweaks(), 0);
+        assert!(app.selected_keys.contains("safe"));
+        assert!(app.selected_keys.contains("telemetry"));
+
+        app.live_state_probing = false;
+        app.is_busy = true;
+        assert_eq!(app.skip_already_active_tweaks(), 0);
+        app.is_busy = false;
+        assert!(app.can_skip_active_tweaks());
+
+        // One-click skip-already-active removes `safe` (Active) and keeps `telemetry` (Inactive)
+        let removed = app.skip_already_active_tweaks();
+        assert_eq!(removed, 1);
+        assert!(!app.selected_keys.contains("safe"));
+        assert!(app.selected_keys.contains("telemetry"));
     }
 
     #[test]
@@ -9428,7 +12556,9 @@ mod tests {
                 name: "Secure Boot".to_string(),
                 status: ComplianceStatus::Compliant,
                 current_value: "Enabled".to_string(),
+                current_value_ar: "مفعّل".to_string(),
                 requirement: "Required by Riot Vanguard and FACEIT Anti-Cheat".to_string(),
+                requirement_ar: "مطلوب من Riot Vanguard و FACEIT Anti-Cheat".to_string(),
                 details_ar: "الإقلاع الآمن مفعّل".to_string(),
                 details_en: "Secure Boot is enabled.".to_string(),
             }],
@@ -9641,6 +12771,44 @@ mod tests {
     }
 
     #[test]
+    fn test_split_header_row_mirrors_rtl_focus_order_across_viewports() {
+        let ctx = egui::Context::default();
+        for width in [640.0_f32, 1040.0_f32] {
+            let mut primary_rect = egui::Rect::NOTHING;
+            let mut secondary_rect = egui::Rect::NOTHING;
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    layout::split_header_row(
+                        ui,
+                        egui::Id::new("test_split_header_rtl"),
+                        true,
+                        |ui| {
+                            primary_rect = ui.button("Primary Action").rect;
+                        },
+                        |ui| {
+                            secondary_rect = ui.button("Secondary Action").rect;
+                        },
+                    );
+                });
+            });
+            assert!(
+                primary_rect.min.x >= secondary_rect.max.x,
+                "width {}: primary control ({:?}) must sit to the right of secondary control ({:?}) in RTL order",
+                width,
+                primary_rect,
+                secondary_rect
+            );
+        }
+    }
+
+    #[test]
     fn test_sidebar_arrow_home_end_navigation_moves_focus_and_clears_search() {
         let mut app = TweakToolApp::default();
         wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
@@ -9762,6 +12930,7 @@ mod tests {
             options: vec!["timerres".to_string(), "gamemode".to_string()],
             restored_keys: vec!["gamemode".to_string()],
             pending_keys: vec!["timerres".to_string()],
+            has_pending_ownerless: false,
             error: None,
         };
         let snap_corrupt = SnapshotSummary {
@@ -9773,12 +12942,14 @@ mod tests {
             options: Vec::new(),
             restored_keys: Vec::new(),
             pending_keys: Vec::new(),
+            has_pending_ownerless: false,
             error: Some("expected value at line 1 column 1".to_string()),
         };
 
         app.snapshots_loading = true;
         app.is_busy = true;
         let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            generation: app.snapshots_generation,
             result: Ok(vec![snap_new.clone(), snap_corrupt]),
             announce: true,
             clears_busy: true,
@@ -9798,6 +12969,7 @@ mod tests {
         app.snapshot_checked_keys.insert("gamemode".to_string());
         app.snapshots_loading = true;
         let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            generation: app.snapshots_generation,
             result: Ok(vec![snap_new]),
             announce: false,
             clears_busy: false,
@@ -9830,6 +13002,7 @@ mod tests {
                 options: vec!["timerres".to_string(), "gamemode".to_string()],
                 restored_keys: vec!["gamemode".to_string()],
                 pending_keys: vec!["timerres".to_string()],
+                has_pending_ownerless: false,
                 error: None,
             },
             SnapshotSummary {
@@ -9841,6 +13014,7 @@ mod tests {
                 options: vec!["telemetry".to_string()],
                 restored_keys: Vec::new(),
                 pending_keys: vec!["telemetry".to_string()],
+                has_pending_ownerless: false,
                 error: None,
             },
             SnapshotSummary {
@@ -9852,6 +13026,7 @@ mod tests {
                 options: Vec::new(),
                 restored_keys: Vec::new(),
                 pending_keys: Vec::new(),
+                has_pending_ownerless: false,
                 error: Some("invalid json".to_string()),
             },
         ]);
@@ -9888,6 +13063,37 @@ mod tests {
         // 4. Arabic mode renders without panicking
         app.set_lang(AppLang::Arabic);
         let _ = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+    }
+
+    #[test]
+    fn reentering_restore_keeps_manual_refresh_completion() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.snapshots_loading = true;
+        app.is_busy = true;
+        app.set_status_raw("Refreshing saved snapshots...", false);
+        let generation = app.snapshots_generation;
+        let ctx = egui::Context::default();
+
+        app.refresh_snapshots_on_restore_entry(&ctx);
+        assert_eq!(app.snapshots_generation, generation);
+        assert!(app.pending_snapshots_load.is_none());
+
+        app.worker_tx
+            .send(WorkerMessage::SnapshotsLoaded {
+                generation,
+                result: Ok(Vec::new()),
+                announce: true,
+                clears_busy: true,
+            })
+            .unwrap();
+        app.poll_worker_results(Some(&ctx));
+
+        assert!(!app.snapshots_loading);
+        assert!(!app.is_busy);
+        assert!(app.snapshots.as_ref().is_some_and(Vec::is_empty));
+        assert!(app.status_message.contains("Snapshot timeline refreshed"));
     }
 
     #[test]
@@ -9991,6 +13197,7 @@ mod tests {
             enable_auto_booster: false,
             enable_auto_ram: false,
             restore_point_notice: None,
+            restore_daemon_on_failure: None,
         });
         app.poll_worker_results(None);
 
@@ -10278,9 +13485,11 @@ mod tests {
                 let out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
 
                 if lang == AppLang::English {
-                    assert!(find_text_center(&out.shapes, "Import Profile").is_some());
-                    assert!(find_text_center(&out.shapes, "Export Profile").is_some());
-                    assert!(find_text_center(&out.shapes, "Diff Profile").is_some());
+                    if !is_compact_viewport(egui::vec2(w, h)) {
+                        assert!(find_text_center(&out.shapes, "Import Profile").is_some());
+                        assert!(find_text_center(&out.shapes, "Export Profile").is_some());
+                        assert!(find_text_center(&out.shapes, "Diff Profile").is_some());
+                    }
                     assert!(find_text_center(&out.shapes, "Profile Diff Preview").is_some());
                     assert!(find_text_center(&out.shapes, "Unsigned Legacy Profile").is_some());
                     assert!(find_text_center(&out.shapes, "Changes Only").is_some());
@@ -10363,5 +13572,2344 @@ mod tests {
         assert!(!app.is_busy);
         assert!(!app.status_is_error);
         assert!(app.status_message.contains("cancelled"));
+    }
+
+    fn viewport_raw_input(
+        time: f64,
+        minimized: Option<bool>,
+        focused: Option<bool>,
+    ) -> egui::RawInput {
+        let mut input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        if let Some(vp) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            vp.minimized = minimized;
+            vp.focused = focused;
+        }
+        input
+    }
+
+    fn settle_idle_app_for_repaint_test(app: &mut TweakToolApp) {
+        wait_for_worker_idle(app, std::time::Duration::from_secs(15));
+        assert!(!app.anticheat_probing && !app.live_state_probing);
+        // Install stable UI fixtures only after real startup workers have completed.
+        app.is_busy = false;
+        app.anticheat_probing = false;
+        app.anticheat_report = Some(AntiCheatComplianceReport {
+            is_safe_to_play: true,
+            is_fully_compliant: true,
+            compliance_score: 100,
+            supported_anticheats: Vec::new(),
+            checks: Vec::new(),
+            summary_ar: String::new(),
+            summary_en: String::new(),
+            disclaimer_en: String::new(),
+            disclaimer_ar: String::new(),
+        });
+        app.live_state_probing = false;
+        app.live_states.insert(
+            "telemetry".to_string(),
+            TweakLiveState {
+                key: "telemetry".to_string(),
+                status: TweakLiveStatus::Active,
+                scope: win_tweak_core::TweakScope::Hklm,
+                total_checks: 1,
+                matched_checks: 1,
+                mismatched_checks: 0,
+                block_cause: None,
+                detail: None,
+                entries: Vec::new(),
+            },
+        );
+        app.snapshots_loading = false;
+        app.snapshots = Some(Vec::new());
+        app.active_modal = None;
+        app.active_tab = ActiveTab::Security;
+    }
+
+    fn sample_settled_viewport(
+        ctx: &egui::Context,
+        app: &mut TweakToolApp,
+        time: f64,
+        minimized: bool,
+        focused: bool,
+    ) -> egui::FullOutput {
+        let mut out = ctx.run(
+            viewport_raw_input(time, Some(minimized), Some(focused)),
+            |ctx| {
+                app.render_ui(ctx);
+            },
+        );
+        // egui may owe an immediate pass after input or an animation. Do not
+        // mistake it for a periodic timer; fail the caller if it never settles.
+        for step in 1..=5 {
+            if out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                != std::time::Duration::ZERO
+            {
+                break;
+            }
+            out = ctx.run(
+                viewport_raw_input(
+                    time + 0.01 * f64::from(step),
+                    Some(minimized),
+                    Some(focused),
+                ),
+                |ctx| app.render_ui(ctx),
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn test_periodic_repaint_policy_is_independent_of_egui_carry_over() {
+        let delay = TweakToolApp::periodic_repaint_delay;
+        for focused in [false, true] {
+            for spinner in [false, true] {
+                assert_eq!(delay(true, focused, spinner), None);
+            }
+        }
+        assert_eq!(delay(false, false, false), None);
+        assert_eq!(
+            delay(false, false, true),
+            Some(std::time::Duration::from_millis(50))
+        );
+        assert_eq!(
+            delay(false, true, false),
+            Some(std::time::Duration::from_secs(3))
+        );
+    }
+
+    #[test]
+    fn test_render_ui_gates_telemetry_and_repaints_by_viewport_visibility() {
+        let ctx = egui::Context::default();
+        let mut app = TweakToolApp::default();
+        settle_idle_app_for_repaint_test(&mut app);
+
+        // Warmup frames so egui layout and initial animations settle
+        for step in 0..4 {
+            let _ = ctx.run(
+                viewport_raw_input(step as f64, Some(false), Some(true)),
+                |ctx| {
+                    app.render_ui(ctx);
+                },
+            );
+        }
+
+        // 1. Focused & visible: schedules 3s periodic repaint
+        let out_focused = sample_settled_viewport(&ctx, &mut app, 10.0, false, true);
+        let delay_focused = out_focused
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert!(
+            delay_focused >= std::time::Duration::from_secs(2)
+                && delay_focused <= std::time::Duration::from_secs(3),
+            "focused idle window should schedule ~3s repaint, got {:?} (causes: {:?})",
+            delay_focused,
+            ctx.repaint_causes()
+        );
+
+        // 2. Minimized: skips telemetry refresh even if >3s elapsed, schedules zero timers
+        let stale_ts = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        app.last_telemetry_refresh = stale_ts;
+        app.timer_info = None;
+        let _ = ctx.run(viewport_raw_input(11.0, Some(true), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        assert_eq!(app.last_telemetry_refresh, stale_ts);
+        let out_min = sample_settled_viewport(&ctx, &mut app, 11.1, true, false);
+        let delay_min = out_min
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert_eq!(
+            delay_min,
+            std::time::Duration::MAX,
+            "minimized window must schedule zero periodic timers (causes: {:?})",
+            ctx.repaint_causes()
+        );
+        assert_eq!(
+            app.last_telemetry_refresh, stale_ts,
+            "minimized window must skip telemetry refreshes"
+        );
+        assert!(app.timer_info.is_none());
+
+        // 3. Restored (even before focus returns): immediately refreshes telemetry & timer resolution
+        let _ = ctx.run(viewport_raw_input(12.0, Some(false), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        assert!(
+            app.last_telemetry_refresh > stale_ts,
+            "restoring window must immediately refresh telemetry"
+        );
+        assert!(
+            app.timer_info.is_some(),
+            "restoring window must refresh timer resolution"
+        );
+
+        // 4. Unfocused & visible: pauses periodic 3s timer
+        let stale_unfocused = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        app.last_telemetry_refresh = stale_unfocused;
+        let _ = ctx.run(viewport_raw_input(13.0, Some(false), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        assert_eq!(app.last_telemetry_refresh, stale_unfocused);
+        let out_unfocused = sample_settled_viewport(&ctx, &mut app, 13.1, false, false);
+        let delay_unfocused = out_unfocused
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert_eq!(
+            delay_unfocused,
+            std::time::Duration::MAX,
+            "unfocused window without spinner must pause periodic telemetry timer (causes: {:?})",
+            ctx.repaint_causes()
+        );
+        assert_eq!(app.last_telemetry_refresh, stale_unfocused);
+
+        // 5. Regaining focus: immediately refreshes telemetry and resumes 3s timer
+        app.timer_info = None;
+        let _ = ctx.run(viewport_raw_input(14.0, Some(false), Some(true)), |ctx| {
+            app.render_ui(ctx);
+        });
+        assert!(app.last_telemetry_refresh > stale_unfocused);
+        assert!(app.timer_info.is_some());
+        let out_refocused = sample_settled_viewport(&ctx, &mut app, 14.1, false, true);
+        let delay_refocused = out_refocused
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert!(app.last_telemetry_refresh > stale_unfocused);
+        assert!(app.timer_info.is_some());
+        assert!(
+            delay_refocused >= std::time::Duration::from_secs(2)
+                && delay_refocused <= std::time::Duration::from_secs(3),
+            "refocused window should resume ~3s repaint, got {:?}",
+            delay_refocused
+        );
+    }
+
+    #[test]
+    fn test_has_visible_spinner_and_repaint_gating() {
+        let ctx = egui::Context::default();
+        let mut app = TweakToolApp::default();
+        settle_idle_app_for_repaint_test(&mut app);
+
+        // Warmup frames so layout measurement and animations settle
+        for step in 0..4 {
+            let _ = ctx.run(
+                viewport_raw_input(step as f64, Some(false), Some(true)),
+                |ctx| {
+                    app.render_ui(ctx);
+                },
+            );
+        }
+
+        // Idle: no visible spinner
+        assert!(!app.has_visible_spinner());
+
+        // Non-spinner background flags must NOT trigger 50ms polling
+        app.winget_probing = true;
+        app.startup_loading = true;
+        app.daemon_stopping = true;
+        assert!(!app.has_visible_spinner());
+        let out_non_spinner = sample_settled_viewport(&ctx, &mut app, 10.0, false, true);
+        let delay_non_spinner = out_non_spinner
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .unwrap()
+            .repaint_delay;
+        assert!(
+            delay_non_spinner >= std::time::Duration::from_secs(2)
+                && delay_non_spinner <= std::time::Duration::from_secs(3),
+            "winget_probing / startup_loading / daemon_stopping must not trigger 50ms polling, got {:?} (causes: {:?})",
+            delay_non_spinner,
+            ctx.repaint_causes()
+        );
+        app.winget_probing = false;
+        app.startup_loading = false;
+        app.daemon_stopping = false;
+
+        // Cached refreshes (data already present) must NOT trigger 50ms polling
+        app.live_state_probing = true; // live_states is non-empty
+        app.anticheat_probing = true; // anticheat_report is Some(...)
+        app.active_tab = ActiveTab::Restore;
+        app.snapshots_loading = true; // snapshots is Some(...)
+        assert!(!app.has_visible_spinner());
+        app.live_state_probing = false;
+        app.anticheat_probing = false;
+        app.snapshots_loading = false;
+
+        // Spinner 1: status bar busy spinner
+        app.is_busy = true;
+        assert!(app.has_visible_spinner());
+        app.is_busy = false;
+
+        // Spinner 2: Plan Review loading modal
+        app.active_modal = Some(ActiveModal::PlanReview(Box::new(
+            PlanReviewModalState::loading(1, false, vec!["telemetry".to_string()]),
+        )));
+        assert!(app.has_visible_spinner());
+        app.active_modal = None;
+
+        // Spinner 3: initial live-state scan (empty live_states, non-Restore tab)
+        app.active_tab = ActiveTab::Security;
+        app.live_states.clear();
+        app.live_state_probing = true;
+        assert!(app.has_visible_spinner());
+        app.active_tab = ActiveTab::Restore;
+        assert!(!app.has_visible_spinner());
+        app.live_state_probing = false;
+
+        // Spinner 4: initial anti-cheat audit (Security or Gaming, not searching)
+        app.anticheat_report = None;
+        app.anticheat_probing = true;
+        app.active_tab = ActiveTab::Security;
+        assert!(app.has_visible_spinner());
+        app.active_tab = ActiveTab::Gaming;
+        assert!(app.has_visible_spinner());
+        app.active_tab = ActiveTab::Network;
+        assert!(!app.has_visible_spinner());
+        app.active_tab = ActiveTab::Security;
+        app.search_query = "telemetry".to_string();
+        assert!(!app.has_visible_spinner());
+        app.search_query.clear();
+        app.anticheat_probing = false;
+
+        // Spinner 5: initial snapshots load (Restore tab, not searching)
+        app.snapshots = None;
+        app.snapshots_loading = true;
+        app.active_tab = ActiveTab::Restore;
+        assert!(app.has_visible_spinner());
+        app.search_query = "test".to_string();
+        assert!(!app.has_visible_spinner());
+        app.search_query.clear();
+        app.active_tab = ActiveTab::Gaming;
+        assert!(!app.has_visible_spinner());
+    }
+
+    #[test]
+    fn test_startup_init_threads_request_repaint_when_ctx_provided() {
+        use std::sync::atomic::AtomicUsize;
+
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        ctx.set_request_repaint_callback(move |_info| {
+            repaints_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut app = TweakToolApp::new(Some(ctx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while (app.anticheat_probing || app.live_state_probing)
+            && std::time::Instant::now() < deadline
+        {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(
+            !app.anticheat_probing && !app.live_state_probing,
+            "startup init threads should complete"
+        );
+        // egui::Context coalesces concurrent request_repaint() calls before a frame is rendered,
+        // so >= 1 confirms the startup init threads woke the GUI context.
+        assert!(
+            repaints.load(Ordering::SeqCst) >= 1,
+            "startup init threads should call request_repaint() on completion"
+        );
+    }
+
+    #[test]
+    fn test_arabic_unvocalized_search_matches_catalog_and_toolbar_parity() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+
+        for (query, expected_key) in [
+            ("يسرع", "safe"),
+            ("يفعل وضع الالعاب", "gamemode"),
+            ("تلقائيا", "autoBooster"),
+            ("حاليا", "msimode"),
+            ("المساعدة عن بعد", "harden_remote"),
+            ("المسرعة بالعتاد", "hags_boost"),
+        ] {
+            app.search_query = query.to_string();
+            app.risk_filter = RiskFilter::All;
+            app.live_state_filter = LiveStateFilter::All;
+
+            let matches = app.search_matches();
+            let toolbar_matches = app.search_matches_before_live_filter();
+            assert_eq!(
+                matches.iter().map(|t| t.key).collect::<Vec<_>>(),
+                toolbar_matches.iter().map(|t| t.key).collect::<Vec<_>>(),
+                "Search results and live-state toolbar must share identical match sets for {:?}",
+                query
+            );
+            assert!(
+                matches.iter().any(|t| t.key == expected_key),
+                "Unvocalized Arabic query {:?} must match catalog key {:?}",
+                query,
+                expected_key
+            );
+        }
+
+        // English case-insensitive parity check
+        app.search_query = "GAME MODE".to_string();
+        let en_matches = app.search_matches();
+        let en_toolbar = app.search_matches_before_live_filter();
+        assert_eq!(
+            en_matches.iter().map(|t| t.key).collect::<Vec<_>>(),
+            en_toolbar.iter().map(|t| t.key).collect::<Vec<_>>()
+        );
+        assert!(en_matches.iter().any(|t| t.key == "gamemode"));
+    }
+
+    #[test]
+    fn test_diff_filters_match_normalized_arabic_and_english_tweak_names() {
+        let diff_report = win_tweak_core::ProfileDiffReport {
+            profile_path: None,
+            total_options: 2,
+            checksum_verified: None,
+            expected_checksum: None,
+            calculated_checksum: None,
+            items: vec![
+                win_tweak_core::RegistryDiffItem {
+                    tweak_key: "gamemode".to_string(),
+                    path: "HKCU:\\Software\\Microsoft\\GameBar".to_string(),
+                    name: "AutoGameModeEnabled".to_string(),
+                    kind: "DWord".to_string(),
+                    current_value: Some(serde_json::json!(0)),
+                    proposed_value: serde_json::json!(1),
+                    will_change: true,
+                },
+                win_tweak_core::RegistryDiffItem {
+                    tweak_key: "harden_remote".to_string(),
+                    path: "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Remote Assistance"
+                        .to_string(),
+                    name: "fAllowToGetHelp".to_string(),
+                    kind: "DWord".to_string(),
+                    current_value: Some(serde_json::json!(1)),
+                    proposed_value: serde_json::json!(0),
+                    will_change: true,
+                },
+            ],
+            changes_count: 2,
+            unchanged_count: 0,
+            uncovered_operations: Vec::new(),
+        };
+
+        // Unvocalized Arabic tweak title matches
+        let ar_game = review_modal::filter_diff_items(&diff_report, false, "وضع الالعاب");
+        assert_eq!(ar_game.len(), 1);
+        assert_eq!(ar_game[0].tweak_key, "gamemode");
+
+        let ar_remote = review_modal::filter_diff_items(&diff_report, false, "الوصول الاداري");
+        assert_eq!(ar_remote.len(), 1);
+        assert_eq!(ar_remote[0].tweak_key, "harden_remote");
+
+        // English tweak title matches
+        let en_game = review_modal::filter_diff_items(&diff_report, false, "enable game mode");
+        assert_eq!(en_game.len(), 1);
+        assert_eq!(en_game[0].tweak_key, "gamemode");
+
+        // Registry path and ASCII key still match
+        let by_path = review_modal::filter_diff_items(&diff_report, false, "GameBar");
+        assert_eq!(by_path.len(), 1);
+        assert_eq!(by_path[0].tweak_key, "gamemode");
+    }
+
+    #[test]
+    fn test_restore_tab_shows_live_state_toolbar_and_match_badge_during_search() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Restore;
+        app.search_query = "gamemode".to_string();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+
+        // Risk filter bar, live-state toolbar, and match count badge must all be visible
+        assert!(
+            find_text_center(&out.shapes, "Risk Filter:").is_some(),
+            "Risk filter bar must remain visible on Restore tab during search"
+        );
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.name() == Some("Live System State & Filter Toolbar")),
+            "Live-state toolbar must remain visible on Restore tab during search"
+        );
+        assert!(
+            find_text_center(&out.shapes, "match of").is_some()
+                || find_text_center(&out.shapes, "matches of").is_some(),
+            "Search match count badge must be rendered while searching"
+        );
+    }
+
+    #[test]
+    fn test_empty_search_and_category_states_reset_filters_and_report_cross_tab_matches() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.active_tab = ActiveTab::Security;
+
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1280.0, 800.0);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // 1. Search empty state: reset button clears query, risk filter, and live-state filter
+        app.search_query = "zzz_nonexistent_tweak_query".to_string();
+        app.risk_filter = RiskFilter::Advanced;
+        app.live_state_filter = LiveStateFilter::Active;
+
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let reset_pos = find_text_center(&out.shapes, "Reset All Filters")
+            .expect("Search empty state must render Reset All Filters button");
+        let _ = click_at(&ctx, &mut app, size, reset_pos);
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.risk_filter, RiskFilter::All);
+        assert_eq!(app.live_state_filter, LiveStateFilter::All);
+
+        // 2. Category empty state: reports cross-tab matches and resets filters on click
+        app.active_tab = ActiveTab::Apps; // Apps has only Safe/Caution tweaks, no Advanced tweaks
+        app.risk_filter = RiskFilter::Advanced;
+        app.live_state_filter = LiveStateFilter::All;
+        assert!(
+            app.count_matching_tweaks_in_other_tabs() > 0,
+            "Other tabs must contain Advanced tweaks"
+        );
+
+        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let out = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        assert!(
+            find_text_center(&out.shapes, "in other tabs.").is_some(),
+            "Category empty state must report cross-tab match count"
+        );
+        let reset_pos = find_text_center(&out.shapes, "Reset All Filters")
+            .expect("Category empty state must render Reset All Filters button");
+        let _ = click_at(&ctx, &mut app, size, reset_pos);
+        assert_eq!(app.risk_filter, RiskFilter::All);
+        assert_eq!(app.live_state_filter, LiveStateFilter::All);
+    }
+
+    #[test]
+    fn test_window_size_constants_and_compact_thresholds() {
+        assert_eq!(DEFAULT_WINDOW_INNER_SIZE, [1040.0, 720.0]);
+        assert_eq!(MIN_WINDOW_INNER_SIZE, [480.0, 320.0]);
+        assert!(is_compact_viewport(egui::vec2(512.0, 384.0)));
+        assert!(is_compact_viewport(egui::vec2(640.0, 360.0)));
+        assert!(is_compact_viewport(egui::vec2(683.0, 384.0)));
+        assert!(is_compact_viewport(egui::vec2(800.0, 520.0)));
+        assert!(is_compact_viewport(egui::vec2(759.0, 720.0)));
+        assert!(!is_compact_viewport(egui::vec2(760.0, 540.0)));
+        assert!(!is_compact_viewport(egui::vec2(1040.0, 720.0)));
+    }
+
+    #[test]
+    fn test_compact_viewports_keep_chrome_in_bounds_and_tweak_list_at_least_40_percent() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.is_admin = true;
+        app.selected_keys.insert("gamemode".to_string());
+        app.selected_keys.insert("telemetry".to_string());
+
+        let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
+
+        let compact_cases = [
+            (1024.0_f32, 768.0_f32, 2.0_f32), // 512x384
+            (1280.0_f32, 720.0_f32, 2.0_f32), // 640x360
+            (1366.0_f32, 768.0_f32, 2.0_f32), // 683x384
+        ];
+        let themes = [
+            AppTheme::DarkObsidian,
+            AppTheme::MidnightOled,
+            AppTheme::CyberNeon,
+        ];
+
+        let mut issues = Vec::new();
+        for (phys_w, phys_h, scale) in compact_cases {
+            let logical_w = phys_w / scale;
+            let logical_h = phys_h / scale;
+            let screen_rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(logical_w, logical_h));
+            ctx.set_pixels_per_point(scale);
+            let raw_input = raw_input_for_dpi(phys_w, phys_h, scale);
+
+            for theme in themes {
+                app.set_theme(theme);
+                for lang in [AppLang::English, AppLang::Arabic] {
+                    app.set_lang(lang);
+                    app.active_tab = ActiveTab::Gaming;
+                    app.compact_tools_open = false;
+                    app.compact_more_actions_open = false;
+
+                    // Warmup frames so TopBottomPanel::bottom caches its height deterministically
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+
+                    assert!(
+                        !app.is_sidebar_open(),
+                        "Sidebar must auto-collapse on {}x{} ({:?}, {:?})",
+                        logical_w,
+                        logical_h,
+                        theme,
+                        lang
+                    );
+
+                    let scroll_rect = ctx
+                        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("tweak_list_scroll_rect")))
+                        .expect("tweak_list_scroll_rect must be recorded");
+                    assert!(
+                        scroll_rect.min.x >= screen_rect.min.x - 1.0
+                            && scroll_rect.max.x <= screen_rect.max.x + 1.0
+                            && scroll_rect.min.y >= screen_rect.min.y - 1.0
+                            && scroll_rect.max.y <= screen_rect.max.y + 1.0,
+                        "Tweak list scroll rect {:?} must stay within screen bounds {:?} ({:?}, {:?})",
+                        scroll_rect,
+                        screen_rect,
+                        theme,
+                        lang
+                    );
+
+                    let height_ratio = scroll_rect.height() / logical_h;
+                    assert!(
+                        height_ratio >= 0.40,
+                        "Tweak list height {:.1}px ({:.1}%) must be >= 40% of {:.0}x{:.0} ({:?}, {:?})",
+                        scroll_rect.height(),
+                        height_ratio * 100.0,
+                        logical_w,
+                        logical_h,
+                        theme,
+                        lang
+                    );
+
+                    let label = format!(
+                        "compact {:.0}x{:.0} {:?} {:?}",
+                        logical_w, logical_h, theme, lang
+                    );
+                    collect_layout_issues(&label, lang, &out.shapes, &mut issues);
+                }
+            }
+        }
+
+        assert!(
+            issues.is_empty(),
+            "Compact viewport layout issues found:\n{}",
+            issues.join("\n")
+        );
+    }
+
+    #[test]
+    fn test_compact_mode_sidebar_toggle_by_mouse_and_keyboard() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
+
+        let scale = 2.0_f32;
+        ctx.set_pixels_per_point(scale);
+        let raw_input = raw_input_for_dpi(1024.0, 768.0, scale);
+        let click_at_dpi = |app: &mut TweakToolApp, pos: egui::Pos2| {
+            let mut press = raw_input.clone();
+            press.events.push(egui::Event::PointerMoved(pos));
+            press.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(press, |ctx| app.render_ui(ctx));
+
+            let mut release = raw_input.clone();
+            release.events.push(egui::Event::PointerMoved(pos));
+            release.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            ctx.run(release, |ctx| app.render_ui(ctx))
+        };
+
+        for lang in [AppLang::English, AppLang::Arabic] {
+            app.set_lang(lang);
+            app.active_tab = ActiveTab::Security;
+            // Warmup frames so compact auto-collapse triggers and button position settles
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            assert!(
+                !app.is_sidebar_open(),
+                "Sidebar should start collapsed in compact mode ({:?})",
+                lang
+            );
+
+            // 1. Toggle open and closed by mouse click
+            let btn_needle = if lang == AppLang::Arabic {
+                shape_arabic("☰ الفئات")
+            } else {
+                "☰ Categories".to_string()
+            };
+            let btn_pos = find_text_center(&out.shapes, &btn_needle)
+                .expect("Header category toggle button must be visible");
+            let _ = click_at_dpi(&mut app, btn_pos);
+            assert!(
+                app.is_sidebar_open(),
+                "Clicking category toggle must open sidebar ({:?})",
+                lang
+            );
+
+            let out_open = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            let btn_pos_open = find_text_center(&out_open.shapes, &btn_needle)
+                .expect("Header category toggle button must remain visible when open");
+            let _ = click_at_dpi(&mut app, btn_pos_open);
+            assert!(
+                !app.is_sidebar_open(),
+                "Clicking category toggle again must close sidebar ({:?})",
+                lang
+            );
+
+            // 2. Toggle open and closed by keyboard (Enter and Space)
+            let toggle_id = ctx
+                .data(|d| d.get_temp::<egui::Id>(egui::Id::new("sidebar_toggle_btn_id")))
+                .expect("sidebar_toggle_btn_id must be recorded");
+            ctx.memory_mut(|m| m.request_focus(toggle_id));
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+
+            let mut enter_input = raw_input.clone();
+            enter_input.events.push(egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(enter_input, |ctx| app.render_ui(ctx));
+            assert!(
+                app.is_sidebar_open(),
+                "Pressing Enter on focused sidebar toggle must open sidebar ({:?})",
+                lang
+            );
+
+            ctx.memory_mut(|m| m.request_focus(toggle_id));
+            let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+            let mut space_input = raw_input.clone();
+            space_input.events.push(egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(space_input, |ctx| app.render_ui(ctx));
+            assert!(
+                !app.is_sidebar_open(),
+                "Pressing Space on focused sidebar toggle must close sidebar ({:?})",
+                lang
+            );
+        }
+    }
+
+    #[test]
+    fn test_all_four_modals_fit_within_viewport_at_high_dpi_scales() {
+        use std::path::PathBuf;
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.is_admin = true;
+        app.last_snapshot = Some("C:\\Backup\\snapshot_20261210_184210.json".to_string());
+        app.selected_keys = ["gamemode", "hags_boost", "telemetry", "harden_ransomware"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // Prepare profile diff payload once
+        let pid = std::process::id();
+        let profile_path =
+            std::env::temp_dir().join(format!("win_tweak_modal_dpi_test_{}.json", pid));
+        std::fs::write(&profile_path, r#"["telemetry", "gamemode", "autoBooster"]"#).unwrap();
+        let profile_payload = load_and_diff_profile_for_gui(&profile_path)
+            .expect("profile payload must load for modal DPI test");
+        let _ = std::fs::remove_file(&profile_path);
+
+        // Prepare batch result payload
+        let batch_result = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 1,
+            blocked_count: 0,
+            success: false,
+            results: vec![
+                BatchResultItem {
+                    key: "gamemode".to_string(),
+                    status: BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                    verified: true,
+                    block_cause: None,
+                },
+                BatchResultItem {
+                    key: "telemetry".to_string(),
+                    status: BatchItemStatus::Failed,
+                    success: false,
+                    message: "Access denied writing HKLM\\SOFTWARE\\Policies".to_string(),
+                    reversible: true,
+                    verified: false,
+                    block_cause: None,
+                },
+            ],
+            snapshot_path: Some(PathBuf::from("C:\\Backup\\snapshot_20261210_184210.json")),
+            message: "Applied 1, Failed 1, Skipped 0.".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        };
+
+        // Prepare plan preview payload
+        let ordered = app.ordered_selected_keys();
+        let catalog_keys: Vec<&str> = catalog_slice().iter().map(|t| t.key).collect();
+        let plan = get_tweak_plan(&ordered, &catalog_keys, true);
+        let diff = diff_keys(&ordered, true).map_err(|e| e.to_string());
+
+        let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
+
+        let dpi_cases = [
+            // 150% scaling
+            (1024.0_f32, 768.0_f32, 1.5_f32),
+            (1280.0_f32, 720.0_f32, 1.5_f32),
+            (1366.0_f32, 768.0_f32, 1.5_f32),
+            // 200% scaling
+            (1024.0_f32, 768.0_f32, 2.0_f32),
+            (1280.0_f32, 720.0_f32, 2.0_f32),
+            (1366.0_f32, 768.0_f32, 2.0_f32),
+        ];
+        let themes = AppTheme::ALL;
+
+        let mut issues = Vec::new();
+        for (phys_w, phys_h, scale) in dpi_cases {
+            let logical_w = phys_w / scale;
+            let logical_h = phys_h / scale;
+            let screen_rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(logical_w, logical_h));
+            let raw_input = raw_input_for_dpi(phys_w, phys_h, scale);
+            let _ = ctx.run(raw_input.clone(), |ctx| {
+                assert!((ctx.pixels_per_point() - scale).abs() < f32::EPSILON);
+                assert_eq!(ctx.screen_rect(), screen_rect);
+                app.render_ui(ctx);
+            });
+            let assert_dialog_bounds = |id: &str| {
+                let bounds = ctx
+                    .memory(|memory| memory.area_rect(egui::Id::new(id)))
+                    .expect("the rendered dialog must register its bounds");
+                assert!(
+                    screen_rect.expand(1.0 / scale).contains_rect(bounds),
+                    "{id} escaped the viewport at {phys_w}x{phys_h} at scale {scale}: {bounds:?}"
+                );
+            };
+
+            for theme in themes {
+                app.set_theme(theme);
+                for lang in [AppLang::English, AppLang::Arabic] {
+                    app.set_lang(lang);
+                    let cancel_needle = if lang == AppLang::Arabic {
+                        shape_arabic("إلغاء")
+                    } else {
+                        "Cancel".to_string()
+                    };
+                    let close_needle = if lang == AppLang::Arabic {
+                        shape_arabic("إغلاق")
+                    } else {
+                        "Close".to_string()
+                    };
+
+                    // 1. PlanReviewModal
+                    app.show_batch_results_modal = false;
+                    app.profile_diff_modal = None;
+                    let plan_state = PlanReviewModalState::ready(
+                        1,
+                        true,
+                        ordered.clone(),
+                        plan.clone(),
+                        diff.clone(),
+                    );
+                    app.active_modal = Some(ActiveModal::PlanReview(Box::new(plan_state)));
+
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    assert_dialog_bounds("plan_review_modal_window");
+                    let cancel_pos = find_text_center(&out.shapes, &cancel_needle)
+                        .expect("PlanReviewModal Cancel footer button must be rendered");
+                    assert!(
+                        screen_rect.contains(cancel_pos),
+                        "PlanReviewModal Cancel button {:?} outside {:?} at {}x{}@{}% ({:?}, {:?})",
+                        cancel_pos,
+                        screen_rect,
+                        phys_w,
+                        phys_h,
+                        (scale * 100.0) as u32,
+                        theme,
+                        lang
+                    );
+                    collect_layout_issues(
+                        &format!(
+                            "PlanReview {}x{}@{}% {:?} {:?}",
+                            phys_w as u32,
+                            phys_h as u32,
+                            (scale * 100.0) as u32,
+                            theme,
+                            lang
+                        ),
+                        lang,
+                        &out.shapes,
+                        &mut issues,
+                    );
+
+                    // 2. RestoreConfirmModal
+                    app.active_modal =
+                        Some(ActiveModal::RestoreConfirm(RestoreConfirmModalState {
+                            last_snapshot: app.last_snapshot.clone(),
+                            daemon_running: true,
+                        }));
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    assert_dialog_bounds("restore_confirm_modal_window");
+                    let cancel_pos = find_text_center(&out.shapes, &cancel_needle)
+                        .expect("RestoreConfirmModal Cancel footer button must be rendered");
+                    assert!(
+                        screen_rect.contains(cancel_pos),
+                        "RestoreConfirmModal Cancel button {:?} outside {:?} at {}x{}@{}% ({:?}, {:?})",
+                        cancel_pos,
+                        screen_rect,
+                        phys_w,
+                        phys_h,
+                        (scale * 100.0) as u32,
+                        theme,
+                        lang
+                    );
+                    collect_layout_issues(
+                        &format!(
+                            "RestoreConfirm {}x{}@{}% {:?} {:?}",
+                            phys_w as u32,
+                            phys_h as u32,
+                            (scale * 100.0) as u32,
+                            theme,
+                            lang
+                        ),
+                        lang,
+                        &out.shapes,
+                        &mut issues,
+                    );
+
+                    // 3. BatchResultsModal
+                    app.active_modal = None;
+                    app.last_batch_result = Some(batch_result.clone());
+                    app.show_batch_results_modal = true;
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    assert_dialog_bounds("batch_execution_results_modal");
+                    let copy_needle = if lang == AppLang::Arabic {
+                        shape_arabic("📋 نسخ تقرير التشخيص")
+                    } else {
+                        "📋 Copy Diagnostic Report".to_string()
+                    };
+                    let copy_pos = find_text_center(&out.shapes, &copy_needle).expect(
+                        "BatchResultsModal Copy Diagnostic Report footer button must be rendered",
+                    );
+                    assert!(
+                        screen_rect.contains(copy_pos),
+                        "BatchResultsModal Copy button {:?} outside {:?} at {}x{}@{}% ({:?}, {:?})",
+                        copy_pos,
+                        screen_rect,
+                        phys_w,
+                        phys_h,
+                        (scale * 100.0) as u32,
+                        theme,
+                        lang
+                    );
+                    collect_layout_issues(
+                        &format!(
+                            "BatchResults {}x{}@{}% {:?} {:?}",
+                            phys_w as u32,
+                            phys_h as u32,
+                            (scale * 100.0) as u32,
+                            theme,
+                            lang
+                        ),
+                        lang,
+                        &out.shapes,
+                        &mut issues,
+                    );
+
+                    // 4. ProfileDiffModal
+                    app.show_batch_results_modal = false;
+                    app.profile_diff_modal = Some(ProfileDiffModalState {
+                        payload: profile_payload.clone(),
+                        changes_only: false,
+                        filter_query: String::new(),
+                    });
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    assert_dialog_bounds("profile_diff_preview_modal");
+                    let close_pos = find_text_center(&out.shapes, &close_needle)
+                        .expect("ProfileDiffModal Close footer button must be rendered");
+                    assert!(
+                        screen_rect.contains(close_pos),
+                        "ProfileDiffModal Close button {:?} outside {:?} at {}x{}@{}% ({:?}, {:?})",
+                        close_pos,
+                        screen_rect,
+                        phys_w,
+                        phys_h,
+                        (scale * 100.0) as u32,
+                        theme,
+                        lang
+                    );
+                    collect_layout_issues(
+                        &format!(
+                            "ProfileDiff {}x{}@{}% {:?} {:?}",
+                            phys_w as u32,
+                            phys_h as u32,
+                            (scale * 100.0) as u32,
+                            theme,
+                            lang
+                        ),
+                        lang,
+                        &out.shapes,
+                        &mut issues,
+                    );
+                }
+            }
+        }
+
+        if !issues.is_empty() {
+            for iss in issues.iter().take(40) {
+                eprintln!("{}", iss);
+            }
+            panic!(
+                "Found {} modal layout/BiDi issue(s) at 150%/200% scaling",
+                issues.len()
+            );
+        }
+    }
+
+    #[test]
+    fn test_mutations_blocked_while_daemon_stopping_and_stop_blocked_while_busy() {
+        use std::path::PathBuf;
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_admin = true;
+        app.is_busy = false;
+        app.daemon_stopping = true;
+        app.set_status("إيقاف", "Stopping daemon...", false);
+
+        app.last_batch_result = Some(BatchResult {
+            partial_rollback_key: None,
+            verified_count: 1,
+            blocked_count: 0,
+            success: false,
+            results: vec![
+                BatchResultItem {
+                    key: "gamemode".to_string(),
+                    status: BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                    verified: true,
+                    block_cause: None,
+                },
+                BatchResultItem {
+                    key: "telemetry".to_string(),
+                    status: BatchItemStatus::Failed,
+                    success: false,
+                    message: "Denied".to_string(),
+                    reversible: true,
+                    verified: false,
+                    block_cause: None,
+                },
+            ],
+            snapshot_path: Some(PathBuf::from("C:\\Snapshots\\snapshot_guard_test.json")),
+            message: "Partial failure".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        });
+
+        let ctx = egui::Context::default();
+
+        app.apply_selected_keys(&ctx, vec!["gamemode".to_string()], false);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        app.rollback_applied_batch(&ctx);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        app.retry_remaining_batch(&ctx);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        app.start_snapshot_restore(
+            &ctx,
+            PathBuf::from("C:\\Snapshots\\snapshot_guard_test.json"),
+            "snapshot_guard_test.json".to_string(),
+            vec!["gamemode".to_string()],
+        );
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        app.restore_defaults(&ctx);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        // Verify stop_daemon_async does not start while a mutation worker is busy
+        app.daemon_stopping = false;
+        app.is_busy = true;
+        app.set_status("مشغول", "Mutation in progress...", false);
+        app.stop_daemon_async(&ctx);
+        assert!(!app.daemon_stopping);
+        assert_eq!(app.status_message, "Mutation in progress...");
+    }
+
+    #[test]
+    fn test_daemon_stopped_preserves_busy_and_error_status() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        let initial_timer = TimerResolutionInfo {
+            min_resolution_ms: 0.5,
+            max_resolution_ms: 15.625,
+            current_resolution_ms: 1.0,
+            is_high_resolution: true,
+        };
+        let stopped_timer = TimerResolutionInfo {
+            min_resolution_ms: 0.5,
+            max_resolution_ms: 15.625,
+            current_resolution_ms: 15.625,
+            is_high_resolution: false,
+        };
+
+        // Case 1: Active busy status must not be overwritten
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        app.timer_info = Some(initial_timer.clone());
+        app.set_status("جارٍ التطبيق", "Applying tweaks...", false);
+        let _ = app.worker_tx.send(WorkerMessage::DaemonStopped {
+            timer: stopped_timer.clone(),
+        });
+        app.poll_worker_results(None);
+        assert!(!app.daemon_stopping);
+        assert_eq!(app.status_message, "Applying tweaks...");
+        assert_eq!(app.timer_info.as_ref().unwrap().current_resolution_ms, 1.0);
+
+        // Case 2: Active error status must not be overwritten
+        app.is_busy = false;
+        app.daemon_stopping = true;
+        app.timer_info = Some(initial_timer.clone());
+        app.set_status("خطأ", "Apply failed with error", true);
+        let _ = app.worker_tx.send(WorkerMessage::DaemonStopped {
+            timer: stopped_timer.clone(),
+        });
+        app.poll_worker_results(None);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert_eq!(app.status_message, "Apply failed with error");
+        assert_eq!(app.timer_info.as_ref().unwrap().current_resolution_ms, 1.0);
+
+        // Case 3: Idle non-error state updates timer_info and status_message
+        app.is_busy = false;
+        app.daemon_stopping = true;
+        app.timer_info = Some(initial_timer);
+        app.set_status("جارٍ الإيقاف", "Stopping...", false);
+        let _ = app.worker_tx.send(WorkerMessage::DaemonStopped {
+            timer: stopped_timer,
+        });
+        app.poll_worker_results(None);
+        assert!(!app.daemon_stopping);
+        assert!(!app.status_is_error);
+        assert!(app.status_message.contains("Auto-Boost daemon stopped"));
+        assert_eq!(
+            app.timer_info.as_ref().unwrap().current_resolution_ms,
+            15.625
+        );
+    }
+
+    #[test]
+    fn test_daemon_controller_gates_repaints_by_gaming_panel_visibility() {
+        use std::sync::atomic::AtomicUsize;
+
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        ctx.set_request_repaint_callback(move |_info| {
+            repaints_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut daemon = DaemonController::default();
+        daemon.config = DaemonConfig {
+            known_games: vec!["__nonexistent_test_game_12345.exe".to_string()],
+            boost_priority: false,
+            trim_working_sets: false,
+            lock_timer_resolution: false,
+            poll_interval_ms: 500,
+            ..DaemonConfig::default()
+        };
+
+        // Start with Gaming panel hidden (off Gaming tab or minimized)
+        daemon.set_gaming_panel_visible(false);
+        daemon
+            .start(Some(ctx.clone()))
+            .expect("daemon should start");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while daemon.snapshot().cycles_completed == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            daemon.snapshot().cycles_completed >= 1,
+            "daemon should still update cycles_completed while hidden"
+        );
+        daemon.stop();
+        assert_eq!(
+            repaints.load(Ordering::SeqCst),
+            0,
+            "daemon must not call request_repaint() while Gaming panel is hidden (including stop)"
+        );
+
+        // Now mark Gaming panel visible, start again, verify idle cycle stays silent, then stop repaints
+        daemon.set_gaming_panel_visible(true);
+        daemon
+            .start(Some(ctx.clone()))
+            .expect("daemon should restart");
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while daemon.snapshot().cycles_completed == 0 && std::time::Instant::now() < deadline2 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            daemon.snapshot().cycles_completed >= 1,
+            "daemon should complete at least one cycle while visible"
+        );
+        assert_eq!(
+            repaints.load(Ordering::SeqCst),
+            0,
+            "idle CycleCompleted should not request a repaint even when Gaming panel is visible"
+        );
+
+        daemon.stop();
+        assert!(
+            repaints.load(Ordering::SeqCst) >= 1,
+            "daemon should call request_repaint() on state change/stop when Gaming panel is visible"
+        );
+    }
+
+    #[test]
+    fn test_apply_complete_restores_daemon_on_failed_batch_and_error() {
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        let prior_config = DaemonConfig {
+            poll_interval_ms: 500,
+            known_games: vec!["example_game.exe".to_string()],
+            boost_priority: true,
+            trim_working_sets: false,
+            lock_timer_resolution: false,
+            timer_resolution_ms: 0.5,
+        };
+
+        // Mutate current config to verify restore overwrites it with prior_config
+        app.daemon.config.boost_priority = false;
+        app.daemon.config.trim_working_sets = true;
+        assert!(!app.daemon.is_running());
+
+        // Case 1: Ok(failed_batch) restores prior_config and restarts daemon
+        let failed_batch = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 0,
+            blocked_count: 0,
+            success: false,
+            results: vec![BatchResultItem {
+                key: "telemetry".to_string(),
+                status: BatchItemStatus::Failed,
+                success: false,
+                message: "Access denied".to_string(),
+                reversible: true,
+                verified: false,
+                block_cause: None,
+            }],
+            snapshot_path: None,
+            message: "Failed".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        };
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Ok(failed_batch),
+            error_ar: None,
+            enable_auto_booster: false,
+            enable_auto_ram: true,
+            restore_point_notice: None,
+            restore_daemon_on_failure: Some(prior_config.clone()),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("Batch execution halted"));
+        assert!(app.daemon.is_running());
+        assert!(app.daemon.config.boost_priority);
+        assert!(!app.daemon.config.trim_working_sets);
+        assert_eq!(app.daemon.config.known_games, prior_config.known_games);
+
+        // Stop daemon cleanly before Case 2
+        app.daemon.stop();
+        assert!(!app.daemon.is_running());
+
+        // Case 2: Ok(blocked_batch) restores prior_config and restarts daemon
+        app.daemon.config.boost_priority = false;
+        app.daemon.config.trim_working_sets = true;
+        let blocked_batch = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 0,
+            blocked_count: 1,
+            success: false,
+            results: vec![BatchResultItem {
+                key: "telemetry".to_string(),
+                status: BatchItemStatus::Failed,
+                success: false,
+                message: "Blocked by policy".to_string(),
+                reversible: true,
+                verified: false,
+                block_cause: None,
+            }],
+            snapshot_path: None,
+            message: "Blocked by policy".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        };
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Ok(blocked_batch),
+            error_ar: None,
+            enable_auto_booster: false,
+            enable_auto_ram: true,
+            restore_point_notice: None,
+            restore_daemon_on_failure: Some(prior_config.clone()),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("1 blocked"));
+        assert!(app.daemon.is_running());
+        assert!(app.daemon.config.boost_priority);
+        assert!(!app.daemon.config.trim_working_sets);
+        assert_eq!(app.daemon.config.known_games, prior_config.known_games);
+
+        // Stop daemon cleanly before Case 3
+        app.daemon.stop();
+        assert!(!app.daemon.is_running());
+
+        // Case 3: Err(...) restores prior_config and restarts daemon
+        app.daemon.config.boost_priority = false;
+        app.daemon.config.trim_working_sets = true;
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Err("Restore point creation failed".to_string()),
+            error_ar: Some("فشل إنشاء نقطة الاستعادة".to_string()),
+            enable_auto_booster: false,
+            enable_auto_ram: true,
+            restore_point_notice: None,
+            restore_daemon_on_failure: Some(prior_config.clone()),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("Restore point creation failed"));
+        assert!(app.daemon.is_running());
+        assert!(app.daemon.config.boost_priority);
+        assert!(!app.daemon.config.trim_working_sets);
+        assert_eq!(app.daemon.config.known_games, prior_config.known_games);
+
+        // Clean shutdown of daemon thread
+        app.daemon.stop();
+    }
+
+    #[test]
+    fn test_extract_panic_payload_preserves_details() {
+        let static_msg: Box<dyn std::any::Any + Send> = Box::new("disk probe exploded");
+        assert_eq!(
+            extract_panic_payload(static_msg.as_ref()),
+            "disk probe exploded"
+        );
+
+        let owned_msg: Box<dyn std::any::Any + Send> =
+            Box::new(String::from("registry query failed: 42"));
+        assert_eq!(
+            extract_panic_payload(owned_msg.as_ref()),
+            "registry query failed: 42"
+        );
+
+        let empty_msg: Box<dyn std::any::Any + Send> = Box::new("");
+        assert_eq!(
+            extract_panic_payload(empty_msg.as_ref()),
+            "unknown panic payload"
+        );
+
+        let non_string: Box<dyn std::any::Any + Send> = Box::new(12345_u32);
+        assert_eq!(
+            extract_panic_payload(non_string.as_ref()),
+            "unknown panic payload"
+        );
+    }
+
+    #[test]
+    fn test_worker_panic_recovery_clears_busy_and_exits_wait_for_worker_idle() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::busy_with_daemon("test-busy-worker", true),
+            |_tx| {
+                panic!("simulated busy worker crash");
+            },
+        ));
+
+        let start = std::time::Instant::now();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "wait_for_worker_idle should exit promptly after worker panic"
+        );
+        assert!(!app.is_busy);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("test-busy-worker"));
+        assert!(app.status_message.contains("simulated busy worker crash"));
+
+        // Switching to Arabic preserves the panic details in bilingual status
+        app.set_lang(AppLang::Arabic);
+        assert!(app.status_message.contains("test-busy-worker"));
+        assert!(app.status_message.contains("simulated busy worker crash"));
+    }
+
+    #[test]
+    fn test_worker_panic_recovery_clears_tab_loading_flags_and_restores_idle_repaint() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        // AntiCheat (background, clears_busy = false)
+        app.anticheat_probing = true;
+        app.is_busy = false;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-anticheat-panic", WorkerKind::AntiCheat, false),
+            |_tx| panic!("anticheat boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.anticheat_probing);
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("anticheat boom"));
+
+        // LiveState (announced, clears_busy = true, also clears queued pending refresh)
+        app.live_state_probing = true;
+        app.pending_live_state_probe = Some(false);
+        app.is_busy = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-livestate-panic", WorkerKind::LiveState, true),
+            |_tx| panic!("live state boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.live_state_probing);
+        assert!(app.pending_live_state_probe.is_none());
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("live state boom"));
+
+        // Winget (populates fallback Some(false) to prevent infinite auto-reprobe)
+        app.winget_available = None;
+        app.winget_probing = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-winget-panic", WorkerKind::Winget, false),
+            |_tx| panic!("winget boom"),
+        ));
+        let start = std::time::Instant::now();
+        while app.winget_probing && start.elapsed() < std::time::Duration::from_secs(2) {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.winget_probing);
+        assert_eq!(app.winget_available, Some(false));
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("winget boom"));
+
+        // StartupLoad (clears startup_loading & is_busy, sets empty Vec fallback)
+        app.startup_programs = None;
+        app.startup_loading = true;
+        app.is_busy = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-startup-load-panic", WorkerKind::StartupLoad, true),
+            |_tx| panic!("startup load boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.startup_loading);
+        assert!(!app.is_busy);
+        assert!(app.startup_programs.is_some());
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("startup load boom"));
+
+        // StartupToggle (clears startup_loading & is_busy)
+        app.startup_loading = true;
+        app.is_busy = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-startup-toggle-panic", WorkerKind::StartupToggle, true),
+            |_tx| panic!("startup toggle boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.startup_loading);
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("startup toggle boom"));
+
+        // Snapshots (clears snapshots_loading, pending_snapshots_load & is_busy, sets empty Vec fallback)
+        app.snapshots = None;
+        app.snapshots_loading = true;
+        app.pending_snapshots_load = Some(false);
+        app.is_busy = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-snapshots-panic", WorkerKind::Snapshots, true),
+            |_tx| panic!("snapshots boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.snapshots_loading);
+        assert!(app.pending_snapshots_load.is_none());
+        assert!(!app.is_busy);
+        assert!(app.snapshots.is_some());
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("snapshots boom"));
+
+        // DaemonStop (clears daemon_stopping)
+        app.daemon_stopping = true;
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new("test-daemon-stop-panic", WorkerKind::DaemonStop, false),
+            |_tx| panic!("daemon stop boom"),
+        ));
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("daemon stop boom"));
+
+        // Verify render_ui settles to its ~3-second idle repaint cadence after recovery,
+        // including when a panicking worker wakes the UI via `Some(&ctx)`.
+        let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
+        let run_frame = |app: &mut TweakToolApp, frame_idx: usize| -> std::time::Duration {
+            let input = egui::RawInput {
+                time: Some(frame_idx as f64 * 0.25),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.render_ui(ctx));
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .expect("root viewport output expected")
+                .repaint_delay
+        };
+
+        // Run warmup frames so initial theme, split_header_row, ScrollArea layout, and
+        // egui's 2-frame `outstanding` repaint settling complete. Note that egui subtracts
+        // `predicted_dt` (~16.7ms at 60Hz) from `request_repaint_after(3s)`, yielding ~2.983s.
+        let mut frame_idx = 1usize;
+        let mut root_repaint = std::time::Duration::ZERO;
+        for _ in 0..8 {
+            root_repaint = run_frame(&mut app, frame_idx);
+            frame_idx += 1;
+            if root_repaint >= std::time::Duration::from_millis(2900) {
+                break;
+            }
+        }
+        assert!(
+            root_repaint >= std::time::Duration::from_millis(2900)
+                && root_repaint <= std::time::Duration::from_secs(3),
+            "Expected ~3s idle repaint cadence after tab panic recovery, got {:?} (causes: {:?})",
+            root_repaint,
+            ctx.repaint_causes()
+        );
+
+        // Also verify end-to-end recovery when a worker spawned with `Some(&ctx)` panics:
+        // while active, render_ui uses the 50ms busy cadence; after panic recovery settles,
+        // render_ui returns to the ~3s idle cadence instead of staying stuck at 50ms or 0ns.
+        let (tx_gate, rx_gate) = mpsc::channel::<()>();
+        app.is_busy = true;
+        assert!(
+            app.spawn_worker(Some(&ctx), WorkerSpec::busy("test-ctx-panic"), move |_tx| {
+                let _ = rx_gate.recv();
+                panic!("ctx worker boom");
+            },)
+        );
+        let busy_repaint = run_frame(&mut app, frame_idx);
+        frame_idx += 1;
+        assert!(
+            busy_repaint <= std::time::Duration::from_millis(50),
+            "Expected <=50ms busy repaint cadence while worker is running, got {:?}",
+            busy_repaint
+        );
+
+        let _ = tx_gate.send(());
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(2));
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("ctx worker boom"));
+
+        let mut recovered_repaint = std::time::Duration::ZERO;
+        for _ in 0..8 {
+            recovered_repaint = run_frame(&mut app, frame_idx);
+            frame_idx += 1;
+            if recovered_repaint >= std::time::Duration::from_millis(2900) {
+                break;
+            }
+        }
+        assert!(
+            recovered_repaint >= std::time::Duration::from_millis(2900)
+                && recovered_repaint <= std::time::Duration::from_secs(3),
+            "Expected ~3s idle repaint cadence after ctx-linked worker panic recovery, got {:?} (causes: {:?})",
+            recovered_repaint,
+            ctx.repaint_causes()
+        );
+    }
+
+    #[test]
+    fn test_worker_panic_recovery_clears_matching_plan_review_modal() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        app.active_modal = Some(ActiveModal::PlanReview(Box::new(
+            PlanReviewModalState::loading(42, true, vec!["telemetry".to_string()]),
+        )));
+        assert!(app.is_plan_review_loading());
+
+        // Mismatched request_id panic must not clear the active loading modal
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new(
+                "test-plan-preview-stale",
+                WorkerKind::PlanReview { request_id: 99 },
+                false,
+            ),
+            |_tx| panic!("stale plan panic"),
+        ));
+        let start = std::time::Instant::now();
+        while !app.status_is_error && start.elapsed() < std::time::Duration::from_secs(2) {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.is_plan_review_loading());
+        assert!(app.is_plan_modal_open());
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("stale plan panic"));
+
+        // Matching request_id panic clears the loading modal and reports error status
+        app.set_status("جاهز", "Ready", false);
+        assert!(app.spawn_worker(
+            None,
+            WorkerSpec::new(
+                "test-plan-preview-match",
+                WorkerKind::PlanReview { request_id: 42 },
+                false,
+            ),
+            |_tx| panic!("plan preview boom"),
+        ));
+        let start = std::time::Instant::now();
+        while app.is_plan_review_loading() && start.elapsed() < std::time::Duration::from_secs(2) {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.is_plan_review_loading());
+        assert!(!app.is_plan_modal_open());
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("plan preview boom"));
+    }
+
+    #[test]
+    fn test_stale_live_state_probed_after_apply_complete_is_ignored_and_reruns() {
+        use win_tweak_core::models::TweakScope;
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        // Simulate an in-flight pre-apply live-state probe (e.g. startup probe)
+        app.live_state_probing = true;
+        app.is_busy = true;
+        let stale_gen = app.live_state_generation;
+
+        let batch = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 1,
+            blocked_count: 0,
+            success: true,
+            results: vec![BatchResultItem {
+                key: "telemetry".to_string(),
+                status: BatchItemStatus::Applied,
+                success: true,
+                message: "Applied".to_string(),
+                reversible: true,
+                verified: true,
+                block_cause: None,
+            }],
+            snapshot_path: None,
+            message: "Applied".to_string(),
+            title: "Done".to_string(),
+            icon: "Information".to_string(),
+        };
+
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Ok(batch),
+            error_ar: None,
+            enable_auto_booster: false,
+            enable_auto_ram: false,
+            restore_point_notice: None,
+            restore_daemon_on_failure: None,
+        });
+        app.poll_worker_results(None);
+
+        // ApplyComplete must advance generation and queue a silent follow-up probe without spawning a duplicate
+        let queued_gen = app.live_state_generation;
+        assert!(queued_gen > stale_gen);
+        assert!(app.live_state_probing);
+        assert_eq!(app.pending_live_state_probe, Some(false));
+        let post_apply_status = app.status_message.clone();
+
+        // Now deliver the stale in-flight LiveStateProbed with the pre-apply generation
+        let mut stale_report = LiveStateReport {
+            inactive_count: 1,
+            ..Default::default()
+        };
+        stale_report.states.insert(
+            "__stale_pre_apply_tweak__".to_string(),
+            TweakLiveState {
+                key: "__stale_pre_apply_tweak__".to_string(),
+                status: TweakLiveStatus::Inactive,
+                scope: TweakScope::System,
+                total_checks: 1,
+                matched_checks: 0,
+                mismatched_checks: 1,
+                block_cause: None,
+                detail: None,
+                entries: Vec::new(),
+            },
+        );
+        let _ = app.worker_tx.send(WorkerMessage::LiveStateProbed {
+            generation: stale_gen,
+            report: stale_report,
+            announce: true,
+            clears_busy: false,
+        });
+        app.poll_worker_results(None);
+
+        // Stale payload must be ignored, status preserved, and exactly one follow-up probe launched
+        assert!(!app.live_states.contains_key("__stale_pre_apply_tweak__"));
+        assert_eq!(app.status_message, post_apply_status);
+        assert!(app.pending_live_state_probe.is_none());
+        assert_eq!(app.live_state_generation, queued_gen.wrapping_add(1));
+
+        // Wait for the follow-up probe to finish and verify fresh state without stale data
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        assert!(!app.live_state_probing);
+        assert!(app.pending_live_state_probe.is_none());
+        assert!(!app.live_states.contains_key("__stale_pre_apply_tweak__"));
+        assert!(!app.live_states.is_empty());
+    }
+
+    #[test]
+    fn test_stale_snapshots_loaded_after_restore_and_snapshot_restore_is_ignored_and_reruns() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        let ctx = egui::Context::default();
+
+        let stale_snap = SnapshotSummary {
+            filename: "__stale_snapshot_should_be_ignored__.json".to_string(),
+            path: std::path::PathBuf::from("C:\\Backup\\__stale_snapshot_should_be_ignored__.json"),
+            created_at: Some("2026-12-01T00:00:00Z".to_string()),
+            version: Some(3),
+            status: "Applied".to_string(),
+            options: vec!["telemetry".to_string()],
+            restored_keys: Vec::new(),
+            pending_keys: vec!["telemetry".to_string()],
+            has_pending_ownerless: false,
+            error: None,
+        };
+
+        // 1. RestoreComplete while a snapshot load is already in flight
+        app.snapshots = None;
+        app.snapshots_loading = true;
+        app.is_busy = true;
+        let stale_gen = app.snapshots_generation;
+
+        let _ = app.worker_tx.send(WorkerMessage::RestoreComplete {
+            result: Ok(2),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(Some(&ctx));
+
+        let queued_gen = app.snapshots_generation;
+        assert!(queued_gen > stale_gen);
+        assert!(app.snapshots_loading);
+        assert_eq!(app.pending_snapshots_load, Some(false));
+        let restore_status = app.status_message.clone();
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            generation: stale_gen,
+            result: Ok(vec![stale_snap.clone()]),
+            announce: true,
+            clears_busy: false,
+        });
+        app.poll_worker_results(Some(&ctx));
+
+        assert!(app.pending_snapshots_load.is_none());
+        assert_eq!(app.snapshots_generation, queued_gen.wrapping_add(1));
+        assert_eq!(app.status_message, restore_status);
+        assert!(app
+            .snapshots
+            .as_ref()
+            .is_none_or(|list| !list.iter().any(|s| s.filename == stale_snap.filename)));
+
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        assert!(!app.snapshots_loading);
+        assert!(app.snapshots.is_some());
+        assert!(!app
+            .snapshots
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|s| s.filename == stale_snap.filename));
+
+        // 2. SnapshotRestoreComplete while a snapshot load is already in flight
+        app.snapshots_loading = true;
+        app.is_busy = true;
+        let stale_gen_2 = app.snapshots_generation;
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
+            snapshot_filename: "snapshot_20261210_184210.json".to_string(),
+            requested_keys: vec!["timerres".to_string()],
+            result: Ok(()),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(Some(&ctx));
+
+        let queued_gen_2 = app.snapshots_generation;
+        assert!(queued_gen_2 > stale_gen_2);
+        assert!(app.snapshots_loading);
+        assert_eq!(app.pending_snapshots_load, Some(false));
+        let snap_restore_status = app.status_message.clone();
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            generation: stale_gen_2,
+            result: Ok(vec![stale_snap.clone()]),
+            announce: true,
+            clears_busy: false,
+        });
+        app.poll_worker_results(Some(&ctx));
+
+        assert!(app.pending_snapshots_load.is_none());
+        assert_eq!(app.snapshots_generation, queued_gen_2.wrapping_add(1));
+        assert_eq!(app.status_message, snap_restore_status);
+
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        assert!(!app.snapshots_loading);
+        assert!(app.snapshots.is_some());
+        assert!(!app
+            .snapshots
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|s| s.filename == stale_snap.filename));
+    }
+
+    #[test]
+    fn test_overlapping_refreshes_coalesce_and_preserve_busy_guard() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        let ctx = egui::Context::default();
+
+        // 1. Multiple overlapping live-state probe requests coalesce into one follow-up with OR-merged announce
+        app.live_state_probing = true;
+        let live_gen_0 = app.live_state_generation;
+        app.start_live_state_probe(None, false);
+        assert_eq!(app.pending_live_state_probe, Some(false));
+        app.start_live_state_probe(None, true);
+        assert_eq!(app.pending_live_state_probe, Some(true));
+        app.start_live_state_probe(None, false);
+        assert_eq!(app.pending_live_state_probe, Some(true));
+        assert!(!app.is_busy);
+        let live_gen_after_queues = app.live_state_generation;
+        assert_eq!(live_gen_after_queues, live_gen_0.wrapping_add(3));
+
+        let _ = app.worker_tx.send(WorkerMessage::LiveStateProbed {
+            generation: live_gen_0,
+            report: LiveStateReport::default(),
+            announce: false,
+            clears_busy: false,
+        });
+        app.poll_worker_results(None);
+        assert!(app.pending_live_state_probe.is_none());
+        assert_eq!(
+            app.live_state_generation,
+            live_gen_after_queues.wrapping_add(1)
+        );
+
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        assert!(!app.live_state_probing);
+        assert!(!app.is_busy);
+        assert!(app.status_message.contains("System state refreshed:"));
+
+        // 2. Multiple overlapping snapshot load requests coalesce into one follow-up with OR-merged announce
+        app.snapshots_loading = true;
+        let snap_gen_0 = app.snapshots_generation;
+        app.start_snapshots_load(&ctx, false);
+        assert_eq!(app.pending_snapshots_load, Some(false));
+        app.start_snapshots_load(&ctx, true);
+        assert_eq!(app.pending_snapshots_load, Some(true));
+        app.start_snapshots_load(&ctx, false);
+        assert_eq!(app.pending_snapshots_load, Some(true));
+        assert!(!app.is_busy);
+        let snap_gen_after_queues = app.snapshots_generation;
+        assert_eq!(snap_gen_after_queues, snap_gen_0.wrapping_add(3));
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            generation: snap_gen_0,
+            result: Ok(Vec::new()),
+            announce: false,
+            clears_busy: false,
+        });
+        app.poll_worker_results(Some(&ctx));
+        assert!(app.pending_snapshots_load.is_none());
+        assert_eq!(
+            app.snapshots_generation,
+            snap_gen_after_queues.wrapping_add(1)
+        );
+
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        assert!(!app.snapshots_loading);
+        assert!(!app.is_busy);
+        assert!(app.status_message.contains("Snapshot timeline refreshed"));
+
+        // 3. Preserve announce && is_busy guard for manual clicks while allowing silent invalidations
+        app.is_busy = true;
+        app.live_state_probing = true;
+        app.snapshots_loading = true;
+        app.pending_live_state_probe = None;
+        app.pending_snapshots_load = None;
+        let busy_live_gen = app.live_state_generation;
+        let busy_snap_gen = app.snapshots_generation;
+
+        app.start_live_state_probe(Some(&ctx), true);
+        app.start_snapshots_load(&ctx, true);
+        assert_eq!(app.live_state_generation, busy_live_gen);
+        assert_eq!(app.snapshots_generation, busy_snap_gen);
+        assert!(app.pending_live_state_probe.is_none());
+        assert!(app.pending_snapshots_load.is_none());
+
+        app.start_live_state_probe(Some(&ctx), false);
+        app.start_snapshots_load(&ctx, false);
+        assert_eq!(app.live_state_generation, busy_live_gen.wrapping_add(1));
+        assert_eq!(app.snapshots_generation, busy_snap_gen.wrapping_add(1));
+        assert_eq!(app.pending_live_state_probe, Some(false));
+        assert_eq!(app.pending_snapshots_load, Some(false));
+    }
+
+    fn make_live_state(key: &str, status: TweakLiveStatus) -> TweakLiveState {
+        TweakLiveState {
+            key: key.to_string(),
+            status,
+            scope: win_tweak_core::models::TweakScope::Hklm,
+            total_checks: 1,
+            matched_checks: usize::from(status == TweakLiveStatus::Active),
+            mismatched_checks: usize::from(status != TweakLiveStatus::Active),
+            block_cause: (status == TweakLiveStatus::Blocked)
+                .then_some(WriteBlockCause::GroupPolicy),
+            detail: None,
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_live_state_probed_status_counts_do_not_double_count_apply_blocks() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(90));
+        app.set_lang(AppLang::English);
+
+        let catalog = catalog_slice();
+        assert!(
+            catalog.len() >= 9,
+            "catalog must have at least 9 tweaks for overlapping status test"
+        );
+
+        // Assign deterministic probed statuses across the entire catalog so we also
+        // verify totals never exceed catalog.len().
+        // Indices 0..=8 cover every status both with and without last_apply_blocks overlap:
+        //   0: Active   + in last_apply_blocks  -> effective Blocked
+        //   1: Active   (untouched)             -> effective Active
+        //   2: Partial  + in last_apply_blocks  -> effective Blocked
+        //   3: Partial  (untouched)             -> effective Partial
+        //   4: Inactive + in last_apply_blocks  -> effective Blocked
+        //   5: Inactive (untouched)             -> effective Inactive
+        //   6: Blocked  + in last_apply_blocks  -> effective Blocked (must NOT double-count)
+        //   7: Blocked  (untouched)             -> effective Blocked
+        //   8: ActionOnly (untouched)           -> not in 4 buckets
+        //   9..: Inactive (untouched)           -> effective Inactive
+        let mut report = LiveStateReport::default();
+        for (idx, def) in catalog.iter().enumerate() {
+            let status = match idx {
+                0 | 1 => TweakLiveStatus::Active,
+                2 | 3 => TweakLiveStatus::Partial,
+                4 | 5 => TweakLiveStatus::Inactive,
+                6 | 7 => TweakLiveStatus::Blocked,
+                8 => TweakLiveStatus::ActionOnly,
+                _ => TweakLiveStatus::Inactive,
+            };
+            match status {
+                TweakLiveStatus::Active => report.active_count += 1,
+                TweakLiveStatus::Partial => report.partial_count += 1,
+                TweakLiveStatus::Inactive => report.inactive_count += 1,
+                TweakLiveStatus::ActionOnly => report.action_only_count += 1,
+                TweakLiveStatus::Blocked => report.blocked_count += 1,
+                TweakLiveStatus::Error => report.error_count += 1,
+            }
+            report
+                .states
+                .insert(def.key.to_string(), make_live_state(def.key, status));
+        }
+
+        // Pre-populate last_apply_blocks with entries overlapping Active, Partial, Inactive,
+        // and already-Blocked tweaks (plus a non-catalog key that must not inflate totals).
+        app.last_apply_blocks.clear();
+        for &idx in &[0usize, 2, 4, 6] {
+            app.last_apply_blocks.insert(
+                catalog[idx].key.to_string(),
+                (
+                    WriteBlockCause::GroupPolicy,
+                    "Blocked by Group Policy".to_string(),
+                ),
+            );
+        }
+        app.last_apply_blocks.insert(
+            "nonexistent_retired_key".to_string(),
+            (
+                WriteBlockCause::RevertedByOs,
+                "Stale non-catalog entry".to_string(),
+            ),
+        );
+
+        app.live_state_probing = true;
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::LiveStateProbed {
+            generation: app.live_state_generation,
+            report,
+            announce: true,
+            clears_busy: true,
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.live_state_probing);
+        assert!(!app.is_busy);
+
+        let expected_active = 1; // idx 1
+        let expected_partial = 1; // idx 3
+        let expected_inactive = 1 + (catalog.len() - 9); // idx 5 + idx 9..
+        let expected_blocked = 5; // idx 0, 2, 4, 6 (overlapped), 7 (probed Blocked)
+
+        assert_eq!(
+            app.effective_live_state_counts(),
+            (
+                expected_active,
+                expected_partial,
+                expected_inactive,
+                expected_blocked,
+            )
+        );
+        // Every catalog tweak is counted in at most one bucket (idx 8 is ActionOnly).
+        assert_eq!(
+            expected_active + expected_partial + expected_inactive + expected_blocked,
+            catalog.len() - 1
+        );
+        assert!(
+            expected_active + expected_partial + expected_inactive + expected_blocked
+                <= catalog.len()
+        );
+
+        let expected_en = format!(
+            "System state refreshed: {} active, {} partial, {} inactive, {} blocked.",
+            expected_active, expected_partial, expected_inactive, expected_blocked
+        );
+        let expected_ar = format!(
+            "تم تحديث حالة النظام: {} نشط، {} جزئي، {} غير نشط، {} محظور.",
+            expected_active, expected_partial, expected_inactive, expected_blocked
+        );
+        assert_eq!(app.status_message, expected_en);
+        assert_eq!(
+            app.status_bilingual.as_ref(),
+            Some(&(expected_ar, expected_en))
+        );
+    }
+
+    #[test]
+    fn test_live_state_probed_all_blocked_overlap_never_exceeds_catalog_size() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(90));
+        app.set_lang(AppLang::English);
+
+        let catalog = catalog_slice();
+        let mut report = LiveStateReport::default();
+        app.last_apply_blocks.clear();
+
+        // Mark every catalog tweak as both probed Blocked and present in last_apply_blocks.
+        for def in catalog {
+            report.blocked_count += 1;
+            report.states.insert(
+                def.key.to_string(),
+                make_live_state(def.key, TweakLiveStatus::Blocked),
+            );
+            app.last_apply_blocks.insert(
+                def.key.to_string(),
+                (
+                    WriteBlockCause::DefenderTamperProtection,
+                    "Tamper Protection".to_string(),
+                ),
+            );
+        }
+
+        let _ = app.worker_tx.send(WorkerMessage::LiveStateProbed {
+            generation: app.live_state_generation,
+            report,
+            announce: true,
+            clears_busy: false,
+        });
+        app.poll_worker_results(None);
+
+        let (active, partial, inactive, blocked) = app.effective_live_state_counts();
+        assert_eq!(
+            (active, partial, inactive, blocked),
+            (0, 0, 0, catalog.len())
+        );
+        assert_eq!(
+            app.status_message,
+            format!(
+                "System state refreshed: 0 active, 0 partial, 0 inactive, {} blocked.",
+                catalog.len()
+            )
+        );
+    }
+
+    struct TempFontsDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempFontsDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "win_tweak_fonts_{}_{}_{}",
+                tag,
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp fonts dir");
+            Self { path }
+        }
+
+        fn write_font(&self, file_name: &str, bytes: &[u8]) {
+            std::fs::write(self.path.join(file_name), bytes).expect("write dummy font file");
+        }
+    }
+
+    impl Drop for TempFontsDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn primary_font_fallback_chain_prefers_segoe_then_arial_then_tahoma() {
+        // Case 1: All candidates present -> picks segoeui.ttf only
+        let dir_all = TempFontsDir::new("primary_all");
+        dir_all.write_font("segoeui.ttf", b"segoe");
+        dir_all.write_font("arial.ttf", b"arial");
+        dir_all.write_font("tahoma.ttf", b"tahoma");
+        let fonts = load_primary_windows_fonts(&dir_all.path);
+        assert_eq!(fonts.font_data.len(), 1);
+        assert!(fonts.font_data.contains_key("segoe_ui"));
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Proportional),
+            Some(&vec!["segoe_ui".to_owned()])
+        );
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["segoe_ui".to_owned()])
+        );
+
+        // Case 2: segoeui.ttf missing -> falls back to arial.ttf
+        let dir_arial = TempFontsDir::new("primary_arial");
+        dir_arial.write_font("arial.ttf", b"arial");
+        dir_arial.write_font("tahoma.ttf", b"tahoma");
+        let fonts = load_primary_windows_fonts(&dir_arial.path);
+        assert_eq!(fonts.font_data.len(), 1);
+        assert!(fonts.font_data.contains_key("arial"));
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Proportional),
+            Some(&vec!["arial".to_owned()])
+        );
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["arial".to_owned()])
+        );
+
+        // Case 3: segoeui.ttf and arial.ttf missing -> falls back to tahoma.ttf
+        let dir_tahoma = TempFontsDir::new("primary_tahoma");
+        dir_tahoma.write_font("tahoma.ttf", b"tahoma");
+        let fonts = load_primary_windows_fonts(&dir_tahoma.path);
+        assert_eq!(fonts.font_data.len(), 1);
+        assert!(fonts.font_data.contains_key("tahoma"));
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Proportional),
+            Some(&vec!["tahoma".to_owned()])
+        );
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["tahoma".to_owned()])
+        );
+    }
+
+    #[test]
+    fn secondary_font_merge_preserves_primary_and_monospace_fallback_order() {
+        // Full set with consola.ttf
+        let dir_full = TempFontsDir::new("secondary_full");
+        dir_full.write_font("segoeui.ttf", b"segoe");
+        dir_full.write_font("seguisym.ttf", b"symbol");
+        dir_full.write_font("seguiemj.ttf", b"emoji");
+        dir_full.write_font("consola.ttf", b"consolas");
+        dir_full.write_font("lucon.ttf", b"lucon");
+        dir_full.write_font("cour.ttf", b"cour");
+
+        let mut fonts = load_primary_windows_fonts(&dir_full.path);
+        assert_eq!(fonts.font_data.len(), 1);
+        assert!(merge_secondary_windows_fonts(&mut fonts, &dir_full.path));
+        assert_eq!(fonts.font_data.len(), 4);
+        assert!(!fonts.font_data.contains_key("Ubuntu-Light"));
+        assert!(!fonts.font_data.contains_key("Hack"));
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Proportional),
+            Some(&vec![
+                "segoe_ui".to_owned(),
+                "segoe_symbol".to_owned(),
+                "segoe_emoji".to_owned(),
+            ])
+        );
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["consolas".to_owned(), "segoe_ui".to_owned()])
+        );
+
+        // consola.ttf missing -> falls back to lucon.ttf
+        let dir_lucon = TempFontsDir::new("secondary_lucon");
+        dir_lucon.write_font("arial.ttf", b"arial");
+        dir_lucon.write_font("lucon.ttf", b"lucon");
+        dir_lucon.write_font("cour.ttf", b"cour");
+        let mut fonts = load_primary_windows_fonts(&dir_lucon.path);
+        assert!(merge_secondary_windows_fonts(&mut fonts, &dir_lucon.path));
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["lucida_console".to_owned(), "arial".to_owned()])
+        );
+        assert!(!fonts.font_data.contains_key("courier_new"));
+
+        // consola.ttf and lucon.ttf missing -> falls back to cour.ttf
+        let dir_cour = TempFontsDir::new("secondary_cour");
+        dir_cour.write_font("tahoma.ttf", b"tahoma");
+        dir_cour.write_font("cour.ttf", b"cour");
+        let mut fonts = load_primary_windows_fonts(&dir_cour.path);
+        assert!(merge_secondary_windows_fonts(&mut fonts, &dir_cour.path));
+        assert_eq!(
+            fonts.families.get(&egui::FontFamily::Monospace),
+            Some(&vec!["courier_new".to_owned(), "tahoma".to_owned()])
+        );
+    }
+
+    #[test]
+    fn font_loading_uses_bundled_fonts_when_windows_fonts_are_missing() {
+        let empty_dir = TempFontsDir::new("empty");
+        let bundled = egui::FontDefinitions::default();
+        assert!(!bundled.font_data.is_empty());
+        for dir in [
+            empty_dir.path.clone(),
+            empty_dir.path.join("does_not_exist"),
+        ] {
+            let mut fonts = load_primary_windows_fonts(&dir);
+            assert!(!merge_secondary_windows_fonts(&mut fonts, &dir));
+            assert_eq!(fonts.families, bundled.families);
+            assert!(fonts.font_data.keys().eq(bundled.font_data.keys()));
+        }
     }
 }

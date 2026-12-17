@@ -320,6 +320,7 @@ fn dry_run_restore_does_not_write_snapshot_or_create_a_lock() {
     journal.set_dry_run(true);
     let path = snap_dir.join("snapshot_preview.json");
     let snapshot = Snapshot {
+        status: "Completed".into(),
         options: vec!["preview".into()],
         ..Default::default()
     };
@@ -549,4 +550,370 @@ fn malformed_registry_baselines_are_rejected_before_restore() {
         );
         assert!(Journal::validate_snapshot_for_restore(&snapshot, &[]).is_err());
     }
+}
+
+#[test]
+fn unsupported_reg_none_baseline_aborts_set_and_remove_without_mutation() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use win_tweak_core::error::TweakError;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_NONE,
+        REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    struct DisposableRegKey {
+        subpath: String,
+    }
+    impl Drop for DisposableRegKey {
+        fn drop(&mut self) {
+            let sub_w = wide(&self.subpath);
+            unsafe {
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()));
+            }
+        }
+    }
+
+    let subpath = format!(
+        "Software\\WinTweakTest_UnsupportedBaseline_{}",
+        std::process::id()
+    );
+    let _cleanup = DisposableRegKey {
+        subpath: subpath.clone(),
+    };
+    let full_path = format!("HKCU:\\{}", subpath);
+    let val_name = "UnsupportedRegNone";
+    let original_bytes: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF];
+
+    // Create disposable HKCU key and seed a REG_NONE value directly via Win32.
+    {
+        let sub_w = wide(&subpath);
+        let val_w = wide(val_name);
+        let mut hkey = HKEY::default();
+        let err = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub_w.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        assert_eq!(err, ERROR_SUCCESS);
+        let set_err = unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR(val_w.as_ptr()),
+                0,
+                REG_NONE,
+                Some(&original_bytes),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        assert_eq!(set_err, ERROR_SUCCESS);
+    }
+
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let snap_path = journal.start_snapshot(&["reg_none_test".into()]).unwrap();
+    let wal_path = std::path::PathBuf::from(format!("{}.wal", snap_path.display()));
+    journal.set_current_key(Some("reg_none_test".into()));
+
+    // Both set_reg and remove_reg_value must reject the unsupported REG_NONE baseline.
+    let set_err = journal
+        .set_reg(&full_path, val_name, &json!(1u32), "DWord")
+        .unwrap_err();
+    assert!(matches!(set_err, TweakError::Registry(_)));
+
+    let remove_err = journal.remove_reg_value(&full_path, val_name).unwrap_err();
+    assert!(matches!(remove_err, TweakError::Registry(_)));
+
+    // WAL must remain empty.
+    let wal_contents = fs::read_to_string(&wal_path).unwrap();
+    assert!(wal_contents.trim().is_empty());
+
+    // Original REG_NONE value and bytes must still be intact in the disposable key.
+    {
+        let sub_w = wide(&subpath);
+        let val_w = wide(val_name);
+        let mut hkey = HKEY::default();
+        let open_err = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub_w.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        assert_eq!(open_err, ERROR_SUCCESS);
+
+        let mut raw_type = REG_VALUE_TYPE::default();
+        let mut buf = [0u8; 16];
+        let mut len = buf.len() as u32;
+        let query_err = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(val_w.as_ptr()),
+                None,
+                Some(&mut raw_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut len),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        assert_eq!(query_err, ERROR_SUCCESS);
+        assert_eq!(raw_type, REG_NONE);
+        assert_eq!(&buf[..len as usize], &original_bytes);
+    }
+}
+
+#[test]
+fn failed_apply_completion_aborts_transaction_and_preserves_wal_for_restore() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::PathBuf;
+    use win_tweak_core::journal::JournalLock;
+    use win_tweak_core::operations::invoke_tweak_batch_with_applier;
+
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let startup_dir = tmp.path().join("Startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+
+    let src = startup_dir.join("ApplyDemo.lnk");
+    let dst = startup_dir.join("ApplyDemo.lnk.disabled");
+    fs::write(&src, b"apply demo payload").unwrap();
+
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+
+    let mut snap_path: Option<PathBuf> = None;
+    let mut reader_lock: Option<fs::File> = None;
+    let keys = ["startup".into(), "storage_latency".into()];
+    let res = invoke_tweak_batch_with_applier(&keys, false, &journal, |def, j| {
+        if def.key == "storage_latency" {
+            return Err(TweakError::Journal(
+                "injected failure before capture".into(),
+            ));
+        }
+        j.record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())?;
+        fs::rename(&src, &dst).unwrap();
+        let path = j.active_snapshot_path().expect("active snapshot path");
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        snap_path = Some(path);
+        reader_lock = Some(reader);
+        Ok(())
+    });
+
+    assert!(
+        res.is_err(),
+        "apply must propagate complete_snapshot error when snapshot file is locked"
+    );
+    assert!(
+        !journal.is_active(),
+        "journal must not remain active after failed apply completion"
+    );
+    assert!(
+        JournalLock::acquire(&snap_dir).is_ok(),
+        ".journal.lock must be free after failed apply completion"
+    );
+
+    let snap_path = snap_path.expect("snapshot path recorded");
+    let wal_path = PathBuf::from(format!("{}.wal", snap_path.display()));
+    assert!(
+        wal_path.exists(),
+        "WAL sidecar must remain on disk so rollback can replay baselines"
+    );
+    assert!(!src.exists() && dst.exists());
+
+    drop(reader_lock);
+
+    let replayed = Journal::read_json_snapshot(&snap_path).unwrap();
+    assert_eq!(replayed.status, "InProgress");
+    assert_eq!(replayed.file_moves.len(), 1);
+
+    let err = journal
+        .restore_snapshot_with_startup_dir(&snap_path, &["storage_latency".into()], &startup_dir)
+        .expect_err("ownerless key must not be restored from an interrupted batch");
+    assert!(err.to_string().contains("storage_latency"));
+    assert!(!src.exists() && dst.exists());
+    assert!(wal_path.exists());
+
+    journal
+        .restore_snapshot_with_startup_dir(&snap_path, &[], &startup_dir)
+        .unwrap();
+    assert!(src.exists() && !dst.exists());
+    assert_eq!(fs::read(&src).unwrap(), b"apply demo payload");
+    assert!(!wal_path.exists());
+    assert_eq!(
+        Journal::read_json_snapshot(&snap_path).unwrap().status,
+        "Restored"
+    );
+}
+
+#[test]
+fn abort_snapshot_guard_releases_lock_and_preserves_wal_for_restore() {
+    use std::path::PathBuf;
+    use win_tweak_core::journal::{JournalLock, SnapshotAbortGuard};
+
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let startup_dir = tmp.path().join("Startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+
+    let src = startup_dir.join("GuardDemo.lnk");
+    let dst = startup_dir.join("GuardDemo.lnk.disabled");
+    fs::write(&src, b"guard demo payload").unwrap();
+
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+    let snap_path = {
+        let path = journal.start_snapshot(&["startup".into()]).unwrap();
+        let _guard = SnapshotAbortGuard::new(&journal);
+        journal.set_current_key(Some("startup".into()));
+        journal
+            .record_file_move(src.to_str().unwrap(), dst.to_str().unwrap())
+            .unwrap();
+        fs::rename(&src, &dst).unwrap();
+        path
+    };
+
+    assert!(
+        !journal.is_active(),
+        "dropping armed SnapshotAbortGuard must clear active snapshot"
+    );
+    assert!(
+        JournalLock::acquire(&snap_dir).is_ok(),
+        "dropping armed SnapshotAbortGuard must release .journal.lock"
+    );
+
+    let wal_path = PathBuf::from(format!("{}.wal", snap_path.display()));
+    assert!(wal_path.exists(), "WAL sidecar must remain on disk");
+
+    journal
+        .restore_snapshot_with_startup_dir(&snap_path, &[], &startup_dir)
+        .unwrap();
+    assert!(src.exists() && !dst.exists());
+    assert_eq!(fs::read(&src).unwrap(), b"guard demo payload");
+    assert!(!wal_path.exists());
+}
+
+#[test]
+fn snapshot_list_distinguishes_ownerless_full_restore_from_an_empty_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let snaps = journal.snapshot_dir();
+    let original = tmp.path().join("fixture.lnk");
+    let moved = tmp.path().join("fixture.lnk.disabled");
+    let mut snapshot = win_tweak_core::models::Snapshot {
+        version: 3,
+        status: "Completed".to_string(),
+        ..Default::default()
+    };
+    snapshot.file_moves.insert(
+        original.to_string_lossy().into_owned(),
+        win_tweak_core::models::FileMoveSnapshotEntry {
+            source: original.to_string_lossy().into_owned(),
+            destination: moved.to_string_lossy().into_owned(),
+            owners: Vec::new(),
+        },
+    );
+    let save = |name, value: &win_tweak_core::models::Snapshot| {
+        std::fs::write(snaps.join(name), serde_json::to_vec(value).unwrap()).unwrap();
+    };
+    save("snapshot_000_pending.json", &snapshot);
+    snapshot.status = "PartiallyRestored".to_string();
+    snapshot.ownerless_reversible_restored = true;
+    save("snapshot_005_durable_marker.json", &snapshot);
+    snapshot.ownerless_reversible_restored = false;
+    snapshot.status = "Restored".to_string();
+    save("snapshot_001_restored.json", &snapshot);
+    snapshot.status = "Completed".to_string();
+    snapshot.file_moves.clear();
+    save("snapshot_002_empty.json", &snapshot);
+    std::fs::write(snaps.join("snapshot_003_corrupt.json"), b"{ broken").unwrap();
+    snapshot.appx.insert(
+        "fixture".to_string(),
+        win_tweak_core::models::AppxSnapshotEntry {
+            package_name: "fixture".to_string(),
+            package_family_name: "fixture".to_string(),
+            is_provisioned: true,
+            manifest_path: None,
+            owners: Vec::new(),
+        },
+    );
+    save("snapshot_004_provisioned.json", &snapshot);
+
+    let list = journal.list_snapshots().unwrap();
+    assert_eq!(list.len(), 6);
+    assert!(list.iter().all(|entry| entry.pending_keys.is_empty()));
+    for entry in list {
+        let expected = entry.filename == "snapshot_000_pending.json";
+        assert_eq!(entry.has_pending_ownerless, expected);
+        assert_eq!(entry.can_restore_full(), expected);
+    }
+}
+
+#[test]
+fn selective_restore_leaves_ownerless_baseline_pending_for_full_revert() {
+    use win_tweak_core::journal::SnapshotAbortGuard;
+
+    let tmp = tempdir().unwrap();
+    let startup_dir = tmp.path().join("Startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+    let owned = startup_dir.join("Owned.lnk");
+    let ownerless = startup_dir.join("Ownerless.lnk");
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let keys = ["startup".into()];
+    let path = journal.start_snapshot(&keys).unwrap();
+    let guard = SnapshotAbortGuard::new(&journal);
+
+    journal.set_current_key(Some("startup".into()));
+    for source in [&owned, &ownerless] {
+        let target = source.with_extension("lnk.disabled");
+        fs::write(source, b"startup payload").unwrap();
+        journal
+            .record_file_move(source.to_str().unwrap(), target.to_str().unwrap())
+            .unwrap();
+        fs::rename(source, target).unwrap();
+        journal.set_current_key(None);
+    }
+    drop(guard);
+
+    journal
+        .restore_snapshot_with_startup_dir(&path, &keys, &startup_dir)
+        .unwrap();
+    assert!(owned.exists());
+    assert!(!ownerless.exists());
+    assert_eq!(
+        Journal::read_json_snapshot(&path).unwrap().status,
+        "PartiallyRestored"
+    );
+
+    assert_eq!(
+        journal.revert_with_startup_dir(&[], &startup_dir).unwrap(),
+        1
+    );
+    assert_eq!(fs::read(ownerless).unwrap(), b"startup payload");
+    assert_eq!(
+        Journal::read_json_snapshot(&path).unwrap().status,
+        "Restored"
+    );
 }

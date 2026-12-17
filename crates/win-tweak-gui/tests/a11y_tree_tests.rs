@@ -629,3 +629,1115 @@ fn test_tweak_card_descriptions_risk_filter_and_plan_review_modal() {
         }
     }
 }
+
+fn render_with_key(
+    ctx: &egui::Context,
+    app: &mut TweakToolApp,
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+) -> egui::FullOutput {
+    ctx.enable_accesskit();
+    let mut input = test_raw_input();
+    input.modifiers = modifiers;
+    input.events.push(egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    });
+    ctx.run(input, |ctx| {
+        app.render_ui(ctx);
+    })
+}
+
+fn sample_batch_result() -> win_tweak_core::operations::BatchResult {
+    use std::path::PathBuf;
+    use win_tweak_core::operations::{BatchItemStatus, BatchResult, BatchResultItem};
+
+    BatchResult {
+        partial_rollback_key: None,
+        verified_count: 1,
+        blocked_count: 0,
+        success: false,
+        results: vec![
+            BatchResultItem {
+                key: "gamemode".to_string(),
+                status: BatchItemStatus::Applied,
+                success: true,
+                message: "Applied".to_string(),
+                reversible: true,
+                verified: true,
+                block_cause: None,
+            },
+            BatchResultItem {
+                key: "telemetry".to_string(),
+                status: BatchItemStatus::Failed,
+                success: false,
+                message: "Access denied".to_string(),
+                reversible: true,
+                verified: false,
+                block_cause: None,
+            },
+        ],
+        snapshot_path: Some(PathBuf::from("C:\\Snapshots\\snapshot_test.json")),
+        message: "Applied 1, Failed 1".to_string(),
+        title: "Apply".to_string(),
+        icon: "Error".to_string(),
+    }
+}
+
+fn sample_profile_diff_report() -> win_tweak_core::models::ProfileDiffReport {
+    use win_tweak_core::models::{ProfileDiffReport, RegistryDiffItem};
+
+    ProfileDiffReport {
+        profile_path: Some("C:\\Profiles\\gaming.json".to_string()),
+        total_options: 1,
+        checksum_verified: Some(true),
+        expected_checksum: None,
+        calculated_checksum: None,
+        items: vec![RegistryDiffItem {
+            tweak_key: "gamemode".to_string(),
+            path: "HKCU\\Software\\Microsoft\\GameBar".to_string(),
+            name: "AllowAutoGameMode".to_string(),
+            kind: "REG_DWORD".to_string(),
+            current_value: Some(serde_json::json!(0)),
+            proposed_value: serde_json::json!(1),
+            will_change: true,
+        }],
+        changes_count: 1,
+        unchanged_count: 0,
+        uncovered_operations: Vec::new(),
+    }
+}
+
+fn open_named_modal(app: &mut TweakToolApp, modal_kind: &str) {
+    app.close_active_modals();
+    match modal_kind {
+        "PlanReview" => {
+            app.set_selected_keys(
+                ["gamemode", "telemetry"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            );
+            app.open_plan_preview();
+        }
+        "RestoreConfirm" => {
+            app.open_restore_confirm_modal();
+        }
+        "BatchResults" => {
+            app.open_batch_results_modal(sample_batch_result());
+        }
+        "ProfileDiff" => {
+            app.open_profile_diff_modal(
+                sample_profile_diff_report(),
+                vec!["gamemode".to_string()],
+                2,
+            );
+        }
+        other => panic!("Unknown modal kind: {}", other),
+    }
+}
+
+#[test]
+fn test_all_four_modals_expose_dialog_modal_role_close_target_size_and_logical_names() {
+    use win_tweak_gui::widgets::MIN_TARGET_SIZE;
+
+    let mut app = TweakToolApp::default();
+    let ctx = egui::Context::default();
+
+    let modals = [
+        (
+            "PlanReview",
+            "Review Selected Changes",
+            "مراجعة التعديلات المختارة",
+        ),
+        (
+            "RestoreConfirm",
+            "Confirm Restore Defaults Dialog",
+            "تأكيد استرجاع الإعدادات الافتراضية",
+        ),
+        (
+            "BatchResults",
+            "Batch Execution Results",
+            "نتائج تنفيذ الدفعة",
+        ),
+        (
+            "ProfileDiff",
+            "Profile Diff Preview",
+            "معاينة فروق ملف التعديلات",
+        ),
+    ];
+
+    for (modal_kind, expected_en, expected_ar) in modals {
+        for lang in [AppLang::English, AppLang::Arabic] {
+            app.set_lang(lang);
+            open_named_modal(&mut app, modal_kind);
+            assert!(
+                app.has_active_modal(),
+                "{} must be marked active",
+                modal_kind
+            );
+
+            // Warmup + stable frame
+            let _ = render_with_accesskit(&ctx, &mut app);
+            let out = render_with_accesskit(&ctx, &mut app);
+            let update = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("AccessKit TreeUpdate must be generated");
+            let nodes = node_map(update);
+
+            let expected_name = match lang {
+                AppLang::English => expected_en,
+                AppLang::Arabic => expected_ar,
+            };
+            let expected_close = match lang {
+                AppLang::English => "Close modal",
+                AppLang::Arabic => "إغلاق النافذة",
+            };
+
+            let dialogs: Vec<(NodeId, &Node)> = update
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == Role::Dialog)
+                .map(|(id, n)| (*id, n))
+                .collect();
+            assert_eq!(
+                dialogs.len(),
+                1,
+                "Expected exactly 1 Role::Dialog for {} ({:?})",
+                modal_kind,
+                lang
+            );
+            let (dialog_id, dialog_node) = dialogs[0];
+            assert!(
+                dialog_node.is_modal(),
+                "Role::Dialog for {} ({:?}) must set is_modal() == true",
+                modal_kind,
+                lang
+            );
+            assert_eq!(
+                dialog_node.name(),
+                Some(expected_name),
+                "Role::Dialog name mismatch for {} ({:?})",
+                modal_kind,
+                lang
+            );
+
+            // Close button inside dialog must meet 24x24 MIN_TARGET_SIZE and expose logical name
+            let mut dialog_descendants = HashSet::new();
+            collect_descendants(dialog_id, &nodes, &mut dialog_descendants);
+            let close_node = dialog_descendants
+                .iter()
+                .filter_map(|id| nodes.get(id).copied())
+                .find(|n| n.role() == Role::Button && n.name() == Some(expected_close))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Close button {:?} must exist inside {} dialog ({:?})",
+                        expected_close, modal_kind, lang
+                    )
+                });
+            let bounds = close_node
+                .bounds()
+                .expect("Close button must expose AccessKit bounds");
+            let width = bounds.x1 - bounds.x0;
+            let height = bounds.y1 - bounds.y0;
+            assert!(
+                width >= f64::from(MIN_TARGET_SIZE.x) && height >= f64::from(MIN_TARGET_SIZE.y),
+                "Close button for {} ({:?}) must be >= 24x24px, got {:.1}x{:.1}",
+                modal_kind,
+                lang,
+                width,
+                height
+            );
+
+            if lang == AppLang::Arabic {
+                for (id, node) in &update.nodes {
+                    if let Some(name) = node.name() {
+                        assert!(
+                            !contains_arabic_presentation_forms(name),
+                            "{} leaked Arabic Presentation Forms in node {:?} name {:?}",
+                            modal_kind,
+                            id,
+                            name
+                        );
+                    }
+                    if let Some(desc) = node.description() {
+                        assert!(
+                            !contains_arabic_presentation_forms(desc),
+                            "{} leaked Arabic Presentation Forms in node {:?} desc {:?}",
+                            modal_kind,
+                            id,
+                            desc
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_all_four_modals_disable_background_trap_tab_and_restore_focus_on_escape() {
+    for modal_kind in [
+        "PlanReview",
+        "RestoreConfirm",
+        "BatchResults",
+        "ProfileDiff",
+    ] {
+        let mut app = TweakToolApp::default();
+        let ctx = egui::Context::default();
+        app.set_lang(AppLang::English);
+
+        // Render initial frame with no modal and focus the first sidebar tab
+        let _ = render_with_accesskit(&ctx, &mut app);
+        let trigger_id: egui::Id = ctx
+            .data(|d| d.get_temp(egui::Id::new(("sidebar_tab_id", 0usize))))
+            .expect("Sidebar tab 0 ID must be cached");
+        ctx.memory_mut(|m| m.request_focus(trigger_id));
+        let _ = render_with_accesskit(&ctx, &mut app);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(trigger_id),
+            "Background trigger widget must be focused before opening {}",
+            modal_kind
+        );
+
+        // Open modal -> background panels disabled & initial focus moves into dialog
+        open_named_modal(&mut app, modal_kind);
+        let out = render_with_accesskit(&ctx, &mut app);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit TreeUpdate expected");
+        let nodes = node_map(update);
+        let dialog_id = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Dialog)
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("{} must expose Role::Dialog", modal_kind));
+        let mut dialog_descendants = HashSet::new();
+        collect_descendants(dialog_id, &nodes, &mut dialog_descendants);
+
+        // Verify background interactive widgets outside dialog are disabled
+        let background_enabled_tabs = update
+            .nodes
+            .iter()
+            .filter(|(id, n)| {
+                !dialog_descendants.contains(id) && n.role() == Role::Tab && !n.is_disabled()
+            })
+            .count();
+        assert_eq!(
+            background_enabled_tabs, 0,
+            "Sidebar tabs must be disabled while {} is open",
+            modal_kind
+        );
+
+        let initial_focus = ctx
+            .memory(|m| m.focused())
+            .unwrap_or_else(|| panic!("{} must place initial focus inside modal", modal_kind));
+        assert_ne!(
+            initial_focus, trigger_id,
+            "Initial focus must leave background trigger when {} opens",
+            modal_kind
+        );
+        assert!(
+            dialog_descendants.contains(&update.focus),
+            "Initial AccessKit focus {:?} must be a descendant of {} Role::Dialog",
+            update.focus,
+            modal_kind
+        );
+
+        // Press Tab repeatedly and verify focus never escapes the dialog
+        for step in 0..10 {
+            let tab_out = render_with_key(&ctx, &mut app, egui::Key::Tab, egui::Modifiers::NONE);
+            let tab_update = tab_out.platform_output.accesskit_update.as_ref().unwrap();
+            let tab_nodes = node_map(tab_update);
+            let dlg_id = tab_update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Dialog)
+                .map(|(id, _)| *id)
+                .unwrap();
+            let mut dlg_desc = HashSet::new();
+            collect_descendants(dlg_id, &tab_nodes, &mut dlg_desc);
+
+            let focused = ctx.memory(|m| m.focused()).unwrap_or_else(|| {
+                panic!(
+                    "Focus must remain inside {} on Tab step {}",
+                    modal_kind, step
+                )
+            });
+            assert_ne!(
+                focused, trigger_id,
+                "Tab step {} must not return to background trigger while {} is open",
+                step, modal_kind
+            );
+            assert!(
+                dlg_desc.contains(&tab_update.focus),
+                "Tab step {} escaped {} dialog to AccessKit node {:?}",
+                step,
+                modal_kind,
+                tab_update.focus
+            );
+        }
+
+        // Press Shift+Tab repeatedly and verify focus never escapes the dialog
+        for step in 0..10 {
+            let stab_out = render_with_key(&ctx, &mut app, egui::Key::Tab, egui::Modifiers::SHIFT);
+            let stab_update = stab_out.platform_output.accesskit_update.as_ref().unwrap();
+            let stab_nodes = node_map(stab_update);
+            let dlg_id = stab_update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Dialog)
+                .map(|(id, _)| *id)
+                .unwrap();
+            let mut dlg_desc = HashSet::new();
+            collect_descendants(dlg_id, &stab_nodes, &mut dlg_desc);
+
+            let focused = ctx.memory(|m| m.focused()).unwrap_or_else(|| {
+                panic!(
+                    "Focus must remain inside {} on Shift+Tab step {}",
+                    modal_kind, step
+                )
+            });
+            assert_ne!(
+                focused, trigger_id,
+                "Shift+Tab step {} must not return to background trigger while {} is open",
+                step, modal_kind
+            );
+            assert!(
+                dlg_desc.contains(&stab_update.focus),
+                "Shift+Tab step {} escaped {} dialog to AccessKit node {:?}",
+                step,
+                modal_kind,
+                stab_update.focus
+            );
+        }
+
+        // Press Escape -> modal closes and focus returns to saved trigger_id
+        let _ = render_with_key(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.has_active_modal(), "Escape must close {}", modal_kind);
+        let _ = render_with_accesskit(&ctx, &mut app);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(trigger_id),
+            "Closing {} via Escape must restore focus to triggering widget",
+            modal_kind
+        );
+    }
+}
+
+#[test]
+fn test_nested_dialogs_handle_escape_one_at_a_time() {
+    let mut app =
+        TweakToolApp::with_journal(std::sync::Arc::new(win_tweak_core::Journal::new_dry_run()));
+    let ctx = egui::Context::default();
+    app.set_lang(AppLang::English);
+
+    let _ = render_with_accesskit(&ctx, &mut app);
+    let trigger: egui::Id = ctx
+        .data(|d| d.get_temp(egui::Id::new(("sidebar_tab_id", 0usize))))
+        .expect("expected sidebar trigger");
+    ctx.memory_mut(|m| m.request_focus(trigger));
+    let _ = render_with_accesskit(&ctx, &mut app);
+
+    app.open_restore_confirm_modal();
+    let _ = render_with_accesskit(&ctx, &mut app);
+    app.open_profile_diff_modal(
+        sample_profile_diff_report(),
+        vec!["gamemode".to_string()],
+        2,
+    );
+
+    let assert_top_dialog = |frame: egui::FullOutput, expected: &str| {
+        let update = frame
+            .platform_output
+            .accesskit_update
+            .expect("expected accessibility update");
+        let dialogs: Vec<_> = update
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Dialog)
+            .collect();
+        assert_eq!(dialogs.len(), 1);
+        assert_eq!(dialogs[0].1.name(), Some(expected));
+    };
+    assert_top_dialog(
+        render_with_accesskit(&ctx, &mut app),
+        "Profile Diff Preview",
+    );
+
+    let _ = render_with_key(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(app.has_active_modal());
+    assert_top_dialog(
+        render_with_accesskit(&ctx, &mut app),
+        "Confirm Restore Defaults Dialog",
+    );
+
+    let _ = render_with_key(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!app.has_active_modal());
+    let _ = render_with_accesskit(&ctx, &mut app);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(trigger));
+}
+
+#[test]
+fn test_plan_review_tablist_arrow_home_end_and_modal_labeled_filters() {
+    let mut app = TweakToolApp::default();
+    let ctx = egui::Context::default();
+
+    for lang in [AppLang::English, AppLang::Arabic] {
+        app.set_lang(lang);
+        open_named_modal(&mut app, "PlanReview");
+        let _ = render_with_accesskit(&ctx, &mut app);
+        let out = render_with_accesskit(&ctx, &mut app);
+        let update = out.platform_output.accesskit_update.as_ref().unwrap();
+        let nodes = node_map(update);
+
+        let dialog_id = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Dialog)
+            .map(|(id, _)| *id)
+            .expect("PlanReview must expose Role::Dialog");
+        let mut dialog_descendants = HashSet::new();
+        collect_descendants(dialog_id, &nodes, &mut dialog_descendants);
+
+        let tablist_id = dialog_descendants
+            .iter()
+            .copied()
+            .find(|id| nodes.get(id).is_some_and(|n| n.role() == Role::TabList))
+            .expect("PlanReview dialog must contain a Role::TabList");
+        let tab_ids: Vec<NodeId> = nodes[&tablist_id]
+            .children()
+            .iter()
+            .copied()
+            .filter(|id| nodes.get(id).is_some_and(|n| n.role() == Role::Tab))
+            .collect();
+        assert_eq!(
+            tab_ids.len(),
+            2,
+            "PlanReview TabList must contain 2 tabs ({:?})",
+            lang
+        );
+
+        // Request AccessKit focus on the first tab (Advisories) via ActionRequest
+        let mut focus_input = test_raw_input();
+        focus_input.events.push(egui::Event::AccessKitActionRequest(
+            eframe::egui::accesskit::ActionRequest {
+                action: eframe::egui::accesskit::Action::Focus,
+                target: tab_ids[0],
+                data: None,
+            },
+        ));
+        let _ = ctx.run(focus_input, |ctx| app.render_ui(ctx));
+        // Second frame so `had_focus_last_frame` is true and `set_focus_lock_filter` activates
+        let _ = render_with_accesskit(&ctx, &mut app);
+
+        let (next_key, prev_key) = match lang {
+            AppLang::English => (egui::Key::ArrowRight, egui::Key::ArrowLeft),
+            AppLang::Arabic => (egui::Key::ArrowLeft, egui::Key::ArrowRight),
+        };
+
+        // Navigate forward to Diffs tab
+        let out_next = render_with_key(&ctx, &mut app, next_key, egui::Modifiers::NONE);
+        let upd_next = out_next.platform_output.accesskit_update.as_ref().unwrap();
+        let nodes_next = node_map(upd_next);
+        assert_eq!(
+            nodes_next[&tab_ids[1]].is_selected(),
+            Some(true),
+            "Forward arrow key must select Diffs tab ({:?})",
+            lang
+        );
+
+        // Verify PlanReview Diffs filter input exposes a persistent visible label via labelled_by
+        let expected_filter_label = match lang {
+            AppLang::English => "Filter:",
+            AppLang::Arabic => "تصفية:",
+        };
+        let dlg_id = upd_next
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Dialog)
+            .map(|(id, _)| *id)
+            .unwrap();
+        let mut dlg_desc = HashSet::new();
+        collect_descendants(dlg_id, &nodes_next, &mut dlg_desc);
+        let plan_filter_input = dlg_desc
+            .iter()
+            .filter_map(|id| nodes_next.get(id).copied())
+            .find(|n| n.role() == Role::TextInput)
+            .expect("PlanReview Diffs tab must expose a TextInput filter");
+        assert!(
+            !plan_filter_input.labelled_by().is_empty(),
+            "PlanReview filter input must be linked via labelled_by ({:?})",
+            lang
+        );
+        let label_node = nodes_next[&plan_filter_input.labelled_by()[0]];
+        assert_eq!(label_node.name(), Some(expected_filter_label));
+        assert!(!contains_arabic_presentation_forms(
+            label_node.name().unwrap_or_default()
+        ));
+
+        // Navigate back to Advisories tab via previous arrow key
+        let _ = render_with_accesskit(&ctx, &mut app);
+        let out_prev = render_with_key(&ctx, &mut app, prev_key, egui::Modifiers::NONE);
+        let upd_prev = out_prev.platform_output.accesskit_update.as_ref().unwrap();
+        let nodes_prev = node_map(upd_prev);
+        assert_eq!(
+            nodes_prev[&tab_ids[0]].is_selected(),
+            Some(true),
+            "Previous arrow key must select Advisories tab ({:?})",
+            lang
+        );
+
+        // End -> Diffs, Home -> Advisories
+        let _ = render_with_accesskit(&ctx, &mut app);
+        let out_end = render_with_key(&ctx, &mut app, egui::Key::End, egui::Modifiers::NONE);
+        let nodes_end = node_map(out_end.platform_output.accesskit_update.as_ref().unwrap());
+        assert_eq!(nodes_end[&tab_ids[1]].is_selected(), Some(true));
+
+        let _ = render_with_accesskit(&ctx, &mut app);
+        let out_home = render_with_key(&ctx, &mut app, egui::Key::Home, egui::Modifiers::NONE);
+        let nodes_home = node_map(out_home.platform_output.accesskit_update.as_ref().unwrap());
+        assert_eq!(nodes_home[&tab_ids[0]].is_selected(), Some(true));
+
+        // Also verify ProfileDiff filter input exposes persistent visible label via labelled_by
+        open_named_modal(&mut app, "ProfileDiff");
+        let _ = render_with_accesskit(&ctx, &mut app);
+        let diff_out = render_with_accesskit(&ctx, &mut app);
+        let diff_upd = diff_out.platform_output.accesskit_update.as_ref().unwrap();
+        let diff_nodes = node_map(diff_upd);
+        let diff_dlg_id = diff_upd
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Dialog)
+            .map(|(id, _)| *id)
+            .unwrap();
+        let mut diff_desc = HashSet::new();
+        collect_descendants(diff_dlg_id, &diff_nodes, &mut diff_desc);
+        let profile_filter_input = diff_desc
+            .iter()
+            .filter_map(|id| diff_nodes.get(id).copied())
+            .find(|n| n.role() == Role::TextInput)
+            .expect("ProfileDiff modal must expose a TextInput filter");
+        assert!(
+            !profile_filter_input.labelled_by().is_empty(),
+            "ProfileDiff filter input must be linked via labelled_by ({:?})",
+            lang
+        );
+        let diff_label_node = diff_nodes[&profile_filter_input.labelled_by()[0]];
+        assert_eq!(diff_label_node.name(), Some(expected_filter_label));
+        assert!(!contains_arabic_presentation_forms(
+            diff_label_node.name().unwrap_or_default()
+        ));
+    }
+}
+
+#[test]
+fn test_profile_diff_backdrop_blocks_background_clicks() {
+    let mut app = TweakToolApp::default();
+    let ctx = egui::Context::default();
+    app.set_lang(AppLang::English);
+    app.set_active_tab(ActiveTab::Security);
+
+    // Warmup frame without modal to find Gaming sidebar tab bounds
+    let _ = render_with_accesskit(&ctx, &mut app);
+    let base_out = render_with_accesskit(&ctx, &mut app);
+    let base_update = base_out.platform_output.accesskit_update.as_ref().unwrap();
+    let gaming_tab_bounds = base_update
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.role() == Role::Tab
+                && n.name()
+                    .is_some_and(|name| name.contains(ActiveTab::Gaming.title(AppLang::English)))
+        })
+        .and_then(|(_, n)| n.bounds())
+        .expect("Gaming sidebar tab must expose bounds");
+    let click_pos = egui::pos2(
+        ((gaming_tab_bounds.x0 + gaming_tab_bounds.x1) * 0.5) as f32,
+        ((gaming_tab_bounds.y0 + gaming_tab_bounds.y1) * 0.5) as f32,
+    );
+
+    // Open ProfileDiff modal and render a warmup frame
+    open_named_modal(&mut app, "ProfileDiff");
+    let _ = render_with_accesskit(&ctx, &mut app);
+
+    // Attempt to click the obscured Gaming tab behind the ProfileDiff backdrop
+    for pressed in [true, false] {
+        let mut input = test_raw_input();
+        input.events.push(egui::Event::PointerMoved(click_pos));
+        input.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(input, |ctx| app.render_ui(ctx));
+    }
+
+    assert!(
+        app.has_active_modal(),
+        "ProfileDiff modal must stay open when clicking obscured background"
+    );
+    assert_eq!(
+        app.active_tab(),
+        ActiveTab::Security,
+        "Click on obscured sidebar tab must be blocked by ProfileDiff backdrop and disabled panel"
+    );
+}
+
+#[test]
+fn test_dpi_matrix_and_compact_sidebar_preserve_landmarks_and_logical_arabic() {
+    use win_tweak_gui::{is_compact_viewport, AppTheme};
+
+    let mut app = TweakToolApp::default();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+
+    let resolutions = [
+        (1024.0_f32, 768.0_f32),
+        (1280.0, 720.0),
+        (1366.0, 768.0),
+        (1920.0, 1080.0),
+        (2560.0, 1440.0),
+    ];
+    let scales = [1.0_f32, 1.25, 1.5, 2.0];
+    let themes = [
+        AppTheme::DarkObsidian,
+        AppTheme::MidnightOled,
+        AppTheme::CyberNeon,
+    ];
+
+    for (phys_w, phys_h) in resolutions {
+        for scale in scales {
+            let logical_size = egui::vec2(phys_w / scale, phys_h / scale);
+            let mut raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical_size)),
+                ..Default::default()
+            };
+            raw_input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(scale);
+
+            for theme in themes {
+                app.set_theme(theme);
+                for lang in [AppLang::English, AppLang::Arabic] {
+                    app.set_lang(lang);
+                    app.set_active_tab(ActiveTab::Gaming);
+
+                    // Warmup frame then assertion frame
+                    let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                    let out = ctx.run(raw_input.clone(), |ctx| {
+                        assert!((ctx.pixels_per_point() - scale).abs() < f32::EPSILON);
+                        assert_eq!(ctx.screen_rect().size(), logical_size);
+                        app.render_ui(ctx);
+                    });
+
+                    let expect_compact = is_compact_viewport(logical_size);
+                    if expect_compact {
+                        assert!(
+                            !app.is_sidebar_open(),
+                            "Sidebar should auto-collapse on compact viewport {}x{}@{}% ({:?})",
+                            phys_w,
+                            phys_h,
+                            (scale * 100.0) as u32,
+                            lang
+                        );
+                    }
+
+                    let update = out
+                        .platform_output
+                        .accesskit_update
+                        .as_ref()
+                        .expect("AccessKit TreeUpdate must be generated");
+                    let nodes = node_map(update);
+                    let root_id = update
+                        .tree
+                        .as_ref()
+                        .map(|t| t.root)
+                        .expect("AccessKit update must include tree root");
+                    let mut reachable = HashSet::new();
+                    collect_descendants(root_id, &nodes, &mut reachable);
+
+                    let find_by_role = |role: Role| -> Vec<(NodeId, &Node)> {
+                        update
+                            .nodes
+                            .iter()
+                            .filter(|(_, n)| n.role() == role)
+                            .map(|(id, n)| (*id, n))
+                            .collect()
+                    };
+
+                    let banners = find_by_role(Role::Banner);
+                    let navs = find_by_role(Role::Navigation);
+                    let tablists = find_by_role(Role::TabList);
+                    let mains = find_by_role(Role::Main);
+                    let toolbars = find_by_role(Role::Toolbar);
+
+                    assert_eq!(banners.len(), 1);
+                    assert_eq!(navs.len(), 1);
+                    assert_eq!(tablists.len(), 1);
+                    assert_eq!(mains.len(), 1);
+                    assert_eq!(toolbars.len(), 1);
+                    assert!(reachable.contains(&banners[0].0));
+                    assert!(reachable.contains(&navs[0].0));
+                    assert!(navs[0].1.children().contains(&tablists[0].0));
+                    assert!(reachable.contains(&mains[0].0));
+                    assert!(reachable.contains(&toolbars[0].0));
+
+                    if lang == AppLang::Arabic {
+                        for (id, node) in &update.nodes {
+                            if let Some(name) = node.name() {
+                                assert!(
+                                    !contains_arabic_presentation_forms(name),
+                                    "AccessKit node {:?} leaked presentation forms in name {:?} at {}x{}@{}%",
+                                    id,
+                                    name,
+                                    phys_w,
+                                    phys_h,
+                                    (scale * 100.0) as u32
+                                );
+                            }
+                            if let Some(desc) = node.description() {
+                                assert!(
+                                    !contains_arabic_presentation_forms(desc),
+                                    "AccessKit node {:?} leaked presentation forms in desc {:?} at {}x{}@{}%",
+                                    id,
+                                    desc,
+                                    phys_w,
+                                    phys_h,
+                                    (scale * 100.0) as u32
+                                );
+                            }
+                        }
+                    }
+
+                    // In compact mode, verify toggling sidebar open restores all 12 Role::Tab nodes inside TabList
+                    if expect_compact && theme == AppTheme::DarkObsidian {
+                        app.set_sidebar_open(true);
+                        let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                        let open_out = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                        let open_update = open_out
+                            .platform_output
+                            .accesskit_update
+                            .as_ref()
+                            .expect("AccessKit update expected when compact sidebar is opened");
+                        let tab_count = open_update
+                            .nodes
+                            .iter()
+                            .filter(|(_, n)| n.role() == Role::Tab)
+                            .count();
+                        assert_eq!(
+                            tab_count, 12,
+                            "Opening compact sidebar must expose all 12 Role::Tab nodes"
+                        );
+                        app.set_sidebar_open(false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_arabic_localization_theme_cpu_banner_diagnostics_anticheat_and_diff_a11y() {
+    use win_tweak_core::anticheat::{AntiCheatCheckItem, AntiCheatComplianceReport};
+    use win_tweak_core::models::{ProfileDiffReport, RegistryDiffItem};
+    use win_tweak_core::network::DnsBenchmarkResult;
+    use win_tweak_core::{
+        ComplianceStatus, CpuArchitectureInfo, CpuVendor, DpcLatencyReport, HardwareProfile,
+        LatencyRating, SystemCapabilities,
+    };
+
+    let mut app = TweakToolApp::default();
+    app.set_theme(win_tweak_gui::AppTheme::DarkObsidian);
+    let ctx = egui::Context::default();
+
+    let hw = HardwareProfile {
+        cpu: CpuArchitectureInfo {
+            vendor: CpuVendor::Intel,
+            brand_name: "Intel Core i9-14900K".to_string(),
+            logical_cores: 32,
+            physical_cores: 24,
+            is_intel_hybrid: true,
+            p_cores: 8,
+            e_cores: 16,
+            is_amd_x3d: false,
+            l3_cache_kb: 36864,
+        },
+        system: SystemCapabilities {
+            total_ram_mb: 32768,
+            total_ram_gb: 32.0,
+            is_laptop: false,
+            is_on_battery: false,
+            windows_build: 22631,
+            is_windows_11: true,
+        },
+    };
+    app.set_cpu_banner_from_profile(&hw);
+    // Install the fixture before the Security tab can start a real audit.
+    app.set_anticheat_report(Some(AntiCheatComplianceReport {
+        is_safe_to_play: true,
+        is_fully_compliant: true,
+        compliance_score: 100,
+        supported_anticheats: vec!["Riot Vanguard".to_string()],
+        checks: vec![
+            AntiCheatCheckItem {
+                id: "secure_boot".to_string(),
+                name: "UEFI SecureBoot".to_string(),
+                status: ComplianceStatus::Compliant,
+                current_value: "Enabled (1)".to_string(),
+                current_value_ar: "مفعّل (1)".to_string(),
+                requirement: "Required on Windows 11".to_string(),
+                requirement_ar: "مطلوب على Windows 11".to_string(),
+                details_ar: "الإقلاع الآمن مفعّل.".to_string(),
+                details_en: "SecureBoot is enabled.".to_string(),
+            },
+            AntiCheatCheckItem {
+                id: "legacy_check".to_string(),
+                name: "Legacy Check".to_string(),
+                status: ComplianceStatus::Warning,
+                current_value: "Fallback Value".to_string(),
+                current_value_ar: String::new(),
+                requirement: "Fallback Requirement".to_string(),
+                requirement_ar: String::new(),
+                details_ar: "تفاصيل الفحص القديم.".to_string(),
+                details_en: "Legacy check details.".to_string(),
+            },
+        ],
+        summary_ar: "النظام متوافق.".to_string(),
+        summary_en: "System compliant.".to_string(),
+        disclaimer_en: String::new(),
+        disclaimer_ar: String::new(),
+    }));
+
+    // 1. Live switching CPU banner + Theme ComboBox value
+    app.set_lang(AppLang::English);
+    app.set_active_tab(ActiveTab::Security);
+    let en_out = render_with_accesskit(&ctx, &mut app);
+    let en_update = en_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(en_update.nodes.iter().any(|(_, n)| n
+        .name()
+        .is_some_and(|s| s.contains("Intel Hybrid (P: 8, E: 16)"))));
+    assert!(en_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.role() == Role::ComboBox && n.value() == Some("Dark Obsidian")));
+
+    app.set_lang(AppLang::Arabic);
+    let ar_out = render_with_accesskit(&ctx, &mut app);
+    let ar_update = ar_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(ar_update.nodes.iter().any(|(_, n)| n
+        .name()
+        .is_some_and(|s| s.contains("معالج Intel هجين (P: 8, E: 16)"))));
+    assert!(ar_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.role() == Role::ComboBox && n.value() == Some("أوبسيديان داكن")));
+
+    // 2. Anti-Cheat card Arabic fields + fallback when legacy *_ar fields are empty
+    let ac_out = render_with_accesskit(&ctx, &mut app);
+    let ac_update = ac_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(ac_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("مفعّل (1)")));
+    assert!(ac_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("مطلوب على Windows 11")));
+    assert!(ac_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("Fallback Value")));
+    assert!(ac_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("Fallback Requirement")));
+
+    // 3. DPC Latency rating, Max Spike, Avg in Gaming tab
+    app.set_active_tab(ActiveTab::Gaming);
+    app.set_dpc_report(Some(DpcLatencyReport {
+        samples_count: 500,
+        elapsed_ms: 500,
+        max_latency_us: 1250.5,
+        avg_latency_us: 320.2,
+        rating: LatencyRating::HighLatency,
+        responsiveness_score: 55,
+        message_ar: "زمن الاستجابة مرتفع.".to_string(),
+        message_en: "Latency is elevated.".to_string(),
+    }));
+    let dpc_out = render_with_accesskit(&ctx, &mut app);
+    let dpc_update = dpc_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(dpc_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("التقييم: 55/100 (تأخير مرتفع)")));
+    assert!(dpc_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("أقصى ارتفاع: 1250.5 µs")));
+    assert!(dpc_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("المتوسط: 320.2 µs")));
+
+    // 4. DNS Benchmark Offline in Network tab
+    app.set_active_tab(ActiveTab::Network);
+    app.set_dns_benchmarks(Some(vec![DnsBenchmarkResult {
+        id: "dns_offline".to_string(),
+        name: "Quad9 (9.9.9.9)".to_string(),
+        primary_ip: "9.9.9.9".to_string(),
+        ping_ms: None,
+        reachable: false,
+        supports_doh: true,
+    }]));
+    let dns_out = render_with_accesskit(&ctx, &mut app);
+    let dns_update = dns_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(dns_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("Quad9 (9.9.9.9): غير متصل")));
+
+    // 5. Profile Diff modal Arabic tokens
+    app.open_profile_diff_report(ProfileDiffReport {
+        profile_path: Some("sample_profile.json".to_string()),
+        total_options: 2,
+        checksum_verified: Some(true),
+        expected_checksum: None,
+        calculated_checksum: None,
+        items: vec![
+            RegistryDiffItem {
+                tweak_key: "disable_telemetry".to_string(),
+                path: "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection".to_string(),
+                name: String::new(),
+                kind: "DWord".to_string(),
+                current_value: None,
+                proposed_value: serde_json::json!(0),
+                will_change: true,
+            },
+            RegistryDiffItem {
+                tweak_key: "game_mode".to_string(),
+                path: "HKCU:\\Software\\Microsoft\\GameBar".to_string(),
+                name: "AllowAutoGameMode".to_string(),
+                kind: "DWord".to_string(),
+                current_value: Some(serde_json::json!(1)),
+                proposed_value: serde_json::json!(1),
+                will_change: false,
+            },
+        ],
+        changes_count: 1,
+        unchanged_count: 1,
+        uncovered_operations: Vec::new(),
+    });
+    let diff_out = render_with_accesskit(&ctx, &mut app);
+    let diff_update = diff_out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(diff_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("[تغيير]")));
+    assert!(diff_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("[متطابق]")));
+    assert!(diff_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name().is_some_and(|s| s.contains("<غير محدد>"))));
+    assert!(diff_update
+        .nodes
+        .iter()
+        .any(|(_, n)| n.name() == Some("(افتراضي)")));
+
+    for (id, node) in &diff_update.nodes {
+        if let Some(name) = node.name() {
+            assert!(
+                !contains_arabic_presentation_forms(name),
+                "Profile diff AccessKit node {:?} leaked presentation forms in name {:?}",
+                id,
+                name
+            );
+        }
+        if let Some(val) = node.value() {
+            assert!(
+                !contains_arabic_presentation_forms(val),
+                "Profile diff AccessKit node {:?} leaked presentation forms in value {:?}",
+                id,
+                val
+            );
+        }
+    }
+}
+
+#[test]
+fn test_rtl_landmark_mirroring_and_modal_header_direction() {
+    let mut app = TweakToolApp::default();
+    let ctx = egui::Context::default();
+
+    // Arabic mode: Navigation landmark docks on the right, Main landmark sits to its left
+    app.set_lang(AppLang::Arabic);
+    app.set_active_tab(ActiveTab::Security);
+    let _ = render_with_accesskit(&ctx, &mut app);
+    let out_ar = render_with_accesskit(&ctx, &mut app);
+    let upd_ar = out_ar
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .expect("AccessKit TreeUpdate must be present");
+    let nav_ar = upd_ar
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Navigation)
+        .and_then(|(_, n)| n.bounds())
+        .expect("Arabic Navigation landmark must expose bounds");
+    let main_ar = upd_ar
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Main)
+        .and_then(|(_, n)| n.bounds())
+        .expect("Arabic Main landmark must expose bounds");
+    assert!(
+        nav_ar.x0 >= main_ar.x1 - 4.0,
+        "In Arabic RTL mode, Navigation ({:?}) must dock to the right of Main ({:?})",
+        nav_ar,
+        main_ar
+    );
+
+    // English mode: Navigation landmark docks on the left, Main landmark sits to its right
+    app.set_lang(AppLang::English);
+    let _ = render_with_accesskit(&ctx, &mut app);
+    let out_en = render_with_accesskit(&ctx, &mut app);
+    let upd_en = out_en
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .expect("AccessKit TreeUpdate must be present");
+    let nav_en = upd_en
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Navigation)
+        .and_then(|(_, n)| n.bounds())
+        .expect("English Navigation landmark must expose bounds");
+    let main_en = upd_en
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Main)
+        .and_then(|(_, n)| n.bounds())
+        .expect("English Main landmark must expose bounds");
+    assert!(
+        nav_en.x1 <= main_en.x0 + 4.0,
+        "In English LTR mode, Navigation ({:?}) must dock to the left of Main ({:?})",
+        nav_en,
+        main_en
+    );
+}
