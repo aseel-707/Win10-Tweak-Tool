@@ -307,6 +307,7 @@ impl ServiceManager {
     }
 
     pub fn set_service_delayed_autostart(name: &str, delayed: bool) -> Result<()> {
+        validate_service_write_target(name)?;
         let (_scm, svc_guard) = open_service(name, SERVICE_CHANGE_CONFIG).map_err(|e| {
             map_open_service_access_denied(name, "changing delayed autostart for", e)
         })?;
@@ -440,6 +441,25 @@ mod tests {
             assert!(
                 matches!(
                     ServiceManager::set_service_startup(blocked, 4),
+                    Err(TweakError::Safety(_))
+                ),
+                "Expected TweakError::Safety for non-allowlisted service '{blocked}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_set_service_delayed_autostart_rejects_non_allowlisted_services_before_scm() {
+        for blocked in [
+            "WinDefend",
+            "EventLog",
+            "LanmanServer",
+            "wuauserv",
+            "Spooler",
+        ] {
+            assert!(
+                matches!(
+                    ServiceManager::set_service_delayed_autostart(blocked, true),
                     Err(TweakError::Safety(_))
                 ),
                 "Expected TweakError::Safety for non-allowlisted service '{blocked}'"
