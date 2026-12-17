@@ -1,6 +1,7 @@
 pub mod allowlist;
 pub mod anticheat;
 pub mod bcd;
+pub mod bench_baseline;
 pub mod catalog;
 pub mod cleaner;
 pub mod crypto;
