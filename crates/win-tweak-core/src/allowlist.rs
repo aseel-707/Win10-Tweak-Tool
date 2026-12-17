@@ -292,6 +292,10 @@ pub const ALLOWED_REGISTRY_ENTRIES: &[(&str, &str)] = &[
     ),
     (
         r"HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem",
+        "DisableDeleteNotification",
+    ),
+    (
+        r"HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem",
         "NtfsDisable8dot3NameCreation",
     ),
     (
