@@ -217,6 +217,12 @@ enum TrackedNewerSnapshot {
     },
 }
 
+struct RestoreSnapshotOutcome {
+    snapshot: Snapshot,
+    newly_restored_keys: Vec<String>,
+    errors: Vec<String>,
+}
+
 struct RestoreFlagGuard<'a>(&'a Mutex<bool>);
 
 fn add_owner(owners: &mut Vec<String>, current_key: Option<&str>) -> bool {
@@ -1693,9 +1699,10 @@ impl Journal {
             }
         }
 
-        // 5. Validate DNS entries
+        // 5. Validate DNS entries (static syntax, allowlist, and IPv4 safety only; live adapter
+        // presence is verified per-adapter in resolve_dns_entry_target during restore)
         for dns_entry in snapshot.dns.values() {
-            crate::network::validate_dns_entry(dns_entry)
+            crate::network::validate_dns_entry_static(dns_entry)
                 .map_err(|e| TweakError::Journal(e.to_string()))?;
         }
 
@@ -1884,8 +1891,12 @@ impl Journal {
         } else {
             None
         };
-        self.restore_snapshot_unlocked(snapshot_path, None, keys, startup_dir_override, None)
-            .map(|_| ())
+        let outcome =
+            self.restore_snapshot_unlocked(snapshot_path, None, keys, startup_dir_override, None)?;
+        if !outcome.errors.is_empty() {
+            return Err(TweakError::Journal(outcome.errors.join("; ")));
+        }
+        Ok(())
     }
 
     fn check_newer_snapshot_overlap(
@@ -1941,7 +1952,7 @@ impl Journal {
         keys: &[String],
         startup_dir_override: Option<&Path>,
         newer_snapshots: Option<&[TrackedNewerSnapshot]>,
-    ) -> Result<Snapshot> {
+    ) -> Result<RestoreSnapshotOutcome> {
         if self.is_active() {
             return Err(TweakError::Journal(
                 "Finish the active transaction before restoring.".to_string(),
@@ -2021,7 +2032,21 @@ impl Journal {
         }
 
         if self.is_dry_run() {
-            return Ok(snapshot);
+            let simulated_keys = if keys.is_empty() {
+                snapshot
+                    .options
+                    .iter()
+                    .filter(|o| !snapshot.restored_keys.contains(o))
+                    .cloned()
+                    .collect()
+            } else {
+                keys.to_vec()
+            };
+            return Ok(RestoreSnapshotOutcome {
+                snapshot,
+                newly_restored_keys: simulated_keys,
+                errors: Vec::new(),
+            });
         }
 
         *self.is_restoring.lock().unwrap_or_else(|p| p.into_inner()) = true;
@@ -2418,9 +2443,11 @@ impl Journal {
         if !errors.is_empty() && (failed_keys.is_empty() || snapshot.version < 3) {
             failed_keys.extend(candidate_keys.iter().cloned());
         }
+        let mut newly_restored_keys = Vec::new();
         for k in candidate_keys {
             if !failed_keys.contains(&k) && !snapshot.restored_keys.contains(&k) {
-                snapshot.restored_keys.push(k);
+                snapshot.restored_keys.push(k.clone());
+                newly_restored_keys.push(k);
             }
         }
 
@@ -2437,11 +2464,11 @@ impl Journal {
         self.write_snapshot_to_disk(snapshot_path, &snapshot)?;
         Self::remove_wal_if_exists(&Self::wal_path_for(snapshot_path))?;
 
-        if !errors.is_empty() {
-            return Err(TweakError::Journal(errors.join("; ")));
-        }
-
-        Ok(snapshot)
+        Ok(RestoreSnapshotOutcome {
+            snapshot,
+            newly_restored_keys,
+            errors,
+        })
     }
 
     pub fn revert(&self, keys: &[String]) -> Result<usize> {
@@ -2508,6 +2535,7 @@ impl Journal {
         files.sort_by(|a, b| b.0.cmp(&a.0)); // Descending order
 
         let mut newer_snapshots: Vec<TrackedNewerSnapshot> = Vec::new();
+        let mut revert_errors: Vec<String> = Vec::new();
 
         for (name, path) in files {
             let snap = match Self::read_json_snapshot(&path) {
@@ -2565,27 +2593,51 @@ impl Journal {
                 continue;
             }
 
-            let restore_keys: &[String] = if keys.is_empty() { &[] } else { &selected };
+            let restore_keys: &[String] =
+                if keys.is_empty() && (snap.version != 3 || newer_snapshots.is_empty()) {
+                    &[]
+                } else {
+                    &selected
+                };
 
-            let updated_snap = self.restore_snapshot_unlocked(
+            match self.restore_snapshot_unlocked(
                 &path,
-                Some(snap),
+                Some(snap.clone()),
                 restore_keys,
                 startup_dir_override,
                 Some(&newer_snapshots),
-            )?;
-            if updated_snap.status != "Restored" {
-                newer_snapshots.push(TrackedNewerSnapshot::Loaded {
-                    filename: name,
-                    snapshot: Box::new(updated_snap),
-                });
+            ) {
+                Ok(outcome) => {
+                    if outcome.snapshot.status != "Restored" {
+                        newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                            filename: name,
+                            snapshot: Box::new(outcome.snapshot),
+                        });
+                    }
+                    restored_count += outcome.newly_restored_keys.len();
+                    remaining.retain(|k| !outcome.newly_restored_keys.contains(k));
+                    if !outcome.errors.is_empty() {
+                        revert_errors.extend(outcome.errors);
+                    }
+                    if !keys.is_empty() && remaining.is_empty() {
+                        break;
+                    }
+                }
+                Err(TweakError::Journal(msg)) => {
+                    if snap.status != "Restored" {
+                        newer_snapshots.push(TrackedNewerSnapshot::Loaded {
+                            filename: name,
+                            snapshot: Box::new(snap),
+                        });
+                    }
+                    revert_errors.push(msg);
+                }
+                Err(e) => return Err(e),
             }
-            restored_count += selected.len();
+        }
 
-            remaining.retain(|k| !selected.contains(k));
-            if !keys.is_empty() && remaining.is_empty() {
-                break;
-            }
+        if !revert_errors.is_empty() {
+            return Err(TweakError::Journal(revert_errors.join("; ")));
         }
 
         if !remaining.is_empty() || restored_count == 0 {
@@ -3162,5 +3214,66 @@ mod power_rollback_tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("DNS restore error for Wi-Fi"));
         assert!(errors[0].contains("Wi-Fi adapter disconnected"));
+    }
+
+    #[test]
+    fn test_dns_target_resolution_error_isolates_absent_adapter_from_active_adapter() {
+        use crate::models::DnsSnapshotEntry;
+        use crate::network::DnsBatchTarget;
+
+        let entries = vec![
+            DnsSnapshotEntry {
+                interface_alias: "Ethernet".to_string(),
+                interface_guid: "11111111-1111-1111-1111-111111111111".to_string(),
+                address_family: "IPv4".to_string(),
+                server_addresses: vec!["1.1.1.1".to_string()],
+                automatic: false,
+                owners: vec!["dns_cf".to_string()],
+            },
+            DnsSnapshotEntry {
+                interface_alias: "USB-Dock".to_string(),
+                interface_guid: "22222222-2222-2222-2222-222222222222".to_string(),
+                address_family: "IPv4".to_string(),
+                server_addresses: vec!["8.8.8.8".to_string()],
+                automatic: false,
+                owners: vec!["dns_gg".to_string()],
+            },
+        ];
+
+        let mut failed_keys = HashSet::new();
+        let mut errors = Vec::new();
+        let mut applied_indices = Vec::new();
+
+        restore_dns_entries_with(
+            entries,
+            |_| true,
+            |entry| {
+                if entry.interface_alias == "USB-Dock" {
+                    Err(TweakError::Safety(format!(
+                        "DNS snapshot references unknown or non-existent network adapter GUID {}",
+                        entry.interface_guid
+                    )))
+                } else {
+                    Ok(DnsBatchTarget {
+                        index: 12,
+                        automatic: entry.automatic,
+                        servers: entry.server_addresses.clone(),
+                    })
+                }
+            },
+            |targets| {
+                applied_indices.extend(targets.iter().map(|t| t.index));
+                targets.iter().map(|_| Ok(())).collect()
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
+
+        assert_eq!(applied_indices, vec![12]);
+        assert!(!failed_keys.contains("dns_cf"));
+        assert!(failed_keys.contains("dns_gg"));
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("DNS restore error for USB-Dock"));
+        assert!(errors[0].contains("unknown or non-existent network adapter GUID"));
     }
 }
