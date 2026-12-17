@@ -558,7 +558,7 @@ fn test_restore_service_entries_uses_scm_delayed_autostart_with_noop_detection()
         assert!(errors.is_empty());
     }
 
-    // 3. Non-auto service (Manual/Disabled) never enables DelayedAutoStart=TRUE and skips when already false
+    // 3. Manual/disabled service restores do not touch delayed autostart.
     for start_mode in ["3", "4"] {
         let entries = vec![ServiceSnapshotEntry {
             name: "SysMain".to_string(),
@@ -577,7 +577,9 @@ fn test_restore_service_entries_uses_scm_delayed_autostart_with_noop_detection()
             |_| true,
             ServiceRestoreOps {
                 set_startup: |_: &str, _: u32| Ok(()),
-                query_delayed_autostart: |_: &str| Ok(false),
+                query_delayed_autostart: |_: &str| {
+                    panic!("non-auto restore must not query delayed autostart")
+                },
                 set_delayed_autostart: |name: &str, delayed: bool| {
                     set_delayed_calls.push((name.to_string(), delayed));
                     Ok(())
@@ -591,7 +593,7 @@ fn test_restore_service_entries_uses_scm_delayed_autostart_with_noop_detection()
 
         assert!(
             set_delayed_calls.is_empty(),
-            "Must never enable DelayedAutoStart for non-auto start_mode='{}'",
+            "Must not set DelayedAutoStart for non-auto start_mode='{}'",
             start_mode
         );
         assert!(failed_keys.is_empty());

@@ -2614,24 +2614,26 @@ pub fn restore_service_entries_with<FShould, FStartup, FQueryDelayed, FSetDelaye
             continue;
         }
 
-        let desired_delayed = entry.has_delayed_auto_start && entry.delayed_auto_start != 0;
-        let target_delayed = startup_type == 2 && desired_delayed;
-        let delayed_res = match (ops.query_delayed_autostart)(&entry.name) {
-            Ok(current_delayed) => {
-                if current_delayed == target_delayed {
-                    Ok(())
-                } else {
-                    (ops.set_delayed_autostart)(&entry.name, target_delayed)
+        // Delayed startup is applicable only to automatic services.
+        if startup_type == 2 {
+            let target_delayed = entry.has_delayed_auto_start && entry.delayed_auto_start != 0;
+            let delayed_res = match (ops.query_delayed_autostart)(&entry.name) {
+                Ok(current_delayed) => {
+                    if current_delayed == target_delayed {
+                        Ok(())
+                    } else {
+                        (ops.set_delayed_autostart)(&entry.name, target_delayed)
+                    }
                 }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = delayed_res {
+                failed_keys.extend(entry.owners.iter().cloned());
+                errors.push(format!(
+                    "Delayed start restore error for {}: {e}",
+                    entry.name
+                ));
             }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = delayed_res {
-            failed_keys.extend(entry.owners.iter().cloned());
-            errors.push(format!(
-                "Delayed start restore error for {}: {e}",
-                entry.name
-            ));
         }
 
         // Restore runtime state

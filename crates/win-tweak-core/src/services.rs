@@ -293,13 +293,7 @@ impl ServiceManager {
             )));
         }
 
-        if (bytes_needed as usize) < info_size || buf.len() < info_size {
-            return Err(TweakError::Service(format!(
-                "Unexpected delayed autostart buffer size ({} bytes) for {}",
-                bytes_needed, name
-            )));
-        }
-
+        // bytes_needed is meaningful only on ERROR_INSUFFICIENT_BUFFER.
         let info = unsafe {
             std::ptr::read_unaligned(buf.as_ptr().cast::<SERVICE_DELAYED_AUTO_START_INFO>())
         };
