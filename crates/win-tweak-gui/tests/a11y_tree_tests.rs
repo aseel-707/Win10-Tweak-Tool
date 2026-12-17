@@ -1913,8 +1913,8 @@ fn test_dns_benchmark_and_timer_widgets_expose_bilingual_text_badges() {
     ]));
 
     for (lang, expected_fastest, expected_offline) in [
-        (AppLang::English, "[Fastest]", "[Offline]"),
-        (AppLang::Arabic, "[الأسرع]", "[غير متصل]"),
+        (AppLang::English, "[Fastest]", "Offline"),
+        (AppLang::Arabic, "[الأسرع]", "غير متصل"),
     ] {
         app.set_lang(lang);
         let out = render_with_accesskit(&ctx, &mut app);

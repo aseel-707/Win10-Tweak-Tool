@@ -7532,8 +7532,8 @@ impl TweakToolApp {
                             Some(ms) => LocalizedText::plain(format!("{}: {:.1} ms", r.name, ms)),
                             None => tr_text_lazy(
                                 lang,
-                                || format!("{}: [غير متصل]", r.name),
-                                || format!("{}: [Offline]", r.name),
+                                || format!("{}: غير متصل", r.name),
+                                || format!("{}: Offline", r.name),
                             ),
                         };
                         localized_label_styled(ui, &dns_label, false, |rt| {
