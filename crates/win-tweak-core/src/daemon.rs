@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::ProcessStatus::{EmptyWorkingSet, EnumProcesses};
@@ -87,9 +88,12 @@ impl Default for DaemonConfig {
 #[cfg(test)]
 mod tests {
     use super::{
-        get_process_creation_time, get_process_name, run_daemon_single_cycle, AutoHandle,
-        BoostedProcessInfo, DaemonConfig, DaemonEvent, DaemonState,
+        get_process_creation_time, get_process_name, run_auto_boost_daemon_with_signal,
+        run_daemon_single_cycle, AutoHandle, BoostedProcessInfo, CachedNonGameProcess,
+        DaemonConfig, DaemonEvent, DaemonState, DaemonStopSignal,
     };
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     #[test]
@@ -98,6 +102,159 @@ mod tests {
         assert_eq!(config.poll_interval_ms, 5000);
         assert!(!config.trim_working_sets);
         assert!(!config.lock_timer_resolution);
+    }
+
+    #[test]
+    fn stop_signal_wakes_immediately_on_request_stop() {
+        let signal = Arc::new(DaemonStopSignal::new());
+        let trigger = Arc::clone(&signal);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            trigger.request_stop();
+        });
+
+        let start = Instant::now();
+        let stopped = signal.wait_timeout(Duration::from_secs(5));
+        let elapsed = start.elapsed();
+        handle.join().unwrap();
+
+        assert!(stopped);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected prompt wakeup, got {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn stop_signal_wakes_immediately_on_nonblocking_request() {
+        let signal = Arc::new(DaemonStopSignal::new());
+        let trigger = Arc::clone(&signal);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            trigger.request_stop_nonblocking();
+        });
+
+        let start = Instant::now();
+        let stopped = signal.wait_timeout(Duration::from_secs(5));
+        let elapsed = start.elapsed();
+        handle.join().unwrap();
+
+        assert!(stopped);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected prompt non-blocking wakeup, got {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn stop_signal_retains_wake_before_worker_waits() {
+        let signal = DaemonStopSignal::new();
+        let receiver = signal.wake_rx.lock().unwrap();
+        // The worker owns the wait state but has not yet entered its wait.
+        assert!(!signal.is_stopped());
+        signal.request_stop_nonblocking();
+        assert_eq!(receiver.try_recv(), Ok(()));
+        assert!(signal.is_stopped());
+        drop(receiver);
+
+        signal.request_stop_nonblocking();
+        signal.reset();
+        assert_eq!(
+            signal.wake_rx.lock().unwrap().try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        assert!(!signal.wait_timeout(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn daemon_reuses_pid_buffer_and_prunes_non_game_cache() {
+        let mut state = DaemonState::default();
+        state.non_game_cache.insert(
+            u32::MAX - 1,
+            CachedNonGameProcess {
+                creation_time: 42,
+                name: "exited_fake_proc.exe".to_string(),
+                is_critical: false,
+            },
+        );
+
+        let config = DaemonConfig {
+            known_games: vec!["nonexistent_test_game_xyz.exe".to_string()],
+            boost_priority: false,
+            trim_working_sets: true,
+            lock_timer_resolution: false,
+            ..DaemonConfig::default()
+        };
+
+        let events1 = run_daemon_single_cycle(&mut state, &config);
+        assert!(events1
+            .iter()
+            .any(|e| matches!(e, DaemonEvent::CycleCompleted { .. })));
+        assert!(!state.non_game_cache.contains_key(&(u32::MAX - 1)));
+        assert!(state.pid_buffer.capacity() >= 2048);
+
+        let cap_after_first = state.pid_buffer.capacity();
+        let ptr_after_first = state.pid_buffer.as_ptr();
+
+        let events2 = run_daemon_single_cycle(&mut state, &config);
+        assert!(events2
+            .iter()
+            .any(|e| matches!(e, DaemonEvent::CycleCompleted { .. })));
+        assert_eq!(state.pid_buffer.capacity(), cap_after_first);
+        assert_eq!(state.pid_buffer.as_ptr(), ptr_after_first);
+
+        // Changing known_games invalidates the cached non-game process map
+        let mut updated_config = config.clone();
+        updated_config
+            .known_games
+            .push("another_nonexistent_game.exe".to_string());
+        state.non_game_cache.insert(
+            u32::MAX - 2,
+            CachedNonGameProcess {
+                creation_time: 99,
+                name: "stale_cached.exe".to_string(),
+                is_critical: false,
+            },
+        );
+        let _ = run_daemon_single_cycle(&mut state, &updated_config);
+        assert!(!state.non_game_cache.contains_key(&(u32::MAX - 2)));
+    }
+
+    #[test]
+    fn run_auto_boost_daemon_with_signal_exits_promptly() {
+        let config = DaemonConfig {
+            poll_interval_ms: 10_000,
+            known_games: vec!["nonexistent_test_game_xyz.exe".to_string()],
+            boost_priority: false,
+            trim_working_sets: false,
+            lock_timer_resolution: false,
+            timer_resolution_ms: 0.5,
+        };
+        let signal = Arc::new(DaemonStopSignal::new());
+        let trigger = Arc::clone(&signal);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            trigger.request_stop();
+        });
+
+        let start = Instant::now();
+        let mut cycles = 0usize;
+        run_auto_boost_daemon_with_signal(config, signal, |ev| {
+            if matches!(ev, DaemonEvent::CycleCompleted { .. }) {
+                cycles += 1;
+            }
+        });
+        let elapsed = start.elapsed();
+        handle.join().unwrap();
+
+        assert!(cycles >= 1);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "daemon should exit promptly on stop signal, took {:?}",
+            elapsed
+        );
     }
 
     #[test]
@@ -216,14 +373,88 @@ pub enum DaemonEvent {
     },
 }
 
+/// Stop flag and a one-slot wake channel for each daemon worker.
+pub struct DaemonStopSignal {
+    stopped: AtomicBool,
+    wake_tx: SyncSender<()>,
+    wake_rx: Mutex<Receiver<()>>,
+}
+
+impl Default for DaemonStopSignal {
+    fn default() -> Self {
+        let (wake_tx, wake_rx) = sync_channel(1);
+        Self {
+            stopped: AtomicBool::new(false),
+            wake_tx,
+            wake_rx: Mutex::new(wake_rx),
+        }
+    }
+}
+
+impl DaemonStopSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    pub fn request_stop(&self) {
+        self.request_stop_nonblocking();
+    }
+
+    /// Non-blocking stop request for OS console control handler threads.
+    pub fn request_stop_nonblocking(&self) {
+        self.stopped.store(true, Ordering::Release);
+        // A queued wake survives a stop between the worker's flag check and
+        // entering its wait. If the slot is full, a wake is already pending.
+        let _ = self.wake_tx.try_send(());
+    }
+
+    /// Reset before starting the worker, never while it is waiting.
+    pub fn reset(&self) {
+        let receiver = self.wake_rx.lock().unwrap_or_else(|p| p.into_inner());
+        self.stopped.store(false, Ordering::Release);
+        let _ = receiver.try_recv();
+    }
+
+    /// Blocks up to `timeout` waiting for stop. Each signal has one daemon waiter.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        if self.is_stopped() || timeout.is_zero() {
+            return self.is_stopped();
+        }
+        let receiver = self.wake_rx.lock().unwrap_or_else(|p| p.into_inner());
+        let start = Instant::now();
+        while !self.is_stopped() {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() || receiver.recv_timeout(remaining).is_err() {
+                break;
+            }
+        }
+        self.is_stopped()
+    }
+}
+
+struct CachedNonGameProcess {
+    creation_time: u64,
+    name: String,
+    is_critical: bool,
+}
+
 #[derive(Default)]
 pub struct DaemonState {
     pub active_boosted: HashMap<u32, BoostedProcessInfo>,
     pub timer_lock: Option<crate::anticheat::TimerResolutionLock>,
-    last_trim_at: Option<std::time::Instant>,
+    last_trim_at: Option<Instant>,
     boosted_creation_times: HashMap<u32, u64>,
     cached_known_games_src: Vec<String>,
     cached_known_games_lower: HashSet<String>,
+    pid_buffer: Vec<u32>,
+    name_utf16_buf: Vec<u16>,
+    name_ascii_buf: String,
+    seen_pids: HashSet<u32>,
+    non_game_cache: HashMap<u32, CachedNonGameProcess>,
 }
 
 struct AutoHandle(HANDLE);
@@ -265,6 +496,44 @@ fn get_process_creation_time(handle: HANDLE) -> Option<u64> {
     }
 }
 
+/// Helper to query process executable file name into reusable UTF-16 and ASCII scratch buffers.
+fn query_process_name_into<'a>(
+    handle: HANDLE,
+    utf16_buf: &mut Vec<u16>,
+    name_buf: &'a mut String,
+) -> Option<&'a str> {
+    if utf16_buf.len() < 1024 {
+        utf16_buf.resize(1024, 0);
+    }
+    let mut len = utf16_buf.len() as u32;
+
+    let res = unsafe {
+        windows::Win32::System::Threading::QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(utf16_buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+
+    if res.is_ok() && len > 0 {
+        let slice = &utf16_buf[..len as usize];
+        let start = slice
+            .iter()
+            .rposition(|&c| c == b'\\' as u16)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        name_buf.clear();
+        for decoded in char::decode_utf16(slice[start..].iter().copied()) {
+            let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+            name_buf.push(ch.to_ascii_lowercase());
+        }
+        Some(name_buf.as_str())
+    } else {
+        None
+    }
+}
+
 /// Helper to query process executable file name (slices basename directly in UTF-16)
 pub fn get_process_name(handle: HANDLE) -> Option<String> {
     let mut buffer = [0u16; 1024];
@@ -294,25 +563,35 @@ pub fn get_process_name(handle: HANDLE) -> Option<String> {
     }
 }
 
-fn enumerate_process_ids() -> Option<Vec<u32>> {
-    let mut capacity = 2048usize;
+fn enumerate_process_ids_into(process_ids: &mut Vec<u32>) -> bool {
+    let mut capacity = process_ids.capacity().max(2048);
     loop {
-        let mut process_ids = vec![0u32; capacity];
+        process_ids.resize(capacity, 0);
         let mut bytes_returned = 0u32;
         let buf_bytes = (process_ids.len() * std::mem::size_of::<u32>()) as u32;
 
         let enum_res =
             unsafe { EnumProcesses(process_ids.as_mut_ptr(), buf_bytes, &mut bytes_returned) };
         if enum_res.is_err() {
-            return None;
+            process_ids.clear();
+            return false;
         }
 
         let count = (bytes_returned as usize) / std::mem::size_of::<u32>();
         if count < capacity || capacity >= 32768 {
             process_ids.truncate(count);
-            return Some(process_ids);
+            return true;
         }
-        capacity *= 2;
+        capacity = (capacity * 2).min(32768);
+    }
+}
+
+fn enumerate_process_ids() -> Option<Vec<u32>> {
+    let mut process_ids = Vec::new();
+    if enumerate_process_ids_into(&mut process_ids) {
+        Some(process_ids)
+    } else {
+        None
     }
 }
 
@@ -334,10 +613,11 @@ pub fn restore_daemon_boosted_processes(state: &mut DaemonState) -> Vec<DaemonEv
             match handle {
                 Ok(h) => {
                     if let Some(guard) = AutoHandle::new(h) {
-                        let name_matches = match get_process_name(guard.raw()) {
-                            Some(current_name) => current_name == info.name,
-                            None => false,
-                        };
+                        let name_matches = query_process_name_into(
+                            guard.raw(),
+                            &mut state.name_utf16_buf,
+                            &mut state.name_ascii_buf,
+                        ) == Some(info.name.as_str());
                         let ctime_matches = match expected_ctime {
                             Some(ct) => get_process_creation_time(guard.raw()) == Some(ct),
                             None => true,
@@ -415,7 +695,11 @@ pub fn run_daemon_single_cycle(state: &mut DaemonState, config: &DaemonConfig) -
                     let exit_res = unsafe { GetExitCodeProcess(guard.raw(), &mut exit_code) };
                     let still_active = exit_res.is_ok() && exit_code == 259; // STILL_ACTIVE = 259
                     still_active
-                        && get_process_name(guard.raw()).as_deref() == expected_name
+                        && query_process_name_into(
+                            guard.raw(),
+                            &mut state.name_utf16_buf,
+                            &mut state.name_ascii_buf,
+                        ) == expected_name
                         && expected_ctime
                             .is_none_or(|ct| get_process_creation_time(guard.raw()) == Some(ct))
                 } else {
@@ -437,7 +721,7 @@ pub fn run_daemon_single_cycle(state: &mut DaemonState, config: &DaemonConfig) -
     }
 
     // 2. Enumerate processes to discover running games
-    if let Some(process_ids) = enumerate_process_ids() {
+    if enumerate_process_ids_into(&mut state.pid_buffer) {
         let current_pid = unsafe { GetCurrentProcessId() };
         let mut new_game_boosted = false;
 
@@ -448,12 +732,15 @@ pub fn run_daemon_single_cycle(state: &mut DaemonState, config: &DaemonConfig) -
                 .iter()
                 .map(|s| s.to_ascii_lowercase())
                 .collect();
+            state.non_game_cache.clear();
         }
 
-        let collect_trim_candidates = config.trim_working_sets;
-        let mut trim_candidates: Vec<(u32, String)> = Vec::new();
+        state.seen_pids.clear();
 
-        for &pid in &process_ids {
+        for idx in 0..state.pid_buffer.len() {
+            let pid = state.pid_buffer[idx];
+            state.seen_pids.insert(pid);
+
             if pid <= 4 || pid == current_pid || state.active_boosted.contains_key(&pid) {
                 continue;
             }
@@ -464,11 +751,24 @@ pub fn run_daemon_single_cycle(state: &mut DaemonState, config: &DaemonConfig) -
 
             if let Ok(qh) = query_handle {
                 if let Some(q_guard) = AutoHandle::new(qh) {
-                    if let Some(proc_name) = get_process_name(q_guard.raw()) {
-                        let is_game = state.cached_known_games_lower.contains(&proc_name);
+                    let orig_ctime = get_process_creation_time(q_guard.raw());
+                    if let (Some(ct), Some(cached)) = (orig_ctime, state.non_game_cache.get(&pid)) {
+                        if cached.creation_time == ct {
+                            continue;
+                        }
+                    }
+
+                    if let Some(proc_name_ref) = query_process_name_into(
+                        q_guard.raw(),
+                        &mut state.name_utf16_buf,
+                        &mut state.name_ascii_buf,
+                    ) {
+                        let is_game = state.cached_known_games_lower.contains(proc_name_ref);
                         if is_game {
+                            let proc_name = proc_name_ref.to_string();
+                            state.non_game_cache.remove(&pid);
+
                             let original_priority = unsafe { GetPriorityClass(q_guard.raw()) };
-                            let orig_ctime = get_process_creation_time(q_guard.raw());
                             let mut new_priority = original_priority;
                             let mut restore_priority = 0u32;
 
@@ -487,8 +787,11 @@ pub fn run_daemon_single_cycle(state: &mut DaemonState, config: &DaemonConfig) -
                                 } {
                                     if let Some(s_guard) = AutoHandle::new(sh) {
                                         // Re-verify process identity & creation time on the privileged handle to prevent PID-reuse race
-                                        let name_ok = get_process_name(s_guard.raw()).as_deref()
-                                            == Some(proc_name.as_str());
+                                        let name_ok = query_process_name_into(
+                                            s_guard.raw(),
+                                            &mut state.name_utf16_buf,
+                                            &mut state.name_ascii_buf,
+                                        ) == Some(proc_name.as_str());
                                         let ctime_ok = match orig_ctime {
                                             Some(ct) => {
                                                 get_process_creation_time(s_guard.raw()) == Some(ct)
@@ -530,16 +833,27 @@ pub fn run_daemon_single_cycle(state: &mut DaemonState, config: &DaemonConfig) -
                                 new_priority,
                             });
                             new_game_boosted = true;
-                        } else if collect_trim_candidates
-                            && !proc_name.is_empty()
-                            && !CRITICAL_SYSTEM_PROCESSES.contains(&proc_name.as_str())
-                        {
-                            trim_candidates.push((pid, proc_name));
+                        } else if let Some(ct) = orig_ctime {
+                            let is_critical = proc_name_ref.is_empty()
+                                || CRITICAL_SYSTEM_PROCESSES.contains(&proc_name_ref);
+                            state.non_game_cache.insert(
+                                pid,
+                                CachedNonGameProcess {
+                                    creation_time: ct,
+                                    name: proc_name_ref.to_string(),
+                                    is_critical,
+                                },
+                            );
                         }
                     }
                 }
             }
         }
+
+        // Prune exited or newly boosted PIDs from the non-game identity cache
+        state.non_game_cache.retain(|pid, _| {
+            state.seen_pids.contains(pid) && !state.active_boosted.contains_key(pid)
+        });
 
         // 3. Engage or release multimedia timer lock based on active games
         if !state.active_boosted.is_empty() {
@@ -564,10 +878,13 @@ pub fn run_daemon_single_cycle(state: &mut DaemonState, config: &DaemonConfig) -
             && !state.active_boosted.is_empty()
             && (new_game_boosted || cooldown_elapsed)
         {
-            state.last_trim_at = Some(std::time::Instant::now());
+            state.last_trim_at = Some(Instant::now());
             let mut trimmed = 0;
-            for (pid, expected_name) in trim_candidates {
-                if state.active_boosted.contains_key(&pid) {
+            for (&pid, cached) in &state.non_game_cache {
+                if cached.is_critical
+                    || cached.name.is_empty()
+                    || state.active_boosted.contains_key(&pid)
+                {
                     continue;
                 }
 
@@ -581,8 +898,14 @@ pub fn run_daemon_single_cycle(state: &mut DaemonState, config: &DaemonConfig) -
 
                 if let Ok(h) = handle {
                     if let Some(guard) = AutoHandle::new(h) {
-                        if get_process_name(guard.raw()).as_deref() == Some(expected_name.as_str())
-                        {
+                        let name_ok = query_process_name_into(
+                            guard.raw(),
+                            &mut state.name_utf16_buf,
+                            &mut state.name_ascii_buf,
+                        ) == Some(cached.name.as_str());
+                        let ctime_ok =
+                            get_process_creation_time(guard.raw()) == Some(cached.creation_time);
+                        if name_ok && ctime_ok {
                             let res = unsafe { EmptyWorkingSet(guard.raw()) };
                             if res.is_ok() {
                                 trimmed += 1;
@@ -681,17 +1004,36 @@ pub fn get_current_process_memory_mb() -> (f64, f64) {
     }
 }
 
-static CTRL_C_STOP_FLAG: std::sync::OnceLock<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
-    std::sync::OnceLock::new();
+enum CtrlCStopTarget {
+    Flag(Arc<AtomicBool>),
+    Signal(Arc<DaemonStopSignal>),
+}
+
+static CTRL_C_STOP_TARGET: OnceLock<Mutex<Option<CtrlCStopTarget>>> = OnceLock::new();
+static CTRL_C_WAKE_SIGNAL: OnceLock<DaemonStopSignal> = OnceLock::new();
+
+fn ctrl_c_wake_signal() -> &'static DaemonStopSignal {
+    CTRL_C_WAKE_SIGNAL.get_or_init(DaemonStopSignal::new)
+}
 
 unsafe extern "system" fn console_ctrl_handler(
     _ctrl_type: u32,
 ) -> windows::Win32::Foundation::BOOL {
-    if let Some(lock) = CTRL_C_STOP_FLAG.get() {
+    if let Some(lock) = CTRL_C_STOP_TARGET.get() {
         // Use non-blocking try_lock in OS control handler thread to prevent deadlock
         if let Ok(guard) = lock.try_lock() {
-            if let Some(flag) = guard.as_ref() {
-                flag.store(true, Ordering::SeqCst);
+            if let Some(target) = guard.as_ref() {
+                match target {
+                    CtrlCStopTarget::Flag(flag) => {
+                        flag.store(true, Ordering::SeqCst);
+                        if let Some(wake) = CTRL_C_WAKE_SIGNAL.get() {
+                            wake.request_stop_nonblocking();
+                        }
+                    }
+                    CtrlCStopTarget::Signal(signal) => {
+                        signal.request_stop_nonblocking();
+                    }
+                }
                 return windows::Win32::Foundation::BOOL(1);
             }
         }
@@ -699,9 +1041,8 @@ unsafe extern "system" fn console_ctrl_handler(
     windows::Win32::Foundation::BOOL(0)
 }
 
-/// Installs a Win32 console Ctrl+C / Close handler that signals `stop_flag` cleanly
-pub fn install_ctrl_c_handler(stop_flag: Arc<AtomicBool>) -> bool {
-    let lock = CTRL_C_STOP_FLAG.get_or_init(|| std::sync::Mutex::new(None));
+fn install_ctrl_c_target(target: CtrlCStopTarget) -> bool {
+    let lock = CTRL_C_STOP_TARGET.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     if guard.is_none()
         && unsafe {
@@ -711,8 +1052,45 @@ pub fn install_ctrl_c_handler(stop_flag: Arc<AtomicBool>) -> bool {
     {
         return false;
     }
-    *guard = Some(stop_flag);
+    *guard = Some(target);
     true
+}
+
+/// Installs a Win32 console Ctrl+C / Close handler that signals `stop_flag` cleanly
+pub fn install_ctrl_c_handler(stop_flag: Arc<AtomicBool>) -> bool {
+    ctrl_c_wake_signal().reset();
+    install_ctrl_c_target(CtrlCStopTarget::Flag(stop_flag))
+}
+
+/// Installs a Win32 console Ctrl+C / Close handler that wakes `stop_signal` immediately
+pub fn install_ctrl_c_signal_handler(stop_signal: Arc<DaemonStopSignal>) -> bool {
+    install_ctrl_c_target(CtrlCStopTarget::Signal(stop_signal))
+}
+
+/// Runs background auto-boost loop until `stop_signal` is triggered, waiting on its wake channel
+/// for the full poll interval between cycles.
+pub fn run_auto_boost_daemon_with_signal(
+    config: DaemonConfig,
+    stop_signal: Arc<DaemonStopSignal>,
+    mut on_event: impl FnMut(DaemonEvent),
+) {
+    let mut state = DaemonState::default();
+    let interval = Duration::from_millis(config.poll_interval_ms.clamp(500, 10000));
+
+    while !stop_signal.is_stopped() {
+        let events = run_daemon_single_cycle(&mut state, &config);
+        for event in events {
+            on_event(event);
+        }
+
+        if stop_signal.wait_timeout(interval) {
+            break;
+        }
+    }
+
+    for event in restore_daemon_boosted_processes(&mut state) {
+        on_event(event);
+    }
 }
 
 /// Runs background auto-boost loop until cancel flag is set
@@ -723,19 +1101,19 @@ pub fn run_auto_boost_daemon(
 ) {
     let mut state = DaemonState::default();
     let interval = Duration::from_millis(config.poll_interval_ms.clamp(500, 10000));
+    let wake_signal = ctrl_c_wake_signal();
+    if !stop_flag.load(Ordering::Acquire) {
+        wake_signal.reset();
+    }
 
-    while !stop_flag.load(Ordering::Relaxed) {
+    while !stop_flag.load(Ordering::Acquire) && !wake_signal.is_stopped() {
         let events = run_daemon_single_cycle(&mut state, &config);
         for event in events {
             on_event(event);
         }
 
-        // Interruptible sleep in 100ms chunks so Ctrl+C exits promptly
-        let mut waited = Duration::ZERO;
-        while waited < interval && !stop_flag.load(Ordering::Relaxed) {
-            let step = Duration::from_millis(250).min(interval - waited);
-            std::thread::sleep(step);
-            waited += step;
+        if stop_flag.load(Ordering::Acquire) || wake_signal.wait_timeout(interval) {
+            break;
         }
     }
 
