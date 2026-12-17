@@ -1031,14 +1031,9 @@ impl Journal {
         scm: Option<&crate::services::ServiceManager>,
         svc_handle: Option<&crate::services::ScHandle>,
     ) -> Result<()> {
+        crate::services::validate_service_write_target(name)?;
         if self.should_skip_capture() {
             return Ok(());
-        }
-        if !crate::is_valid_service_name(name) {
-            return Err(TweakError::Safety(format!(
-                "Invalid Windows service name: {:?}",
-                name
-            )));
         }
 
         self.with_active_snapshot_mut(|snapshot, current_key| {
@@ -1135,6 +1130,13 @@ impl Journal {
         scm: &crate::services::ServiceManager,
         baseline: Option<ServiceRegistryBaseline>,
     ) -> Result<()> {
+        crate::services::validate_service_write_target(name)?;
+        if !matches!(startup_type, 2..=4) {
+            return Err(TweakError::Safety(format!(
+                "Invalid service startup type {} for '{}' (expected 2=Auto, 3=Manual, or 4=Disabled)",
+                startup_type, name
+            )));
+        }
         if self.is_dry_run() {
             return Ok(());
         }
@@ -1143,14 +1145,15 @@ impl Journal {
     }
 
     pub fn set_service_startup(&self, name: &str, startup_type: u32) -> Result<()> {
+        crate::services::validate_service_write_target(name)?;
+        if !matches!(startup_type, 2..=4) {
+            return Err(TweakError::Safety(format!(
+                "Invalid service startup type {} for '{}' (expected 2=Auto, 3=Manual, or 4=Disabled)",
+                startup_type, name
+            )));
+        }
         if self.is_dry_run() {
             return Ok(());
-        }
-        if !crate::is_valid_service_name(name) {
-            return Err(TweakError::Safety(format!(
-                "Invalid Windows service name: {:?}",
-                name
-            )));
         }
         let scm = crate::services::ServiceManager::open_connect()?;
         self.set_service_startup_with_scm(name, startup_type, &scm, None)
@@ -1989,6 +1992,20 @@ impl Journal {
             .map(|_| ())
     }
 
+    fn is_empty_failed_v3_snapshot(snapshot: &Snapshot) -> bool {
+        snapshot.version == 3
+            && snapshot.status == "CompletedWithErrors"
+            && snapshot.registry.is_empty()
+            && snapshot.services.is_empty()
+            && snapshot.dns.is_empty()
+            && snapshot.doh.is_empty()
+            && snapshot.file_moves.is_empty()
+            && snapshot.bcd.is_empty()
+            && snapshot.appx.is_empty()
+            && snapshot.power.is_none()
+            && snapshot.tcp.is_none()
+    }
+
     fn check_newer_snapshot_overlap(
         snapshot: &Snapshot,
         newer_snap: &Snapshot,
@@ -1996,22 +2013,9 @@ impl Journal {
         keys: &[String],
         selected_keys: &HashSet<&str>,
     ) -> Result<()> {
-        // An empty failed batch has no baseline to undo. It must not block
-        // a full restore of the preceding transaction.
-        if newer_snap.status == "Restored"
-            || (newer_snap.version == 3
-                && newer_snap.status == "CompletedWithErrors"
-                && newer_snap.options.is_empty()
-                && newer_snap.registry.is_empty()
-                && newer_snap.services.is_empty()
-                && newer_snap.dns.is_empty()
-                && newer_snap.doh.is_empty()
-                && newer_snap.file_moves.is_empty()
-                && newer_snap.bcd.is_empty()
-                && newer_snap.appx.is_empty()
-                && newer_snap.power.is_none()
-                && newer_snap.tcp.is_none())
-        {
+        // An empty failed v3 snapshot has no baseline to undo. It must not block
+        // a restore of a preceding transaction, even if older versions left keys in options.
+        if newer_snap.status == "Restored" || Self::is_empty_failed_v3_snapshot(newer_snap) {
             return Ok(());
         }
         if keys.is_empty() || newer_snap.version != 3 {
@@ -2638,6 +2642,9 @@ impl Journal {
                         snapshot: Box::new(snap),
                     });
                 }
+                continue;
+            }
+            if Self::is_empty_failed_v3_snapshot(&snap) {
                 continue;
             }
             let pending: Vec<String> = snap

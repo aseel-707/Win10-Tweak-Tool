@@ -65,6 +65,22 @@ fn wait_for_state(
     }
 }
 
+pub(crate) fn validate_service_write_target(name: &str) -> Result<()> {
+    if !crate::is_valid_service_name(name) {
+        return Err(TweakError::Safety(format!(
+            "Invalid Windows service name: '{}'",
+            name
+        )));
+    }
+    if !crate::allowlist::is_allowed_service_name(name) {
+        return Err(TweakError::Safety(format!(
+            "Invalid or prohibited Windows service name: '{}'",
+            name
+        )));
+    }
+    Ok(())
+}
+
 fn validate_service_name(name: &str) -> Result<()> {
     if !crate::is_valid_service_name(name) {
         return Err(TweakError::Safety(format!(
@@ -126,6 +142,7 @@ pub(crate) fn set_service_startup_handle(
     name: &str,
     startup_type: u32,
 ) -> Result<()> {
+    validate_service_write_target(name)?;
     validate_startup_type(name, startup_type)?;
     let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{name}");
 
@@ -276,6 +293,7 @@ impl ServiceManager {
     }
 
     pub fn set_startup(&self, name: &str, startup_type: u32) -> Result<()> {
+        validate_service_write_target(name)?;
         validate_startup_type(name, startup_type)?;
         let svc_guard = self
             .open_service(name, SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS)
@@ -297,8 +315,8 @@ impl ServiceManager {
         name: &str,
         startup_type: u32, // SERVICE_AUTO_START (2), SERVICE_DEMAND_START (3), SERVICE_DISABLED (4)
     ) -> Result<()> {
+        validate_service_write_target(name)?;
         validate_startup_type(name, startup_type)?;
-        validate_service_name(name)?;
         Self::open_connect()?.set_startup(name, startup_type)
     }
 
@@ -332,7 +350,8 @@ pub fn stop_service(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_win32_error_code, open_service, ServiceManager};
+    use super::{is_win32_error_code, open_service, validate_service_write_target, ServiceManager};
+    use crate::allowlist::ALLOWED_SERVICE_NAMES;
     use crate::error::TweakError;
 
     #[test]
@@ -365,6 +384,34 @@ mod tests {
                 ServiceManager::set_service_startup("DiagTrack", bad_type),
                 Err(TweakError::Safety(_))
             ));
+        }
+    }
+
+    #[test]
+    fn test_set_service_startup_rejects_non_allowlisted_services_before_scm() {
+        for blocked in [
+            "WinDefend",
+            "EventLog",
+            "LanmanServer",
+            "wuauserv",
+            "Spooler",
+        ] {
+            assert!(
+                matches!(
+                    ServiceManager::set_service_startup(blocked, 4),
+                    Err(TweakError::Safety(_))
+                ),
+                "Expected TweakError::Safety for non-allowlisted service '{blocked}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_service_write_target_accepts_all_allowlisted_case_insensitively() {
+        for &svc in ALLOWED_SERVICE_NAMES {
+            assert!(validate_service_write_target(svc).is_ok());
+            assert!(validate_service_write_target(&svc.to_ascii_lowercase()).is_ok());
+            assert!(validate_service_write_target(&svc.to_ascii_uppercase()).is_ok());
         }
     }
 
