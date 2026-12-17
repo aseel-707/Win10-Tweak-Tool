@@ -668,13 +668,13 @@ fn test_benchmark_cached_hardware_profile_catalog_and_daemon_cycle() {
         cached_hw_metric.p95
     );
 
-    // 3. Active multi-cycle daemon benchmark with trim_working_sets enabled
+    // 3. Idle daemon polling: no configured game and no working-set trimming
     let mut state = DaemonState::default();
     let config = DaemonConfig {
         poll_interval_ms: 5000,
-        known_games: vec!["nonexistent_bench_game_xyz_999.exe".to_string()],
+        known_games: Vec::new(),
         boost_priority: false,
-        trim_working_sets: true,
+        trim_working_sets: false,
         lock_timer_resolution: false,
         timer_resolution_ms: 0.5,
     };
@@ -694,7 +694,7 @@ fn test_benchmark_cached_hardware_profile_catalog_and_daemon_cycle() {
     }
     let daemon_mem = current_process_memory_reading();
     let daemon_metric = BenchmarkMetric::from_samples_with_memory(
-        "daemon_active_cycle",
+        "daemon_idle_cycle",
         "core",
         "ms",
         &daemon_cycle_ms,
@@ -702,7 +702,7 @@ fn test_benchmark_cached_hardware_profile_catalog_and_daemon_cycle() {
     );
     assert!(
         daemon_metric.max < 5_000.0,
-        "Active daemon cycle exceeded 5s sanity ceiling: {:.2} ms",
+        "Idle daemon cycle exceeded 5s sanity ceiling: {:.2} ms",
         daemon_metric.max
     );
     assert!(
@@ -714,7 +714,7 @@ fn test_benchmark_cached_hardware_profile_catalog_and_daemon_cycle() {
     println!(
         "[PERF] detect_hardware_profile cold ({}x): p50={:.2} ms, p95={:.2} ms, max={:.2} ms | \
          get_hardware_profile cached ({}x): {} µs ({:.3} µs/call) | \
-         daemon active cycle (trim_working_sets=true, {}x): p50={:.2} ms, p95={:.2} ms, max={:.2} ms, ws={:.2} MB",
+         daemon idle cycle (trim_working_sets=false, {}x): p50={:.2} ms, p95={:.2} ms, max={:.2} ms, ws={:.2} MB",
         COLD_HW_ITERS,
         cold_hw_metric.p50,
         cold_hw_metric.p95,

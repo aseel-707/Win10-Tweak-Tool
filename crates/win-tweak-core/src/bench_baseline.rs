@@ -8,10 +8,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// Environment variable that enables structured JSON baseline output when set to a file path.
 pub const BENCH_JSON_ENV: &str = "WIN_TWEAK_BENCH_JSON";
@@ -202,52 +201,29 @@ pub fn record_metrics(metrics: &[BenchmarkMetric]) {
     }
 }
 
-struct LockFileGuard {
-    path: PathBuf,
-}
-
-impl Drop for LockFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn acquire_lock_file(target: &Path) -> std::io::Result<LockFileGuard> {
-    let lock_path = PathBuf::from(format!("{}.lock", target.display()));
+fn acquire_lock_file(target: &Path) -> std::io::Result<fs::File> {
+    let mut lock_path = target.as_os_str().to_owned();
+    lock_path.push(".lock");
+    // Keep the sidecar in place: deleting it can split writers across different
+    // file identities. The OS releases the lock when the owner exits.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
     for _ in 0..200 {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut f) => {
-                let _ = writeln!(f, "pid={}", std::process::id());
-                return Ok(LockFileGuard { path: lock_path });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Reclaim stale lockfile left behind by an aborted process
-                if let Ok(meta) = fs::metadata(&lock_path) {
-                    if let Ok(modified) = meta.modified() {
-                        if SystemTime::now()
-                            .duration_since(modified)
-                            .unwrap_or(Duration::ZERO)
-                            > Duration::from_secs(30)
-                        {
-                            let _ = fs::remove_file(&lock_path);
-                            continue;
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => return Err(e),
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
+            Err(fs::TryLockError::Error(err)) => return Err(err),
         }
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         format!(
             "Timed out waiting for benchmark baseline lockfile {}",
-            lock_path.display()
+            Path::new(&lock_path).display()
         ),
     ))
 }
@@ -332,6 +308,26 @@ fn new_empty_baseline() -> BenchmarkBaseline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidecar_lock_remains_reusable_after_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("baseline.json");
+        let sidecar = tmp.path().join("baseline.json.lock");
+        let first = acquire_lock_file(&output).unwrap();
+        let second = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&sidecar)
+            .unwrap();
+        assert!(matches!(
+            second.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(first);
+        assert!(sidecar.exists());
+        second.try_lock().unwrap();
+    }
 
     #[test]
     fn percentile_sorted_handles_empty_single_and_multi_sample() {

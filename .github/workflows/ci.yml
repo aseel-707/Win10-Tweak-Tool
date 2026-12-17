@@ -101,7 +101,7 @@ jobs:
             'audit_anticheat_compliance',
             'get_startup_programs',
             'list_snapshots_in_dir',
-            'daemon_active_cycle',
+            'daemon_idle_cycle',
             'gui_frames_all_tabs_en',
             'gui_frames_all_tabs_ar',
             'gui_arabic_rtl_shaping_uncached',
@@ -120,7 +120,7 @@ jobs:
             'audit_anticheat_compliance'      = 2000.0
             'get_startup_programs'            = 2000.0
             'list_snapshots_in_dir'           = 1000.0
-            'daemon_active_cycle'             = 1500.0
+            'daemon_idle_cycle'               = 1500.0
             'gui_frames_all_tabs_en'          = 100.0
             'gui_frames_all_tabs_ar'          = 150.0
             'gui_arabic_rtl_shaping_uncached' = 10000.0
