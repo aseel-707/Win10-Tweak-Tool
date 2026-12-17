@@ -1715,7 +1715,7 @@ impl Journal {
             }
         }
 
-        // 2. Validate Service entries (valid service name + catalog allowlist + startup_type in {2, 3, 4})
+        // 2. Validate Service entries (valid service name + catalog allowlist + startup_type in {2, 3, 4} + status in {Running, Stopped})
         for svc_entry in snapshot.services.values() {
             if !crate::is_valid_service_name(&svc_entry.name) {
                 return Err(TweakError::Journal(format!(
@@ -1729,12 +1729,21 @@ impl Journal {
                     svc_entry.name
                 )));
             }
-            if Self::parse_allowed_service_startup_mode(&svc_entry.start_mode, &svc_entry.status)
-                .is_none()
-            {
+            let Some(parsed_mode) =
+                Self::parse_allowed_service_startup_mode(&svc_entry.start_mode, &svc_entry.status)
+            else {
                 return Err(TweakError::Journal(format!(
                     "Invalid service startup mode '{}' for service '{}' (allowed: Auto/2, Manual/3, Disabled/4).",
                     svc_entry.start_mode, svc_entry.name
+                )));
+            };
+            if parsed_mode.is_some()
+                && !svc_entry.status.eq_ignore_ascii_case("Running")
+                && !svc_entry.status.eq_ignore_ascii_case("Stopped")
+            {
+                return Err(TweakError::Journal(format!(
+                    "Invalid service status '{}' for service '{}' (allowed: Running, Stopped).",
+                    svc_entry.status, svc_entry.name
                 )));
             }
         }
@@ -2198,73 +2207,21 @@ impl Journal {
         let mut svc_entries: Vec<ServiceSnapshotEntry> =
             snapshot.services.values().cloned().collect();
         svc_entries.reverse();
-
-        for entry in svc_entries {
-            if !should_restore(&entry.owners) {
-                continue;
-            }
-
-            let Some(startup_type) =
-                Self::parse_allowed_service_startup_mode(&entry.start_mode, &entry.status)
-                    .flatten()
-            else {
-                continue;
-            };
-
-            if let Err(e) =
-                crate::services::ServiceManager::set_service_startup(&entry.name, startup_type)
-            {
-                failed_keys.extend(entry.owners.iter().cloned());
-                errors.push(format!(
-                    "Service startup restore error for {}: {}",
-                    entry.name, e
-                ));
-                continue;
-            }
-
-            let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{}", entry.name);
-            let delayed = if entry.has_delayed_auto_start {
-                reg_set_raw(
-                    &reg_path,
-                    "DelayedAutoStart",
-                    &serde_json::json!(entry.delayed_auto_start),
-                    "DWord",
-                )
-            } else {
-                reg_remove_value(&reg_path, "DelayedAutoStart")
-            };
-            if let Err(e) = delayed {
-                failed_keys.extend(entry.owners.iter().cloned());
-                errors.push(format!(
-                    "Delayed start restore error for {}: {e}",
-                    entry.name
-                ));
-            }
-
-            // Restore runtime state
-            if entry.status.eq_ignore_ascii_case("Running") {
-                if let Err(e) = crate::services::start_service(&entry.name) {
-                    for o in &entry.owners {
-                        failed_keys.insert(o.clone());
-                    }
-                    errors.push(format!("Service start error for {}: {}", entry.name, e));
-                }
-            } else if entry.status.eq_ignore_ascii_case("Stopped") {
-                if let Err(e) = crate::services::ServiceManager::stop_service(&entry.name) {
-                    let err_str = e.to_string();
-                    if !err_str.contains("1062")
-                        && !err_str.contains("0x80070426")
-                        && !err_str.contains("not active")
-                        && !err_str.contains("not been started")
-                    {
-                        for o in &entry.owners {
-                            failed_keys.insert(o.clone());
-                        }
-                        errors.push(format!("Service stop error for {}: {}", entry.name, e));
-                    }
-                }
-            }
-        }
+        restore_service_entries_with(
+            svc_entries,
+            should_restore,
+            ServiceRestoreOps {
+                set_startup: crate::services::ServiceManager::set_service_startup,
+                query_delayed_autostart:
+                    crate::services::ServiceManager::query_service_delayed_autostart,
+                set_delayed_autostart:
+                    crate::services::ServiceManager::set_service_delayed_autostart,
+                start_service: crate::services::start_service,
+                stop_service: crate::services::ServiceManager::stop_service,
+            },
+            &mut failed_keys,
+            &mut errors,
+        );
 
         // Restore BCD entries
         let mut bcd_entries: Vec<BcdSnapshotEntry> = snapshot.bcd.values().cloned().collect();
@@ -2714,6 +2671,98 @@ impl Journal {
         }
 
         Ok(restored_count)
+    }
+}
+
+pub struct ServiceRestoreOps<FStartup, FQueryDelayed, FSetDelayed, FStart, FStop> {
+    pub set_startup: FStartup,
+    pub query_delayed_autostart: FQueryDelayed,
+    pub set_delayed_autostart: FSetDelayed,
+    pub start_service: FStart,
+    pub stop_service: FStop,
+}
+
+pub fn restore_service_entries_with<FShould, FStartup, FQueryDelayed, FSetDelayed, FStart, FStop>(
+    svc_entries: Vec<ServiceSnapshotEntry>,
+    should_restore: FShould,
+    mut ops: ServiceRestoreOps<FStartup, FQueryDelayed, FSetDelayed, FStart, FStop>,
+    failed_keys: &mut std::collections::HashSet<String>,
+    errors: &mut Vec<String>,
+) where
+    FShould: Fn(&[String]) -> bool,
+    FStartup: FnMut(&str, u32) -> Result<()>,
+    FQueryDelayed: FnMut(&str) -> Result<bool>,
+    FSetDelayed: FnMut(&str, bool) -> Result<()>,
+    FStart: FnMut(&str) -> Result<()>,
+    FStop: FnMut(&str) -> Result<()>,
+{
+    for entry in svc_entries {
+        if !should_restore(&entry.owners) {
+            continue;
+        }
+
+        let Some(startup_type) =
+            Journal::parse_allowed_service_startup_mode(&entry.start_mode, &entry.status).flatten()
+        else {
+            continue;
+        };
+
+        if let Err(e) = (ops.set_startup)(&entry.name, startup_type) {
+            failed_keys.extend(entry.owners.iter().cloned());
+            errors.push(format!(
+                "Service startup restore error for {}: {}",
+                entry.name, e
+            ));
+            continue;
+        }
+
+        // Delayed startup is applicable only to automatic services.
+        if startup_type == 2 {
+            let target_delayed = entry.has_delayed_auto_start && entry.delayed_auto_start != 0;
+            let delayed_res = match (ops.query_delayed_autostart)(&entry.name) {
+                Ok(current_delayed) => {
+                    if current_delayed == target_delayed {
+                        Ok(())
+                    } else {
+                        (ops.set_delayed_autostart)(&entry.name, target_delayed)
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = delayed_res {
+                failed_keys.extend(entry.owners.iter().cloned());
+                errors.push(format!(
+                    "Delayed start restore error for {}: {e}",
+                    entry.name
+                ));
+            }
+        }
+
+        // Restore runtime state
+        if entry.status.eq_ignore_ascii_case("Running") {
+            if let Err(e) = (ops.start_service)(&entry.name) {
+                failed_keys.extend(entry.owners.iter().cloned());
+                errors.push(format!("Service start error for {}: {}", entry.name, e));
+            }
+        } else if entry.status.eq_ignore_ascii_case("Stopped") {
+            if let Err(e) = (ops.stop_service)(&entry.name) {
+                let err_str = e.to_string();
+                if !err_str.contains("1062")
+                    && !err_str.contains("0x80070426")
+                    && !err_str.contains("not active")
+                    && !err_str.contains("not been started")
+                {
+                    failed_keys.extend(entry.owners.iter().cloned());
+                    errors.push(format!("Service stop error for {}: {}", entry.name, e));
+                }
+            }
+        } else {
+            failed_keys.extend(entry.owners.iter().cloned());
+            errors.push(format!(
+                "Unsupported service status '{}' for {} during runtime state restore",
+                entry.status, entry.name
+            ));
+        }
     }
 }
 

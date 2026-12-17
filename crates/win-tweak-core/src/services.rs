@@ -2,6 +2,7 @@ use crate::error::{Result, TweakError};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::BOOL;
 use windows::Win32::System::Services::*;
 
 pub fn is_win32_error_code(code: i32, win32_err: u32) -> bool {
@@ -246,6 +247,29 @@ fn open_service(name: &str, access: u32) -> Result<(ScHandle, ScHandle)> {
     Ok((scm.handle, svc_guard))
 }
 
+fn classify_scm_access_denied(name: &str, action: &str) -> TweakError {
+    let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{name}");
+    let cause =
+        crate::registry::classify_write_block(&reg_path, Some(5), false, crate::is_elevated());
+    TweakError::WriteBlocked {
+        cause,
+        target: format!("Service\\{name}"),
+        detail: format!(
+            "Access denied {action} service {name} ({})",
+            cause.description_en()
+        ),
+    }
+}
+
+fn map_open_service_access_denied(name: &str, action: &str, err: TweakError) -> TweakError {
+    let msg = err.to_string();
+    if msg.contains("0x80070005") || msg.to_ascii_lowercase().contains("access is denied") {
+        classify_scm_access_denied(name, action)
+    } else {
+        err
+    }
+}
+
 pub struct ServiceManager {
     pub handle: ScHandle,
 }
@@ -320,6 +344,91 @@ impl ServiceManager {
         Self::open_connect()?.set_startup(name, startup_type)
     }
 
+    pub fn query_service_delayed_autostart(name: &str) -> Result<bool> {
+        let (_scm, svc_guard) = open_service(name, SERVICE_QUERY_CONFIG).map_err(|e| {
+            map_open_service_access_denied(name, "querying delayed autostart for", e)
+        })?;
+
+        let info_size = std::mem::size_of::<SERVICE_DELAYED_AUTO_START_INFO>();
+        let mut buf = vec![0u8; info_size];
+        let mut bytes_needed: u32 = 0;
+
+        let mut res = unsafe {
+            QueryServiceConfig2W(
+                svc_guard.raw(),
+                SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                Some(&mut buf),
+                &mut bytes_needed,
+            )
+        };
+
+        if let Err(ref e) = res {
+            if is_win32_error_code(e.code().0, 122) && (bytes_needed as usize) > buf.len() {
+                buf.resize(bytes_needed as usize, 0);
+                res = unsafe {
+                    QueryServiceConfig2W(
+                        svc_guard.raw(),
+                        SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                        Some(&mut buf),
+                        &mut bytes_needed,
+                    )
+                };
+            }
+        }
+
+        if let Err(e) = res {
+            if is_win32_error_code(e.code().0, 5) {
+                return Err(classify_scm_access_denied(
+                    name,
+                    "querying delayed autostart for",
+                ));
+            }
+            return Err(TweakError::Service(format!(
+                "Failed to query delayed autostart for {}: {}",
+                name, e
+            )));
+        }
+
+        // bytes_needed is meaningful only on ERROR_INSUFFICIENT_BUFFER.
+        let info = unsafe {
+            std::ptr::read_unaligned(buf.as_ptr().cast::<SERVICE_DELAYED_AUTO_START_INFO>())
+        };
+        Ok(info.fDelayedAutostart.as_bool())
+    }
+
+    pub fn set_service_delayed_autostart(name: &str, delayed: bool) -> Result<()> {
+        validate_service_write_target(name)?;
+        let (_scm, svc_guard) = open_service(name, SERVICE_CHANGE_CONFIG).map_err(|e| {
+            map_open_service_access_denied(name, "changing delayed autostart for", e)
+        })?;
+
+        let info = SERVICE_DELAYED_AUTO_START_INFO {
+            fDelayedAutostart: BOOL::from(delayed),
+        };
+        let res = unsafe {
+            ChangeServiceConfig2W(
+                svc_guard.raw(),
+                SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                Some((&info as *const SERVICE_DELAYED_AUTO_START_INFO).cast::<std::ffi::c_void>()),
+            )
+        };
+
+        if let Err(e) = res {
+            if is_win32_error_code(e.code().0, 5) {
+                return Err(classify_scm_access_denied(
+                    name,
+                    "configuring delayed autostart for",
+                ));
+            }
+            return Err(TweakError::Service(format!(
+                "Failed to change delayed autostart config for {}: {}",
+                name, e
+            )));
+        }
+
+        Ok(())
+    }
+
     pub fn query_service_status(name: &str) -> Result<String> {
         validate_service_name(name)?;
         Self::open_connect()?.query_status(name)
@@ -334,6 +443,14 @@ impl ServiceManager {
         validate_service_name(name)?;
         Self::open_connect()?.stop(name)
     }
+}
+
+pub fn query_service_delayed_autostart(name: &str) -> Result<bool> {
+    ServiceManager::query_service_delayed_autostart(name)
+}
+
+pub fn set_service_delayed_autostart(name: &str, delayed: bool) -> Result<()> {
+    ServiceManager::set_service_delayed_autostart(name, delayed)
 }
 
 pub fn query_service_status(name: &str) -> Result<String> {
@@ -399,6 +516,25 @@ mod tests {
             assert!(
                 matches!(
                     ServiceManager::set_service_startup(blocked, 4),
+                    Err(TweakError::Safety(_))
+                ),
+                "Expected TweakError::Safety for non-allowlisted service '{blocked}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_set_service_delayed_autostart_rejects_non_allowlisted_services_before_scm() {
+        for blocked in [
+            "WinDefend",
+            "EventLog",
+            "LanmanServer",
+            "wuauserv",
+            "Spooler",
+        ] {
+            assert!(
+                matches!(
+                    ServiceManager::set_service_delayed_autostart(blocked, true),
                     Err(TweakError::Safety(_))
                 ),
                 "Expected TweakError::Safety for non-allowlisted service '{blocked}'"

@@ -229,7 +229,7 @@ fn test_cli_run_daemon_once_returns_code_0() {
     .unwrap();
     assert!(args.daemon);
     assert!(args.daemon_once);
-    assert_eq!(args.daemon_interval, 1000);
+    assert_eq!(args.daemon_interval, Some(1000));
     let code = win_tweak_cli::run_cli_with_args(args);
     assert_eq!(code, 0, "Daemon single cycle must succeed with code 0");
 }
@@ -611,4 +611,164 @@ fn test_cli_export_report_invalid_format_returns_code_2() {
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["Success"], false);
     assert!(report["Message"].as_str().is_some_and(|m| !m.is_empty()));
+}
+
+#[test]
+fn test_cli_rejects_gui_flags_standalone_and_combined_without_side_effects() {
+    use std::process::Command;
+
+    let scratch = tempdir().unwrap();
+    let backup_dir = win_tweak_core::Journal::default_dir();
+    let backup_existed = backup_dir.exists();
+
+    for args in [
+        vec!["--gui"],
+        vec!["-g"],
+        vec!["--gui", "--safe"],
+        vec!["-g", "--safe"],
+        vec!["--gui", "--check"],
+    ] {
+        // Text mode: exit code 2, message on stderr, no backup dir created
+        let text_out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+            .args(&args)
+            .env("USERPROFILE", scratch.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            text_out.status.code(),
+            Some(2),
+            "Expected exit code 2 for text {:?}",
+            args
+        );
+        let stderr = String::from_utf8(text_out.stderr).unwrap();
+        assert!(
+            stderr.contains("win-tweak-tool"),
+            "Expected stderr to direct GUI launch to win-tweak-tool for {:?}, got: {}",
+            args,
+            stderr
+        );
+        assert!(
+            backup_dir.exists() == backup_existed,
+            "Rejected {:?} must not create backup directory",
+            args
+        );
+
+        // JSON mode: exit code 2, structured JSON error on stdout, no backup dir created
+        let json_out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+            .args(&args)
+            .arg("--json")
+            .env("USERPROFILE", scratch.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            json_out.status.code(),
+            Some(2),
+            "Expected exit code 2 for JSON {:?}",
+            args
+        );
+        let report: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        assert_eq!(report["Success"], false);
+        assert!(
+            report["Message"]
+                .as_str()
+                .is_some_and(|m| m.contains("win-tweak-tool")),
+            "Expected JSON Message to reference win-tweak-tool for {:?}, got: {}",
+            args,
+            report
+        );
+        assert!(
+            backup_dir.exists() == backup_existed,
+            "Rejected JSON {:?} must not create backup directory",
+            args
+        );
+    }
+}
+
+#[test]
+fn test_cli_rejects_conflicting_primary_actions_and_invalid_modifiers() {
+    use std::process::Command;
+
+    let scratch = tempdir().unwrap();
+    let backup_dir = win_tweak_core::Journal::default_dir();
+    let backup_existed = backup_dir.exists();
+    let export_path = scratch.path().join("should_not_exist.json");
+    let export_arg = export_path.to_str().unwrap();
+
+    let conflict_cases: Vec<Vec<&str>> = vec![
+        vec!["--list-snapshots", "--snapshot", "foo.json"],
+        vec![
+            "--restore-defaults",
+            "--safe",
+            "--export-profile",
+            export_arg,
+        ],
+        vec!["--check", "--safe"],
+        vec!["--flush-ram", "--clean-caches"],
+        vec!["--restore-point", "--gaming"],
+        vec!["--check", "--daemon-interval", "1000"],
+        vec!["--check", "--daemon-interval", "5000"],
+        vec!["--safe", "--plan", "--daemon-interval", "5000"],
+    ];
+
+    for args in conflict_cases {
+        // Text mode
+        let text_out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+            .args(&args)
+            .env("USERPROFILE", scratch.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            text_out.status.code(),
+            Some(2),
+            "Expected exit code 2 for conflicting text invocation {:?}",
+            args
+        );
+        let stderr = String::from_utf8(text_out.stderr).unwrap();
+        assert!(
+            !stderr.trim().is_empty(),
+            "Expected non-empty stderr for conflicting invocation {:?}",
+            args
+        );
+        assert!(
+            !export_path.exists(),
+            "Conflicting invocation {:?} must not create export file",
+            args
+        );
+        assert!(
+            backup_dir.exists() == backup_existed,
+            "Conflicting invocation {:?} must not create backup directory",
+            args
+        );
+
+        // JSON mode
+        let json_out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
+            .args(&args)
+            .arg("--json")
+            .env("USERPROFILE", scratch.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            json_out.status.code(),
+            Some(2),
+            "Expected exit code 2 for conflicting JSON invocation {:?}",
+            args
+        );
+        let report: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        assert_eq!(report["Success"], false);
+        assert!(
+            report["Message"].as_str().is_some_and(|m| !m.is_empty()),
+            "Expected non-empty JSON Message for conflicting invocation {:?}",
+            args
+        );
+        assert!(
+            !export_path.exists(),
+            "Conflicting JSON invocation {:?} must not create export file",
+            args
+        );
+        assert!(
+            backup_dir.exists() == backup_existed,
+            "Conflicting JSON invocation {:?} must not create backup directory",
+            args
+        );
+    }
 }
