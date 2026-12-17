@@ -31,7 +31,7 @@ use widgets::{
     localized_labeled_combo_box_text, localized_labeled_text_edit_singleline,
     localized_primary_button, localized_secondary_button, localized_selectable_label,
     localized_selectable_value, localized_strong, localized_tab, localized_warning_button,
-    localized_wrapped_label_styled, set_root_language,
+    localized_wrapped_label, localized_wrapped_label_styled, set_root_language,
 };
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier, TweakDefinition};
 use win_tweak_core::get_hardware_profile;
@@ -57,10 +57,10 @@ use win_tweak_core::{
     audit_anticheat_compliance, get_current_process_memory_mb, get_startup_programs,
     probe_all_tweaks, query_timer_resolution, restore_daemon_boosted_processes,
     run_daemon_single_cycle, set_startup_program_state, trim_all_background_working_sets,
-    AntiCheatComplianceReport, ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState,
-    DaemonStopSignal, DpcLatencyReport, HardwareProfile, LiveStateReport, PresetRecommendation,
-    SnapshotSummary, StartupProgram, SystemTelemetrySampler, TimerResolutionInfo, TweakLiveState,
-    TweakLiveStatus, WriteBlockCause,
+    AntiCheatComplianceReport, ComplianceStatus, CpuVendor, DaemonConfig, DaemonEvent, DaemonState,
+    DaemonStopSignal, DpcLatencyReport, HardwareProfile, LatencyRating, LiveStateReport,
+    PresetRecommendation, SnapshotSummary, StartupProgram, SystemTelemetrySampler,
+    TimerResolutionInfo, TweakLiveState, TweakLiveStatus, WriteBlockCause,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
@@ -736,6 +736,7 @@ pub fn run_worker_panic_smoke() {
 enum WorkerMessage {
     WingetProbed(bool),
     AntiCheatAudit {
+        generation: u64,
         report: AntiCheatComplianceReport,
         timer: TimerResolutionInfo,
         announce: bool,
@@ -856,9 +857,37 @@ fn raw_text<'a>(lang: AppLang, ar: &'a str, en: &'a str) -> &'a str {
     }
 }
 
-fn inline_requirement_note(ui: &mut egui::Ui, palette: &ThemePalette, text: &str) {
-    let note = LocalizedText::plain(text);
-    localized_label_styled(ui, &note, true, |rt| rt.small().color(palette.text_muted));
+pub fn latency_rating_text(lang: AppLang, rating: &LatencyRating) -> &'static str {
+    match rating {
+        LatencyRating::Optimal => raw_text(lang, "ممتاز", "Optimal"),
+        LatencyRating::Good => raw_text(lang, "جيد", "Good"),
+        LatencyRating::Acceptable => raw_text(lang, "مقبول", "Acceptable"),
+        LatencyRating::HighLatency => raw_text(lang, "تأخير مرتفع", "High Latency"),
+        LatencyRating::SevereStutter => raw_text(lang, "تقطيع شديد", "Severe Stutter"),
+    }
+}
+
+pub fn latency_rating_label(lang: AppLang, rating: &LatencyRating) -> LocalizedText {
+    tr_text(
+        lang,
+        latency_rating_text(AppLang::Arabic, rating),
+        latency_rating_text(AppLang::English, rating),
+    )
+}
+
+fn inline_requirement_note(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    lang: AppLang,
+    ar: &str,
+    en: &str,
+) {
+    let text = if lang == AppLang::Arabic && !ar.is_empty() {
+        ar
+    } else {
+        en
+    };
+    localized_wrapped_label_styled(ui, text, |rt| rt.small().color(palette.text_muted));
 }
 
 fn disabled_reason_caption(
@@ -980,12 +1009,14 @@ pub struct TweakToolApp {
     last_telemetry_refresh: std::time::Instant,
     was_minimized: bool,
     was_unfocused: bool,
-    cpu_banner: String,
+    cpu_banner_ar: String,
+    cpu_banner_en: String,
     recommendation: PresetRecommendation,
     dpc_report: Option<DpcLatencyReport>,
     dns_benchmarks: Option<Vec<DnsBenchmarkResult>>,
     anticheat_report: Option<AntiCheatComplianceReport>,
     anticheat_probing: bool,
+    anticheat_generation: u64,
     timer_info: Option<TimerResolutionInfo>,
     daemon: DaemonController,
     daemon_stopping: bool,
@@ -1292,18 +1323,39 @@ fn dirs_or_desktop() -> std::path::PathBuf {
     std::env::temp_dir()
 }
 
-fn format_cpu_banner(hw: &HardwareProfile) -> String {
+pub fn format_cpu_banner(hw: &HardwareProfile, lang: AppLang) -> String {
     if hw.cpu.is_intel_hybrid {
-        format!(
-            "Intel Hybrid (P: {}, E: {})",
-            hw.cpu.p_cores, hw.cpu.e_cores
-        )
+        match lang {
+            AppLang::Arabic => format!(
+                "معالج Intel هجين (P: {}, E: {})",
+                hw.cpu.p_cores, hw.cpu.e_cores
+            ),
+            AppLang::English => format!(
+                "Intel Hybrid (P: {}, E: {})",
+                hw.cpu.p_cores, hw.cpu.e_cores
+            ),
+        }
     } else if hw.cpu.is_amd_x3d {
-        "AMD 3D V-Cache (Gaming)".to_string()
+        match lang {
+            AppLang::Arabic => "معالج AMD 3D V-Cache (للألعاب)".to_string(),
+            AppLang::English => "AMD 3D V-Cache (Gaming)".to_string(),
+        }
     } else if !hw.cpu.brand_name.is_empty() {
         hw.cpu.brand_name.clone()
     } else {
-        format!("{:?} ({} Cores)", hw.cpu.vendor, hw.cpu.logical_cores)
+        let vendor_name = match &hw.cpu.vendor {
+            CpuVendor::Intel => "Intel",
+            CpuVendor::Amd => "AMD",
+            CpuVendor::Other(name) if !name.is_empty() => name.as_str(),
+            CpuVendor::Other(_) => match lang {
+                AppLang::Arabic => "معالج",
+                AppLang::English => "CPU",
+            },
+        };
+        match lang {
+            AppLang::Arabic => format!("{} ({} نواة)", vendor_name, hw.cpu.logical_cores),
+            AppLang::English => format!("{} ({} Cores)", vendor_name, hw.cpu.logical_cores),
+        }
     }
 }
 
@@ -1324,7 +1376,8 @@ impl TweakToolApp {
         telemetry.refresh();
 
         let hardware_profile = get_hardware_profile();
-        let cpu_banner = format_cpu_banner(&hardware_profile);
+        let cpu_banner_ar = format_cpu_banner(&hardware_profile, AppLang::Arabic);
+        let cpu_banner_en = format_cpu_banner(&hardware_profile, AppLang::English);
         let recommendation = recommend_preset(&hardware_profile);
         let timer_info = Some(query_timer_resolution());
         let process_memory_mb = get_current_process_memory_mb();
@@ -1337,6 +1390,7 @@ impl TweakToolApp {
         let default_en = "Ready to apply or rollback tweaks safely.".to_string();
 
         let (worker_tx, worker_rx) = mpsc::channel();
+        let anticheat_generation = 0u64;
         let anticheat_probing = spawn_worker(
             &worker_tx,
             ctx.as_ref(),
@@ -1345,6 +1399,7 @@ impl TweakToolApp {
                 let report = audit_anticheat_compliance();
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::AntiCheatAudit {
+                    generation: anticheat_generation,
                     report,
                     timer,
                     announce: false,
@@ -1391,12 +1446,14 @@ impl TweakToolApp {
             last_telemetry_refresh: std::time::Instant::now(),
             was_minimized: false,
             was_unfocused: false,
-            cpu_banner,
+            cpu_banner_ar,
+            cpu_banner_en,
             recommendation,
             dpc_report: None,
             dns_benchmarks: None,
             anticheat_report: None,
             anticheat_probing,
+            anticheat_generation,
             timer_info,
             daemon: DaemonController::default(),
             daemon_stopping: false,
@@ -1643,6 +1700,42 @@ impl TweakToolApp {
         self.live_state_filter = filter;
     }
 
+    /// Updates cached Arabic and English CPU banner strings from a hardware profile.
+    pub fn set_cpu_banner_from_profile(&mut self, hw: &HardwareProfile) {
+        self.cpu_banner_ar = format_cpu_banner(hw, AppLang::Arabic);
+        self.cpu_banner_en = format_cpu_banner(hw, AppLang::English);
+    }
+
+    /// Sets the DPC latency report displayed in the Gaming tab.
+    pub fn set_dpc_report(&mut self, report: Option<DpcLatencyReport>) {
+        self.dpc_report = report;
+    }
+
+    /// Sets the DNS benchmark results displayed in the Network tab.
+    pub fn set_dns_benchmarks(&mut self, benchmarks: Option<Vec<DnsBenchmarkResult>>) {
+        self.dns_benchmarks = benchmarks;
+    }
+
+    /// Sets the Anti-Cheat compliance report displayed in the Security tab.
+    pub fn set_anticheat_report(&mut self, report: Option<AntiCheatComplianceReport>) {
+        self.anticheat_generation = self.anticheat_generation.wrapping_add(1);
+        self.anticheat_report = report;
+        self.anticheat_probing = false;
+    }
+
+    /// Opens the Profile Diff modal for a given report.
+    pub fn open_profile_diff_report(&mut self, report: ProfileDiffReport) {
+        self.profile_diff_modal = Some(ProfileDiffModalState {
+            payload: ProfileDiffPayload {
+                report,
+                validated_keys: Vec::new(),
+                profile_version: 2,
+            },
+            changes_only: false,
+            filter_query: String::new(),
+        });
+    }
+
     /// Returns the effective live status for a tweak key, factoring in any recent
     /// post-write read-back block recorded on apply.
     fn effective_live_status(&self, key: &str) -> Option<TweakLiveStatus> {
@@ -1726,6 +1819,7 @@ impl TweakToolApp {
     }
 
     pub fn refresh_anticheat_audit(&mut self) {
+        self.anticheat_generation = self.anticheat_generation.wrapping_add(1);
         self.anticheat_report = Some(audit_anticheat_compliance());
         self.timer_info = Some(query_timer_resolution());
         self.anticheat_probing = false;
@@ -1739,11 +1833,15 @@ impl TweakToolApp {
                     self.winget_probing = false;
                 }
                 WorkerMessage::AntiCheatAudit {
+                    generation,
                     report,
                     timer,
                     announce,
                     clears_busy,
                 } => {
+                    if generation != self.anticheat_generation {
+                        continue;
+                    }
                     let score = report.compliance_score;
                     let safe = report.is_safe_to_play;
                     self.anticheat_report = Some(report);
@@ -2570,6 +2668,8 @@ impl TweakToolApp {
             return;
         }
         self.anticheat_probing = true;
+        self.anticheat_generation = self.anticheat_generation.wrapping_add(1);
+        let generation = self.anticheat_generation;
         if announce {
             self.is_busy = true;
             self.set_status(
@@ -2585,6 +2685,7 @@ impl TweakToolApp {
                 let report = audit_anticheat_compliance();
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::AntiCheatAudit {
+                    generation,
                     report,
                     timer,
                     announce,
@@ -4248,8 +4349,8 @@ impl TweakToolApp {
                         let palette = self.palette();
                         layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
                             let hw_label = self.tr_lazy(
-                                || format!("🖥️ العتاد: {}", self.cpu_banner),
-                                || format!("🖥️ CPU: {}", self.cpu_banner),
+                                || format!("🖥️ العتاد: {}", self.cpu_banner_ar),
+                                || format!("🖥️ CPU: {}", self.cpu_banner_en),
                             );
                             localized_colored_label(ui, palette.info_fg, &hw_label);
 
@@ -5683,64 +5784,65 @@ impl TweakToolApp {
                         let render_rows = |ui: &mut egui::Ui| {
                             let shown_rows = filtered_items.len();
                             for item in &filtered_items {
-                                let cur_str = match &item.current_value {
-                                    Some(v) => v.to_string(),
-                                    None => "<Not Set>".to_string(),
-                                };
-                                let val_name = if item.name.is_empty() {
-                                    "(Default)"
+                                let diff_value_text = tr_text_lazy(
+                                    lang,
+                                    || {
+                                        let cur = match &item.current_value {
+                                            Some(v) => v.to_string(),
+                                            None => "<غير محدد>".to_string(),
+                                        };
+                                        format!("{} -> {}", cur, item.proposed_value)
+                                    },
+                                    || {
+                                        let cur = match &item.current_value {
+                                            Some(v) => v.to_string(),
+                                            None => "<Not Set>".to_string(),
+                                        };
+                                        format!("{} -> {}", cur, item.proposed_value)
+                                    },
+                                );
+                                let val_name_text = if item.name.is_empty() {
+                                    tr_text(lang, "(افتراضي)", "(Default)")
                                 } else {
-                                    item.name.as_str()
+                                    LocalizedText::plain(item.name.as_str())
                                 };
-                                let (tag, accent) = if item.will_change {
-                                    ("[CHANGE]", palette.warning_fg)
+                                let (tag_text, accent) = if item.will_change {
+                                    (tr_text(lang, "[تغيير]", "[CHANGE]"), palette.warning_fg)
                                 } else {
-                                    ("[OK]", palette.success_fg)
+                                    (tr_text(lang, "[متطابق]", "[OK]"), palette.success_fg)
                                 };
 
                                 sub_card_frame(&palette).show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(tag)
-                                                    .monospace()
-                                                    .strong()
-                                                    .color(accent),
-                                            )
-                                            .extend(),
-                                        );
+                                    layout::horizontal_wrapped_dir(ui, lang.is_rtl(), |ui| {
+                                        localized_label_styled(ui, &tag_text, true, |rt| {
+                                            rt.monospace().strong().color(accent)
+                                        });
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(&item.tweak_key)
                                                     .monospace()
                                                     .strong(),
                                             )
-                                            .extend(),
+                                            .wrap(),
                                         );
+                                        localized_label_styled(ui, &diff_value_text, true, |rt| {
+                                            rt.monospace().color(accent)
+                                        });
+                                    });
+                                    layout::horizontal_wrapped_dir(ui, lang.is_rtl(), |ui| {
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(format!(
-                                                    "{} -> {}",
-                                                    cur_str, item.proposed_value
-                                                ))
-                                                .monospace()
-                                                .color(accent),
+                                                egui::RichText::new(&item.path)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette.text_muted),
                                             )
-                                            .extend(),
+                                            .wrap(),
                                         );
+                                        localized_label_styled(ui, &val_name_text, true, |rt| {
+                                            rt.monospace().small().color(palette.info_fg)
+                                        });
                                     });
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(format!(
-                                                "{}  ·  {}",
-                                                item.path, val_name
-                                            ))
-                                            .monospace()
-                                            .small()
-                                            .color(palette.text_muted),
-                                        )
-                                        .wrap(),
-                                    );
                                 });
                                 ui.add_space(4.0);
                             }
@@ -6577,6 +6679,13 @@ impl TweakToolApp {
                         _ => LocalizedText::shaped(&item.name),
                     };
 
+                    let current_value_text =
+                        if lang == AppLang::Arabic && !item.current_value_ar.is_empty() {
+                            LocalizedText::shaped(&item.current_value_ar)
+                        } else {
+                            LocalizedText::plain(&item.current_value)
+                        };
+
                     if ui.available_width() < 620.0 {
                         ui.horizontal_wrapped(|ui| {
                             ui.add(
@@ -6590,10 +6699,9 @@ impl TweakToolApp {
                             );
                             localized_strong(ui, &check_title);
                         });
-                        ui.colored_label(
-                            badge_color,
-                            egui::RichText::new(&item.current_value).small().monospace(),
-                        );
+                        localized_label_styled(ui, &current_value_text, false, |rt| {
+                            rt.small().monospace().color(badge_color)
+                        });
                     } else {
                         let rtl = lang.is_rtl();
                         layout::horizontal_dir(ui, rtl, |ui| {
@@ -6604,15 +6712,20 @@ impl TweakToolApp {
                             localized_strong(ui, &check_title);
 
                             layout::trailing_controls_row(ui, rtl, |ui| {
-                                ui.colored_label(
-                                    badge_color,
-                                    egui::RichText::new(&item.current_value).small().monospace(),
-                                );
+                                localized_label_styled(ui, &current_value_text, false, |rt| {
+                                    rt.small().monospace().color(badge_color)
+                                });
                             });
                         });
                     }
 
-                    inline_requirement_note(ui, &palette, &item.requirement);
+                    inline_requirement_note(
+                        ui,
+                        &palette,
+                        lang,
+                        &item.requirement_ar,
+                        &item.requirement,
+                    );
 
                     localized_wrapped_label_styled(
                         ui,
@@ -6906,14 +7019,16 @@ impl TweakToolApp {
                         lang,
                         || {
                             format!(
-                                "التقييم: {}/100 ({:?})",
-                                report.responsiveness_score, report.rating
+                                "التقييم: {}/100 ({})",
+                                report.responsiveness_score,
+                                latency_rating_text(AppLang::Arabic, &report.rating)
                             )
                         },
                         || {
                             format!(
-                                "Score: {}/100 ({:?})",
-                                report.responsiveness_score, report.rating
+                                "Score: {}/100 ({})",
+                                report.responsiveness_score,
+                                latency_rating_text(AppLang::English, &report.rating)
                             )
                         },
                     );
@@ -6921,13 +7036,21 @@ impl TweakToolApp {
 
                     ui.add(egui::Label::new(" | ").extend());
 
-                    let max_text = format!("Max Spike: {:.1} µs", report.max_latency_us);
-                    ui.add(egui::Label::new(max_text).extend());
+                    let max_text = tr_text_lazy(
+                        lang,
+                        || format!("أقصى ارتفاع: {:.1} µs", report.max_latency_us),
+                        || format!("Max Spike: {:.1} µs", report.max_latency_us),
+                    );
+                    localized_label(ui, &max_text);
 
                     ui.add(egui::Label::new(" | ").extend());
 
-                    let avg_text = format!("Avg: {:.1} µs", report.avg_latency_us);
-                    ui.add(egui::Label::new(avg_text).extend());
+                    let avg_text = tr_text_lazy(
+                        lang,
+                        || format!("المتوسط: {:.1} µs", report.avg_latency_us),
+                        || format!("Avg: {:.1} µs", report.avg_latency_us),
+                    );
+                    localized_label(ui, &avg_text);
                 });
 
                 localized_wrapped_label_styled(
@@ -6993,10 +7116,6 @@ impl TweakToolApp {
                 ui.horizontal_wrapped(|ui| {
                     for (i, r) in bench.iter().enumerate() {
                         let is_fastest = i == 0 && r.reachable;
-                        let ping_str = match r.ping_ms {
-                            Some(ms) => format!("{:.1} ms", ms),
-                            None => "Offline".to_string(),
-                        };
                         let badge_color = if is_fastest {
                             palette.success_fg
                         } else if r.reachable {
@@ -7005,11 +7124,15 @@ impl TweakToolApp {
                             palette.danger_fg
                         };
 
-                        let label = format!("{}: {}", r.name, ping_str);
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(label).color(badge_color))
-                                .extend(),
-                        );
+                        let label = match r.ping_ms {
+                            Some(ms) => LocalizedText::plain(format!("{}: {:.1} ms", r.name, ms)),
+                            None => tr_text_lazy(
+                                lang,
+                                || format!("{}: غير متصل", r.name),
+                                || format!("{}: Offline", r.name),
+                            ),
+                        };
+                        localized_colored_label(ui, badge_color, &label);
                         ui.add_space(6.0);
                     }
                 });
@@ -7295,6 +7418,9 @@ impl TweakToolApp {
                                 .response
                                 .union(live_frame.inner)
                                 .on_hover_ui(|ui| {
+                                    ui.set_max_width(
+                                        ui.available_width().min(ui.spacing().tooltip_width),
+                                    );
                                     let hdr = tr_text_lazy(
                                         lang,
                                         || {
@@ -7317,24 +7443,47 @@ impl TweakToolApp {
                                     localized_strong(ui, &hdr);
                                     if let Some(ref detail) = st.detail {
                                         let d = tr_text(lang, detail, detail);
-                                        localized_label(ui, &d);
+                                        localized_wrapped_label(ui, &d);
                                     }
                                     for entry in &st.entries {
                                         let mark = if entry.matched { "✓" } else { "✗" };
-                                        let cur = entry.current.as_deref().unwrap_or("<missing>");
-                                        let line = format!(
-                                            "{} [{}] {} = {} (target: {})",
-                                            mark, entry.scope, entry.target, cur, entry.expected
+                                        let line = tr_text_lazy(
+                                            lang,
+                                            || {
+                                                let cur = entry
+                                                    .current
+                                                    .as_deref()
+                                                    .unwrap_or("<غير موجود>");
+                                                format!(
+                                                    "{} [{}] {} = {} (المستهدف: {})",
+                                                    mark,
+                                                    entry.scope,
+                                                    entry.target,
+                                                    cur,
+                                                    entry.expected
+                                                )
+                                            },
+                                            || {
+                                                let cur =
+                                                    entry.current.as_deref().unwrap_or("<missing>");
+                                                format!(
+                                                    "{} [{}] {} = {} (target: {})",
+                                                    mark,
+                                                    entry.scope,
+                                                    entry.target,
+                                                    cur,
+                                                    entry.expected
+                                                )
+                                            },
                                         );
                                         let color = if entry.matched {
                                             palette.success_fg
                                         } else {
                                             palette.warning_fg
                                         };
-                                        ui.colored_label(
-                                            color,
-                                            egui::RichText::new(line).monospace().small(),
-                                        );
+                                        localized_label_styled(ui, &line, true, |rt| {
+                                            rt.monospace().small().color(color)
+                                        });
                                     }
                                 });
                         }
@@ -12284,7 +12433,9 @@ mod tests {
                 name: "Secure Boot".to_string(),
                 status: ComplianceStatus::Compliant,
                 current_value: "Enabled".to_string(),
+                current_value_ar: "مفعّل".to_string(),
                 requirement: "Required by Riot Vanguard and FACEIT Anti-Cheat".to_string(),
+                requirement_ar: "مطلوب من Riot Vanguard و FACEIT Anti-Cheat".to_string(),
                 details_ar: "الإقلاع الآمن مفعّل".to_string(),
                 details_en: "Secure Boot is enabled.".to_string(),
             }],
