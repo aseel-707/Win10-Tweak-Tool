@@ -6,7 +6,7 @@
 //! so tampered snapshots cannot execute arbitrary `HKLM`/`HKCU` registry writes,
 //! arbitrary service changes, or unauthorized BCD/DoH modifications.
 
-use std::borrow::Cow;
+use crate::registry::{normalize_registry_path, strip_ascii_prefix_ci};
 
 /// All static `(registry_path, value_name)` pairs managed by tweaks in `catalog.rs` and `network.rs`.
 pub const ALLOWED_REGISTRY_ENTRIES: &[(&str, &str)] = &[
@@ -383,18 +383,6 @@ pub const ALLOWED_SERVICE_NAMES: &[&str] = &[
 /// All BCD element names managed by `catalog.rs` (`timerres` tweak).
 pub const ALLOWED_BCD_ELEMENTS: &[&str] = &["disabledynamictick"];
 
-#[inline]
-fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len()
-        && s.is_char_boundary(prefix.len())
-        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
-    {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
-}
-
 /// Canonicalizes a registry path into `HKCU:\<subpath>` or `HKLM:\<subpath>`.
 /// Returns `None` if the hive is unsupported or the subpath is empty/malformed.
 pub fn canonicalize_registry_path(path: &str) -> Option<String> {
@@ -402,34 +390,16 @@ pub fn canonicalize_registry_path(path: &str) -> Option<String> {
         return None;
     }
 
-    let clean: Cow<'_, str> = if path.contains('/') {
-        Cow::Owned(path.replace('/', "\\"))
-    } else {
-        Cow::Borrowed(path)
-    };
-
-    let rest = strip_ascii_prefix_ci(&clean, "microsoft.powershell.core\\registry::")
-        .or_else(|| strip_ascii_prefix_ci(&clean, "registry::"))
-        .unwrap_or(&clean);
-
-    let (hive, sub_slice) = if let Some(s) = strip_ascii_prefix_ci(rest, "hkcu:\\")
-        .or_else(|| strip_ascii_prefix_ci(rest, "hkcu\\"))
-        .or_else(|| strip_ascii_prefix_ci(rest, "hkey_current_user\\"))
-    {
-        ("HKCU:\\", s)
-    } else {
-        let s = strip_ascii_prefix_ci(rest, "hklm:\\")
-            .or_else(|| strip_ascii_prefix_ci(rest, "hklm\\"))
-            .or_else(|| strip_ascii_prefix_ci(rest, "hkey_local_machine\\"))?;
-        ("HKLM:\\", s)
-    };
-
-    let trimmed = sub_slice.trim_matches('\\');
-    if trimmed.is_empty() || trimmed.contains("\\\\") {
+    let normalized = normalize_registry_path(path)?;
+    if normalized.subpath.is_empty() || normalized.subpath.contains("\\\\") {
         return None;
     }
 
-    Some(format!("{hive}{trimmed}"))
+    Some(format!(
+        "{}{}",
+        normalized.hive.canonical_prefix(),
+        normalized.subpath
+    ))
 }
 
 /// Returns true iff `canon_path` is exactly
@@ -518,5 +488,48 @@ pub fn is_allowed_doh_entry(server_address: &str, doh_template: &str, exists: bo
         doh_template.eq_ignore_ascii_case(provider.doh_template)
     } else {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_canonicalize_registry_path_aliases_and_validation() {
+        for alias in [
+            r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+            r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection\",
+            r"HKLM:/SOFTWARE/Policies/Microsoft/Windows/DataCollection/",
+            r"Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection\",
+            r"Microsoft.PowerShell.Core\Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+        ] {
+            assert_eq!(
+                canonicalize_registry_path(alias).as_deref(),
+                Some(r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection")
+            );
+        }
+
+        for alias in [
+            r"HKCU:\Control Panel\Desktop",
+            r"HKCU\Control Panel\Desktop\",
+            r"HKEY_CURRENT_USER\Control Panel\Desktop",
+            r"HKCU:/Control Panel/Desktop/",
+        ] {
+            assert_eq!(
+                canonicalize_registry_path(alias).as_deref(),
+                Some(r"HKCU:\Control Panel\Desktop")
+            );
+        }
+
+        // Validation guardrails preserved: NUL bytes, bare roots / empty subpaths, double backslashes, unsupported hives
+        assert!(canonicalize_registry_path("HKCU:\\Software\\Bad\0Key").is_none());
+        assert!(canonicalize_registry_path("HKCU:").is_none());
+        assert!(canonicalize_registry_path("HKCU").is_none());
+        assert!(canonicalize_registry_path(r"HKCU:\").is_none());
+        assert!(canonicalize_registry_path("HKEY_LOCAL_MACHINE").is_none());
+        assert!(canonicalize_registry_path(r"HKLM:\Software\\Double").is_none());
+        assert!(canonicalize_registry_path(r"HKCR:\.exe").is_none());
     }
 }
