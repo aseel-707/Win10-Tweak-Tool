@@ -361,7 +361,7 @@ fn failed_completion_keeps_transaction_locked_and_retryable() {
 }
 
 #[test]
-fn baseline_write_failure_must_be_retried_before_reuse() {
+fn failed_wal_capture_is_not_committed_and_requires_a_fresh_transaction() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
@@ -372,7 +372,10 @@ fn baseline_write_failure_must_be_retried_before_reuse() {
     let path = journal.start_snapshot(&["retry".into()]).unwrap();
     let wal_path = std::path::PathBuf::from(format!("{}.wal", path.display()));
     journal.set_current_key(Some("retry".into()));
-    let key = r"HKCU:\Software\WinTweakTest\ReadOnlyCapture";
+    let source = tmp.path().join("fixture.lnk");
+    let destination = tmp.path().join("fixture.lnk.disabled");
+    let src = source.to_str().unwrap();
+    let dst = destination.to_str().unwrap();
 
     let locker = fs::OpenOptions::new()
         .read(true)
@@ -384,14 +387,25 @@ fn baseline_write_failure_must_be_retried_before_reuse() {
         LockFile(HANDLE(locker.as_raw_handle()), 0, 0, u32::MAX, u32::MAX).unwrap();
     }
 
-    assert!(journal.save_registry_original_state(key, "value").is_err());
-    assert!(journal.save_registry_original_state(key, "value").is_err());
+    assert!(journal.record_file_move(src, dst).is_err());
+    assert!(journal.record_file_move(src, dst).is_err());
     drop(locker);
-    journal.save_registry_original_state(key, "value").unwrap();
-    assert_eq!(
-        Journal::read_json_snapshot(&path).unwrap().registry.len(),
-        1
-    );
+    assert!(journal.record_file_move(src, dst).is_err());
+    assert!(journal.complete_snapshot("Completed", &[]).is_err());
+    journal.abort_snapshot();
+    assert!(Journal::read_json_snapshot(&path)
+        .unwrap()
+        .file_moves
+        .is_empty());
+
+    let fresh = journal.start_snapshot(&["retry".into()]).unwrap();
+    journal.set_current_key(Some("retry".into()));
+    journal.record_file_move(src, dst).unwrap();
+    assert!(Journal::read_json_snapshot(&fresh)
+        .unwrap()
+        .file_moves
+        .contains_key(src));
+    journal.complete_snapshot("Completed", &[]).unwrap();
 }
 
 #[test]
