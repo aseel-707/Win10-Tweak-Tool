@@ -19,8 +19,8 @@ use review_modal::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use sysinfo::System;
 use widgets::{
     localized_button, localized_button_styled, localized_checkbox, localized_checkbox_enabled,
     localized_checkbox_with_description, localized_colored_label, localized_heading,
@@ -55,8 +55,8 @@ use win_tweak_core::{
     run_daemon_single_cycle, set_startup_program_state, trim_all_background_working_sets,
     AntiCheatComplianceReport, ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState,
     DaemonStopSignal, DpcLatencyReport, HardwareProfile, LiveStateReport, PresetRecommendation,
-    SnapshotSummary, StartupProgram, TimerResolutionInfo, TweakLiveState, TweakLiveStatus,
-    WriteBlockCause,
+    SnapshotSummary, StartupProgram, SystemTelemetrySampler, TimerResolutionInfo, TweakLiveState,
+    TweakLiveStatus, WriteBlockCause,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
@@ -390,6 +390,7 @@ fn apply_daemon_cycle_events(
 
 pub struct DaemonController {
     stop_signal: Arc<DaemonStopSignal>,
+    gaming_panel_visible: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     snapshot: Arc<Mutex<DaemonUiSnapshot>>,
     pub config: DaemonConfig,
@@ -399,6 +400,7 @@ impl Default for DaemonController {
     fn default() -> Self {
         Self {
             stop_signal: Arc::new(DaemonStopSignal::new()),
+            gaming_panel_visible: Arc::new(AtomicBool::new(false)),
             thread: None,
             snapshot: Arc::new(Mutex::new(DaemonUiSnapshot::default())),
             config: DaemonConfig::default(),
@@ -407,6 +409,14 @@ impl Default for DaemonController {
 }
 
 impl DaemonController {
+    pub fn set_gaming_panel_visible(&self, visible: bool) {
+        self.gaming_panel_visible.store(visible, Ordering::Relaxed);
+    }
+
+    pub fn is_gaming_panel_visible(&self) -> bool {
+        self.gaming_panel_visible.load(Ordering::Relaxed)
+    }
+
     pub fn is_running(&self) -> bool {
         self.thread.as_ref().is_some_and(|h| !h.is_finished())
     }
@@ -442,6 +452,7 @@ impl DaemonController {
                 Some("Auto-Boost daemon started and monitoring games...".to_string());
         }
 
+        let gaming_panel_visible = Arc::clone(&self.gaming_panel_visible);
         let snapshot = Arc::clone(&self.snapshot);
         let config = self.config.clone();
 
@@ -459,7 +470,7 @@ impl DaemonController {
                         apply_daemon_cycle_events(&mut snap, &state, events)
                     };
 
-                    if should_repaint {
+                    if should_repaint && gaming_panel_visible.load(Ordering::Relaxed) {
                         if let Some(ref c) = ctx {
                             c.request_repaint();
                         }
@@ -482,8 +493,10 @@ impl DaemonController {
                     snap.last_event_en =
                         Some("Auto-Boost stopped and process/timer state restored.".to_string());
                 }
-                if let Some(ref c) = ctx {
-                    c.request_repaint();
+                if gaming_panel_visible.load(Ordering::Relaxed) {
+                    if let Some(ref c) = ctx {
+                        c.request_repaint();
+                    }
                 }
             })
             .map_err(|e| {
@@ -947,7 +960,7 @@ pub struct TweakToolApp {
     selected_keys: HashSet<String>,
     search_query: String,
     risk_filter: RiskFilter,
-    system: System,
+    telemetry: SystemTelemetrySampler,
     status_message: String,
     status_bilingual: Option<(String, String)>,
     status_is_error: bool,
@@ -957,6 +970,8 @@ pub struct TweakToolApp {
     show_batch_results_modal: bool,
     batch_report_copied_at: Option<std::time::Instant>,
     last_telemetry_refresh: std::time::Instant,
+    was_minimized: bool,
+    was_unfocused: bool,
     cpu_banner: String,
     recommendation: PresetRecommendation,
     dpc_report: Option<DpcLatencyReport>,
@@ -1215,12 +1230,6 @@ fn format_cpu_banner(hw: &HardwareProfile) -> String {
     }
 }
 
-impl Default for TweakToolApp {
-    fn default() -> Self {
-        Self::new(None)
-    }
-}
-
 impl TweakToolApp {
     pub fn new(ctx: Option<egui::Context>) -> Self {
         Self::with_journal_and_ctx(Arc::new(Journal::default()), ctx)
@@ -1234,9 +1243,8 @@ impl TweakToolApp {
 
     fn with_journal_and_ctx(journal: Arc<Journal>, ctx: Option<egui::Context>) -> Self {
         let is_admin = is_elevated();
-        let mut sys = System::new();
-        sys.refresh_cpu_usage();
-        sys.refresh_memory();
+        let mut telemetry = SystemTelemetrySampler::new();
+        telemetry.refresh();
 
         let hardware_profile = get_hardware_profile();
         let cpu_banner = format_cpu_banner(&hardware_profile);
@@ -1294,7 +1302,7 @@ impl TweakToolApp {
             selected_keys: default_keys,
             search_query: String::new(),
             risk_filter: RiskFilter::All,
-            system: sys,
+            telemetry,
             status_message: default_ar.clone(),
             status_bilingual: Some((default_ar.clone(), default_en)),
             status_is_error: false,
@@ -1304,6 +1312,8 @@ impl TweakToolApp {
             show_batch_results_modal: false,
             batch_report_copied_at: None,
             last_telemetry_refresh: std::time::Instant::now(),
+            was_minimized: false,
+            was_unfocused: false,
             cpu_banner,
             recommendation,
             dpc_report: None,
@@ -1345,6 +1355,12 @@ impl TweakToolApp {
             worker_rx,
             lang_pref_writer: None,
         }
+    }
+}
+
+impl Default for TweakToolApp {
+    fn default() -> Self {
+        Self::new(None)
     }
 }
 
@@ -3613,33 +3629,63 @@ impl TweakToolApp {
         }
     }
 
+    fn refresh_telemetry(&mut self, force_timer: bool) {
+        self.telemetry.refresh();
+        self.process_memory_mb = get_current_process_memory_mb();
+        if force_timer
+            || self.active_tab == ActiveTab::Security
+            || self.active_tab == ActiveTab::Gaming
+        {
+            self.timer_info = Some(query_timer_resolution());
+        }
+        self.last_telemetry_refresh = std::time::Instant::now();
+    }
+
+    /// Returns `true` only when one of the 5 `ui.spinner()` call sites is actively visible.
+    fn has_visible_spinner(&self) -> bool {
+        let in_search = !self.search_query.trim().is_empty();
+        // 1. Bottom status bar busy spinner (a11y.rs)
+        self.is_busy
+            // 2. Plan Review dry-run loading modal spinner (review_modal.rs)
+            || self.is_plan_review_loading()
+            // 3. Initial live-state scan spinner (render_live_state_toolbar; hidden on Restore tab or cached refresh)
+            || (self.active_tab != ActiveTab::Restore
+                && self.live_state_probing
+                && self.live_states.is_empty())
+            // 4. Initial anti-cheat compliance audit spinner (render_anticheat_widget on Security/Gaming)
+            || (!in_search
+                && matches!(self.active_tab, ActiveTab::Security | ActiveTab::Gaming)
+                && self.anticheat_probing
+                && self.anticheat_report.is_none())
+            // 5. Initial snapshots list loading spinner (render_snapshots_view on Restore tab)
+            || (!in_search
+                && self.active_tab == ActiveTab::Restore
+                && self.snapshots_loading
+                && self.snapshots.is_none())
+    }
+
     pub fn render_ui(&mut self, ctx: &egui::Context) {
+        const TELEMETRY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+        const SPINNER_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
         self.poll_worker_results(Some(ctx));
         self.apply_theme(ctx);
         set_root_language(ctx, self.lang.bcp47_code());
-        if self.last_telemetry_refresh.elapsed() >= std::time::Duration::from_secs(3) {
-            self.system.refresh_cpu_usage();
-            self.system.refresh_memory();
-            self.process_memory_mb = get_current_process_memory_mb();
-            if self.active_tab == ActiveTab::Security || self.active_tab == ActiveTab::Gaming {
-                self.timer_info = Some(query_timer_resolution());
-            }
-            self.last_telemetry_refresh = std::time::Instant::now();
-        }
-        if self.is_busy
-            || self.anticheat_probing
-            || self.live_state_probing
-            || self.pending_live_state_probe.is_some()
-            || self.winget_probing
-            || self.startup_loading
-            || self.snapshots_loading
-            || self.pending_snapshots_load.is_some()
-            || self.daemon_stopping
-            || self.is_plan_review_loading()
+        let (is_minimized, is_focused) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
+        });
+        let just_restored_or_focused =
+            !is_minimized && (self.was_minimized || (is_focused && self.was_unfocused));
+        self.was_minimized = is_minimized;
+        self.was_unfocused = !is_focused;
+
+        if !is_minimized
+            && (just_restored_or_focused
+                || (is_focused
+                    && self.last_telemetry_refresh.elapsed() >= TELEMETRY_REFRESH_INTERVAL))
         {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_secs(3));
+            self.refresh_telemetry(just_restored_or_focused);
         }
 
         let screen_size = ctx.screen_rect().size();
@@ -3851,15 +3897,15 @@ impl TweakToolApp {
 
                         // Telemetry & Quick Presets Bar
                         let total_ram_gb =
-                            self.system.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                            self.telemetry.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
                         let used_ram_gb =
-                            self.system.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
+                            self.telemetry.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0);
                         let ram_percent = if total_ram_gb > 0.0 {
                             (used_ram_gb / total_ram_gb) * 100.0
                         } else {
                             0.0
                         };
-                        let cpu_usage = self.system.global_cpu_usage();
+                        let cpu_usage = self.telemetry.cpu_usage();
 
                         let ram_str = self.tr_lazy(
                             || {
@@ -4555,6 +4601,20 @@ impl TweakToolApp {
 
         // Floating Profile Diff Preview Modal
         self.render_profile_diff_modal(ctx);
+
+        // Update daemon visibility flag and schedule next repaint only when visible
+        let gaming_panel_visible = !is_minimized
+            && self.active_tab == ActiveTab::Gaming
+            && self.search_query.trim().is_empty();
+        self.daemon.set_gaming_panel_visible(gaming_panel_visible);
+
+        if !is_minimized {
+            if self.has_visible_spinner() {
+                ctx.request_repaint_after(SPINNER_REPAINT_INTERVAL);
+            } else if is_focused {
+                ctx.request_repaint_after(TELEMETRY_REFRESH_INTERVAL);
+            }
+        }
     }
 
     fn format_batch_diagnostic_report(res: &BatchResult, lang: AppLang) -> String {
@@ -12355,6 +12415,304 @@ mod tests {
         assert!(app.status_message.contains("cancelled"));
     }
 
+    fn viewport_raw_input(
+        time: f64,
+        minimized: Option<bool>,
+        focused: Option<bool>,
+    ) -> egui::RawInput {
+        let mut input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        if let Some(vp) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            vp.minimized = minimized;
+            vp.focused = focused;
+        }
+        input
+    }
+
+    fn settle_idle_app_for_repaint_test(app: &mut TweakToolApp) {
+        // Ensure no startup probes or spinners are active so we test repaint gating deterministically.
+        app.is_busy = false;
+        app.anticheat_probing = false;
+        app.anticheat_report = Some(AntiCheatComplianceReport {
+            is_safe_to_play: true,
+            is_fully_compliant: true,
+            compliance_score: 100,
+            supported_anticheats: Vec::new(),
+            checks: Vec::new(),
+            summary_ar: String::new(),
+            summary_en: String::new(),
+            disclaimer_en: String::new(),
+            disclaimer_ar: String::new(),
+        });
+        app.live_state_probing = false;
+        app.live_states.insert(
+            "telemetry".to_string(),
+            TweakLiveState {
+                key: "telemetry".to_string(),
+                status: TweakLiveStatus::Active,
+                scope: win_tweak_core::TweakScope::Hklm,
+                total_checks: 1,
+                matched_checks: 1,
+                mismatched_checks: 0,
+                block_cause: None,
+                detail: None,
+                entries: Vec::new(),
+            },
+        );
+        app.snapshots_loading = false;
+        app.snapshots = Some(Vec::new());
+        app.active_modal = None;
+        app.active_tab = ActiveTab::Security;
+    }
+
+    #[test]
+    fn test_render_ui_gates_telemetry_and_repaints_by_viewport_visibility() {
+        let ctx = egui::Context::default();
+        let mut app = TweakToolApp::default();
+        settle_idle_app_for_repaint_test(&mut app);
+
+        // Warmup frames so egui layout and initial animations settle
+        for step in 0..4 {
+            let _ = ctx.run(
+                viewport_raw_input(step as f64, Some(false), Some(true)),
+                |ctx| {
+                    app.render_ui(ctx);
+                },
+            );
+        }
+
+        // 1. Focused & visible: schedules 3s periodic repaint
+        let out_focused = ctx.run(viewport_raw_input(10.0, Some(false), Some(true)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_focused = out_focused
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert!(
+            delay_focused >= std::time::Duration::from_secs(2)
+                && delay_focused <= std::time::Duration::from_secs(3),
+            "focused idle window should schedule ~3s repaint, got {:?} (causes: {:?})",
+            delay_focused,
+            ctx.repaint_causes()
+        );
+
+        // 2. Minimized: skips telemetry refresh even if >3s elapsed, schedules zero timers
+        let stale_ts = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        app.last_telemetry_refresh = stale_ts;
+        app.timer_info = None;
+        let out_min = ctx.run(viewport_raw_input(11.0, Some(true), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_min = out_min
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert_eq!(
+            delay_min,
+            std::time::Duration::MAX,
+            "minimized window must schedule zero periodic timers (causes: {:?})",
+            ctx.repaint_causes()
+        );
+        assert_eq!(
+            app.last_telemetry_refresh, stale_ts,
+            "minimized window must skip telemetry refreshes"
+        );
+        assert!(app.timer_info.is_none());
+
+        // 3. Restored (even before focus returns): immediately refreshes telemetry & timer resolution
+        let _ = ctx.run(viewport_raw_input(12.0, Some(false), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        assert!(
+            app.last_telemetry_refresh > stale_ts,
+            "restoring window must immediately refresh telemetry"
+        );
+        assert!(
+            app.timer_info.is_some(),
+            "restoring window must refresh timer resolution"
+        );
+
+        // 4. Unfocused & visible: pauses periodic 3s timer
+        let stale_unfocused = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        app.last_telemetry_refresh = stale_unfocused;
+        let out_unfocused = ctx.run(viewport_raw_input(13.0, Some(false), Some(false)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_unfocused = out_unfocused
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert_eq!(
+            delay_unfocused,
+            std::time::Duration::MAX,
+            "unfocused window without spinner must pause periodic telemetry timer (causes: {:?})",
+            ctx.repaint_causes()
+        );
+        assert_eq!(app.last_telemetry_refresh, stale_unfocused);
+
+        // 5. Regaining focus: immediately refreshes telemetry and resumes 3s timer
+        app.timer_info = None;
+        let out_refocused = ctx.run(viewport_raw_input(14.0, Some(false), Some(true)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_refocused = out_refocused
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert!(app.last_telemetry_refresh > stale_unfocused);
+        assert!(app.timer_info.is_some());
+        assert!(
+            delay_refocused >= std::time::Duration::from_secs(2)
+                && delay_refocused <= std::time::Duration::from_secs(3),
+            "refocused window should resume ~3s repaint, got {:?}",
+            delay_refocused
+        );
+    }
+
+    #[test]
+    fn test_has_visible_spinner_and_repaint_gating() {
+        let ctx = egui::Context::default();
+        let mut app = TweakToolApp::default();
+        settle_idle_app_for_repaint_test(&mut app);
+
+        // Warmup frames so layout measurement and animations settle
+        for step in 0..4 {
+            let _ = ctx.run(
+                viewport_raw_input(step as f64, Some(false), Some(true)),
+                |ctx| {
+                    app.render_ui(ctx);
+                },
+            );
+        }
+
+        // Idle: no visible spinner
+        assert!(!app.has_visible_spinner());
+
+        // Non-spinner background flags must NOT trigger 50ms polling
+        app.winget_probing = true;
+        app.startup_loading = true;
+        app.daemon_stopping = true;
+        assert!(!app.has_visible_spinner());
+        let out_non_spinner = ctx.run(viewport_raw_input(10.0, Some(false), Some(true)), |ctx| {
+            app.render_ui(ctx);
+        });
+        let delay_non_spinner = out_non_spinner
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .unwrap()
+            .repaint_delay;
+        assert!(
+            delay_non_spinner >= std::time::Duration::from_secs(2)
+                && delay_non_spinner <= std::time::Duration::from_secs(3),
+            "winget_probing / startup_loading / daemon_stopping must not trigger 50ms polling, got {:?} (causes: {:?})",
+            delay_non_spinner,
+            ctx.repaint_causes()
+        );
+        app.winget_probing = false;
+        app.startup_loading = false;
+        app.daemon_stopping = false;
+
+        // Cached refreshes (data already present) must NOT trigger 50ms polling
+        app.live_state_probing = true; // live_states is non-empty
+        app.anticheat_probing = true; // anticheat_report is Some(...)
+        app.active_tab = ActiveTab::Restore;
+        app.snapshots_loading = true; // snapshots is Some(...)
+        assert!(!app.has_visible_spinner());
+        app.live_state_probing = false;
+        app.anticheat_probing = false;
+        app.snapshots_loading = false;
+
+        // Spinner 1: status bar busy spinner
+        app.is_busy = true;
+        assert!(app.has_visible_spinner());
+        app.is_busy = false;
+
+        // Spinner 2: Plan Review loading modal
+        app.active_modal = Some(ActiveModal::PlanReview(Box::new(
+            PlanReviewModalState::loading(1, false, vec!["telemetry".to_string()]),
+        )));
+        assert!(app.has_visible_spinner());
+        app.active_modal = None;
+
+        // Spinner 3: initial live-state scan (empty live_states, non-Restore tab)
+        app.active_tab = ActiveTab::Security;
+        app.live_states.clear();
+        app.live_state_probing = true;
+        assert!(app.has_visible_spinner());
+        app.active_tab = ActiveTab::Restore;
+        assert!(!app.has_visible_spinner());
+        app.live_state_probing = false;
+
+        // Spinner 4: initial anti-cheat audit (Security or Gaming, not searching)
+        app.anticheat_report = None;
+        app.anticheat_probing = true;
+        app.active_tab = ActiveTab::Security;
+        assert!(app.has_visible_spinner());
+        app.active_tab = ActiveTab::Gaming;
+        assert!(app.has_visible_spinner());
+        app.active_tab = ActiveTab::Network;
+        assert!(!app.has_visible_spinner());
+        app.active_tab = ActiveTab::Security;
+        app.search_query = "telemetry".to_string();
+        assert!(!app.has_visible_spinner());
+        app.search_query.clear();
+        app.anticheat_probing = false;
+
+        // Spinner 5: initial snapshots load (Restore tab, not searching)
+        app.snapshots = None;
+        app.snapshots_loading = true;
+        app.active_tab = ActiveTab::Restore;
+        assert!(app.has_visible_spinner());
+        app.search_query = "test".to_string();
+        assert!(!app.has_visible_spinner());
+        app.search_query.clear();
+        app.active_tab = ActiveTab::Gaming;
+        assert!(!app.has_visible_spinner());
+    }
+
+    #[test]
+    fn test_startup_init_threads_request_repaint_when_ctx_provided() {
+        use std::sync::atomic::AtomicUsize;
+
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        ctx.set_request_repaint_callback(move |_info| {
+            repaints_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut app = TweakToolApp::new(Some(ctx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while (app.anticheat_probing || app.live_state_probing)
+            && std::time::Instant::now() < deadline
+        {
+            app.poll_worker_results(None);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(
+            !app.anticheat_probing && !app.live_state_probing,
+            "startup init threads should complete"
+        );
+        // egui::Context coalesces concurrent request_repaint() calls before a frame is rendered,
+        // so >= 1 confirms the startup init threads woke the GUI context.
+        assert!(
+            repaints.load(Ordering::SeqCst) >= 1,
+            "startup init threads should call request_repaint() on completion"
+        );
+    }
+
     #[test]
     fn test_window_size_constants_and_compact_thresholds() {
         assert_eq!(DEFAULT_WINDOW_INNER_SIZE, [1040.0, 720.0]);
@@ -13001,6 +13359,74 @@ mod tests {
         assert_eq!(
             app.timer_info.as_ref().unwrap().current_resolution_ms,
             15.625
+        );
+    }
+
+    #[test]
+    fn test_daemon_controller_gates_repaints_by_gaming_panel_visibility() {
+        use std::sync::atomic::AtomicUsize;
+
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        ctx.set_request_repaint_callback(move |_info| {
+            repaints_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut daemon = DaemonController::default();
+        daemon.config = DaemonConfig {
+            known_games: vec!["__nonexistent_test_game_12345.exe".to_string()],
+            boost_priority: false,
+            trim_working_sets: false,
+            lock_timer_resolution: false,
+            poll_interval_ms: 500,
+            ..DaemonConfig::default()
+        };
+
+        // Start with Gaming panel hidden (off Gaming tab or minimized)
+        daemon.set_gaming_panel_visible(false);
+        daemon
+            .start(Some(ctx.clone()))
+            .expect("daemon should start");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while daemon.snapshot().cycles_completed == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            daemon.snapshot().cycles_completed >= 1,
+            "daemon should still update cycles_completed while hidden"
+        );
+        daemon.stop();
+        assert_eq!(
+            repaints.load(Ordering::SeqCst),
+            0,
+            "daemon must not call request_repaint() while Gaming panel is hidden (including stop)"
+        );
+
+        // Now mark Gaming panel visible, start again, verify idle cycle stays silent, then stop repaints
+        daemon.set_gaming_panel_visible(true);
+        daemon
+            .start(Some(ctx.clone()))
+            .expect("daemon should restart");
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while daemon.snapshot().cycles_completed == 0 && std::time::Instant::now() < deadline2 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            daemon.snapshot().cycles_completed >= 1,
+            "daemon should complete at least one cycle while visible"
+        );
+        assert_eq!(
+            repaints.load(Ordering::SeqCst),
+            0,
+            "idle CycleCompleted should not request a repaint even when Gaming panel is visible"
+        );
+
+        daemon.stop();
+        assert!(
+            repaints.load(Ordering::SeqCst) >= 1,
+            "daemon should call request_repaint() on state change/stop when Gaming panel is visible"
         );
     }
 

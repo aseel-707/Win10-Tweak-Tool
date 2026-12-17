@@ -14,7 +14,7 @@ use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Component, Path, PathBuf};
-use std::ptr::{addr_of_mut, copy_nonoverlapping};
+use std::ptr::{addr_of_mut, copy_nonoverlapping, read_unaligned};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Wdk::Storage::FileSystem::{FileRenameInformation, NtSetInformationFile};
 use windows::Win32::Foundation::{
@@ -26,10 +26,11 @@ use windows::Win32::Security::Authorization::{
     SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorControl, IsWellKnownSid,
-    WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PRESENT, SE_DACL_PROTECTED,
+    AclSizeInformation, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
+    IsValidSid, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
+    ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PRESENT,
+    SE_DACL_PROTECTED,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -64,7 +65,58 @@ const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
 const FILE_READ_ATTRIBUTES_ACCESS: u32 = 0x0000_0080;
 const STATUS_SHARING_VIOLATION_RAW: u32 = 0xC000_0043;
 const ACCESS_ALLOWED_ACE_TYPE_U8: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE_U8: u8 = 1;
+const SYSTEM_AUDIT_ACE_TYPE_U8: u8 = 2;
+const SYSTEM_ALARM_ACE_TYPE_U8: u8 = 3;
+const ACCESS_ALLOWED_COMPOUND_ACE_TYPE_U8: u8 = 4;
 const ACCESS_ALLOWED_OBJECT_ACE_TYPE_U8: u8 = 5;
+const ACCESS_DENIED_OBJECT_ACE_TYPE_U8: u8 = 6;
+const SYSTEM_AUDIT_OBJECT_ACE_TYPE_U8: u8 = 7;
+const SYSTEM_ALARM_OBJECT_ACE_TYPE_U8: u8 = 8;
+const ACCESS_ALLOWED_CALLBACK_ACE_TYPE_U8: u8 = 9;
+const ACCESS_DENIED_CALLBACK_ACE_TYPE_U8: u8 = 10;
+const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE_U8: u8 = 11;
+const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE_U8: u8 = 12;
+const SYSTEM_AUDIT_CALLBACK_ACE_TYPE_U8: u8 = 13;
+const SYSTEM_ALARM_CALLBACK_ACE_TYPE_U8: u8 = 14;
+const SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE_U8: u8 = 15;
+const SYSTEM_ALARM_CALLBACK_OBJECT_ACE_TYPE_U8: u8 = 16;
+const SYSTEM_MANDATORY_LABEL_ACE_TYPE_U8: u8 = 17;
+const SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE_U8: u8 = 18;
+const SYSTEM_SCOPED_POLICY_ID_ACE_TYPE_U8: u8 = 19;
+const SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE_U8: u8 = 20;
+const SYSTEM_ACCESS_FILTER_ACE_TYPE_U8: u8 = 21;
+
+/// Minimum byte length of a Windows SID header (`Revision` + `SubAuthorityCount` + 6-byte authority).
+const MIN_SID_HEADER_BYTES: usize = 8;
+
+fn ace_type_name(ace_type: u8) -> &'static str {
+    match ace_type {
+        ACCESS_ALLOWED_ACE_TYPE_U8 => "ACCESS_ALLOWED_ACE_TYPE",
+        ACCESS_DENIED_ACE_TYPE_U8 => "ACCESS_DENIED_ACE_TYPE",
+        SYSTEM_AUDIT_ACE_TYPE_U8 => "SYSTEM_AUDIT_ACE_TYPE",
+        SYSTEM_ALARM_ACE_TYPE_U8 => "SYSTEM_ALARM_ACE_TYPE",
+        ACCESS_ALLOWED_COMPOUND_ACE_TYPE_U8 => "ACCESS_ALLOWED_COMPOUND_ACE_TYPE",
+        ACCESS_ALLOWED_OBJECT_ACE_TYPE_U8 => "ACCESS_ALLOWED_OBJECT_ACE_TYPE",
+        ACCESS_DENIED_OBJECT_ACE_TYPE_U8 => "ACCESS_DENIED_OBJECT_ACE_TYPE",
+        SYSTEM_AUDIT_OBJECT_ACE_TYPE_U8 => "SYSTEM_AUDIT_OBJECT_ACE_TYPE",
+        SYSTEM_ALARM_OBJECT_ACE_TYPE_U8 => "SYSTEM_ALARM_OBJECT_ACE_TYPE",
+        ACCESS_ALLOWED_CALLBACK_ACE_TYPE_U8 => "ACCESS_ALLOWED_CALLBACK_ACE_TYPE",
+        ACCESS_DENIED_CALLBACK_ACE_TYPE_U8 => "ACCESS_DENIED_CALLBACK_ACE_TYPE",
+        ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE_U8 => "ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE",
+        ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE_U8 => "ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE",
+        SYSTEM_AUDIT_CALLBACK_ACE_TYPE_U8 => "SYSTEM_AUDIT_CALLBACK_ACE_TYPE",
+        SYSTEM_ALARM_CALLBACK_ACE_TYPE_U8 => "SYSTEM_ALARM_CALLBACK_ACE_TYPE",
+        SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE_U8 => "SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE",
+        SYSTEM_ALARM_CALLBACK_OBJECT_ACE_TYPE_U8 => "SYSTEM_ALARM_CALLBACK_OBJECT_ACE_TYPE",
+        SYSTEM_MANDATORY_LABEL_ACE_TYPE_U8 => "SYSTEM_MANDATORY_LABEL_ACE_TYPE",
+        SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE_U8 => "SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE",
+        SYSTEM_SCOPED_POLICY_ID_ACE_TYPE_U8 => "SYSTEM_SCOPED_POLICY_ID_ACE_TYPE",
+        SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE_U8 => "SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE",
+        SYSTEM_ACCESS_FILTER_ACE_TYPE_U8 => "SYSTEM_ACCESS_FILTER_ACE_TYPE",
+        _ => "UNKNOWN_ACE_TYPE",
+    }
+}
 
 struct CoTaskMemGuard(PWSTR);
 impl Drop for CoTaskMemGuard {
@@ -182,10 +234,229 @@ unsafe fn is_admin_or_system_sid(sid: PSID) -> bool {
     }
 }
 
+/// Validates that a standard allow or deny ACE has sufficient size for its fixed fields and
+/// contains a valid SID whose full byte length fits within `ace_size`.
+unsafe fn validate_standard_ace_sid(
+    ace_ptr: *const c_void,
+    ace_size: usize,
+    min_struct_size: usize,
+    sid_offset: usize,
+    ace_type: u8,
+    index: u32,
+    label: &Path,
+) -> Result<PSID> {
+    let min_required = min_struct_size.max(sid_offset + MIN_SID_HEADER_BYTES);
+    if ace_size < min_required {
+        return Err(TweakError::Safety(format!(
+            "Refusing untrusted snapshot path {:?}: truncated {} ({}) in DACL entry {} ({} bytes < {} minimum)",
+            label,
+            ace_type_name(ace_type),
+            ace_type,
+            index,
+            ace_size,
+            min_required
+        )));
+    }
+
+    let sid_ptr = unsafe { (ace_ptr as *const u8).add(sid_offset) };
+    let sid = PSID(sid_ptr as *mut c_void);
+    if !unsafe { IsValidSid(sid) }.as_bool() {
+        return Err(TweakError::Safety(format!(
+            "Refusing untrusted snapshot path {:?}: invalid SID in {} ({}) at DACL entry {}",
+            label,
+            ace_type_name(ace_type),
+            ace_type,
+            index
+        )));
+    }
+
+    let sid_len = unsafe { GetLengthSid(sid) } as usize;
+    if sid_len < MIN_SID_HEADER_BYTES
+        || sid_offset
+            .checked_add(sid_len)
+            .is_none_or(|end| end > ace_size)
+    {
+        return Err(TweakError::Safety(format!(
+            "Refusing untrusted snapshot path {:?}: SID length ({} bytes) exceeds ACE size ({} bytes) in {} ({}) at DACL entry {}",
+            label,
+            sid_len,
+            ace_size,
+            ace_type_name(ace_type),
+            ace_type,
+            index
+        )));
+    }
+
+    Ok(sid)
+}
+
+/// Validates a single DACL ACE entry using a strict fail-closed allowlist.
+/// Only well-formed standard `ACCESS_ALLOWED_ACE` and `ACCESS_DENIED_ACE` entries are accepted.
+unsafe fn verify_ace_entry(
+    ace_ptr: *const c_void,
+    dacl_data_start: usize,
+    dacl_end: usize,
+    index: u32,
+    label: &Path,
+) -> Result<()> {
+    if ace_ptr.is_null() {
+        return Err(TweakError::Safety(format!(
+            "Refusing untrusted snapshot path {:?}: DACL entry {} returned a null ACE pointer",
+            label, index
+        )));
+    }
+
+    let ace_addr = ace_ptr as usize;
+    if ace_addr < dacl_data_start
+        || ace_addr
+            .checked_add(size_of::<ACE_HEADER>())
+            .is_none_or(|end| end > dacl_end)
+    {
+        return Err(TweakError::Safety(format!(
+            "Refusing untrusted snapshot path {:?}: DACL entry {} pointer is outside DACL bounds",
+            label, index
+        )));
+    }
+
+    let header = unsafe { read_unaligned(ace_ptr as *const ACE_HEADER) };
+    let ace_size = usize::from(header.AceSize);
+    if ace_size < size_of::<ACE_HEADER>()
+        || ace_addr
+            .checked_add(ace_size)
+            .is_none_or(|end| end > dacl_end)
+    {
+        return Err(TweakError::Safety(format!(
+            "Refusing untrusted snapshot path {:?}: malformed ACE size ({} bytes) in DACL entry {} (type={} [{}])",
+            label,
+            ace_size,
+            index,
+            ace_type_name(header.AceType),
+            header.AceType
+        )));
+    }
+
+    match header.AceType {
+        ACCESS_ALLOWED_ACE_TYPE_U8 => {
+            let sid = unsafe {
+                validate_standard_ace_sid(
+                    ace_ptr,
+                    ace_size,
+                    size_of::<ACCESS_ALLOWED_ACE>(),
+                    offset_of!(ACCESS_ALLOWED_ACE, SidStart),
+                    header.AceType,
+                    index,
+                    label,
+                )
+            }?;
+            let ace = unsafe { read_unaligned(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+            if !unsafe { is_admin_or_system_sid(sid) }
+                && (ace.Mask & NON_ADMIN_DISALLOWED_WRITE_MASK) != 0
+            {
+                return Err(TweakError::Safety(format!(
+                    "Refusing untrusted snapshot path {:?}: DACL grants write/modify access (mask=0x{:08x}) to a non-administrator principal",
+                    label, ace.Mask
+                )));
+            }
+            Ok(())
+        }
+        ACCESS_DENIED_ACE_TYPE_U8 => {
+            let _ = unsafe {
+                validate_standard_ace_sid(
+                    ace_ptr,
+                    ace_size,
+                    size_of::<ACCESS_DENIED_ACE>(),
+                    offset_of!(ACCESS_DENIED_ACE, SidStart),
+                    header.AceType,
+                    index,
+                    label,
+                )
+            }?;
+            Ok(())
+        }
+        other => Err(TweakError::Safety(format!(
+            "Refusing untrusted snapshot path {:?}: unsupported ACE type {} ({}) in DACL entry {}",
+            label,
+            ace_type_name(other),
+            other,
+            index
+        ))),
+    }
+}
+
+/// Inspects every ACE in `dacl` using a fail-closed allowlist.
+fn verify_dacl_entries(dacl: *const ACL, label: &Path) -> Result<()> {
+    if dacl.is_null() {
+        return Err(TweakError::Safety(format!(
+            "Refusing untrusted snapshot path {:?}: DACL is missing or NULL",
+            label
+        )));
+    }
+
+    let mut acl_info = ACL_SIZE_INFORMATION::default();
+    unsafe {
+        GetAclInformation(
+            dacl,
+            &mut acl_info as *mut _ as *mut c_void,
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    }
+    .map_err(|e| {
+        TweakError::Safety(format!(
+            "Failed to inspect DACL entries for {:?}: {e}",
+            label
+        ))
+    })?;
+
+    let dacl_bytes_in_use = acl_info.AclBytesInUse as usize;
+    if dacl_bytes_in_use < size_of::<ACL>() {
+        return Err(TweakError::Safety(format!(
+            "Refusing untrusted snapshot path {:?}: malformed DACL size ({} bytes)",
+            label, dacl_bytes_in_use
+        )));
+    }
+    let dacl_start = dacl as usize;
+    let dacl_data_start = dacl_start.checked_add(size_of::<ACL>()).ok_or_else(|| {
+        TweakError::Safety(format!(
+            "Refusing untrusted snapshot path {:?}: DACL pointer overflow",
+            label
+        ))
+    })?;
+    let dacl_end = dacl_start.checked_add(dacl_bytes_in_use).ok_or_else(|| {
+        TweakError::Safety(format!(
+            "Refusing untrusted snapshot path {:?}: DACL bounds overflow",
+            label
+        ))
+    })?;
+
+    for i in 0..acl_info.AceCount {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        unsafe { GetAce(dacl, i, &mut ace_ptr) }.map_err(|e| {
+            TweakError::Safety(format!(
+                "Failed to read DACL entry {} for {:?}: {e}",
+                i, label
+            ))
+        })?;
+        unsafe {
+            verify_ace_entry(
+                ace_ptr as *const c_void,
+                dacl_data_start,
+                dacl_end,
+                i,
+                label,
+            )
+        }?;
+    }
+
+    Ok(())
+}
+
 /// Verifies on an open kernel handle that:
 /// 1. Owner is `BUILTIN\Administrators` or `NT AUTHORITY\SYSTEM`.
 /// 2. DACL is present and non-NULL (and if `require_protected_dacl`, `SE_DACL_PROTECTED` is set).
-/// 3. No `ACCESS_ALLOWED_ACE` grants write/modify/delete/ownership/ACL permissions to any
+/// 3. Every DACL entry is a well-formed standard `ACCESS_ALLOWED_ACE` or `ACCESS_DENIED_ACE`
+///    (callback, compound, object, and unknown ACE types fail closed).
+/// 4. No `ACCESS_ALLOWED_ACE` grants write/modify/delete/ownership/ACL permissions to any
 ///    principal other than `BUILTIN\Administrators` or `NT AUTHORITY\SYSTEM`.
 pub(crate) fn verify_handle_admin_only_security(
     handle: HANDLE,
@@ -246,54 +517,7 @@ pub(crate) fn verify_handle_admin_only_security(
         )));
     }
 
-    let mut acl_info = ACL_SIZE_INFORMATION::default();
-    unsafe {
-        GetAclInformation(
-            dacl as *const ACL,
-            &mut acl_info as *mut _ as *mut c_void,
-            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-    }
-    .map_err(|e| {
-        TweakError::Safety(format!(
-            "Failed to inspect DACL entries for {:?}: {e}",
-            label
-        ))
-    })?;
-
-    for i in 0..acl_info.AceCount {
-        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
-        unsafe { GetAce(dacl as *const ACL, i, &mut ace_ptr) }.map_err(|e| {
-            TweakError::Safety(format!(
-                "Failed to read DACL entry {} for {:?}: {e}",
-                i, label
-            ))
-        })?;
-        if ace_ptr.is_null() {
-            continue;
-        }
-        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
-        if header.AceType == ACCESS_ALLOWED_ACE_TYPE_U8 {
-            let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
-            let sid = PSID(&ace.SidStart as *const u32 as *mut c_void);
-            if !unsafe { is_admin_or_system_sid(sid) }
-                && (ace.Mask & NON_ADMIN_DISALLOWED_WRITE_MASK) != 0
-            {
-                return Err(TweakError::Safety(format!(
-                    "Refusing untrusted snapshot path {:?}: DACL grants write/modify access (mask=0x{:08x}) to a non-administrator principal",
-                    label, ace.Mask
-                )));
-            }
-        } else if header.AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE_U8 {
-            return Err(TweakError::Safety(format!(
-                "Refusing untrusted snapshot path {:?}: unexpected object allow ACE in DACL",
-                label
-            )));
-        }
-    }
-
-    Ok(())
+    verify_dacl_entries(dacl as *const ACL, label)
 }
 
 /// Opens a directory handle without following reparse points and verifies it is a real directory.
@@ -781,4 +1005,177 @@ pub(crate) fn rename_open_snapshot_file(file: &fs::File, dst: &Path) -> Result<(
         "Failed to atomically rename snapshot to {:?}: NTSTATUS(0x{:08X})",
         dst, last_status
     ))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Security::GetSecurityDescriptorDacl;
+
+    fn verify_sddl_dacl(sddl: PCWSTR, label: &Path) -> Result<()> {
+        let sd = parse_sddl(sddl)?;
+        let mut dacl_present = BOOL(0);
+        let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+        let mut dacl_defaulted = BOOL(0);
+        unsafe {
+            GetSecurityDescriptorDacl(sd.0, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+        }
+        .map_err(|e| TweakError::Safety(format!("GetSecurityDescriptorDacl failed: {e}")))?;
+        assert!(dacl_present.as_bool(), "Test SDDL must include a DACL");
+        verify_dacl_entries(dacl_ptr as *const ACL, label)
+    }
+
+    #[test]
+    fn test_verify_dacl_entries_allows_standard_admin_and_deny_aces() {
+        let label = Path::new(r"C:\ProgramData\WindowsTweakTool\Backups");
+
+        assert!(verify_sddl_dacl(SDDL_ADMIN_ONLY_DIR, label).is_ok());
+        assert!(verify_sddl_dacl(SDDL_ADMIN_ONLY_FILE, label).is_ok());
+
+        // Standard deny ACE + standard admin allow ACEs must pass.
+        assert!(verify_sddl_dacl(
+            w!("D:P(D;OICI;FW;;;BU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+            label,
+        )
+        .is_ok());
+
+        // Read-only standard allow ACE for Users does not grant write bits.
+        assert!(verify_sddl_dacl(
+            w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)"),
+            label,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_verify_dacl_entries_rejects_non_admin_write_and_conditional_aces() {
+        let label = Path::new(r"C:\ProgramData\WindowsTweakTool\Backups");
+
+        // Standard allow ACE granting write to BUILTIN\Users must be rejected.
+        let standard_user_write = verify_sddl_dacl(
+            w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FW;;;BU)"),
+            label,
+        );
+        assert!(matches!(standard_user_write, Err(TweakError::Safety(_))));
+
+        // Conditional callback allow ACE (XA) for BUILTIN\Users must be rejected and name the ACE type and path.
+        let callback_user_write = verify_sddl_dacl(
+            w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(XA;OICI;FW;;;BU;(Member_of {SID(BU)}))"),
+            label,
+        );
+        match callback_user_write {
+            Err(TweakError::Safety(msg)) => {
+                assert!(
+                    msg.contains("ACCESS_ALLOWED_CALLBACK_ACE_TYPE"),
+                    "Expected rejected ACE type name in error: {msg}"
+                );
+                assert!(
+                    msg.contains("Backups"),
+                    "Expected target path in error: {msg}"
+                );
+            }
+            other => panic!("Expected TweakError::Safety for XA ACE, got: {other:?}"),
+        }
+
+        // Benign/admin-scoped conditional allow ACE (XA) must still fail closed.
+        let callback_admin = verify_sddl_dacl(
+            w!("D:P(A;OICI;FA;;;SY)(XA;OICI;FA;;;BA;(Member_of {SID(BA)}))"),
+            label,
+        );
+        assert!(matches!(callback_admin, Err(TweakError::Safety(_))));
+
+        // Conditional callback deny ACE (XD) must also fail closed under the strict allowlist.
+        let callback_deny = verify_sddl_dacl(
+            w!("D:P(XD;OICI;FW;;;BU;(Member_of {SID(BU)}))(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+            label,
+        );
+        assert!(matches!(callback_deny, Err(TweakError::Safety(_))));
+    }
+
+    #[test]
+    fn test_verify_ace_entry_fails_closed_on_null_malformed_and_disallowed_aces() {
+        let label = Path::new(r"C:\ProgramData\WindowsTweakTool\Backups\snap.json");
+
+        // 1. Null ACE pointer fails closed.
+        let null_res = unsafe { verify_ace_entry(std::ptr::null(), 0x1000, 0x2000, 0, label) };
+        assert!(matches!(null_res, Err(TweakError::Safety(_))));
+
+        // 2. Non-standard ACE types (compound, object, callback object, unknown) fail closed with type name.
+        for (ace_type, expected_name) in [
+            (
+                ACCESS_ALLOWED_COMPOUND_ACE_TYPE_U8,
+                "ACCESS_ALLOWED_COMPOUND_ACE_TYPE",
+            ),
+            (
+                ACCESS_ALLOWED_OBJECT_ACE_TYPE_U8,
+                "ACCESS_ALLOWED_OBJECT_ACE_TYPE",
+            ),
+            (
+                ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE_U8,
+                "ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE",
+            ),
+            (0xFE, "UNKNOWN_ACE_TYPE"),
+        ] {
+            #[repr(C, align(4))]
+            struct RawAce([u8; 24]);
+
+            let mut raw = RawAce([0u8; 24]);
+            raw.0[0] = ace_type;
+            raw.0[2..4].copy_from_slice(&(24u16).to_le_bytes());
+
+            let ptr = raw.0.as_ptr() as *const c_void;
+            let start = ptr as usize;
+            let end = start + raw.0.len();
+            let res = unsafe { verify_ace_entry(ptr, start, end, 0, label) };
+            match res {
+                Err(TweakError::Safety(msg)) => {
+                    assert!(
+                        msg.contains(expected_name),
+                        "Expected {expected_name} in error: {msg}"
+                    );
+                    assert!(
+                        msg.contains("snap.json"),
+                        "Expected target path in error: {msg}"
+                    );
+                }
+                other => {
+                    panic!("Expected TweakError::Safety for ACE type {ace_type}, got: {other:?}")
+                }
+            }
+        }
+
+        // 3. Truncated ACCESS_ALLOWED_ACE (AceSize < minimum) fails closed.
+        #[repr(C, align(4))]
+        struct SmallAce([u8; 16]);
+        let mut truncated = SmallAce([0u8; 16]);
+        truncated.0[0] = ACCESS_ALLOWED_ACE_TYPE_U8;
+        truncated.0[2..4].copy_from_slice(&(8u16).to_le_bytes());
+        let ptr = truncated.0.as_ptr() as *const c_void;
+        let start = ptr as usize;
+        let res = unsafe { verify_ace_entry(ptr, start, start + truncated.0.len(), 0, label) };
+        assert!(matches!(res, Err(TweakError::Safety(_))));
+
+        // 4. Invalid SID (bad Revision = 99) fails closed.
+        let mut bad_sid = SmallAce([0u8; 16]);
+        bad_sid.0[0] = ACCESS_ALLOWED_ACE_TYPE_U8;
+        bad_sid.0[2..4].copy_from_slice(&(16u16).to_le_bytes());
+        bad_sid.0[8] = 99; // invalid SID revision
+        let ptr = bad_sid.0.as_ptr() as *const c_void;
+        let start = ptr as usize;
+        let res = unsafe { verify_ace_entry(ptr, start, start + bad_sid.0.len(), 0, label) };
+        assert!(matches!(res, Err(TweakError::Safety(_))));
+
+        // 5. SID whose declared length (8 + 4*4 = 24 bytes) exceeds AceSize (16 bytes) fails closed.
+        let mut oversized_sid = SmallAce([0u8; 16]);
+        oversized_sid.0[0] = ACCESS_ALLOWED_ACE_TYPE_U8;
+        oversized_sid.0[2..4].copy_from_slice(&(16u16).to_le_bytes());
+        oversized_sid.0[8] = 1; // SID_REVISION
+        oversized_sid.0[9] = 4; // SubAuthorityCount = 4 -> 24-byte SID, does not fit in 16-byte ACE
+        oversized_sid.0[15] = 5; // SECURITY_NT_AUTHORITY
+        let ptr = oversized_sid.0.as_ptr() as *const c_void;
+        let start = ptr as usize;
+        let res = unsafe { verify_ace_entry(ptr, start, start + oversized_sid.0.len(), 0, label) };
+        assert!(matches!(res, Err(TweakError::Safety(_))));
+    }
 }
