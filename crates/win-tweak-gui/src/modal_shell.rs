@@ -13,9 +13,10 @@ use eframe::egui;
 
 use crate::a11y;
 use crate::bidi::LocalizedText;
+use crate::layout;
 use crate::theme::AppTheme;
 use crate::widgets::localized_icon_button;
-use crate::{raw_text, split_header_row, AppLang};
+use crate::{raw_text, AppLang};
 
 /// Identifies which modal dialog is currently active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -240,9 +241,10 @@ impl ModalShell {
         window.show(ctx, |ui| {
             a11y::dialog_region(ui, a11y_id_salt, dialog_name, |ui| {
                 let render_header_contents = |ui: &mut egui::Ui| {
-                    split_header_row(
+                    layout::split_header_row(
                         ui,
                         header_id_salt,
+                        layout::is_rtl(ui.ctx()),
                         |ui| {
                             render_title(ui);
                         },
