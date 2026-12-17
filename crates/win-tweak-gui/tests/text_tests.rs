@@ -353,17 +353,28 @@ mod tests {
         for (w, h) in viewports {
             for scale in scales {
                 let ctx = egui::Context::default();
-                ctx.set_pixels_per_point(scale);
                 let logical_size = egui::vec2(w / scale, h / scale);
                 let is_compact = is_compact_viewport(logical_size);
-                let raw_input = egui::RawInput {
+                let mut raw_input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical_size)),
                     ..Default::default()
                 };
 
+                // Supply native DPI as the window integration does. A queued
+                // zoom change would overwrite the first frame's screen rect.
+                raw_input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .expect("root viewport must be present")
+                    .native_pixels_per_point = Some(scale);
+
                 // Arabic RTL: sidebar sits on right edge
                 app.set_lang(AppLang::Arabic);
-                let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+                let _ = ctx.run(raw_input.clone(), |ctx| {
+                    assert_eq!(ctx.pixels_per_point(), scale);
+                    assert_eq!(ctx.screen_rect().size(), logical_size);
+                    app.render_ui(ctx);
+                });
                 if is_compact {
                     if !was_compact {
                         assert!(
