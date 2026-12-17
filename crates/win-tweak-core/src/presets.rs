@@ -301,16 +301,411 @@ fn canonical_keys_bytes(keys: &[String]) -> Result<Vec<u8>> {
     serde_json::to_vec(keys).map_err(TweakError::Json)
 }
 
-pub fn import_profile_with_info(path: &std::path::Path) -> Result<ImportedProfileInfo> {
-    if crate::cleaner::is_reparse_point(path) {
+fn is_path_sep_u16(unit: u16) -> bool {
+    unit == b'\\' as u16 || unit == b'/' as u16
+}
+
+fn is_reserved_dos_device_name(component: &std::ffi::OsStr) -> bool {
+    let raw = component.to_string_lossy();
+    let trimmed = raw.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn has_unsafe_raw_prefix(wide: &[u16]) -> bool {
+    // Reject UNC (`\\server\share`, `//server/share`) and Win32 device prefixes (`\\.\`, `\\?\`).
+    if wide.len() >= 2 && is_path_sep_u16(wide[0]) && is_path_sep_u16(wide[1]) {
+        return true;
+    }
+    // Reject NT object manager prefix (`\??\`, `/??/`).
+    if wide.len() >= 4
+        && is_path_sep_u16(wide[0])
+        && wide[1] == b'?' as u16
+        && wide[2] == b'?' as u16
+        && is_path_sep_u16(wide[3])
+    {
+        return true;
+    }
+    false
+}
+
+fn validate_and_resolve_profile_import_path(
+    path: &std::path::Path,
+) -> Result<(
+    std::path::PathBuf,
+    Vec<std::ffi::OsString>,
+    std::ffi::OsString,
+)> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, PathBuf, Prefix};
+
+    if path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty() {
+        return Err(TweakError::Safety(
+            "Profile import path must not be empty.".to_string(),
+        ));
+    }
+
+    let raw_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw_wide.contains(&0) {
+        return Err(TweakError::Safety(
+            "Profile import path must not contain NUL bytes.".to_string(),
+        ));
+    }
+    if has_unsafe_raw_prefix(&raw_wide) {
+        return Err(TweakError::Safety(format!(
+            "UNC and Win32 device paths are prohibited for profile import: {:?}",
+            path
+        )));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(TweakError::Safety(format!(
+            "Path traversal '..' is prohibited in profile import path: {:?}",
+            path
+        )));
+    }
+
+    let mut raw_components = path.components();
+    let resolved = match raw_components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => {
+                if !matches!(raw_components.next(), Some(Component::RootDir)) {
+                    return Err(TweakError::Safety(format!(
+                        "Drive-relative paths are prohibited for profile import: {:?}",
+                        path
+                    )));
+                }
+                path.to_path_buf()
+            }
+            Prefix::UNC(_, _)
+            | Prefix::Verbatim(_)
+            | Prefix::VerbatimUNC(_, _)
+            | Prefix::VerbatimDisk(_)
+            | Prefix::DeviceNS(_) => {
+                return Err(TweakError::Safety(format!(
+                    "UNC and Win32 device paths are prohibited for profile import: {:?}",
+                    path
+                )));
+            }
+        },
+        Some(Component::RootDir) => {
+            return Err(TweakError::Safety(format!(
+                "Profile import path must be relative or start with a local drive prefix (e.g. C:\\): {:?}",
+                path
+            )));
+        }
+        Some(_) => {
+            let cwd = std::env::current_dir().map_err(|e| {
+                TweakError::Profile(format!(
+                    "Failed to resolve current working directory for profile {:?}: {}",
+                    path, e
+                ))
+            })?;
+            cwd.join(path)
+        }
+        None => {
+            return Err(TweakError::Safety(
+                "Profile import path must not be empty.".to_string(),
+            ));
+        }
+    };
+
+    let resolved_wide: Vec<u16> = resolved.as_os_str().encode_wide().collect();
+    if resolved_wide.is_empty() || resolved_wide.contains(&0) {
+        return Err(TweakError::Safety(
+            "Resolved profile import path is empty or contains NUL bytes.".to_string(),
+        ));
+    }
+    if has_unsafe_raw_prefix(&resolved_wide) {
+        return Err(TweakError::Safety(format!(
+            "Resolved profile import path must be on a local drive (UNC and device paths are prohibited): {:?}",
+            path
+        )));
+    }
+
+    let mut components = resolved.components();
+    let drive_letter = match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) if drive.is_ascii_alphabetic() => {
+                (drive as char).to_ascii_uppercase()
+            }
+            _ => {
+                return Err(TweakError::Safety(format!(
+                    "Profile import path must start with a local drive prefix (e.g. C:\\): {:?}",
+                    path
+                )));
+            }
+        },
+        _ => {
+            return Err(TweakError::Safety(format!(
+                "Profile import path must start with a local drive prefix (e.g. C:\\): {:?}",
+                path
+            )));
+        }
+    };
+
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err(TweakError::Safety(format!(
+            "Profile import path must start with a local drive root (e.g. C:\\): {:?}",
+            path
+        )));
+    }
+
+    let mut normal_components: Vec<std::ffi::OsString> = Vec::new();
+    for comp in components {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                if seg.encode_wide().any(|u| u == b':' as u16) {
+                    return Err(TweakError::Safety(format!(
+                        "Alternate data streams or ':' characters are prohibited in profile import path: {:?}",
+                        path
+                    )));
+                }
+                if is_reserved_dos_device_name(seg) {
+                    return Err(TweakError::Safety(format!(
+                        "Reserved Windows device name is prohibited in profile import path: {:?}",
+                        path
+                    )));
+                }
+                normal_components.push(seg.to_os_string());
+            }
+            Component::ParentDir => {
+                return Err(TweakError::Safety(format!(
+                    "Path traversal '..' is prohibited in profile import path: {:?}",
+                    path
+                )));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(TweakError::Safety(format!(
+                    "Unexpected path prefix or root component in profile import path: {:?}",
+                    path
+                )));
+            }
+        }
+    }
+
+    let file_name = normal_components.pop().ok_or_else(|| {
+        TweakError::Safety(format!(
+            "Profile import path must include a target file name: {:?}",
+            path
+        ))
+    })?;
+    let volume_root = PathBuf::from(format!("{}:\\", drive_letter));
+
+    Ok((volume_root, normal_components, file_name))
+}
+
+fn parse_local_profile_volume_root(wide: &[u16]) -> Option<String> {
+    let end = wide.iter().position(|unit| *unit == 0)?;
+    let path = String::from_utf16(&wide[..end]).ok()?;
+    let guid = path.strip_prefix(r"\\?\Volume{")?.strip_suffix("}\\")?;
+    uuid::Uuid::parse_str(guid).ok()?;
+    Some(path)
+}
+
+fn same_volume_mapping(drive: &str, volume: &str) -> bool {
+    !drive.is_empty() && drive.eq_ignore_ascii_case(volume)
+}
+
+fn query_profile_dos_device(device: &str) -> Result<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+    let name: Vec<u16> = device.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut target = vec![0u16; 32768];
+    // QueryDosDeviceW returns the active mapping first, followed by any older mappings.
+    let count = unsafe { QueryDosDeviceW(PCWSTR::from_raw(name.as_ptr()), Some(&mut target)) };
+    let active = target
+        .get(..count as usize)
+        .filter(|_| count != 0)
+        .and_then(|wide| {
+            let end = wide.iter().position(|unit| *unit == 0)?;
+            String::from_utf16(&wide[..end]).ok()
+        });
+    active
+        .filter(|target| !target.is_empty())
+        .ok_or_else(|| TweakError::Safety(format!("Could not verify profile drive {device:?}")))
+}
+
+fn resolve_local_profile_volume_root(volume_root: &std::path::Path) -> Result<std::path::PathBuf> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+
+    let drive = volume_root
+        .to_str()
+        .and_then(|s| s.strip_suffix('\\'))
+        .ok_or_else(|| TweakError::Safety("Invalid profile drive".to_string()))?;
+    let drive_target = query_profile_dos_device(drive)?;
+    let mount: Vec<u16> = drive.encode_utf16().chain(['\\' as u16, 0]).collect();
+    let mut resolved = [0u16; 64];
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR::from_raw(mount.as_ptr()), &mut resolved) }
+        .map_err(|err| {
+        TweakError::Safety(format!(
+            "Profile import requires a local mounted volume for {volume_root:?}: {err}"
+        ))
+    })?;
+    let pinned = parse_local_profile_volume_root(&resolved).ok_or_else(|| {
+        TweakError::Safety("Invalid mounted volume returned for profile".to_string())
+    })?;
+    let device = pinned
+        .strip_prefix(r"\\?\")
+        .and_then(|s| s.strip_suffix('\\'))
+        .ok_or_else(|| TweakError::Safety("Invalid mounted volume target".to_string()))?;
+    let volume_target = query_profile_dos_device(device)?;
+    if !same_volume_mapping(&drive_target, &volume_target)
+        || !same_volume_mapping(&query_profile_dos_device(drive)?, &volume_target)
+    {
+        return Err(TweakError::Safety(
+            "Profile import requires a direct local volume mapping".to_string(),
+        ));
+    }
+    Ok(std::path::PathBuf::from(pinned))
+}
+
+fn open_verified_local_profile_file(path: &std::path::Path) -> Result<std::fs::File> {
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use windows::Wdk::Storage::FileSystem::{
+        FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_TYPE_DISK,
+    };
+
+    let (volume_root, dir_components, file_name) = validate_and_resolve_profile_import_path(path)?;
+    let volume_root = resolve_local_profile_volume_root(&volume_root)?;
+
+    // Open and pin the verified volume identity without following reparse points
+    // and without granting delete sharing.
+    let mut pinned_handles = Vec::with_capacity(dir_components.len() + 1);
+    let root_handle = crate::cleaner::open_verified_dir_handle(&volume_root)?;
+    pinned_handles.push(root_handle);
+
+    // Step through each intermediate ancestor directory relative to its pinned parent handle.
+    let mut current_path = volume_root;
+    for dir_comp in &dir_components {
+        current_path.push(dir_comp);
+        let parent_handle = pinned_handles
+            .last()
+            .ok_or_else(|| {
+                TweakError::Safety(format!("Failed to pin ancestor directory for {:?}", path))
+            })?
+            .0;
+
+        match crate::cleaner::open_verified_dir_handle_relative_status(
+            parent_handle,
+            dir_comp,
+            &current_path,
+        )? {
+            Ok(dir_handle) => pinned_handles.push(dir_handle),
+            Err(status)
+                if status.0 == crate::cleaner::STATUS_OBJECT_NAME_NOT_FOUND_RAW
+                    || status.0 == crate::cleaner::STATUS_OBJECT_PATH_NOT_FOUND_RAW =>
+            {
+                return Err(TweakError::Profile(format!(
+                    "Failed to read profile {:?}: ancestor directory {:?} not found (NTSTATUS(0x{:08X}))",
+                    path, current_path, status.0 as u32
+                )));
+            }
+            Err(status) => {
+                return Err(TweakError::Safety(format!(
+                    "Failed to open verified ancestor directory {:?}: NTSTATUS(0x{:08X})",
+                    current_path, status.0 as u32
+                )));
+            }
+        }
+    }
+
+    // Open the target leaf file relative to the pinned parent directory handle using
+    // FILE_OPEN_REPARSE_POINT so the kernel cannot follow a swapped leaf symlink.
+    let parent_handle = pinned_handles
+        .last()
+        .ok_or_else(|| {
+            TweakError::Safety(format!("Failed to pin parent directory for {:?}", path))
+        })?
+        .0;
+
+    let file_handle = match crate::cleaner::open_child_handle_relative(
+        parent_handle,
+        &file_name,
+        FILE_GENERIC_READ.0,
+        FILE_SHARE_READ,
+        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
+    )? {
+        Ok(h) => h,
+        Err(status) => {
+            return Err(TweakError::Profile(format!(
+                "Failed to read profile {:?}: NTSTATUS(0x{:08X})",
+                path, status.0 as u32
+            )));
+        }
+    };
+
+    // Verify on the opened kernel handle that it is a regular disk file and neither a
+    // reparse point nor a directory before reading any bytes.
+    let file_type = unsafe { GetFileType(file_handle.0) };
+    if file_type != FILE_TYPE_DISK {
+        return Err(TweakError::Safety(format!(
+            "Refusing to read profile from non-disk file handle: {:?}",
+            path
+        )));
+    }
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(file_handle.0, &mut info) }.map_err(|e| {
+        TweakError::Safety(format!(
+            "Failed to verify profile file handle for {:?}: {}",
+            path, e
+        ))
+    })?;
+
+    if (info.dwFileAttributes & crate::cleaner::FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
         return Err(TweakError::Safety(format!(
             "Refusing to read profile from reparse point or symlink: {:?}",
             path
         )));
     }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Err(TweakError::Safety(format!(
+            "Refusing to read directory as profile: {:?}",
+            path
+        )));
+    }
 
-    let file = std::fs::File::open(path)
-        .map_err(|e| TweakError::Profile(format!("Failed to read profile {:?}: {}", path, e)))?;
+    let raw_handle = file_handle.0 .0 as RawHandle;
+    std::mem::forget(file_handle);
+    Ok(unsafe { std::fs::File::from_raw_handle(raw_handle) })
+}
+
+pub fn import_profile_with_info(path: &std::path::Path) -> Result<ImportedProfileInfo> {
+    let file = open_verified_local_profile_file(path)?;
     let mut raw_bytes = Vec::new();
     file.take(MAX_PROFILE_BYTES + 1)
         .read_to_end(&mut raw_bytes)
@@ -747,4 +1142,111 @@ pub fn diff_profile(path: &std::path::Path) -> Result<crate::models::ProfileDiff
     report.expected_checksum = info.expected_checksum;
     report.calculated_checksum = Some(info.calculated_checksum);
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn test_profile_volume_uses_only_verified_local_identity() {
+        let canonical = r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\";
+        let wide = |text: &str| {
+            text.encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parse_local_profile_volume_root(&wide(canonical)).as_deref(),
+            Some(canonical)
+        );
+        assert!(parse_local_profile_volume_root(&wide(r"C:\")).is_none());
+        assert!(parse_local_profile_volume_root(&wide(r"\\?\Volume{invalid}\")).is_none());
+        assert!(parse_local_profile_volume_root(&wide(canonical.trim_end_matches('\\'))).is_none());
+        assert!(
+            parse_local_profile_volume_root(&canonical.encode_utf16().collect::<Vec<_>>())
+                .is_none()
+        );
+        assert!(same_volume_mapping("local-volume-1", "LOCAL-VOLUME-1"));
+        assert!(!same_volume_mapping(
+            "local-volume-1/alias",
+            "local-volume-1"
+        ));
+        assert!(!same_volume_mapping("", ""));
+    }
+
+    #[test]
+    fn test_validate_and_resolve_volume_root_profile_path() {
+        let (root, dirs, leaf) =
+            validate_and_resolve_profile_import_path(Path::new(r"C:\profile.json"))
+                .expect("File directly under volume root must be accepted");
+        assert_eq!(root, PathBuf::from(r"C:\"));
+        assert!(dirs.is_empty());
+        assert_eq!(leaf, OsString::from("profile.json"));
+    }
+
+    #[test]
+    fn test_validate_and_resolve_nested_local_profile_path() {
+        let (root, dirs, leaf) =
+            validate_and_resolve_profile_import_path(Path::new(r"d:\profiles\.\safe.json"))
+                .expect("Nested local path with '.' must be accepted");
+        assert_eq!(root, PathBuf::from(r"D:\"));
+        assert_eq!(dirs, vec![OsString::from("profiles")]);
+        assert_eq!(leaf, OsString::from("safe.json"));
+    }
+
+    #[test]
+    fn test_validate_and_resolve_rejects_unsafe_paths() {
+        let unsafe_cases = [
+            "",
+            "   ",
+            r"\\server\share\profile.json",
+            "//server/share/profile.json",
+            r"\\?\UNC\server\share\profile.json",
+            r"\\?\C:\profile.json",
+            r"\\.\COM1",
+            r"\\.\PhysicalDrive0",
+            "//./NUL",
+            r"\??\C:\profile.json",
+            r"C:\profiles\..\secret.json",
+            r"..\secret.json",
+            r"C:relative.json",
+            r"\root_relative.json",
+            r"C:\",
+            "CON",
+            "NUL",
+            "con.json",
+            r"C:\Temp\NUL",
+            r"C:\Temp\CON\profile.json",
+            "COM1",
+            "LPT9.json",
+            r"C:\Temp\profile.json:ads",
+        ];
+
+        for raw in unsafe_cases {
+            let res = validate_and_resolve_profile_import_path(Path::new(raw));
+            assert!(
+                matches!(res, Err(TweakError::Safety(_))),
+                "Path {:?} must be rejected with TweakError::Safety, got {:?}",
+                raw,
+                res
+            );
+        }
+
+        let nul_wide: Vec<u16> = "C:\\Temp\\prof"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .chain("ile.json".encode_utf16())
+            .collect();
+        let nul_path = PathBuf::from(OsString::from_wide(&nul_wide));
+        let res = validate_and_resolve_profile_import_path(&nul_path);
+        assert!(
+            matches!(res, Err(TweakError::Safety(_))),
+            "Path with interior NUL must be rejected with TweakError::Safety, got {:?}",
+            res
+        );
+    }
 }
