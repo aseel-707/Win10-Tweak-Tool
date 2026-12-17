@@ -173,12 +173,14 @@ where
 
     let mut results = Vec::with_capacity(keys.len());
     let mut has_failure = false;
+    let mut probe_cache = crate::probe::ProbeCache::new();
 
     for (idx, key) in keys.iter().enumerate() {
         let def = find_tweak(key)
             .ok_or_else(|| TweakError::Catalog(format!("Unknown tweak: {}", key)))?;
 
         journal.set_current_key(Some(key.clone()));
+        journal.reset_tweak_write_tracking();
 
         match applier(def, journal) {
             Ok(()) => {
@@ -200,8 +202,23 @@ where
                         verified: false,
                         block_cause: None,
                     });
+                } else if crate::probe::is_pure_registry_tweak(key)
+                    && journal.completed_only_verified_reg_writes()
+                {
+                    // Every registry write for this pure-registry tweak already completed
+                    // post-write read-back verification inside `reg_set_raw`.
+                    results.push(BatchResultItem {
+                        key: key.clone(),
+                        status: BatchItemStatus::Applied,
+                        success: true,
+                        message: "Applied and verified".into(),
+                        reversible: def.reversible,
+                        verified: true,
+                        block_cause: None,
+                    });
                 } else {
-                    let probe = crate::probe::probe_tweak(key);
+                    probe_cache.invalidate_for_tweak(key);
+                    let probe = crate::probe::probe_tweak_with_cache(key, &mut probe_cache);
                     match probe.status {
                         TweakLiveStatus::Active | TweakLiveStatus::ActionOnly => {
                             results.push(BatchResultItem {

@@ -9,14 +9,16 @@ use win_tweak_core::plan::{PlanItem, TweakPlan};
 
 use crate::a11y;
 use crate::bidi::LocalizedText;
+use crate::icons::{inline_icon, VectorIcon};
 use crate::layout;
 use crate::modal_shell::{ModalFocusController, ModalKind, ModalShell, ModalShellConfig};
 use crate::theme::{named_text_style, TEXT_STYLE_SUBTITLE, TEXT_STYLE_TITLE};
 use crate::widgets::{
     localized_button, localized_button_styled, localized_button_styled_fill, localized_checkbox,
     localized_checkbox_enabled, localized_colored_label, localized_inline_tab,
-    localized_label_styled, localized_labeled_text_edit_singleline, localized_strong,
-    localized_wrapped_heading_styled, localized_wrapped_label_styled,
+    localized_label_styled, localized_label_with_icon_styled,
+    localized_labeled_text_edit_singleline, localized_strong, localized_wrapped_heading_styled,
+    localized_wrapped_label, localized_wrapped_label_styled,
 };
 use crate::{raw_text, tr_text, tr_text_lazy, AppLang, ThemePalette};
 
@@ -115,16 +117,55 @@ impl PlanReviewModalState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RepairTaskKind {
+    MicrosoftStore,
+    WindowsUpdate,
+    AudioAndNetwork,
+    PrintSpooler,
+    SystemFiles,
+}
+
+impl RepairTaskKind {
+    pub(crate) fn icon(&self) -> VectorIcon {
+        match self {
+            RepairTaskKind::MicrosoftStore => VectorIcon::Store,
+            RepairTaskKind::WindowsUpdate => VectorIcon::Refresh,
+            RepairTaskKind::AudioAndNetwork => VectorIcon::Globe,
+            RepairTaskKind::PrintSpooler => VectorIcon::Printer,
+            RepairTaskKind::SystemFiles => VectorIcon::Shield,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingConfirmAction {
+    RestoreAllDefaults,
+    RestoreSnapshotSelected {
+        path: std::path::PathBuf,
+        filename: String,
+        keys: Vec<String>,
+    },
+    RestoreSnapshotFull {
+        path: std::path::PathBuf,
+        filename: String,
+    },
+    UpgradeAllApps,
+    Repair(RepairTaskKind),
+}
+
 #[derive(Clone, Debug)]
-pub(crate) struct RestoreConfirmModalState {
+pub(crate) struct ActionConfirmModalState {
+    pub action: PendingConfirmAction,
     pub last_snapshot: Option<String>,
     pub daemon_running: bool,
+    pub winget_available: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum ActiveModal {
     PlanReview(Box<PlanReviewModalState>),
-    RestoreConfirm(RestoreConfirmModalState),
+    ActionConfirm(ActionConfirmModalState),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,7 +176,7 @@ pub(crate) enum ModalAction {
         keys: Vec<String>,
         create_restore_point: bool,
     },
-    ConfirmRestore,
+    ConfirmAction(PendingConfirmAction),
 }
 
 fn panel_card_frame(ui: &egui::Ui, palette: ThemePalette) -> egui::Frame {
@@ -298,22 +339,34 @@ pub(crate) fn render_pending_restart_banner(
                     let rtl = lang.is_rtl();
                     let avail_w = ui.available_width();
                     let is_narrow = avail_w < 540.0;
-                    let heading = match lang {
-                        AppLang::Arabic => format!(
-                            "🔄 إعادة التشغيل مطلوبة: {} تعديل(ات) مطبّقة تحتاج إلى إعادة تشغيل ويندوز لتفعيلها بالكامل.",
-                            count
-                        ),
-                        AppLang::English => format!(
-                            "🔄 Restart Required: {} applied tweak(s) require a Windows reboot to take full effect.",
-                            count
-                        ),
-                    };
+                    let heading = tr_text_lazy(
+                        lang,
+                        || {
+                            format!(
+                                "إعادة التشغيل مطلوبة: {} تعديل(ات) مطبّقة تحتاج إلى إعادة تشغيل ويندوز لتفعيلها بالكامل.",
+                                count
+                            )
+                        },
+                        || {
+                            format!(
+                                "Restart Required: {} applied tweak(s) require a Windows reboot to take full effect.",
+                                count
+                            )
+                        },
+                    );
                     let dismiss_label = tr_text(lang, "تجاهل", "Dismiss");
 
                     if is_narrow {
-                        localized_wrapped_label_styled(ui, &heading, |rt| {
-                            rt.strong().color(palette.warning_fg)
-                        });
+                        localized_label_with_icon_styled(
+                            ui,
+                            VectorIcon::Refresh,
+                            rtl,
+                            14.0,
+                            palette.warning_fg,
+                            &heading,
+                            true,
+                            |rt| rt.strong().color(palette.warning_fg),
+                        );
                         ui.add_space(4.0);
                         layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             if localized_button(ui, &dismiss_label).clicked() {
@@ -325,9 +378,16 @@ pub(crate) fn render_pending_restart_banner(
                         layout::horizontal_dir(ui, rtl, |ui| {
                             ui.scope(|ui| {
                                 ui.set_max_width(heading_max_w);
-                                localized_wrapped_label_styled(ui, &heading, |rt| {
-                                    rt.strong().color(palette.warning_fg)
-                                });
+                                localized_label_with_icon_styled(
+                                    ui,
+                                    VectorIcon::Refresh,
+                                    rtl,
+                                    14.0,
+                                    palette.warning_fg,
+                                    &heading,
+                                    true,
+                                    |rt| rt.strong().color(palette.warning_fg),
+                                );
                             });
 
                             layout::trailing_controls_row(ui, rtl, |ui| {
@@ -386,7 +446,7 @@ pub(crate) fn render_active_modal(
             is_admin,
             is_busy,
         ),
-        ActiveModal::RestoreConfirm(state) => render_restore_confirm_window(
+        ActiveModal::ActionConfirm(state) => render_action_confirm_window(
             ctx,
             state,
             focus_controller,
@@ -782,14 +842,21 @@ fn render_plan_review_window(
 
                     if !is_admin {
                         ui.add_space(4.0);
-                        let admin_note = raw_text(
+                        let admin_note = tr_text(
                             lang,
-                            "⚠️ صلاحيات المسؤول مطلوبة للتطبيق. يمكنك معاينة الخطة والفروقات فقط.",
-                            "⚠️ Administrator privileges are required to apply changes. Read-only preview mode.",
+                            "صلاحيات المسؤول مطلوبة للتطبيق. يمكنك معاينة الخطة والفروقات فقط.",
+                            "Administrator privileges are required to apply changes. Read-only preview mode.",
                         );
-                        localized_wrapped_label_styled(ui, admin_note, |rt| {
-                            rt.color(palette.warning_fg)
-                        });
+                        localized_label_with_icon_styled(
+                            ui,
+                            VectorIcon::Warning,
+                            rtl,
+                            13.0,
+                            palette.warning_fg,
+                            &admin_note,
+                            true,
+                            |rt| rt.color(palette.warning_fg),
+                        );
                     }
                 });
         },
@@ -812,20 +879,35 @@ fn render_plan_warning_banner(
     let has_errors = !plan.success || unsupported > 0 || !plan.errors.is_empty();
     let has_warnings = has_errors || irreversible > 0 || sensitive > 0;
 
+    let is_rtl = lang == AppLang::Arabic;
     if !has_warnings {
         if restart > 0 {
             sub_card_frame(palette).show(ui, |ui| {
-                let info = match lang {
-                    AppLang::Arabic => format!(
-                        "ℹ️ الخطة جاهزة للتطبيق. {} تعديل(ات) تتطلب إعادة تشغيل ويندوز.",
-                        restart
-                    ),
-                    AppLang::English => format!(
-                        "ℹ️ Plan ready to apply. {} tweak(s) require a Windows restart.",
-                        restart
-                    ),
-                };
-                localized_wrapped_label_styled(ui, &info, |rt| rt.color(palette.info_fg));
+                let info = tr_text_lazy(
+                    lang,
+                    || {
+                        format!(
+                            "الخطة جاهزة للتطبيق. {} تعديل(ات) تتطلب إعادة تشغيل ويندوز.",
+                            restart
+                        )
+                    },
+                    || {
+                        format!(
+                            "Plan ready to apply. {} tweak(s) require a Windows restart.",
+                            restart
+                        )
+                    },
+                );
+                localized_label_with_icon_styled(
+                    ui,
+                    VectorIcon::Info,
+                    is_rtl,
+                    14.0,
+                    palette.info_fg,
+                    &info,
+                    true,
+                    |rt| rt.color(palette.info_fg),
+                );
             });
         }
         return;
@@ -846,33 +928,43 @@ fn render_plan_warning_banner(
     };
 
     let banner_msg = if has_errors {
-        match lang {
-            AppLang::Arabic => format!(
-                "⚠️ تحذير: تم رصد {} خيار غير مدعوم أو متعارض ({} غير قابل للتراجع، {} حساس، {} يتطلب إعادة تشغيل).",
-                unsupported.max(plan.errors.len()),
-                irreversible,
-                sensitive,
-                restart
-            ),
-            AppLang::English => format!(
-                "⚠️ Warning: {} unsupported or conflicting option(s) detected ({} irreversible, {} sensitive, {} require restart).",
-                unsupported.max(plan.errors.len()),
-                irreversible,
-                sensitive,
-                restart
-            ),
-        }
+        tr_text_lazy(
+            lang,
+            || {
+                format!(
+                    "تحذير: تم رصد {} خيار غير مدعوم أو متعارض ({} غير قابل للتراجع، {} حساس، {} يتطلب إعادة تشغيل).",
+                    unsupported.max(plan.errors.len()),
+                    irreversible,
+                    sensitive,
+                    restart
+                )
+            },
+            || {
+                format!(
+                    "Warning: {} unsupported or conflicting option(s) detected ({} irreversible, {} sensitive, {} require restart).",
+                    unsupported.max(plan.errors.len()),
+                    irreversible,
+                    sensitive,
+                    restart
+                )
+            },
+        )
     } else {
-        match lang {
-            AppLang::Arabic => format!(
-                "⚠️ تم تحديد {} تعديل(ات) غير قابلة للتراجع و {} تعديل(ات) حساسة. {} تعديل(ات) تتطلب إعادة تشغيل ويندوز.",
-                irreversible, sensitive, restart
-            ),
-            AppLang::English => format!(
-                "⚠️ {} irreversible tweak(s) and {} sensitive tweak(s) selected. {} tweak(s) require a Windows restart.",
-                irreversible, sensitive, restart
-            ),
-        }
+        tr_text_lazy(
+            lang,
+            || {
+                format!(
+                    "تم تحديد {} تعديل(ات) غير قابلة للتراجع و {} تعديل(ات) حساسة. {} تعديل(ات) تتطلب إعادة تشغيل ويندوز.",
+                    irreversible, sensitive, restart
+                )
+            },
+            || {
+                format!(
+                    "{} irreversible tweak(s) and {} sensitive tweak(s) selected. {} tweak(s) require a Windows restart.",
+                    irreversible, sensitive, restart
+                )
+            },
+        )
     };
 
     egui::Frame::none()
@@ -881,7 +973,16 @@ fn render_plan_warning_banner(
         .rounding(egui::Rounding::same(8.0))
         .inner_margin(egui::Margin::symmetric(12.0, 9.0))
         .show(ui, |ui| {
-            localized_wrapped_label_styled(ui, &banner_msg, |rt| rt.strong().color(text_color));
+            localized_label_with_icon_styled(
+                ui,
+                VectorIcon::Warning,
+                is_rtl,
+                14.0,
+                text_color,
+                &banner_msg,
+                true,
+                |rt| rt.strong().color(text_color),
+            );
         });
 }
 
@@ -899,12 +1000,17 @@ fn render_advisories_tab(
         .show(ui, |ui| {
             if !plan.errors.is_empty() {
                 panel_card_frame(ui, palette).show(ui, |ui| {
-                    let err_hdr = tr_text(
-                        lang,
-                        "❌ أخطاء التحقق من الخطة",
-                        "❌ Plan Validation Errors",
+                    let err_hdr = tr_text(lang, "أخطاء التحقق من الخطة", "Plan Validation Errors");
+                    localized_label_with_icon_styled(
+                        ui,
+                        VectorIcon::Error,
+                        lang == AppLang::Arabic,
+                        14.0,
+                        palette.danger_fg,
+                        &err_hdr,
+                        false,
+                        |rt| rt.strong().color(palette.danger_fg),
                     );
-                    localized_colored_label(ui, palette.danger_fg, &err_hdr);
                     ui.add_space(4.0);
                     for err in &plan.errors {
                         let line = localize_plan_notice_raw(lang, err, None);
@@ -963,22 +1069,27 @@ fn render_plan_item_card(ui: &mut egui::Ui, item: &PlanItem, lang: AppLang, pale
             }
 
             if !item.supported {
-                let b = tr_text(lang, "⛔ غير مدعوم", "⛔ Unsupported");
+                inline_icon(ui, VectorIcon::Error, 12.0, palette.danger_fg);
+                let b = tr_text(lang, "غير مدعوم", "Unsupported");
                 localized_colored_label(ui, palette.danger_fg, &b);
             }
             if !item.reversible {
-                let b = tr_text(lang, "⚠️ غير قابل للتراجع", "⚠️ Irreversible");
+                inline_icon(ui, VectorIcon::Warning, 12.0, palette.warning_fg);
+                let b = tr_text(lang, "غير قابل للتراجع", "Irreversible");
                 localized_colored_label(ui, palette.warning_fg, &b);
             } else {
-                let b = tr_text(lang, "↩️ قابل للاسترجاع", "↩️ Reversible");
+                inline_icon(ui, VectorIcon::Rollback, 12.0, palette.success_fg);
+                let b = tr_text(lang, "قابل للاسترجاع", "Reversible");
                 localized_colored_label(ui, palette.success_fg, &b);
             }
             if item.sensitive {
-                let b = tr_text(lang, "🔒 حساس", "🔒 Sensitive");
+                inline_icon(ui, VectorIcon::Lock, 12.0, palette.warning_fg);
+                let b = tr_text(lang, "حساس", "Sensitive");
                 localized_colored_label(ui, palette.warning_fg, &b);
             }
             if item.requires_restart {
-                let b = tr_text(lang, "🔄 يتطلب إعادة تشغيل", "🔄 Restart Required");
+                inline_icon(ui, VectorIcon::Refresh, 12.0, palette.info_fg);
+                let b = tr_text(lang, "يتطلب إعادة تشغيل", "Restart Required");
                 localized_colored_label(ui, palette.info_fg, &b);
             }
         });
@@ -1519,9 +1630,10 @@ fn render_diffs_tab(
     }
 }
 
-fn render_restore_confirm_window(
+#[allow(clippy::too_many_arguments)]
+fn render_action_confirm_window(
     ctx: &egui::Context,
-    state: &RestoreConfirmModalState,
+    state: &ActionConfirmModalState,
     focus_controller: &mut ModalFocusController,
     lang: AppLang,
     palette: ThemePalette,
@@ -1540,25 +1652,114 @@ fn render_restore_confirm_window(
     let is_compact_modal = modal_width < 520.0 || modal_max_height < 420.0;
     let pad_x = if is_compact_modal { 10.0 } else { 16.0 };
     let pad_y = if is_compact_modal { 8.0 } else { 12.0 };
-
-    let dialog_name = raw_text(
-        lang,
-        "تأكيد استرجاع الإعدادات الافتراضية",
-        "Confirm Restore Defaults Dialog",
-    );
-
     let rtl = lang.is_rtl();
+
+    let (_header_icon, dialog_name_ar, dialog_name_en, title_ar, title_en, warn_ar, warn_en) =
+        match &state.action {
+            PendingConfirmAction::RestoreAllDefaults => (
+                VectorIcon::Rollback,
+                "تأكيد استرجاع الإعدادات الافتراضية",
+                "Confirm Restore Defaults Dialog",
+                "تأكيد استرجاع الإعدادات الافتراضية (Rollback)",
+                "Confirm Restore Defaults (Rollback)",
+                "سيتم استرجاع جميع تعديلات السجل والخدمات المسجلة إلى قيمها الأصلية المحفوظة في اللقطات.",
+                "All recorded registry, service, and system tweaks will be reverted to their saved snapshot values.",
+            ),
+            PendingConfirmAction::RestoreSnapshotSelected { .. } => (
+                VectorIcon::Rollback,
+                "تأكيد استرجاع التعديلات المحددة",
+                "Confirm Restore Selected Tweaks Dialog",
+                "تأكيد استرجاع التعديلات المحددة",
+                "Confirm Restore Selected Tweaks",
+                "سيتم استرجاع التعديلات المحددة فقط من هذه اللقطة إلى قيمها الأصلية المسجلة.",
+                "Only the selected tweaks from this snapshot will be reverted to their original recorded values.",
+            ),
+            PendingConfirmAction::RestoreSnapshotFull { .. } => (
+                VectorIcon::Rollback,
+                "تأكيد استرجاع اللقطة بالكامل",
+                "Confirm Restore Full Snapshot Dialog",
+                "تأكيد استرجاع اللقطة بالكامل",
+                "Confirm Restore Full Snapshot",
+                "سيتم استرجاع جميع التعديلات المتبقية في هذه اللقطة إلى حالتها السابقة المحفوظة.",
+                "All pending tweaks recorded in this snapshot will be reverted to their saved original state.",
+            ),
+            PendingConfirmAction::UpgradeAllApps => (
+                VectorIcon::Refresh,
+                "تأكيد ترقية جميع التطبيقات المثبتة",
+                "Confirm Upgrade All Installed Apps Dialog",
+                "تأكيد ترقية جميع التطبيقات المثبتة",
+                "Confirm Upgrade All Installed Apps",
+                "سيتم تشغيل WinGet لترقية جميع التطبيقات المثبتة على النظام بصمت؛ قد تُغلق بعض البرامج المفتوحة أثناء التحديث.",
+                "WinGet will silently upgrade all installed applications on this system; open applications may close or restart during updates.",
+            ),
+            PendingConfirmAction::Repair(kind) => match kind {
+                RepairTaskKind::MicrosoftStore => (
+                    kind.icon(),
+                    "تأكيد إصلاح متجر مايكروسوفت",
+                    "Confirm Repair Microsoft Store Dialog",
+                    "تأكيد إصلاح متجر مايكروسوفت",
+                    "Confirm Repair Microsoft Store",
+                    "سيتم إعادة تسجيل حزم متجر مايكروسوفت ومسح ذاكرة التخزين المؤقت (wsreset).",
+                    "This will re-register Microsoft Store AppX packages and reset the Store cache (wsreset).",
+                ),
+                RepairTaskKind::WindowsUpdate => (
+                    kind.icon(),
+                    "تأكيد إصلاح تحديثات ويندوز",
+                    "Confirm Repair Windows Update Dialog",
+                    "تأكيد إصلاح تحديثات ويندوز",
+                    "Confirm Repair Windows Update",
+                    "سيتم إيقاف خدمات تحديث ويندوز مؤقتاً وتفريغ مجلد SoftwareDistribution ثم إعادة تشغيل الخدمات.",
+                    "Windows Update services will be stopped temporarily, the SoftwareDistribution cache cleared, and services restored.",
+                ),
+                RepairTaskKind::AudioAndNetwork => (
+                    kind.icon(),
+                    "تأكيد إصلاح الصوت والشبكة",
+                    "Confirm Repair Audio & Network Dialog",
+                    "تأكيد إصلاح الصوت والشبكة",
+                    "Confirm Repair Audio & Network",
+                    "سيتم إعادة تشغيل خدمات الصوت وإعادة ضبط Winsock ومكدس TCP/IP؛ قد ينقطع الاتصال بالإنترنت مؤقتاً.",
+                    "Audio services will be restarted and the Winsock & TCP/IP stack reset; active network connections may briefly drop.",
+                ),
+                RepairTaskKind::PrintSpooler => (
+                    kind.icon(),
+                    "تأكيد إصلاح قائمة انتظار الطباعة",
+                    "Confirm Repair Print Spooler Dialog",
+                    "تأكيد إصلاح قائمة انتظار الطباعة",
+                    "Confirm Repair Print Spooler",
+                    "سيتم إيقاف خدمة الطباعة ومسح مهام الطباعة العالقة ثم إعادة تشغيل الخدمة.",
+                    "The Print Spooler service will be stopped, stuck print queue jobs purged, and the service restarted.",
+                ),
+                RepairTaskKind::SystemFiles => (
+                    kind.icon(),
+                    "تأكيد فحص وإصلاح ملفات النظام",
+                    "Confirm Repair System Files Dialog",
+                    "تأكيد فحص وإصلاح ملفات النظام (SFC & DISM)",
+                    "Confirm Repair System Files (SFC & DISM)",
+                    "سيتم تشغيل فحص ملفات النظام SFC وفحص صورة النظام DISM؛ قد تستغرق العملية عدة دقائق.",
+                    "System File Checker (SFC) and DISM image health restore will run; this operation may take several minutes.",
+                ),
+            },
+        };
+
+    let dialog_name = raw_text(lang, dialog_name_ar, dialog_name_en);
+    let is_rollback = matches!(
+        state.action,
+        PendingConfirmAction::RestoreAllDefaults
+            | PendingConfirmAction::RestoreSnapshotSelected { .. }
+            | PendingConfirmAction::RestoreSnapshotFull { .. }
+    );
+    let requires_winget = matches!(state.action, PendingConfirmAction::UpgradeAllApps);
 
     let shell_resp = ModalShell::show(
         ctx,
         focus_controller,
         ModalShellConfig {
-            kind: ModalKind::RestoreConfirm,
-            window_id: egui::Id::new("restore_confirm_modal_window"),
-            window_name: "restore_confirm_modal",
+            kind: ModalKind::ActionConfirm,
+            window_id: egui::Id::new("action_confirm_modal_window"),
+            window_name: "action_confirm_modal",
             backdrop_id: egui::Id::new("review_modal_backdrop"),
-            a11y_id_salt: "a11y_restore_confirm_dialog",
-            header_id_salt: "restore_confirm_modal_header",
+            a11y_id_salt: "a11y_action_confirm_dialog",
+            header_id_salt: "action_confirm_modal_header",
             dialog_name: dialog_name.to_owned(),
             close_label: ModalShellConfig::default_close_label(lang),
             backdrop_color: palette.modal_backdrop,
@@ -1578,14 +1779,9 @@ fn render_restore_confirm_window(
         },
         |ui| {
             let title_size = if is_compact_modal { 14.5 } else { 16.5 };
-            let title = raw_text(
-                lang,
-                "⏮️ تأكيد استرجاع الإعدادات الافتراضية (Rollback)",
-                "⏮️ Confirm Restore Defaults (Rollback)",
-            );
-
+            let title = tr_text(lang, title_ar, title_en);
             ui.set_max_width((modal_width - pad_x * 2.0 - 44.0).max(1.0));
-            localized_wrapped_heading_styled(ui, title, 2, |rt| {
+            localized_wrapped_heading_styled(ui, title.logical(), 2, |rt| {
                 rt.strong()
                     .text_style(named_text_style(TEXT_STYLE_SUBTITLE))
                     .size(title_size)
@@ -1595,8 +1791,17 @@ fn render_restore_confirm_window(
             ui.separator();
 
             // Scrollable Body so footer actions always stay inside viewport bounds
-            let footer_reserved = if is_admin { 64.0 } else { 96.0 };
-            let header_footer_reserved = if is_admin { 132.0 } else { 164.0 };
+            let footer_reserved = if is_admin && (!requires_winget || state.winget_available) {
+                64.0
+            } else {
+                96.0
+            };
+            let header_footer_reserved = if is_admin && (!requires_winget || state.winget_available)
+            {
+                132.0
+            } else {
+                164.0
+            };
             let body_max_h = (ui.available_height() - footer_reserved - pad_y * 2.0 - 16.0)
                 .min(modal_max_height - header_footer_reserved - pad_y * 2.0)
                 .max(60.0);
@@ -1604,7 +1809,7 @@ fn render_restore_confirm_window(
                 .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
-                        .id_salt("restore_confirm_body_scroll")
+                        .id_salt("action_confirm_body_scroll")
                         .max_height(body_max_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
@@ -1614,64 +1819,239 @@ fn render_restore_confirm_window(
                                 .rounding(egui::Rounding::same(8.0))
                                 .inner_margin(egui::Margin::symmetric(12.0, 9.0))
                                 .show(ui, |ui| {
-                                    let warn = raw_text(
-                                        lang,
-                                        "⚠️ سيتم استرجاع جميع تعديلات السجل والخدمات المسجلة إلى قيمها الأصلية المحفوظة في اللقطات.",
-                                        "⚠️ All recorded registry, service, and system tweaks will be reverted to their saved snapshot values.",
+                                    let warn = tr_text(lang, warn_ar, warn_en);
+                                    localized_label_with_icon_styled(
+                                        ui,
+                                        VectorIcon::Warning,
+                                        rtl,
+                                        14.0,
+                                        palette.warning_fg,
+                                        &warn,
+                                        true,
+                                        |rt| rt.strong().color(palette.warning_fg),
                                     );
-                                    localized_wrapped_label_styled(ui, warn, |rt| {
-                                        rt.strong().color(palette.warning_fg)
-                                    });
                                 });
 
                             ui.add_space(10.0);
 
                             panel_card_frame(ui, palette).show(ui, |ui| {
-                                let snap_hdr = tr_text(
-                                    lang,
-                                    "📁 مسار آخر لقطة استرجاع:",
-                                    "📁 Last Saved Snapshot Path:",
-                                );
-                                localized_strong(ui, &snap_hdr);
-                                ui.add_space(4.0);
+                                match &state.action {
+                                    PendingConfirmAction::RestoreAllDefaults => {
+                                        let snap_hdr = tr_text(
+                                            lang,
+                                            "مسار آخر لقطة استرجاع:",
+                                            "Last Saved Snapshot Path:",
+                                        );
+                                        localized_label_with_icon_styled(
+                                            ui,
+                                            VectorIcon::Folder,
+                                            rtl,
+                                            14.0,
+                                            palette.info_fg,
+                                            &snap_hdr,
+                                            false,
+                                            |rt| rt.strong(),
+                                        );
+                                        ui.add_space(4.0);
 
-                                if let Some(path) = state.last_snapshot.as_deref() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(path)
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(palette.info_fg),
-                                        )
-                                        .wrap(),
-                                    );
-                                } else {
-                                    let fallback = raw_text(
-                                        lang,
-                                        "لم تُحفظ لقطة جديدة في هذه الجلسة؛ سيستخدم الاسترجاع أحدث لقطة محفوظة في مجلد النسخ الاحتياطي.",
-                                        "No new snapshot saved in this session; rollback will use the latest recorded snapshot in your backup folder.",
-                                    );
-                                    localized_wrapped_label_styled(ui, fallback, |rt| {
-                                        rt.color(palette.text_muted)
-                                    });
+                                        if let Some(path) = state.last_snapshot.as_deref() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(path)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(palette.info_fg),
+                                                )
+                                                .wrap(),
+                                            );
+                                        } else {
+                                            let fallback = raw_text(
+                                                lang,
+                                                "لم تُحفظ لقطة جديدة في هذه الجلسة؛ سيستخدم الاسترجاع أحدث لقطة محفوظة في مجلد النسخ الاحتياطي.",
+                                                "No new snapshot saved in this session; rollback will use the latest recorded snapshot in your backup folder.",
+                                            );
+                                            localized_wrapped_label_styled(ui, fallback, |rt| {
+                                                rt.color(palette.text_muted)
+                                            });
+                                        }
+                                    }
+                                    PendingConfirmAction::RestoreSnapshotSelected {
+                                        filename,
+                                        keys,
+                                        ..
+                                    } => {
+                                        let scope_hdr = tr_text(
+                                            lang,
+                                            "نطاق الاسترجاع الانتقائي:",
+                                            "Selective Rollback Scope:",
+                                        );
+                                        localized_label_with_icon_styled(
+                                            ui,
+                                            VectorIcon::Folder,
+                                            rtl,
+                                            14.0,
+                                            palette.info_fg,
+                                            &scope_hdr,
+                                            false,
+                                            |rt| rt.strong(),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(filename)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(palette.info_fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(4.0);
+                                        let count_lbl = tr_text_lazy(
+                                            lang,
+                                            || {
+                                                format!(
+                                                    "عدد التعديلات المحددة للاسترجاع: {}",
+                                                    keys.len()
+                                                )
+                                            },
+                                            || format!("Selected tweaks to revert: {}", keys.len()),
+                                        );
+                                        localized_wrapped_label(ui, &count_lbl);
+                                        ui.add_space(4.0);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("confirm_selected_keys_scroll")
+                                            .max_height(84.0)
+                                            .show(ui, |ui| {
+                                                let joined = keys.join(", ");
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(joined)
+                                                            .monospace()
+                                                            .size(11.5)
+                                                            .color(palette.text_muted),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                    }
+                                    PendingConfirmAction::RestoreSnapshotFull {
+                                        filename, ..
+                                    } => {
+                                        let scope_hdr = tr_text(
+                                            lang,
+                                            "اللقطة المستهدفة للاسترجاع الكامل:",
+                                            "Target Snapshot for Full Rollback:",
+                                        );
+                                        localized_label_with_icon_styled(
+                                            ui,
+                                            VectorIcon::Folder,
+                                            rtl,
+                                            14.0,
+                                            palette.info_fg,
+                                            &scope_hdr,
+                                            false,
+                                            |rt| rt.strong(),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(filename)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(palette.info_fg),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    PendingConfirmAction::UpgradeAllApps => {
+                                        let scope_hdr = tr_text(
+                                            lang,
+                                            "النطاق المتأثر:",
+                                            "Affected Scope:",
+                                        );
+                                        localized_strong(ui, &scope_hdr);
+                                        ui.add_space(4.0);
+                                        let scope_desc = raw_text(
+                                            lang,
+                                            "سيتم تنفيذ أمر WinGet لترقية كافة الحزم والتطبيقات المثبتة التي يتوفر لها إصدار أحدث.",
+                                            "Executes WinGet upgrade across all installed packages that have newer official versions available.",
+                                        );
+                                        localized_wrapped_label_styled(ui, scope_desc, |rt| {
+                                            rt.color(palette.text_muted)
+                                        });
+                                    }
+                                    PendingConfirmAction::Repair(kind) => {
+                                        let scope_hdr = tr_text(
+                                            lang,
+                                            "المكونات والخدمات المتأثرة:",
+                                            "Affected Subsystems & Services:",
+                                        );
+                                        localized_strong(ui, &scope_hdr);
+                                        ui.add_space(4.0);
+                                        let (ar, en) = match kind {
+                                            RepairTaskKind::MicrosoftStore => (
+                                                "حزم AppX لمتجر مايكروسوفت وذاكرة التخزين المؤقت (wsreset.exe).",
+                                                "Microsoft Store AppX manifests and Store cache (wsreset.exe).",
+                                            ),
+                                            RepairTaskKind::WindowsUpdate => (
+                                                "خدمات wuauserv و bits و cryptsvc ومجلد SoftwareDistribution.",
+                                                "wuauserv, bits, and cryptsvc services and the SoftwareDistribution folder.",
+                                            ),
+                                            RepairTaskKind::AudioAndNetwork => (
+                                                "خدمات Audiosrv و AudioEndpointBuilder وإعدادات Winsock ومكدس TCP/IP.",
+                                                "Audiosrv and AudioEndpointBuilder services, Winsock catalog, and TCP/IP stack.",
+                                            ),
+                                            RepairTaskKind::PrintSpooler => (
+                                                "خدمة Print Spooler ومجلد ملفات انتظار الطباعة (PRINTERS).",
+                                                "Print Spooler service and queued print job files in the PRINTERS directory.",
+                                            ),
+                                            RepairTaskKind::SystemFiles => (
+                                                "ملفات نظام ويندوز المحمية وصورة النظام (sfc.exe و dism.exe من System32).",
+                                                "Protected Windows system files and OS image via trusted System32 sfc.exe and dism.exe.",
+                                            ),
+                                        };
+                                        let scope_desc = raw_text(lang, ar, en);
+                                        localized_wrapped_label_styled(ui, scope_desc, |rt| {
+                                            rt.color(palette.text_muted)
+                                        });
+                                    }
                                 }
 
-                                ui.add_space(10.0);
-
-                                let daemon_notice = if state.daemon_running {
-                                    raw_text(
-                                        lang,
-                                        "🛑 المحسّن التلقائي (Auto-Boost) يعمل حالياً في الخلفية وسيتم إيقافه تلقائياً قبل بدء الاسترجاع.",
-                                        "🛑 Background Auto-Boost is currently running and will be stopped automatically before rollback begins.",
-                                    )
-                                } else {
-                                    raw_text(
-                                        lang,
-                                        "ℹ️ سيتم التأكد من إيقاف المحسّن التلقائي (Auto-Boost) في الخلفية قبل بدء عملية الاسترجاع.",
-                                        "ℹ️ Background Auto-Boost will be stopped before rollback starts.",
-                                    )
-                                };
-                                localized_wrapped_label_styled(ui, daemon_notice, |rt| rt);
+                                if is_rollback {
+                                    ui.add_space(10.0);
+                                    let (daemon_icon, daemon_color, daemon_notice) =
+                                        if state.daemon_running {
+                                            (
+                                                VectorIcon::Stop,
+                                                palette.warning_fg,
+                                                tr_text(
+                                                    lang,
+                                                    "المحسّن التلقائي (Auto-Boost) يعمل حالياً في الخلفية وسيتم إيقافه تلقائياً قبل بدء الاسترجاع.",
+                                                    "Background Auto-Boost is currently running and will be stopped automatically before rollback begins.",
+                                                ),
+                                            )
+                                        } else {
+                                            (
+                                                VectorIcon::Info,
+                                                palette.info_fg,
+                                                tr_text(
+                                                    lang,
+                                                    "سيتم التأكد من إيقاف المحسّن التلقائي (Auto-Boost) في الخلفية قبل بدء عملية الاسترجاع.",
+                                                    "Background Auto-Boost will be stopped before rollback starts.",
+                                                ),
+                                            )
+                                        };
+                                    localized_label_with_icon_styled(
+                                        ui,
+                                        daemon_icon,
+                                        rtl,
+                                        13.0,
+                                        daemon_color,
+                                        &daemon_notice,
+                                        true,
+                                        |rt| rt,
+                                    );
+                                }
                             });
                         });
                 });
@@ -1679,14 +2059,27 @@ fn render_restore_confirm_window(
             ui.separator();
 
             // Footer
-            let can_restore = is_admin && !is_busy;
+            let can_confirm = is_admin && !is_busy && (!requires_winget || state.winget_available);
+            let confirm_label = match &state.action {
+                PendingConfirmAction::RestoreAllDefaults
+                | PendingConfirmAction::RestoreSnapshotSelected { .. }
+                | PendingConfirmAction::RestoreSnapshotFull { .. } => {
+                    tr_text(lang, "تأكيد والاسترجاع", "Confirm & Restore")
+                }
+                PendingConfirmAction::UpgradeAllApps => {
+                    tr_text(lang, "تأكيد وترقية الكل", "Confirm & Upgrade All")
+                }
+                PendingConfirmAction::Repair(_) => {
+                    tr_text(lang, "تأكيد وبدء الإصلاح", "Confirm & Run Repair")
+                }
+            };
+
             egui::Frame::none()
                 .fill(palette.modal_header_fill)
                 .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                 .show(ui, |ui| {
                     layout::trailing_controls_row(ui, rtl, |ui| {
-                        let confirm_label = tr_text(lang, "تأكيد والاسترجاع", "Confirm & Restore");
-                        let confirm_resp = if can_restore {
+                        let confirm_resp = if can_confirm {
                             localized_button_styled_fill(
                                 ui,
                                 &confirm_label,
@@ -1697,8 +2090,8 @@ fn render_restore_confirm_window(
                         } else {
                             localized_button_styled(ui, &confirm_label, false, |rt| rt.strong())
                         };
-                        if confirm_resp.clicked() && can_restore {
-                            action = ModalAction::ConfirmRestore;
+                        if confirm_resp.clicked() && can_confirm {
+                            action = ModalAction::ConfirmAction(state.action.clone());
                         }
 
                         let cancel_label = tr_text(lang, "إلغاء", "Cancel");
@@ -1709,19 +2102,42 @@ fn render_restore_confirm_window(
 
                     if !is_admin {
                         ui.add_space(4.0);
-                        let admin_note = raw_text(
+                        let admin_note = tr_text(
                             lang,
-                            "⚠️ صلاحيات المسؤول مطلوبة لاسترجاع الإعدادات.",
-                            "⚠️ Administrator privileges are required to restore settings.",
+                            "صلاحيات المسؤول مطلوبة لتنفيذ هذا الإجراء.",
+                            "Administrator privileges are required to perform this action.",
                         );
-                        localized_wrapped_label_styled(ui, admin_note, |rt| {
-                            rt.color(palette.warning_fg)
-                        });
+                        localized_label_with_icon_styled(
+                            ui,
+                            VectorIcon::Warning,
+                            rtl,
+                            13.0,
+                            palette.warning_fg,
+                            &admin_note,
+                            true,
+                            |rt| rt.color(palette.warning_fg),
+                        );
+                    } else if requires_winget && !state.winget_available {
+                        ui.add_space(4.0);
+                        let winget_note = tr_text(
+                            lang,
+                            "أداة WinGet مطلوبة لترقية التطبيقات.",
+                            "WinGet is required to upgrade installed applications.",
+                        );
+                        localized_label_with_icon_styled(
+                            ui,
+                            VectorIcon::Warning,
+                            rtl,
+                            13.0,
+                            palette.warning_fg,
+                            &winget_note,
+                            true,
+                            |rt| rt.color(palette.warning_fg),
+                        );
                     }
                 });
         },
     );
-
     if shell_resp.closed {
         ModalAction::Close
     } else {

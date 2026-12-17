@@ -3,7 +3,6 @@ use crate::journal::Journal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::{SocketAddr, TcpStream};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,8 +416,7 @@ pub fn parse_netsh_tcp_supplemental_output(text: &str) -> Option<String> {
 }
 
 fn run_netsh_checked(args: &[&str]) -> Result<()> {
-    let netsh = crate::get_system32_exe("netsh.exe")?;
-    let output = Command::new(netsh)
+    let output = crate::system32_command("netsh.exe")?
         .args(args)
         .output()
         .map_err(|e| TweakError::Network(format!("Failed to execute netsh {:?}: {}", args, e)))?;
@@ -603,7 +601,7 @@ pub fn query_tcp_global_settings() -> TcpGlobalSettings {
         is_english_ui_language(),
         move || {
             let netsh = netsh_global?;
-            let out = Command::new(netsh)
+            let out = crate::hidden_command(netsh)
                 .args(["int", "tcp", "show", "global"])
                 .output()
                 .ok()?;
@@ -613,7 +611,7 @@ pub fn query_tcp_global_settings() -> TcpGlobalSettings {
         },
         move || {
             let netsh = netsh_supp?;
-            let out = Command::new(netsh)
+            let out = crate::hidden_command(netsh)
                 .args(["int", "tcp", "show", "supplemental"])
                 .output()
                 .ok()?;
@@ -622,8 +620,8 @@ pub fn query_tcp_global_settings() -> TcpGlobalSettings {
                 .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
         },
         || {
-            let ps = crate::get_system32_exe("powershell.exe").ok()?;
-            let out = Command::new(ps)
+            let mut cmd = crate::system32_command("powershell.exe").ok()?;
+            let out = cmd
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -1161,55 +1159,204 @@ pub(crate) fn restore_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Resu
     apply_ipv4_dns_batch(&[target])
 }
 
+#[derive(Serialize)]
+struct DohRestorePayloadItem<'a> {
+    idx: usize,
+    server_address: &'a str,
+    exists: bool,
+    doh_template: &'a str,
+    auto_upgrade: bool,
+    allow_fallback_to_udp: bool,
+}
+
+#[derive(Default)]
+struct DohBatchOutput {
+    ok: std::collections::HashSet<usize>,
+    err: std::collections::HashMap<usize, String>,
+}
+
+const DOH_RESTORE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @($env:WTT_DOH_RESTORE_JSON | ConvertFrom-Json); foreach ($item in $items) { try { if ($item.exists) { Set-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -DohTemplate ([string]$item.doh_template) -AutoUpgrade ([bool]$item.auto_upgrade) -AllowFallbackToUdp ([bool]$item.allow_fallback_to_udp) -ErrorAction Stop | Out-Null } else { Remove-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -ErrorAction Stop | Out-Null } Write-Output \"OK:$($item.idx)\" } catch { $msg = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim(); Write-Output \"ERR:$($item.idx)|$msg\" } }";
+
+fn parse_doh_batch_output(stdout: &str) -> DohBatchOutput {
+    let mut parsed = DohBatchOutput::default();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(id_str) = trimmed.strip_prefix("OK:") {
+            if let Ok(idx) = id_str.trim().parse::<usize>() {
+                parsed.ok.insert(idx);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("ERR:") {
+            if let Some((id_str, msg)) = rest.split_once('|') {
+                if let Ok(idx) = id_str.trim().parse::<usize>() {
+                    parsed.err.insert(idx, msg.trim().to_string());
+                }
+            }
+        }
+    }
+    parsed
+}
+
+fn prepare_doh_restore_batch(
+    entries: &[crate::models::DohSnapshotEntry],
+) -> (Vec<Option<Result<()>>>, Vec<DohRestorePayloadItem<'_>>) {
+    let mut results: Vec<Option<Result<()>>> = (0..entries.len()).map(|_| None).collect();
+    let mut runnable = Vec::with_capacity(entries.len());
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if let Err(err) = validate_doh_entry(entry) {
+            results[idx] = Some(Err(err));
+            continue;
+        }
+        runnable.push(DohRestorePayloadItem {
+            idx,
+            server_address: &entry.server_address,
+            exists: entry.exists,
+            doh_template: &entry.doh_template,
+            auto_upgrade: entry.auto_upgrade,
+            allow_fallback_to_udp: entry.allow_fallback_to_udp,
+        });
+    }
+
+    (results, runnable)
+}
+
+fn resolve_doh_restore_results(
+    entries: &[crate::models::DohSnapshotEntry],
+    mut results: Vec<Option<Result<()>>>,
+    runnable: &[DohRestorePayloadItem<'_>],
+    parsed: &DohBatchOutput,
+    fallback_err: Option<&str>,
+) -> Vec<Result<()>> {
+    for item in runnable {
+        let idx = item.idx;
+        let server = &entries[idx].server_address;
+        if parsed.ok.contains(&idx) {
+            results[idx] = Some(Ok(()));
+        } else if let Some(msg) = parsed.err.get(&idx).filter(|m| !m.is_empty()) {
+            results[idx] = Some(Err(TweakError::Network(format!(
+                "Failed to restore DoH configuration for server {}: {}",
+                server, msg
+            ))));
+        } else if let Some(err) = fallback_err.filter(|e| !e.is_empty()) {
+            results[idx] = Some(Err(TweakError::Network(format!(
+                "Failed to restore DoH configuration for server {}: {}",
+                server, err
+            ))));
+        } else {
+            results[idx] = Some(Err(TweakError::Network(format!(
+                "Failed to restore DoH configuration for server {}",
+                server
+            ))));
+        }
+    }
+
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            r.unwrap_or_else(|| {
+                Err(TweakError::Network(format!(
+                    "Failed to restore DoH configuration for server {}",
+                    entries[idx].server_address
+                )))
+            })
+        })
+        .collect()
+}
+
+fn restore_doh_servers_with<F>(
+    entries: &[crate::models::DohSnapshotEntry],
+    run_ps_batch: F,
+) -> Vec<Result<()>>
+where
+    F: FnOnce(&str) -> std::result::Result<(bool, String, String), String>,
+{
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    let (results, runnable) = prepare_doh_restore_batch(entries);
+    if runnable.is_empty() {
+        return resolve_doh_restore_results(
+            entries,
+            results,
+            &runnable,
+            &DohBatchOutput::default(),
+            None,
+        );
+    }
+
+    let json_payload = match serde_json::to_string(&runnable) {
+        Ok(json) => json,
+        Err(e) => {
+            let msg = format!("Failed to serialize DoH restore batch: {}", e);
+            return resolve_doh_restore_results(
+                entries,
+                results,
+                &runnable,
+                &DohBatchOutput::default(),
+                Some(&msg),
+            );
+        }
+    };
+
+    match run_ps_batch(&json_payload) {
+        Ok((success, stdout, stderr)) => {
+            let parsed = parse_doh_batch_output(&stdout);
+            let fallback = if !success {
+                let err_trim = stderr.trim();
+                let out_trim = stdout.trim();
+                if !err_trim.is_empty() {
+                    Some(err_trim.to_string())
+                } else if !out_trim.is_empty() {
+                    Some(out_trim.to_string())
+                } else {
+                    Some("PowerShell exited with a non-zero status".to_string())
+                }
+            } else {
+                None
+            };
+            resolve_doh_restore_results(entries, results, &runnable, &parsed, fallback.as_deref())
+        }
+        Err(err) => resolve_doh_restore_results(
+            entries,
+            results,
+            &runnable,
+            &DohBatchOutput::default(),
+            Some(&err),
+        ),
+    }
+}
+
+/// Restores a batch of DNS over HTTPS (DoH) entries in a single hidden `powershell.exe`
+/// invocation, validating every entry beforehand and returning per-server results.
+pub fn restore_doh_servers(entries: &[crate::models::DohSnapshotEntry]) -> Vec<Result<()>> {
+    restore_doh_servers_with(entries, |json_payload| {
+        let mut cmd = crate::system32_command("powershell.exe").map_err(|e| e.to_string())?;
+        let output = cmd
+            .env("WTT_DOH_RESTORE_JSON", json_payload)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                DOH_RESTORE_PS_SCRIPT,
+            ])
+            .output()
+            .map_err(|e| format!("Failed to execute DoH restore: {}", e))?;
+        Ok((
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    })
+}
+
 /// Restores DNS over HTTPS (DoH) configuration for a given server address
 pub fn restore_doh_server(entry: &crate::models::DohSnapshotEntry) -> Result<()> {
-    validate_doh_entry(entry)?;
-
-    let ps_exe = crate::get_system32_exe("powershell.exe")?;
-    let mut cmd = Command::new(ps_exe);
-    cmd.env("WTT_DOH_ADDR", &entry.server_address);
-
-    if entry.exists {
-        let auto_up = if entry.auto_upgrade {
-            "$true"
-        } else {
-            "$false"
-        };
-        let fallback = if entry.allow_fallback_to_udp {
-            "$true"
-        } else {
-            "$false"
-        };
-        let script = format!(
-            "Set-DnsClientDohServerAddress -ServerAddress $env:WTT_DOH_ADDR -DohTemplate $env:WTT_DOH_TPL -AutoUpgrade {} -AllowFallbackToUdp {} -ErrorAction Stop",
-            auto_up, fallback
-        );
-        cmd.env("WTT_DOH_TPL", &entry.doh_template).args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &script,
-        ]);
-    } else {
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Remove-DnsClientDohServerAddress -ServerAddress $env:WTT_DOH_ADDR -ErrorAction Stop",
-        ]);
-    }
-
-    let status = cmd
-        .status()
-        .map_err(|e| TweakError::Network(format!("Failed to execute DoH restore: {}", e)))?;
-
-    if !status.success() {
-        return Err(TweakError::Network(format!(
-            "Failed to restore DoH configuration for server {}",
-            entry.server_address
-        )));
-    }
-    Ok(())
+    restore_doh_servers(std::slice::from_ref(entry))
+        .into_iter()
+        .next()
+        .unwrap_or(Ok(()))
 }
 
 #[cfg(test)]
@@ -1865,5 +2012,107 @@ mod dns_baseline_tests {
         assert_eq!(args_for_adapter("name=12"), 2);
         assert_eq!(args_for_adapter("name=19"), 1);
         assert_eq!(args_for_adapter("name=24"), 1);
+    }
+
+    #[test]
+    fn restore_doh_servers_batches_multiple_entries_in_one_call_with_error_isolation() {
+        let entries = vec![
+            crate::models::DohSnapshotEntry {
+                server_address: "1.1.1.1".to_string(),
+                exists: true,
+                doh_template: "https://cloudflare-dns.com/dns-query".to_string(),
+                auto_upgrade: true,
+                allow_fallback_to_udp: false,
+                owners: vec!["dns_cf".to_string()],
+            },
+            crate::models::DohSnapshotEntry {
+                server_address: "8.8.8.8".to_string(),
+                exists: true,
+                doh_template: "https://dns.google/dns-query".to_string(),
+                auto_upgrade: true,
+                allow_fallback_to_udp: true,
+                owners: vec!["dns_gg".to_string()],
+            },
+            crate::models::DohSnapshotEntry {
+                server_address: "9.9.9.9".to_string(),
+                exists: false,
+                doh_template: String::new(),
+                auto_upgrade: false,
+                allow_fallback_to_udp: false,
+                owners: vec!["dns_quad9".to_string()],
+            },
+        ];
+
+        let calls = AtomicUsize::new(0);
+        let results = restore_doh_servers_with(&entries, |payload| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let parsed: serde_json::Value = serde_json::from_str(payload).unwrap();
+            let arr = parsed.as_array().unwrap();
+            assert_eq!(arr.len(), 3);
+            assert_eq!(arr[0]["server_address"], "1.1.1.1");
+            assert_eq!(arr[0]["exists"], true);
+            assert_eq!(arr[1]["server_address"], "8.8.8.8");
+            assert_eq!(arr[2]["server_address"], "9.9.9.9");
+            assert_eq!(arr[2]["exists"], false);
+            Ok((
+                true,
+                "OK:0\nERR:1|Access denied for 8.8.8.8\nOK:2\n".to_string(),
+                String::new(),
+            ))
+        });
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(results.len(), 3);
+        assert!(results[0].is_ok());
+        assert!(results[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("Access denied for 8.8.8.8"));
+        assert!(results[2].is_ok());
+    }
+
+    #[test]
+    fn restore_doh_servers_rejects_invalid_entries_before_spawning() {
+        let invalid = crate::models::DohSnapshotEntry {
+            server_address: "1.1.1.1; calc.exe".to_string(),
+            exists: true,
+            doh_template: "https://cloudflare-dns.com/dns-query".to_string(),
+            auto_upgrade: true,
+            allow_fallback_to_udp: false,
+            owners: vec!["dns_cf".to_string()],
+        };
+        let valid = crate::models::DohSnapshotEntry {
+            server_address: "1.1.1.1".to_string(),
+            exists: false,
+            doh_template: String::new(),
+            auto_upgrade: false,
+            allow_fallback_to_udp: false,
+            owners: vec!["dns_cf".to_string()],
+        };
+
+        // All-invalid batch never spawns PowerShell
+        let zero_calls = AtomicUsize::new(0);
+        let res_invalid = restore_doh_servers_with(std::slice::from_ref(&invalid), |_| {
+            zero_calls.fetch_add(1, Ordering::SeqCst);
+            Ok((true, String::new(), String::new()))
+        });
+        assert_eq!(zero_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(res_invalid[0], Err(TweakError::Safety(_))));
+
+        // Mixed invalid + valid batch excludes invalid entry from JSON payload
+        let mixed_calls = AtomicUsize::new(0);
+        let res_mixed = restore_doh_servers_with(&[invalid, valid], |payload| {
+            mixed_calls.fetch_add(1, Ordering::SeqCst);
+            let parsed: serde_json::Value = serde_json::from_str(payload).unwrap();
+            let arr = parsed.as_array().unwrap();
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0]["idx"], 1);
+            assert_eq!(arr[0]["server_address"], "1.1.1.1");
+            Ok((true, "OK:1\n".to_string(), String::new()))
+        });
+        assert_eq!(mixed_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(res_mixed[0], Err(TweakError::Safety(_))));
+        assert!(res_mixed[1].is_ok());
     }
 }
