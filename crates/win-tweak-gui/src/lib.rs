@@ -18,7 +18,6 @@ use review_modal::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use sysinfo::System;
 use widgets::{
@@ -53,8 +52,9 @@ use win_tweak_core::{
     probe_all_tweaks, query_timer_resolution, restore_daemon_boosted_processes,
     run_daemon_single_cycle, set_startup_program_state, trim_all_background_working_sets,
     AntiCheatComplianceReport, ComplianceStatus, DaemonConfig, DaemonEvent, DaemonState,
-    DpcLatencyReport, HardwareProfile, LiveStateReport, PresetRecommendation, SnapshotSummary,
-    StartupProgram, TimerResolutionInfo, TweakLiveState, TweakLiveStatus, WriteBlockCause,
+    DaemonStopSignal, DpcLatencyReport, HardwareProfile, LiveStateReport, PresetRecommendation,
+    SnapshotSummary, StartupProgram, TimerResolutionInfo, TweakLiveState, TweakLiveStatus,
+    WriteBlockCause,
 };
 use win_tweak_core::{create_system_restore_point, RestorePointResult};
 
@@ -300,8 +300,89 @@ pub struct DaemonUiSnapshot {
     pub last_event_en: Option<String>,
 }
 
+fn apply_daemon_cycle_events(
+    snap: &mut DaemonUiSnapshot,
+    state: &DaemonState,
+    events: Vec<DaemonEvent>,
+) -> bool {
+    let mut should_repaint = false;
+
+    if state.active_boosted.is_empty() {
+        if !snap.active_games.is_empty() {
+            snap.active_games.clear();
+            should_repaint = true;
+        }
+    } else {
+        let mut games: Vec<String> = state
+            .active_boosted
+            .values()
+            .map(|p| format!("{} ({})", p.name, p.pid))
+            .collect();
+        games.sort();
+        if snap.active_games != games {
+            snap.active_games = games;
+            should_repaint = true;
+        }
+    }
+
+    let timer_locked = state.timer_lock.is_some();
+    if snap.timer_locked != timer_locked {
+        snap.timer_locked = timer_locked;
+        should_repaint = true;
+    }
+
+    for ev in events {
+        match ev {
+            DaemonEvent::GameDetectedAndBoosted { name, pid, .. } => {
+                snap.last_event_ar = Some(format!("تم تعزيز اللعبة: {} (PID {})", name, pid));
+                snap.last_event_en = Some(format!("Boosted game: {} (PID {})", name, pid));
+                should_repaint = true;
+            }
+            DaemonEvent::GameExited { name, pid } => {
+                snap.last_event_ar = Some(format!("انتهت اللعبة: {} (PID {})", name, pid));
+                snap.last_event_en = Some(format!("Game exited: {} (PID {})", name, pid));
+                should_repaint = true;
+            }
+            DaemonEvent::TimerResolutionLocked { period_ms } => {
+                snap.timer_locked = true;
+                snap.last_event_ar =
+                    Some(format!("تم تثبيت المؤقت على {:.2} مللي ثانية", period_ms));
+                snap.last_event_en = Some(format!("Timer locked at {:.2} ms", period_ms));
+                should_repaint = true;
+            }
+            DaemonEvent::TimerResolutionRestored => {
+                snap.timer_locked = false;
+                should_repaint = true;
+            }
+            DaemonEvent::WorkingSetsTrimmed { trimmed_count } => {
+                snap.total_trimmed += trimmed_count;
+                snap.last_event_ar = Some(format!("تم تحرير ذاكرة {} عملية خلفية", trimmed_count));
+                snap.last_event_en = Some(format!(
+                    "Trimmed RAM for {} background processes",
+                    trimmed_count
+                ));
+                should_repaint = true;
+            }
+            DaemonEvent::CycleCompleted { .. } => {
+                snap.cycles_completed += 1;
+            }
+            DaemonEvent::PriorityRestored { .. } => {}
+            DaemonEvent::PriorityRestoreFailed { name, reason, .. } => {
+                snap.last_event_ar = Some(format!("تعذر استعادة أولوية {}: {}", name, reason));
+                snap.last_event_en = Some(format!(
+                    "Failed to restore priority for {}: {}",
+                    name, reason
+                ));
+                should_repaint = true;
+            }
+        }
+    }
+
+    should_repaint
+}
+
 pub struct DaemonController {
-    stop_flag: Arc<AtomicBool>,
+    stop_signal: Arc<DaemonStopSignal>,
     thread: Option<std::thread::JoinHandle<()>>,
     snapshot: Arc<Mutex<DaemonUiSnapshot>>,
     pub config: DaemonConfig,
@@ -310,7 +391,7 @@ pub struct DaemonController {
 impl Default for DaemonController {
     fn default() -> Self {
         Self {
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::new(DaemonStopSignal::new()),
             thread: None,
             snapshot: Arc::new(Mutex::new(DaemonUiSnapshot::default())),
             config: DaemonConfig::default(),
@@ -339,7 +420,9 @@ impl DaemonController {
             let _ = old.join();
         }
 
-        self.stop_flag.store(false, Ordering::SeqCst);
+        // Allocate a fresh stop signal per start so any prior begin_stop() thread stays signaled
+        let stop_signal = Arc::new(DaemonStopSignal::new());
+        self.stop_signal = Arc::clone(&stop_signal);
         {
             let mut snap = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
             snap.running = true;
@@ -352,7 +435,6 @@ impl DaemonController {
                 Some("Auto-Boost daemon started and monitoring games...".to_string());
         }
 
-        let stop_flag = Arc::clone(&self.stop_flag);
         let snapshot = Arc::clone(&self.snapshot);
         let config = self.config.clone();
 
@@ -363,80 +445,12 @@ impl DaemonController {
                 let interval =
                     std::time::Duration::from_millis(config.poll_interval_ms.clamp(500, 10000));
 
-                while !stop_flag.load(Ordering::Relaxed) {
+                while !stop_signal.is_stopped() {
                     let events = run_daemon_single_cycle(&mut state, &config);
-                    let mut should_repaint = false;
-
-                    {
+                    let should_repaint = {
                         let mut snap = snapshot.lock().unwrap_or_else(|p| p.into_inner());
-                        let mut games: Vec<String> = state
-                            .active_boosted
-                            .values()
-                            .map(|p| format!("{} ({})", p.name, p.pid))
-                            .collect();
-                        games.sort();
-                        snap.active_games = games;
-                        snap.timer_locked = state.timer_lock.is_some();
-
-                        for ev in events {
-                            match ev {
-                                DaemonEvent::GameDetectedAndBoosted { name, pid, .. } => {
-                                    snap.last_event_ar =
-                                        Some(format!("تم تعزيز اللعبة: {} (PID {})", name, pid));
-                                    snap.last_event_en =
-                                        Some(format!("Boosted game: {} (PID {})", name, pid));
-                                    should_repaint = true;
-                                }
-                                DaemonEvent::GameExited { name, pid } => {
-                                    snap.last_event_ar =
-                                        Some(format!("انتهت اللعبة: {} (PID {})", name, pid));
-                                    snap.last_event_en =
-                                        Some(format!("Game exited: {} (PID {})", name, pid));
-                                    should_repaint = true;
-                                }
-                                DaemonEvent::TimerResolutionLocked { period_ms } => {
-                                    snap.timer_locked = true;
-                                    snap.last_event_ar = Some(format!(
-                                        "تم تثبيت المؤقت على {:.2} مللي ثانية",
-                                        period_ms
-                                    ));
-                                    snap.last_event_en =
-                                        Some(format!("Timer locked at {:.2} ms", period_ms));
-                                    should_repaint = true;
-                                }
-                                DaemonEvent::TimerResolutionRestored => {
-                                    snap.timer_locked = false;
-                                    should_repaint = true;
-                                }
-                                DaemonEvent::WorkingSetsTrimmed { trimmed_count } => {
-                                    snap.total_trimmed += trimmed_count;
-                                    snap.last_event_ar = Some(format!(
-                                        "تم تحرير ذاكرة {} عملية خلفية",
-                                        trimmed_count
-                                    ));
-                                    snap.last_event_en = Some(format!(
-                                        "Trimmed RAM for {} background processes",
-                                        trimmed_count
-                                    ));
-                                    should_repaint = true;
-                                }
-                                DaemonEvent::CycleCompleted { .. } => {
-                                    snap.cycles_completed += 1;
-                                    should_repaint = true;
-                                }
-                                DaemonEvent::PriorityRestored { .. } => {}
-                                DaemonEvent::PriorityRestoreFailed { name, reason, .. } => {
-                                    snap.last_event_ar =
-                                        Some(format!("تعذر استعادة أولوية {}: {}", name, reason));
-                                    snap.last_event_en = Some(format!(
-                                        "Failed to restore priority for {}: {}",
-                                        name, reason
-                                    ));
-                                    should_repaint = true;
-                                }
-                            }
-                        }
-                    }
+                        apply_daemon_cycle_events(&mut snap, &state, events)
+                    };
 
                     if should_repaint {
                         if let Some(ref c) = ctx {
@@ -444,11 +458,8 @@ impl DaemonController {
                         }
                     }
 
-                    let mut waited = std::time::Duration::ZERO;
-                    while waited < interval && !stop_flag.load(Ordering::Relaxed) {
-                        let step = std::time::Duration::from_millis(250).min(interval - waited);
-                        std::thread::sleep(step);
-                        waited += step;
+                    if stop_signal.wait_timeout(interval) {
+                        break;
                     }
                 }
 
@@ -481,12 +492,12 @@ impl DaemonController {
     }
 
     pub fn begin_stop(&mut self) -> Option<std::thread::JoinHandle<()>> {
-        self.stop_flag.store(true, Ordering::SeqCst);
+        self.stop_signal.request_stop();
         self.thread.take()
     }
 
     pub fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
+        self.stop_signal.request_stop();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -7509,6 +7520,99 @@ mod tests {
         assert!(!dropped_snap.running);
     }
 
+    #[test]
+    fn test_daemon_repaint_gating_and_prompt_stop() {
+        let mut snap = DaemonUiSnapshot::default();
+        let state = DaemonState::default();
+
+        // Idle CycleCompleted increments cycles_completed without requesting a repaint
+        let repaint = apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![DaemonEvent::CycleCompleted {
+                active_games_count: 0,
+            }],
+        );
+        assert!(!repaint);
+        assert_eq!(snap.cycles_completed, 1);
+
+        // State-changing events still request repaints
+        assert!(apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![
+                DaemonEvent::GameDetectedAndBoosted {
+                    pid: 4242,
+                    name: "cs2.exe".to_string(),
+                    original_priority: 32,
+                    new_priority: 128,
+                },
+                DaemonEvent::CycleCompleted {
+                    active_games_count: 1,
+                },
+            ],
+        ));
+        assert_eq!(snap.cycles_completed, 2);
+
+        assert!(apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![DaemonEvent::GameExited {
+                pid: 4242,
+                name: "cs2.exe".to_string(),
+            }],
+        ));
+        assert!(apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![DaemonEvent::TimerResolutionLocked { period_ms: 0.5 }],
+        ));
+        assert!(apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![DaemonEvent::TimerResolutionRestored],
+        ));
+        assert!(apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![DaemonEvent::WorkingSetsTrimmed { trimmed_count: 3 }],
+        ));
+        assert_eq!(snap.total_trimmed, 3);
+        assert!(apply_daemon_cycle_events(
+            &mut snap,
+            &state,
+            vec![DaemonEvent::PriorityRestoreFailed {
+                pid: 4242,
+                name: "cs2.exe".to_string(),
+                reason: "access denied".to_string(),
+            }],
+        ));
+
+        // Stopping a daemon configured with a long poll interval should wake promptly via Condvar
+        let mut ctrl = DaemonController::default();
+        ctrl.config.poll_interval_ms = 10_000;
+        ctrl.config.known_games = vec!["nonexistent_test_game_xyz.exe".to_string()];
+        ctrl.config.trim_working_sets = false;
+        ctrl.config.lock_timer_resolution = false;
+        ctrl.start(None).expect("daemon should start");
+
+        let wait_start = std::time::Instant::now();
+        while ctrl.snapshot().cycles_completed == 0
+            && wait_start.elapsed() < std::time::Duration::from_secs(2)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ctrl.snapshot().cycles_completed >= 1);
+
+        let stop_start = std::time::Instant::now();
+        ctrl.stop();
+        assert!(
+            stop_start.elapsed() < std::time::Duration::from_secs(1),
+            "DaemonController::stop should wake Condvar promptly"
+        );
+        assert!(!ctrl.is_running());
+    }
+
     fn load_windows_fonts(ctx: &egui::Context) {
         let mut fonts = egui::FontDefinitions::default();
         let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
@@ -8755,7 +8859,7 @@ mod tests {
 
     fn unique_test_session_path(label: &str) -> std::path::PathBuf {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::env::temp_dir()
             .join(format!(
                 "win_tweak_gui_session_{}_{}_{}",

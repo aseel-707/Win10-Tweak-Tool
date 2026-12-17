@@ -1095,8 +1095,8 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             }
             return 0;
         } else {
-            let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            if !win_tweak_core::install_ctrl_c_handler(stop_flag.clone()) {
+            let stop_signal = std::sync::Arc::new(win_tweak_core::DaemonStopSignal::new());
+            if !win_tweak_core::install_ctrl_c_signal_handler(stop_signal.clone()) {
                 let message = "Cannot install the console stop handler for the daemon.";
                 if args.json {
                     println!(
@@ -1134,7 +1134,7 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             }
 
             let json_mode = args.json;
-            win_tweak_core::run_auto_boost_daemon(config, stop_flag, move |ev| {
+            win_tweak_core::run_auto_boost_daemon_with_signal(config, stop_signal, move |ev| {
                 let skip = matches!(ev, win_tweak_core::DaemonEvent::CycleCompleted { .. });
                 if !skip {
                     if json_mode {
