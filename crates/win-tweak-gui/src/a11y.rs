@@ -96,13 +96,15 @@ pub(crate) fn dialog_region<R>(
     landmark_region(ui, id_salt, Role::Dialog, logical_name, add_contents)
 }
 
-/// Renders a tweak card inside a visual `egui::Frame::group` wrapped in a semantic
+/// Renders a tweak card inside an elevated themed card frame wrapped in a semantic
 /// AccessKit `Role::Group` node so screen readers expose the checkbox and its metadata
 /// badges as one cohesive unit (WCAG 1.3.1 / ARIA17).
 pub(crate) fn tweak_card_group<R>(
     ui: &mut egui::Ui,
     id_salt: impl Hash,
     group_name: impl Into<String>,
+    palette: &crate::theme::ThemePalette,
+    state: crate::theme::CardVisualState,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
     let id = ui.make_persistent_id(id_salt);
@@ -122,9 +124,8 @@ pub(crate) fn tweak_card_group<R>(
     }
 
     let frame_resp = ctx.with_accessibility_parent(id, || {
-        egui::Frame::group(ui.style())
-            .rounding(egui::Rounding::same(6.0))
-            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+        palette
+            .card_frame_for_state(ui.style(), state)
             .show(ui, add_contents)
     });
 
@@ -269,6 +270,7 @@ mod tests {
     #[test]
     fn test_a11y_helpers_skip_string_conversion_when_accesskit_disabled() {
         let ctx = egui::Context::default();
+        let palette = crate::theme::AppTheme::DarkObsidian.palette();
         let conversions = Cell::new(0usize);
         let mut status_state = StatusLiveState::default();
         let status_text = "Ready";
@@ -299,6 +301,8 @@ mod tests {
                                 text: "Card Group",
                                 converted: &conversions,
                             },
+                            &palette,
+                            crate::theme::CardVisualState::Idle,
                             |ui| {
                                 ui.label("inside");
                             },
@@ -352,6 +356,8 @@ mod tests {
                                 text: "Card Group",
                                 converted: &conversions,
                             },
+                            &palette,
+                            crate::theme::CardVisualState::Idle,
                             |ui| {
                                 ui.label("inside");
                             },
