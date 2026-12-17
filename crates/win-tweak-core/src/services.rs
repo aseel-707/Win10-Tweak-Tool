@@ -66,6 +66,22 @@ fn wait_for_state(
     }
 }
 
+pub(crate) fn validate_service_write_target(name: &str) -> Result<()> {
+    if !crate::is_valid_service_name(name) {
+        return Err(TweakError::Safety(format!(
+            "Invalid Windows service name: '{}'",
+            name
+        )));
+    }
+    if !crate::allowlist::is_allowed_service_name(name) {
+        return Err(TweakError::Safety(format!(
+            "Invalid or prohibited Windows service name: '{}'",
+            name
+        )));
+    }
+    Ok(())
+}
+
 /// Validates `name` and opens it with `access`. Returns (SCM, service) handles; keep both alive.
 fn open_service(name: &str, access: u32) -> Result<(ScHandle, ScHandle)> {
     if !crate::is_valid_service_name(name) {
@@ -131,6 +147,7 @@ impl ServiceManager {
         name: &str,
         startup_type: u32, // SERVICE_AUTO_START (2), SERVICE_DEMAND_START (3), SERVICE_DISABLED (4)
     ) -> Result<()> {
+        validate_service_write_target(name)?;
         if !matches!(startup_type, 2..=4) {
             return Err(TweakError::Safety(format!(
                 "Invalid service startup type {} for '{}' (expected 2=Auto, 3=Manual, or 4=Disabled)",
@@ -400,13 +417,42 @@ pub fn stop_service(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_win32_error_code, open_service};
+    use super::{is_win32_error_code, open_service, validate_service_write_target, ServiceManager};
+    use crate::allowlist::ALLOWED_SERVICE_NAMES;
     use crate::error::TweakError;
 
     #[test]
     fn test_open_service_rejects_invalid_name_before_scm() {
         for bad in ["", "a\\b", "a/b", "a\0b", "a\nb"] {
             assert!(matches!(open_service(bad, 0), Err(TweakError::Safety(_))));
+        }
+    }
+
+    #[test]
+    fn test_set_service_startup_rejects_non_allowlisted_services_before_scm() {
+        for blocked in [
+            "WinDefend",
+            "EventLog",
+            "LanmanServer",
+            "wuauserv",
+            "Spooler",
+        ] {
+            assert!(
+                matches!(
+                    ServiceManager::set_service_startup(blocked, 4),
+                    Err(TweakError::Safety(_))
+                ),
+                "Expected TweakError::Safety for non-allowlisted service '{blocked}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_service_write_target_accepts_all_allowlisted_case_insensitively() {
+        for &svc in ALLOWED_SERVICE_NAMES {
+            assert!(validate_service_write_target(svc).is_ok());
+            assert!(validate_service_write_target(&svc.to_ascii_lowercase()).is_ok());
+            assert!(validate_service_write_target(&svc.to_ascii_uppercase()).is_ok());
         }
     }
 
