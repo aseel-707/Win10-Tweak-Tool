@@ -11950,8 +11950,19 @@ mod tests {
     }
 
     fn settle_idle_app_for_repaint_test(app: &mut TweakToolApp) {
+        // Disconnect startup init worker threads (`win-tweak-init-anticheat` and
+        // `win-tweak-init-live-state`) spawned by `TweakToolApp::default()` so their
+        // asynchronous completion cannot overwrite the synthetic idle state mid-test
+        // and trigger a `split_header_row` / `egui` `0ns` repaint.
+        let (worker_tx, worker_rx) = mpsc::channel();
+        app.worker_tx = worker_tx;
+        app.worker_rx = worker_rx;
+
         // Ensure no startup probes or spinners are active so we test repaint gating deterministically.
         app.is_busy = false;
+        app.daemon_stopping = false;
+        app.winget_probing = false;
+        app.startup_loading = false;
         app.anticheat_probing = false;
         app.anticheat_report = Some(AntiCheatComplianceReport {
             is_safe_to_play: true,
@@ -11965,6 +11976,8 @@ mod tests {
             disclaimer_ar: String::new(),
         });
         app.live_state_probing = false;
+        app.pending_live_state_probe = None;
+        app.live_states.clear();
         app.live_states.insert(
             "telemetry".to_string(),
             TweakLiveState {
@@ -11980,9 +11993,11 @@ mod tests {
             },
         );
         app.snapshots_loading = false;
+        app.pending_snapshots_load = None;
         app.snapshots = Some(Vec::new());
         app.active_modal = None;
         app.active_tab = ActiveTab::Security;
+        app.last_telemetry_refresh = std::time::Instant::now();
     }
 
     #[test]
