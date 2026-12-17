@@ -3,6 +3,7 @@
 
 pub mod a11y;
 pub mod bidi;
+pub mod layout;
 mod review_modal;
 pub mod theme;
 pub mod widgets;
@@ -91,6 +92,11 @@ impl AppLang {
             AppLang::Arabic => "ar",
             AppLang::English => "en",
         }
+    }
+
+    /// Returns `true` when this language uses right-to-left (RTL) layout.
+    pub fn is_rtl(self) -> bool {
+        matches!(self, AppLang::Arabic)
     }
 }
 
@@ -592,6 +598,7 @@ enum WorkerMessage {
         enable_auto_booster: bool,
         enable_auto_ram: bool,
         restore_point_notice: Option<(String, String)>,
+        restore_daemon_on_failure: Option<DaemonConfig>,
     },
     RestoreComplete {
         result: std::result::Result<usize, String>,
@@ -717,11 +724,21 @@ fn format_snapshot_timestamp(raw: Option<&str>) -> String {
     let Some(s) = raw else {
         return "--".to_string();
     };
+    if s.is_empty() {
+        return "--".to_string();
+    }
     let bytes = s.as_bytes();
-    if bytes.len() >= 16 && bytes[4] == b'-' && bytes[7] == b'-' && bytes[10] == b'T' {
+    let has_valid_iso_prefix = bytes.len() >= 16
+        && s.is_char_boundary(16)
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
+            .into_iter()
+            .all(|i| bytes[i].is_ascii_digit());
+    if has_valid_iso_prefix {
         format!("{} {} UTC", &s[0..10], &s[11..16])
-    } else if s.is_empty() {
-        "--".to_string()
     } else {
         s.to_string()
     }
@@ -972,8 +989,15 @@ fn format_cpu_banner(hw: &HardwareProfile) -> String {
 
 impl Default for TweakToolApp {
     fn default() -> Self {
+        Self::with_journal(Arc::new(Journal::default()))
+    }
+}
+
+impl TweakToolApp {
+    /// Creates a `TweakToolApp` backed by a caller-supplied `Journal`
+    /// (e.g., an isolated temporary snapshot directory for headless tests and benchmarks).
+    pub fn with_journal(journal: Arc<Journal>) -> Self {
         let is_admin = is_elevated();
-        let journal = Arc::new(Journal::default());
         let mut sys = System::new();
         sys.refresh_cpu_usage();
         sys.refresh_memory();
@@ -1154,6 +1178,16 @@ impl TweakToolApp {
         self.active_tab
     }
 
+    /// Returns the snapshot directory used by this app's restore journal.
+    pub fn journal_dir(&self) -> &std::path::Path {
+        self.journal.snapshot_dir()
+    }
+
+    /// Returns the loaded snapshot summaries for the Restore tab, if loaded.
+    pub fn loaded_snapshots(&self) -> Option<&[SnapshotSummary]> {
+        self.snapshots.as_deref()
+    }
+
     /// Sets the search query filter text.
     pub fn set_search_query(&mut self, query: impl Into<String>) {
         self.search_query = query.into();
@@ -1330,6 +1364,7 @@ impl TweakToolApp {
                     enable_auto_booster,
                     enable_auto_ram,
                     restore_point_notice,
+                    restore_daemon_on_failure,
                 } => {
                     self.is_busy = false;
                     self.daemon_stopping = false;
@@ -1414,17 +1449,21 @@ impl TweakToolApp {
                                 let verified = res.verified_count;
                                 let total = res.results.len();
                                 let blocked = res.blocked_count;
-                                self.set_status(
-                                    format!(
-                                        "تم التحقق من {} من {} تعديلات. تم حظر {} بواسطة سياسة النظام:\n{}",
-                                        verified, total, blocked, res.message
-                                    ),
-                                    format!(
-                                        "Verified {} of {} writes. {} blocked:\n{}",
-                                        verified, total, blocked, res.message
-                                    ),
-                                    true,
+                                let mut ar_msg = format!(
+                                    "تم التحقق من {} من {} تعديلات. تم حظر {} بواسطة سياسة النظام:\n{}",
+                                    verified, total, blocked, res.message
                                 );
+                                let mut en_msg = format!(
+                                    "Verified {} of {} writes. {} blocked:\n{}",
+                                    verified, total, blocked, res.message
+                                );
+                                self.restore_daemon_after_apply_failure(
+                                    ctx,
+                                    restore_daemon_on_failure,
+                                    &mut ar_msg,
+                                    &mut en_msg,
+                                );
+                                self.set_status(ar_msg, en_msg, true);
                             } else {
                                 self.show_batch_results_modal = true;
                                 let applied = res.applied_count();
@@ -1443,24 +1482,35 @@ impl TweakToolApp {
                                             .unwrap_or_else(|| (item.key.clone(), item.key.clone()))
                                     })
                                     .unwrap_or_else(|| ("تعديل".to_string(), "tweak".to_string()));
-                                self.set_status(
-                                    format!(
-                                        "توقف تطبيق الدفعة: تم تطبيق {}، فشل {} ({})، تم تخطي {}. راجع نافذة النتائج للتفاصيل.",
-                                        applied, failed, failed_ar, skipped
-                                    ),
-                                    format!(
-                                        "Batch execution halted: {} applied, {} failed ({}), {} skipped. See results modal for details.",
-                                        applied, failed, failed_en, skipped
-                                    ),
-                                    true,
+                                let mut ar_msg = format!(
+                                    "توقف تطبيق الدفعة: تم تطبيق {}، فشل {} ({})، تم تخطي {}. راجع نافذة النتائج للتفاصيل.",
+                                    applied, failed, failed_ar, skipped
                                 );
+                                let mut en_msg = format!(
+                                    "Batch execution halted: {} applied, {} failed ({}), {} skipped. See results modal for details.",
+                                    applied, failed, failed_en, skipped
+                                );
+                                self.restore_daemon_after_apply_failure(
+                                    ctx,
+                                    restore_daemon_on_failure,
+                                    &mut ar_msg,
+                                    &mut en_msg,
+                                );
+                                self.set_status(ar_msg, en_msg, true);
                             }
                             self.start_live_state_probe(ctx, false);
                         }
                         Err(e) => {
-                            let ar_msg =
+                            let mut ar_msg =
                                 error_ar.unwrap_or_else(|| format!("خطأ أثناء التطبيق:\n{}", e));
-                            self.set_status(ar_msg, format!("Error while applying:\n{}", e), true);
+                            let mut en_msg = format!("Error while applying:\n{}", e);
+                            self.restore_daemon_after_apply_failure(
+                                ctx,
+                                restore_daemon_on_failure,
+                                &mut ar_msg,
+                                &mut en_msg,
+                            );
+                            self.set_status(ar_msg, en_msg, true);
                         }
                     }
                 }
@@ -1622,12 +1672,14 @@ impl TweakToolApp {
                 }
                 WorkerMessage::DaemonStopped { timer } => {
                     self.daemon_stopping = false;
-                    self.timer_info = Some(timer);
-                    self.set_status(
-                        "تم إيقاف المحسّن التلقائي واستعادة أولوية العمليات والمؤقت.",
-                        "Auto-Boost daemon stopped and process/timer state restored.",
-                        false,
-                    );
+                    if !self.is_busy && !self.status_is_error {
+                        self.timer_info = Some(timer);
+                        self.set_status(
+                            "تم إيقاف المحسّن التلقائي واستعادة أولوية العمليات والمؤقت.",
+                            "Auto-Boost daemon stopped and process/timer state restored.",
+                            false,
+                        );
+                    }
                 }
                 WorkerMessage::StartupProgramsLoaded {
                     result,
@@ -2130,8 +2182,30 @@ impl TweakToolApp {
         }
     }
 
+    fn restore_daemon_after_apply_failure(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        prior_config: Option<DaemonConfig>,
+        ar_msg: &mut String,
+        en_msg: &mut String,
+    ) {
+        if let Some(config) = prior_config {
+            self.daemon.config = config;
+            if let Err(daemon_err) = self.daemon.start(ctx.cloned()) {
+                ar_msg.push_str(&format!(
+                    "\nتحذير: تعذّر إعادة تشغيل المحسّن التلقائي: {}",
+                    daemon_err
+                ));
+                en_msg.push_str(&format!(
+                    "\nWarning: failed to restart Auto-Boost daemon: {}",
+                    daemon_err
+                ));
+            }
+        }
+    }
+
     fn stop_daemon_async(&mut self, ctx: &egui::Context) {
-        if self.daemon_stopping {
+        if self.daemon_stopping || self.is_busy {
             return;
         }
         self.daemon_stopping = true;
@@ -2707,7 +2781,7 @@ impl TweakToolApp {
         ordered_keys: Vec<String>,
         create_restore_point: bool,
     ) {
-        if self.is_busy {
+        if self.is_busy || self.daemon_stopping {
             return;
         }
 
@@ -2723,11 +2797,12 @@ impl TweakToolApp {
             && self.daemon.is_running()
             && ((enable_auto_booster && !self.daemon.config.boost_priority)
                 || (enable_auto_ram && !self.daemon.config.trim_working_sets));
-        let old_daemon_handle = if needs_restart {
+        let (old_daemon_handle, restore_daemon_on_failure) = if needs_restart {
+            let prior_config = self.daemon.config.clone();
             self.daemon_stopping = true;
-            self.daemon.begin_stop()
+            (self.daemon.begin_stop(), Some(prior_config))
         } else {
-            None
+            (None, None)
         };
         let daemon_snap = Arc::clone(&self.daemon.snapshot);
 
@@ -2780,6 +2855,7 @@ impl TweakToolApp {
                                 enable_auto_booster,
                                 enable_auto_ram,
                                 restore_point_notice: None,
+                                restore_daemon_on_failure,
                             });
                             ctx_clone.request_repaint();
                             return;
@@ -2798,6 +2874,7 @@ impl TweakToolApp {
                                 enable_auto_booster,
                                 enable_auto_ram,
                                 restore_point_notice: None,
+                                restore_daemon_on_failure,
                             });
                             ctx_clone.request_repaint();
                             return;
@@ -2813,6 +2890,7 @@ impl TweakToolApp {
                     enable_auto_booster,
                     enable_auto_ram,
                     restore_point_notice,
+                    restore_daemon_on_failure,
                 });
                 ctx_clone.request_repaint();
             })
@@ -2830,7 +2908,7 @@ impl TweakToolApp {
     }
 
     fn retry_remaining_batch(&mut self, ctx: &egui::Context) {
-        if self.is_busy || !self.is_admin {
+        if self.is_busy || self.daemon_stopping || !self.is_admin {
             return;
         }
         let Some(remaining) = self
@@ -2847,7 +2925,7 @@ impl TweakToolApp {
     }
 
     fn rollback_applied_batch(&mut self, ctx: &egui::Context) {
-        if self.is_busy || !self.is_admin {
+        if self.is_busy || self.daemon_stopping || !self.is_admin {
             return;
         }
         let Some(batch) = self.last_batch_result.as_ref() else {
@@ -3005,7 +3083,7 @@ impl TweakToolApp {
         snapshot_filename: String,
         keys: Vec<String>,
     ) {
-        if !self.is_admin || self.is_busy {
+        if !self.is_admin || self.is_busy || self.daemon_stopping {
             return;
         }
         self.is_busy = true;
@@ -3067,7 +3145,7 @@ impl TweakToolApp {
     }
 
     fn restore_defaults(&mut self, ctx: &egui::Context) {
-        if self.is_busy {
+        if self.is_busy || self.daemon_stopping {
             return;
         }
         self.is_busy = true;
@@ -3227,16 +3305,18 @@ impl TweakToolApp {
                         }
                     };
 
+                    let rtl = self.lang.is_rtl();
                     if ui.available_width() < 920.0 {
                         localized_heading(ui, &header_title);
                         ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             render_header_controls(ui, self);
                         });
                     } else {
-                        split_header_row(
+                        layout::split_header_row(
                             ui,
                             "top_header_row",
+                            rtl,
                             |ui| {
                                 localized_heading(ui, &header_title);
                             },
@@ -3357,14 +3437,21 @@ impl TweakToolApp {
                         render_profile_buttons(ui, this);
                     };
 
+                    let rtl = self.lang.is_rtl();
                     if ui.available_width() < 1180.0 {
-                        ui.horizontal_wrapped(render_telemetry);
+                        layout::horizontal_wrapped_dir(ui, rtl, render_telemetry);
                         ui.add_space(2.0);
-                        ui.horizontal_wrapped(|ui| render_presets(ui, self));
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| render_presets(ui, self));
                     } else {
-                        split_header_row(ui, "telemetry_presets_row", render_telemetry, |ui| {
-                            render_presets(ui, self);
-                        });
+                        layout::split_header_row(
+                            ui,
+                            "telemetry_presets_row",
+                            rtl,
+                            render_telemetry,
+                            |ui| {
+                                render_presets(ui, self);
+                            },
+                        );
                     }
 
                     ui.add_space(4.0);
@@ -3373,7 +3460,7 @@ impl TweakToolApp {
 
                     // Hardware Architecture & Auto-Tuning Banner
                     let palette = self.palette();
-                    ui.horizontal_wrapped(|ui| {
+                    layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
                         let hw_label = self.tr_lazy(
                             || format!("🖥️ العتاد: {}", self.cpu_banner),
                             || format!("🖥️ CPU: {}", self.cpu_banner),
@@ -3433,15 +3520,18 @@ impl TweakToolApp {
                 toolbar_name,
                 |ui| {
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
+                    let rtl = self.lang.is_rtl();
+                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         // Apply Button
                         let sel_len = self.selected_keys.len();
                         let apply_label = self.tr_lazy(
                             || format!("🚀 تطبيق التعديلات المختارة ({})", sel_len),
                             || format!("🚀 Apply Selected ({})", sel_len),
                         );
-                        let can_apply =
-                            self.is_admin && !self.selected_keys.is_empty() && !self.is_busy;
+                        let can_apply = self.is_admin
+                            && !self.selected_keys.is_empty()
+                            && !self.is_busy
+                            && !self.daemon_stopping;
                         let apply_btn =
                             localized_button_styled(ui, &apply_label, can_apply, |rt| rt);
                         if apply_btn.clicked() {
@@ -3478,7 +3568,7 @@ impl TweakToolApp {
                         let restore_btn = localized_button_styled(
                             ui,
                             &rollback_label,
-                            self.is_admin && !self.is_busy,
+                            self.is_admin && !self.is_busy && !self.daemon_stopping,
                             |rt| rt,
                         );
                         if restore_btn.clicked() {
@@ -3552,7 +3642,7 @@ impl TweakToolApp {
                             shape_arabic_wrapped(&self.status_message, status_max_chars);
                         let view_btn_label =
                             self.tr_fmt("📋 عرض نتائج الدفعة", "📋 View Batch Results");
-                        ui.horizontal_wrapped(|ui| {
+                        layout::horizontal_wrapped_dir(ui, self.lang.is_rtl(), |ui| {
                             a11y::accessible_status_region(
                                 ui,
                                 "a11y_status_region",
@@ -3592,8 +3682,8 @@ impl TweakToolApp {
             );
         });
 
-        // ---------------- LEFT SIDEBAR: 12 Category Tabs ----------------
-        egui::SidePanel::left("tabs_panel")
+        // ---------------- CATEGORY SIDEBAR: 12 Category Tabs (Right in Arabic, Left in English) ----------------
+        layout::side_panel("tabs_panel", self.lang.is_rtl())
             .resizable(true)
             .default_width(235.0)
             .width_range(180.0..=360.0)
@@ -3847,7 +3937,7 @@ impl TweakToolApp {
                 self.lang,
                 self.theme,
                 self.is_admin,
-                self.is_busy,
+                self.is_busy || self.daemon_stopping,
             )
         } else {
             ModalAction::None
@@ -3963,8 +4053,10 @@ impl TweakToolApp {
         let can_rollback = res.snapshot_path.is_some()
             && !rollback_keys.is_empty()
             && !self.is_busy
+            && !self.daemon_stopping
             && self.is_admin;
-        let can_retry = !remaining_keys.is_empty() && !self.is_busy && self.is_admin;
+        let can_retry =
+            !remaining_keys.is_empty() && !self.is_busy && !self.daemon_stopping && self.is_admin;
 
         let modal_width = (screen_rect.width() - 32.0).clamp(480.0, 760.0);
         let modal_frame = egui::Frame::window(&ctx.style())
@@ -3994,11 +4086,12 @@ impl TweakToolApp {
             .frame(modal_frame)
             .show(ctx, |ui| {
                 // Header bar
+                let rtl = lang.is_rtl();
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(26, 28, 31))
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        layout::horizontal_dir(ui, rtl, |ui| {
                             let title =
                                 tr_text(lang, "نتائج تنفيذ الدفعة", "Batch Execution Results");
                             localized_label_styled(ui, &title, false, |rt| {
@@ -4006,20 +4099,17 @@ impl TweakToolApp {
                                     .size(16.0)
                                     .color(egui::Color32::from_rgb(226, 226, 230))
                             });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let close_text =
-                                        LocalizedText::new("✕", raw_text(lang, "إغلاق", "Close"));
-                                    if localized_button_styled(ui, &close_text, true, |rt| {
-                                        rt.color(egui::Color32::from_rgb(187, 202, 191))
-                                    })
-                                    .clicked()
-                                    {
-                                        close_clicked = true;
-                                    }
-                                },
-                            );
+                            layout::trailing_controls_row(ui, rtl, |ui| {
+                                let close_text =
+                                    LocalizedText::new("✕", raw_text(lang, "إغلاق", "Close"));
+                                if localized_button_styled(ui, &close_text, true, |rt| {
+                                    rt.color(egui::Color32::from_rgb(187, 202, 191))
+                                })
+                                .clicked()
+                                {
+                                    close_clicked = true;
+                                }
+                            });
                         });
                     });
 
@@ -4030,7 +4120,7 @@ impl TweakToolApp {
                     .fill(egui::Color32::from_rgb(30, 32, 35))
                     .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             let applied_lbl = tr_text_lazy(
                                 lang,
                                 || format!("{} تم تطبيقها", applied_count),
@@ -4068,14 +4158,11 @@ impl TweakToolApp {
                                     || format!("تم حفظ اللقطة: {}", filename),
                                     || format!("Snapshot saved: {}", filename),
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        localized_label_styled(ui, &snap_lbl, false, |rt| {
-                                            rt.small().color(egui::Color32::from_rgb(187, 202, 191))
-                                        });
-                                    },
-                                );
+                                layout::trailing_controls_row(ui, rtl, |ui| {
+                                    localized_label_styled(ui, &snap_lbl, false, |rt| {
+                                        rt.small().color(egui::Color32::from_rgb(187, 202, 191))
+                                    });
+                                });
                             }
                         });
                     });
@@ -4270,7 +4357,7 @@ impl TweakToolApp {
                     .fill(egui::Color32::from_rgb(26, 28, 31))
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                        layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                             let copy_label = if recently_copied {
                                 tr_text(lang, "✓ تم النسخ إلى الحافظة", "✓ Copied to Clipboard")
                             } else {
@@ -4284,41 +4371,38 @@ impl TweakToolApp {
                                 copy_clicked = true;
                             }
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let retry_count = remaining_keys.len();
-                                    let retry_label = tr_text_lazy(
-                                        lang,
-                                        || format!("إعادة محاولة المتبقي ({})", retry_count),
-                                        || format!("Retry Remaining ({})", retry_count),
-                                    );
-                                    if localized_button_styled(ui, &retry_label, can_retry, |rt| {
-                                        rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
-                                    })
-                                    .clicked()
-                                    {
-                                        retry_clicked = true;
-                                    }
+                            layout::trailing_controls_row(ui, rtl, |ui| {
+                                let retry_count = remaining_keys.len();
+                                let retry_label = tr_text_lazy(
+                                    lang,
+                                    || format!("إعادة محاولة المتبقي ({})", retry_count),
+                                    || format!("Retry Remaining ({})", retry_count),
+                                );
+                                if localized_button_styled(ui, &retry_label, can_retry, |rt| {
+                                    rt.strong().color(egui::Color32::from_rgb(78, 222, 163))
+                                })
+                                .clicked()
+                                {
+                                    retry_clicked = true;
+                                }
 
-                                    let rollback_count = rollback_keys.len();
-                                    let rollback_label = tr_text_lazy(
-                                        lang,
-                                        || format!("التراجع عن التغييرات ({})", rollback_count),
-                                        || format!("Undo Changes ({})", rollback_count),
-                                    );
-                                    if localized_button_styled(
-                                        ui,
-                                        &rollback_label,
-                                        can_rollback,
-                                        |rt| rt.color(egui::Color32::from_rgb(255, 179, 173)),
-                                    )
-                                    .clicked()
-                                    {
-                                        rollback_clicked = true;
-                                    }
-                                },
-                            );
+                                let rollback_count = rollback_keys.len();
+                                let rollback_label = tr_text_lazy(
+                                    lang,
+                                    || format!("التراجع عن التغييرات ({})", rollback_count),
+                                    || format!("Undo Changes ({})", rollback_count),
+                                );
+                                if localized_button_styled(
+                                    ui,
+                                    &rollback_label,
+                                    can_rollback,
+                                    |rt| rt.color(egui::Color32::from_rgb(255, 179, 173)),
+                                )
+                                .clicked()
+                                {
+                                    rollback_clicked = true;
+                                }
+                            });
                         });
                     });
             });
@@ -4373,10 +4457,11 @@ impl TweakToolApp {
                         Role::Dialog,
                         dialog_name,
                         |ui| {
-                            // Header row: title + close button in LTR order
-                            split_header_row(
+                            // Header row: title + close button in active reading direction
+                            layout::split_header_row(
                                 ui,
                                 "profile_diff_modal_header",
+                                lang.is_rtl(),
                                 |ui| {
                                     let title = tr_text(
                                         lang,
@@ -4684,10 +4769,11 @@ impl TweakToolApp {
                             ui.separator();
                             ui.add_space(6.0);
 
-                            // Footer actions: Close + Load Into Selection in LTR order
-                            split_header_row(
+                            // Footer actions: Close + Load Into Selection in active reading direction
+                            layout::split_header_row(
                                 ui,
                                 "profile_diff_modal_footer",
+                                lang.is_rtl(),
                                 |_| {},
                                 |ui| {
                                     let close_lbl = tr_text(lang, "إغلاق", "Close");
@@ -4880,7 +4966,8 @@ impl TweakToolApp {
             Role::Region,
             toolbar_name,
             |ui| {
-                ui.horizontal(|ui| {
+                let rtl = self.lang.is_rtl();
+                layout::horizontal_dir(ui, rtl, |ui| {
                     if self.live_state_probing && self.live_states.is_empty() {
                         ui.spinner();
                         let scanning =
@@ -4912,7 +4999,7 @@ impl TweakToolApp {
                         );
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    layout::trailing_controls_row(ui, rtl, |ui| {
                         let refresh_lbl = if self.live_state_probing {
                             self.tr_fmt("⏳ جارٍ التحديث...", "⏳ Scanning...")
                         } else {
@@ -4930,7 +5017,7 @@ impl TweakToolApp {
 
                 ui.add_space(4.0);
 
-                ui.horizontal_wrapped(|ui| {
+                layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                     let all_lbl = self.tr_lazy(
                         || format!("الكل ({})", total_cnt),
                         || format!("All ({})", total_cnt),
@@ -5068,9 +5155,10 @@ impl TweakToolApp {
                     }
                 });
             } else {
-                split_header_row(
+                layout::split_header_row(
                     ui,
                     "anticheat_header_row",
+                    lang.is_rtl(),
                     |ui| {
                         localized_strong(ui, &title);
                     },
@@ -5186,24 +5274,20 @@ impl TweakToolApp {
                             egui::RichText::new(&item.current_value).small().monospace(),
                         );
                     } else {
-                        ui.horizontal(|ui| {
+                        let rtl = lang.is_rtl();
+                        layout::horizontal_dir(ui, rtl, |ui| {
                             ui.colored_label(
                                 badge_color,
                                 egui::RichText::new(badge_str).monospace().strong(),
                             );
                             localized_strong(ui, &check_title);
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.colored_label(
-                                        badge_color,
-                                        egui::RichText::new(&item.current_value)
-                                            .small()
-                                            .monospace(),
-                                    );
-                                },
-                            );
+                            layout::trailing_controls_row(ui, rtl, |ui| {
+                                ui.colored_label(
+                                    badge_color,
+                                    egui::RichText::new(&item.current_value).small().monospace(),
+                                );
+                            });
                         });
                     }
 
@@ -5283,6 +5367,8 @@ impl TweakToolApp {
                 )
             };
 
+            let can_toggle_daemon = !is_stopping && !self.is_busy;
+
             if ui.available_width() < 640.0 {
                 localized_strong(ui, &title);
                 ui.add_space(4.0);
@@ -5290,7 +5376,7 @@ impl TweakToolApp {
                     localized_label_styled(ui, &state_badge, false, |rt| {
                         rt.color(state_color).monospace().strong()
                     });
-                    if localized_button_styled(ui, &btn_label, !is_stopping, |rt| {
+                    if localized_button_styled(ui, &btn_label, can_toggle_daemon, |rt| {
                         rt.color(btn_color).strong()
                     })
                     .clicked()
@@ -5299,9 +5385,10 @@ impl TweakToolApp {
                     }
                 });
             } else {
-                split_header_row(
+                layout::split_header_row(
                     ui,
                     "auto_boost_header_row",
+                    self.lang.is_rtl(),
                     |ui| {
                         localized_strong(ui, &title);
                     },
@@ -5309,7 +5396,7 @@ impl TweakToolApp {
                         localized_label_styled(ui, &state_badge, false, |rt| {
                             rt.color(state_color).monospace().strong()
                         });
-                        if localized_button_styled(ui, &btn_label, !is_stopping, |rt| {
+                        if localized_button_styled(ui, &btn_label, can_toggle_daemon, |rt| {
                             rt.color(btn_color).strong()
                         })
                         .clicked()
@@ -5466,9 +5553,10 @@ impl TweakToolApp {
                     run_clicked = true;
                 }
             } else {
-                split_header_row(
+                layout::split_header_row(
                     ui,
                     "dpc_latency_header_row",
+                    lang.is_rtl(),
                     |ui| {
                         localized_strong(ui, &title);
                     },
@@ -5562,9 +5650,10 @@ impl TweakToolApp {
                     bench_clicked = true;
                 }
             } else {
-                split_header_row(
+                layout::split_header_row(
                     ui,
                     "dns_bench_header_row",
+                    lang.is_rtl(),
                     |ui| {
                         localized_strong(ui, &title);
                     },
@@ -5800,8 +5889,9 @@ impl TweakToolApp {
             };
 
             let palette = self.palette();
+            let rtl = lang.is_rtl();
             // Row 1: Checkbox + Title (full card width to avoid overlap/clipping at narrow widths)
-            ui.horizontal(|ui| {
+            layout::horizontal_dir(ui, rtl, |ui| {
                 if is_unsupported {
                     localized_checkbox_with_description(
                         ui,
@@ -5831,14 +5921,9 @@ impl TweakToolApp {
             ui.add_space(3.0);
             let wrap_label = lang != AppLang::Arabic;
             egui::Frame::none()
-                .inner_margin(egui::Margin {
-                    left: 22.0,
-                    right: 0.0,
-                    top: 0.0,
-                    bottom: 0.0,
-                })
+                .inner_margin(layout::start_indent_margin(22.0, rtl))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         ui.spacing_mut().item_spacing.y = 3.0;
 
@@ -6033,7 +6118,7 @@ impl TweakToolApp {
 
         let lang = self.lang;
         let palette = self.palette();
-        let can_mutate = self.is_admin && !self.is_busy;
+        let can_mutate = self.is_admin && !self.is_busy && !self.daemon_stopping;
         let can_refresh = !self.is_busy && !self.snapshots_loading;
         let snapshots_loading = self.snapshots_loading;
         let is_loaded = self.snapshots.is_some();
@@ -6271,7 +6356,8 @@ impl TweakToolApp {
                     let (badge_text, badge_color) = snapshot_status_badge(lang, snap, &palette);
 
                     // Detail Header
-                    ui.horizontal_wrapped(|ui| {
+                    let rtl = lang.is_rtl();
+                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         ui.label(
                             egui::RichText::new(&snap.filename)
                                 .monospace()
@@ -6415,7 +6501,7 @@ impl TweakToolApp {
                                             is_active && checked_keys.contains(key);
 
                                         ui.push_id((idx, key.as_str()), |ui| {
-                                            ui.horizontal_wrapped(|ui| {
+                                            layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                                                 let resp = localized_checkbox_enabled(
                                                     ui,
                                                     checkbox_enabled,
@@ -6474,7 +6560,7 @@ impl TweakToolApp {
                         && (!snap.pending_keys.is_empty()
                             || (snap.version == Some(2) && snap.status != "Restored"));
 
-                    ui.horizontal_wrapped(|ui| {
+                    layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         let restore_sel_text = tr_text_lazy(
                             lang,
                             || format!("استرجاع التعديلات المحددة ({})", checked_count),
@@ -6555,28 +6641,24 @@ impl TweakToolApp {
         if avail_w >= 680.0 {
             let left_w = (avail_w * 0.38).clamp(240.0, 380.0);
             let right_w = (avail_w - left_w - 12.0).max(260.0);
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(left_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        render_left_pane(ui, &mut newly_selected_path);
-                    },
-                );
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(right_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        render_right_pane(
-                            ui,
-                            &mut self.snapshot_checked_keys,
-                            &mut restore_snapshot_action,
-                            &mut restore_all_clicked,
-                        );
-                    },
-                );
-            });
+            layout::master_detail_panes(
+                ui,
+                lang.is_rtl(),
+                left_w,
+                right_w,
+                8.0,
+                |ui| {
+                    render_left_pane(ui, &mut newly_selected_path);
+                },
+                |ui| {
+                    render_right_pane(
+                        ui,
+                        &mut self.snapshot_checked_keys,
+                        &mut restore_snapshot_action,
+                        &mut restore_all_clicked,
+                    );
+                },
+            );
         } else {
             render_left_pane(ui, &mut newly_selected_path);
             ui.add_space(10.0);
@@ -7301,48 +7383,102 @@ pub fn run_gui(restore_session: bool) -> eframe::Result<()> {
     )
 }
 
-/// Aligns left content and right-side interactive controls on a single row while
-/// submitting all widgets strictly left-to-right (WCAG 2.2 SC 2.4.3 / Technique G59).
+/// Aligns primary content and trailing controls on a single row in the requested
+/// reading direction, preserving LTR focus order in English and RTL focus order in Arabic.
+#[cfg(test)]
 fn split_header_row(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
     add_left: impl FnOnce(&mut egui::Ui),
     add_right: impl FnOnce(&mut egui::Ui),
 ) {
-    let width_id = ui
-        .make_persistent_id(id_salt)
-        .with("split_header_row_right_w");
-    let prev_right_width: Option<f32> = ui.ctx().data(|d| d.get_temp(width_id));
-
-    ui.horizontal(|ui| {
-        add_left(ui);
-
-        if let Some(right_w) = prev_right_width {
-            let gap = (ui.available_width() - right_w).max(0.0);
-            if gap > 0.0 {
-                ui.add_space(gap);
-            }
-        }
-
-        let right_resp = ui.horizontal(|ui| {
-            add_right(ui);
-        });
-        let measured_w = right_resp.response.rect.width();
-        if prev_right_width.is_none() {
-            ui.ctx().data_mut(|d| d.insert_temp(width_id, measured_w));
-            ui.ctx()
-                .request_discard("split_header_row initial measurement");
-        } else if prev_right_width.is_some_and(|prev| (prev - measured_w).abs() > 0.5) {
-            ui.ctx().data_mut(|d| d.insert_temp(width_id, measured_w));
-            ui.ctx().request_repaint();
-        }
-    });
+    layout::split_header_row(ui, id_salt, false, add_left, add_right);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use eframe::App;
+
+    #[test]
+    fn format_snapshot_timestamp_handles_valid_and_invalid_inputs() {
+        // Valid RFC3339 / ISO-8601 timestamps
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:30:00Z")),
+            "2026-04-12 14:30 UTC"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:30:45.123456Z")),
+            "2026-04-12 14:30 UTC"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:30")),
+            "2026-04-12 14:30 UTC"
+        );
+
+        // None and empty strings
+        assert_eq!(format_snapshot_timestamp(None), "--");
+        assert_eq!(format_snapshot_timestamp(Some("")), "--");
+
+        // Short strings
+        assert_eq!(format_snapshot_timestamp(Some("2026-04-12")), "2026-04-12");
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14:3")),
+            "2026-04-12T14:3"
+        );
+
+        // Malformed ASCII strings (missing ':', non-digits, wrong separators)
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12T14-30:00Z")),
+            "2026-04-12T14-30:00Z"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("abcd-ef-ghTij:klZ")),
+            "abcd-ef-ghTij:klZ"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026/04/12T14:30:00Z")),
+            "2026/04/12T14:30:00Z"
+        );
+        assert_eq!(
+            format_snapshot_timestamp(Some("2026-04-12 14:30:00Z")),
+            "2026-04-12 14:30:00Z"
+        );
+    }
+
+    #[test]
+    fn format_snapshot_timestamp_handles_multibyte_utf8_without_panicking() {
+        // Arabic-Indic digits after 'T' where byte 16 lands inside a multi-byte char
+        let arabic_mid_char = "2026-04-12T١٢٣";
+        assert!(!arabic_mid_char.is_char_boundary(16));
+        assert_eq!(
+            format_snapshot_timestamp(Some(arabic_mid_char)),
+            arabic_mid_char
+        );
+
+        let arabic_mixed = "2026-04-12T1١:٣٠";
+        assert!(!arabic_mixed.is_char_boundary(16));
+        assert_eq!(format_snapshot_timestamp(Some(arabic_mixed)), arabic_mixed);
+
+        // Arabic-Indic digits after 'T' where byte 16 happens to be a char boundary
+        let arabic_boundary = "2026-04-12T١٤:٣٠Z";
+        assert_eq!(
+            format_snapshot_timestamp(Some(arabic_boundary)),
+            arabic_boundary
+        );
+
+        // Multi-byte emoji after 'T' where byte 16 lands inside a 4-byte char
+        let emoji_mid_char = "2026-04-12T😀😀";
+        assert!(!emoji_mid_char.is_char_boundary(16));
+        assert_eq!(
+            format_snapshot_timestamp(Some(emoji_mid_char)),
+            emoji_mid_char
+        );
+
+        // Multi-byte UTF-8 in date slots where '-', '-', 'T' still align with offsets 4, 7, 10
+        let arabic_date = "٢٢-04-12T14:30Z";
+        assert_eq!(format_snapshot_timestamp(Some(arabic_date)), arabic_date);
+    }
 
     #[test]
     fn lang_pref_parses_saved_codes_only() {
@@ -9244,6 +9380,7 @@ mod tests {
             enable_auto_booster: false,
             enable_auto_ram: false,
             restore_point_notice: None,
+            restore_daemon_on_failure: None,
         });
         app.poll_worker_results(None);
         assert_eq!(app.pending_restart_keys, vec!["fast_startup".to_string()]);
@@ -9699,6 +9836,44 @@ mod tests {
     }
 
     #[test]
+    fn test_split_header_row_mirrors_rtl_focus_order_across_viewports() {
+        let ctx = egui::Context::default();
+        for width in [640.0_f32, 1040.0_f32] {
+            let mut primary_rect = egui::Rect::NOTHING;
+            let mut secondary_rect = egui::Rect::NOTHING;
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    layout::split_header_row(
+                        ui,
+                        egui::Id::new("test_split_header_rtl"),
+                        true,
+                        |ui| {
+                            primary_rect = ui.button("Primary Action").rect;
+                        },
+                        |ui| {
+                            secondary_rect = ui.button("Secondary Action").rect;
+                        },
+                    );
+                });
+            });
+            assert!(
+                primary_rect.min.x >= secondary_rect.max.x,
+                "width {}: primary control ({:?}) must sit to the right of secondary control ({:?}) in RTL order",
+                width,
+                primary_rect,
+                secondary_rect
+            );
+        }
+    }
+
+    #[test]
     fn test_sidebar_arrow_home_end_navigation_moves_focus_and_clears_search() {
         let mut app = TweakToolApp::default();
         wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
@@ -10051,6 +10226,7 @@ mod tests {
             enable_auto_booster: false,
             enable_auto_ram: false,
             restore_point_notice: None,
+            restore_daemon_on_failure: None,
         });
         app.poll_worker_results(None);
 
@@ -10426,6 +10602,292 @@ mod tests {
     }
 
     #[test]
+    fn test_mutations_blocked_while_daemon_stopping_and_stop_blocked_while_busy() {
+        use std::path::PathBuf;
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        app.is_admin = true;
+        app.is_busy = false;
+        app.daemon_stopping = true;
+        app.set_status("إيقاف", "Stopping daemon...", false);
+
+        app.last_batch_result = Some(BatchResult {
+            partial_rollback_key: None,
+            verified_count: 1,
+            blocked_count: 0,
+            success: false,
+            results: vec![
+                BatchResultItem {
+                    key: "gamemode".to_string(),
+                    status: BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                    verified: true,
+                    block_cause: None,
+                },
+                BatchResultItem {
+                    key: "telemetry".to_string(),
+                    status: BatchItemStatus::Failed,
+                    success: false,
+                    message: "Denied".to_string(),
+                    reversible: true,
+                    verified: false,
+                    block_cause: None,
+                },
+            ],
+            snapshot_path: Some(PathBuf::from("C:\\Snapshots\\snapshot_guard_test.json")),
+            message: "Partial failure".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        });
+
+        let ctx = egui::Context::default();
+
+        app.apply_selected_keys(&ctx, vec!["gamemode".to_string()], false);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        app.rollback_applied_batch(&ctx);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        app.retry_remaining_batch(&ctx);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        app.start_snapshot_restore(
+            &ctx,
+            PathBuf::from("C:\\Snapshots\\snapshot_guard_test.json"),
+            "snapshot_guard_test.json".to_string(),
+            vec!["gamemode".to_string()],
+        );
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        app.restore_defaults(&ctx);
+        assert!(!app.is_busy);
+        assert_eq!(app.status_message, "Stopping daemon...");
+
+        // Verify stop_daemon_async does not start while a mutation worker is busy
+        app.daemon_stopping = false;
+        app.is_busy = true;
+        app.set_status("مشغول", "Mutation in progress...", false);
+        app.stop_daemon_async(&ctx);
+        assert!(!app.daemon_stopping);
+        assert_eq!(app.status_message, "Mutation in progress...");
+    }
+
+    #[test]
+    fn test_daemon_stopped_preserves_busy_and_error_status() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        let initial_timer = TimerResolutionInfo {
+            min_resolution_ms: 0.5,
+            max_resolution_ms: 15.625,
+            current_resolution_ms: 1.0,
+            is_high_resolution: true,
+        };
+        let stopped_timer = TimerResolutionInfo {
+            min_resolution_ms: 0.5,
+            max_resolution_ms: 15.625,
+            current_resolution_ms: 15.625,
+            is_high_resolution: false,
+        };
+
+        // Case 1: Active busy status must not be overwritten
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        app.timer_info = Some(initial_timer.clone());
+        app.set_status("جارٍ التطبيق", "Applying tweaks...", false);
+        let _ = app.worker_tx.send(WorkerMessage::DaemonStopped {
+            timer: stopped_timer.clone(),
+        });
+        app.poll_worker_results(None);
+        assert!(!app.daemon_stopping);
+        assert_eq!(app.status_message, "Applying tweaks...");
+        assert_eq!(app.timer_info.as_ref().unwrap().current_resolution_ms, 1.0);
+
+        // Case 2: Active error status must not be overwritten
+        app.is_busy = false;
+        app.daemon_stopping = true;
+        app.timer_info = Some(initial_timer.clone());
+        app.set_status("خطأ", "Apply failed with error", true);
+        let _ = app.worker_tx.send(WorkerMessage::DaemonStopped {
+            timer: stopped_timer.clone(),
+        });
+        app.poll_worker_results(None);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert_eq!(app.status_message, "Apply failed with error");
+        assert_eq!(app.timer_info.as_ref().unwrap().current_resolution_ms, 1.0);
+
+        // Case 3: Idle non-error state updates timer_info and status_message
+        app.is_busy = false;
+        app.daemon_stopping = true;
+        app.timer_info = Some(initial_timer);
+        app.set_status("جارٍ الإيقاف", "Stopping...", false);
+        let _ = app.worker_tx.send(WorkerMessage::DaemonStopped {
+            timer: stopped_timer,
+        });
+        app.poll_worker_results(None);
+        assert!(!app.daemon_stopping);
+        assert!(!app.status_is_error);
+        assert!(app.status_message.contains("Auto-Boost daemon stopped"));
+        assert_eq!(
+            app.timer_info.as_ref().unwrap().current_resolution_ms,
+            15.625
+        );
+    }
+
+    #[test]
+    fn test_apply_complete_restores_daemon_on_failed_batch_and_error() {
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        let prior_config = DaemonConfig {
+            poll_interval_ms: 500,
+            known_games: vec!["example_game.exe".to_string()],
+            boost_priority: true,
+            trim_working_sets: false,
+            lock_timer_resolution: false,
+            timer_resolution_ms: 0.5,
+        };
+
+        // Mutate current config to verify restore overwrites it with prior_config
+        app.daemon.config.boost_priority = false;
+        app.daemon.config.trim_working_sets = true;
+        assert!(!app.daemon.is_running());
+
+        // Case 1: Ok(failed_batch) restores prior_config and restarts daemon
+        let failed_batch = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 0,
+            blocked_count: 0,
+            success: false,
+            results: vec![BatchResultItem {
+                key: "telemetry".to_string(),
+                status: BatchItemStatus::Failed,
+                success: false,
+                message: "Access denied".to_string(),
+                reversible: true,
+                verified: false,
+                block_cause: None,
+            }],
+            snapshot_path: None,
+            message: "Failed".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        };
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Ok(failed_batch),
+            error_ar: None,
+            enable_auto_booster: false,
+            enable_auto_ram: true,
+            restore_point_notice: None,
+            restore_daemon_on_failure: Some(prior_config.clone()),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("Batch execution halted"));
+        assert!(app.daemon.is_running());
+        assert!(app.daemon.config.boost_priority);
+        assert!(!app.daemon.config.trim_working_sets);
+        assert_eq!(app.daemon.config.known_games, prior_config.known_games);
+
+        // Stop daemon cleanly before Case 2
+        app.daemon.stop();
+        assert!(!app.daemon.is_running());
+
+        // Case 2: Ok(blocked_batch) restores prior_config and restarts daemon
+        app.daemon.config.boost_priority = false;
+        app.daemon.config.trim_working_sets = true;
+        let blocked_batch = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 0,
+            blocked_count: 1,
+            success: false,
+            results: vec![BatchResultItem {
+                key: "telemetry".to_string(),
+                status: BatchItemStatus::Failed,
+                success: false,
+                message: "Blocked by policy".to_string(),
+                reversible: true,
+                verified: false,
+                block_cause: None,
+            }],
+            snapshot_path: None,
+            message: "Blocked by policy".to_string(),
+            title: "Apply".to_string(),
+            icon: "Error".to_string(),
+        };
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Ok(blocked_batch),
+            error_ar: None,
+            enable_auto_booster: false,
+            enable_auto_ram: true,
+            restore_point_notice: None,
+            restore_daemon_on_failure: Some(prior_config.clone()),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("1 blocked"));
+        assert!(app.daemon.is_running());
+        assert!(app.daemon.config.boost_priority);
+        assert!(!app.daemon.config.trim_working_sets);
+        assert_eq!(app.daemon.config.known_games, prior_config.known_games);
+
+        // Stop daemon cleanly before Case 3
+        app.daemon.stop();
+        assert!(!app.daemon.is_running());
+
+        // Case 3: Err(...) restores prior_config and restarts daemon
+        app.daemon.config.boost_priority = false;
+        app.daemon.config.trim_working_sets = true;
+        app.is_busy = true;
+        app.daemon_stopping = true;
+        let _ = app.worker_tx.send(WorkerMessage::ApplyComplete {
+            result: Err("Restore point creation failed".to_string()),
+            error_ar: Some("فشل إنشاء نقطة الاستعادة".to_string()),
+            enable_auto_booster: false,
+            enable_auto_ram: true,
+            restore_point_notice: None,
+            restore_daemon_on_failure: Some(prior_config.clone()),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.daemon_stopping);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("Restore point creation failed"));
+        assert!(app.daemon.is_running());
+        assert!(app.daemon.config.boost_priority);
+        assert!(!app.daemon.config.trim_working_sets);
+        assert_eq!(app.daemon.config.known_games, prior_config.known_games);
+
+        // Clean shutdown of daemon thread
+        app.daemon.stop();
+    }
+
+    #[test]
     fn test_stale_live_state_probed_after_apply_complete_is_ignored_and_reruns() {
         use win_tweak_core::models::TweakScope;
         use win_tweak_core::operations::BatchResultItem;
@@ -10465,6 +10927,7 @@ mod tests {
             enable_auto_booster: false,
             enable_auto_ram: false,
             restore_point_notice: None,
+            restore_daemon_on_failure: None,
         });
         app.poll_worker_results(None);
 
