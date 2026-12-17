@@ -6339,7 +6339,8 @@ impl TweakToolApp {
             );
             let btn_text = tr_text(lang, "🔄 فحص التوافق الآن", "🔄 Run Audit");
 
-            if ui.available_width() < 900.0 {
+            let header_wrap_threshold = if lang.is_rtl() { 760.0 } else { 640.0 };
+            if ui.available_width() < header_wrap_threshold {
                 localized_wrapped_label_styled(ui, title_raw, |rt| rt.strong());
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -6384,33 +6385,79 @@ impl TweakToolApp {
             }
 
             ui.add_space(4.0);
-            if let Some(t) = timer {
-                let timer_color = if t.is_high_resolution {
-                    palette.success_fg
-                } else {
-                    palette.text_muted
-                };
-                let timer_ar = format!(
-                    "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
-                    t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
+            if ui.available_width() < 640.0 {
+                if let Some(t) = timer {
+                    let timer_color = if t.is_high_resolution {
+                        palette.success_fg
+                    } else {
+                        palette.text_muted
+                    };
+                    let timer_ar = format!(
+                        "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
+                        t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
+                    );
+                    let timer_en = format!(
+                        "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
+                        t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
+                    );
+                    localized_wrapped_label_styled(
+                        ui,
+                        raw_text(lang, &timer_ar, &timer_en),
+                        |rt| rt.small().color(timer_color),
+                    );
+                }
+
+                let engines_str = raw_text(
+                    lang,
+                    "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
+                    "Targets: Vanguard • EAC • BattlEye • Ricochet",
                 );
-                let timer_en = format!(
-                    "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
-                    t.current_resolution_ms, t.min_resolution_ms, t.max_resolution_ms
-                );
-                localized_wrapped_label_styled(ui, raw_text(lang, &timer_ar, &timer_en), |rt| {
-                    rt.small().color(timer_color)
+                localized_wrapped_label_styled(ui, engines_str, |rt| {
+                    rt.small().color(palette.text_muted)
+                });
+            } else {
+                layout::horizontal_wrapped_dir(ui, lang.is_rtl(), |ui| {
+                    if let Some(t) = timer {
+                        let timer_color = if t.is_high_resolution {
+                            palette.success_fg
+                        } else {
+                            palette.text_muted
+                        };
+                        let timer_str = tr_text_lazy(
+                            lang,
+                            || {
+                                format!(
+                                    "⏱️ دقة المؤقت: {:.2} ms (النطاق: {:.2}..{:.2} ms)",
+                                    t.current_resolution_ms,
+                                    t.min_resolution_ms,
+                                    t.max_resolution_ms
+                                )
+                            },
+                            || {
+                                format!(
+                                    "⏱️ Timer Resolution: {:.2} ms (Range: {:.2}..{:.2} ms)",
+                                    t.current_resolution_ms,
+                                    t.min_resolution_ms,
+                                    t.max_resolution_ms
+                                )
+                            },
+                        );
+                        localized_label_styled(ui, &timer_str, false, |rt| {
+                            rt.small().color(timer_color)
+                        });
+                        ui.add(egui::Label::new(" | ").extend());
+                    }
+
+                    let engines_str = tr_text(
+                        lang,
+                        "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
+                        "Targets: Vanguard • EAC • BattlEye • Ricochet",
+                    );
+                    localized_label_styled(ui, &engines_str, false, |rt| {
+                        rt.small().color(palette.text_muted)
+                    });
                 });
             }
-
-            let engines_str = raw_text(
-                lang,
-                "الأنظمة المدعومة: Vanguard • EAC • BattlEye • Ricochet",
-                "Targets: Vanguard • EAC • BattlEye • Ricochet",
-            );
-            localized_wrapped_label_styled(ui, engines_str, |rt| {
-                rt.small().color(palette.text_muted)
-            });
 
             ui.add_space(6.0);
             sub_card_frame(&palette).show(ui, |ui| {

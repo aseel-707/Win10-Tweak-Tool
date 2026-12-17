@@ -1070,7 +1070,11 @@ fn render_diffs_tab(
 
     let avail_w = ui.available_width();
     let is_narrow = avail_w < 540.0;
-    let search_w = (avail_w - 84.0).clamp(110.0, 240.0);
+    let search_w = if is_narrow {
+        (avail_w - 64.0).clamp(110.0, 320.0)
+    } else {
+        (avail_w - 84.0).clamp(110.0, 240.0)
+    };
 
     // Filter row: checkbox + labeled search bar
     let rtl = lang.is_rtl();
