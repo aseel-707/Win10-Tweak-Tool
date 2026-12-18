@@ -2,6 +2,7 @@ use crate::error::{Result, TweakError};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::process::Command;
+use std::sync::OnceLock;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND,
@@ -13,6 +14,80 @@ use windows::Win32::System::Registry::{
 };
 
 const MAX_RESIZE_RETRIES: usize = 16;
+
+/// Parsed raw output of `bcdedit.exe /enum {current} /v` that can be shared across probes and audits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BcdCurrentSnapshot {
+    raw_stdout: String,
+}
+
+impl BcdCurrentSnapshot {
+    pub fn from_raw_stdout(raw_stdout: impl Into<String>) -> Self {
+        Self {
+            raw_stdout: raw_stdout.into(),
+        }
+    }
+
+    pub fn raw_stdout(&self) -> &str {
+        &self.raw_stdout
+    }
+
+    pub fn get_value(&self, name: &str) -> Option<String> {
+        parse_bcd_enum_value(&self.raw_stdout, name)
+    }
+}
+
+/// Outcome of querying `bcdedit.exe /enum {current} /v` once, shareable across threads.
+#[derive(Debug, Clone)]
+pub enum BcdSnapshotOutcome {
+    Ok(BcdCurrentSnapshot),
+    WriteBlocked {
+        cause: crate::models::WriteBlockCause,
+        detail: String,
+    },
+    Error(String),
+}
+
+/// Thread-safe, lazily populated `bcdedit.exe /enum {current} /v` snapshot shared across startup workers.
+#[derive(Debug, Default)]
+pub struct SharedBcdSnapshot {
+    cell: OnceLock<BcdSnapshotOutcome>,
+}
+
+impl SharedBcdSnapshot {
+    pub fn new() -> Self {
+        Self {
+            cell: OnceLock::new(),
+        }
+    }
+
+    pub fn from_outcome(outcome: BcdSnapshotOutcome) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(outcome);
+        Self { cell }
+    }
+
+    pub fn get_or_query(&self) -> &BcdSnapshotOutcome {
+        self.cell.get_or_init(query_current_bcd_outcome)
+    }
+
+    pub fn get_or_query_with<F>(&self, query: F) -> &BcdSnapshotOutcome
+    where
+        F: FnOnce() -> BcdSnapshotOutcome,
+    {
+        self.cell.get_or_init(query)
+    }
+
+    pub fn query_value(&self, name: &str) -> Result<Option<String>> {
+        if !crate::is_valid_bcd_element(name) {
+            return Err(TweakError::Safety(format!(
+                "Invalid or prohibited BCD element name: '{}'",
+                name
+            )));
+        }
+        query_bcd_value_from_outcome(self.get_or_query(), name)
+    }
+}
 
 pub fn parse_bcd_enum_value(stdout: &str, name: &str) -> Option<String> {
     for line in stdout.lines() {
@@ -161,12 +236,18 @@ impl Drop for OwnedBcdRegKey {
     }
 }
 
-fn resolve_current_bcd_guid(name: &str) -> Result<String> {
-    let bcdedit = crate::get_system32_exe("bcdedit.exe")?;
-    let output = Command::new(&bcdedit)
-        .args(["/enum", "{current}", "/v"])
-        .output()
-        .map_err(|e| TweakError::Bcd(format!("Failed to execute bcdedit /enum /v: {}", e)))?;
+/// Executes `bcdedit.exe /enum {current} /v` once with `CREATE_NO_WINDOW` and classifies errors.
+pub fn query_current_bcd_outcome() -> BcdSnapshotOutcome {
+    let mut cmd = match crate::system32_command("bcdedit.exe") {
+        Ok(c) => c,
+        Err(e) => return BcdSnapshotOutcome::Error(e.to_string()),
+    };
+    let output = match cmd.args(["/enum", "{current}", "/v"]).output() {
+        Ok(out) => out,
+        Err(e) => {
+            return BcdSnapshotOutcome::Error(format!("Failed to execute bcdedit /enum: {}", e));
+        }
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -181,26 +262,60 @@ fn resolve_current_bcd_guid(name: &str) -> Result<String> {
             || lower.contains("could not be opened")
             || lower.contains("privilege")
         {
-            return Err(TweakError::WriteBlocked {
+            return BcdSnapshotOutcome::WriteBlocked {
                 cause: crate::models::WriteBlockCause::InsufficientPrivileges,
-                target: format!("BCD\\{name}"),
                 detail,
-            });
+            };
         }
-        return Err(TweakError::Bcd(format!(
-            "bcdedit /enum {{current}} /v failed (exit code {:?}): {}",
+        return BcdSnapshotOutcome::Error(format!(
+            "bcdedit /enum {{current}} failed (exit code {:?}): {}",
             output.status.code(),
             detail
-        )));
+        ));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_bcd_current_guid(&stdout).ok_or_else(|| {
-        TweakError::Bcd(
-            "Failed to resolve {current} boot loader GUID from bcdedit /enum {current} /v"
-                .to_string(),
-        )
-    })
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    BcdSnapshotOutcome::Ok(BcdCurrentSnapshot::from_raw_stdout(stdout))
+}
+
+pub fn query_bcd_value_from_outcome(
+    outcome: &BcdSnapshotOutcome,
+    name: &str,
+) -> Result<Option<String>> {
+    query_bcd_value_from_outcome_with(outcome, name, read_bcd_boolean_element_from_store)
+}
+
+fn query_bcd_value_from_outcome_with(
+    outcome: &BcdSnapshotOutcome,
+    name: &str,
+    read_value: impl FnOnce(&str, &str, &str) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    if !crate::is_valid_bcd_element(name) {
+        return Err(TweakError::Safety(format!(
+            "Invalid or prohibited BCD element name: '{}'",
+            name
+        )));
+    }
+    match outcome {
+        BcdSnapshotOutcome::Ok(snap) => {
+            let element_id = bcd_boolean_element_id(name).ok_or_else(|| {
+                TweakError::Safety(format!("Unsupported BCD boolean element name: '{}'", name))
+            })?;
+            let guid = parse_bcd_current_guid(snap.raw_stdout()).ok_or_else(|| {
+                TweakError::Bcd(
+                    "Failed to resolve {current} boot loader GUID from bcdedit /enum {current} /v"
+                        .to_string(),
+                )
+            })?;
+            read_value(&guid, element_id, name)
+        }
+        BcdSnapshotOutcome::WriteBlocked { cause, detail } => Err(TweakError::WriteBlocked {
+            cause: *cause,
+            target: format!("BCD\\{name}"),
+            detail: detail.clone(),
+        }),
+        BcdSnapshotOutcome::Error(msg) => Err(TweakError::Bcd(msg.clone())),
+    }
 }
 
 fn read_bcd_boolean_element_from_store(
@@ -330,11 +445,7 @@ pub fn query_bcd_value(name: &str) -> Result<Option<String>> {
             name
         )));
     }
-    let element_id = bcd_boolean_element_id(name).ok_or_else(|| {
-        TweakError::Safety(format!("Unsupported BCD boolean element name: '{}'", name))
-    })?;
-    let guid = resolve_current_bcd_guid(name)?;
-    read_bcd_boolean_element_from_store(&guid, element_id, name)
+    query_bcd_value_from_outcome(&query_current_bcd_outcome(), name)
 }
 
 pub fn set_bcd_value(name: &str, value: &str) -> Result<()> {
@@ -547,5 +658,87 @@ identifier              ..\\..\\System
             Some("260000a5")
         );
         assert_eq!(bcd_boolean_element_id("useplatformclock"), None);
+    }
+
+    #[test]
+    fn test_shared_bcd_snapshot_queries_once_across_concurrent_threads() {
+        use super::{BcdCurrentSnapshot, BcdSnapshotOutcome, SharedBcdSnapshot};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let shared = Arc::new(SharedBcdSnapshot::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let sample = "Windows Boot Loader\n---\nidentifier {11111111-1111-1111-1111-111111111111}\ndisabledynamictick UnknownLocalizedToken\n";
+        let (res_a, res_b) = std::thread::scope(|s| {
+            let shared_a = Arc::clone(&shared);
+            let calls_a = Arc::clone(&calls);
+            let barrier_a = Arc::clone(&barrier);
+            let h1 = s.spawn(move || {
+                barrier_a.wait();
+                shared_a
+                    .get_or_query_with(|| {
+                        calls_a.fetch_add(1, Ordering::SeqCst);
+                        BcdSnapshotOutcome::Ok(BcdCurrentSnapshot::from_raw_stdout(sample))
+                    })
+                    .clone()
+            });
+
+            let shared_b = Arc::clone(&shared);
+            let calls_b = Arc::clone(&calls);
+            let barrier_b = Arc::clone(&barrier);
+            let h2 = s.spawn(move || {
+                barrier_b.wait();
+                shared_b
+                    .get_or_query_with(|| {
+                        calls_b.fetch_add(1, Ordering::SeqCst);
+                        BcdSnapshotOutcome::Ok(BcdCurrentSnapshot::from_raw_stdout(sample))
+                    })
+                    .clone()
+            });
+
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for outcome in [res_a, res_b] {
+            let value = super::query_bcd_value_from_outcome_with(
+                &outcome,
+                "disabledynamictick",
+                |guid, element, name| {
+                    assert_eq!(guid, "{11111111-1111-1111-1111-111111111111}");
+                    assert_eq!(element, "260000a5");
+                    assert_eq!(name, "disabledynamictick");
+                    Ok(Some("yes".to_string()))
+                },
+            )
+            .unwrap();
+            assert_eq!(value.as_deref(), Some("yes"));
+        }
+    }
+
+    #[test]
+    fn test_query_bcd_value_from_outcome_preserves_safety_and_write_blocked() {
+        use super::{query_bcd_value_from_outcome, BcdSnapshotOutcome};
+        use crate::error::TweakError;
+        use crate::models::WriteBlockCause;
+
+        let blocked = BcdSnapshotOutcome::WriteBlocked {
+            cause: WriteBlockCause::InsufficientPrivileges,
+            detail: "Access is denied".to_string(),
+        };
+        assert!(matches!(
+            query_bcd_value_from_outcome(&blocked, "disabledynamictick"),
+            Err(TweakError::WriteBlocked {
+                cause: WriteBlockCause::InsufficientPrivileges,
+                ref target,
+                ..
+            }) if target == "BCD\\disabledynamictick"
+        ));
+        assert!(matches!(
+            query_bcd_value_from_outcome(&blocked, "testsigning"),
+            Err(TweakError::Safety(_))
+        ));
     }
 }

@@ -2,7 +2,6 @@ use crate::error::{Result, TweakError};
 use crate::journal::Journal;
 use crate::models::AppxSnapshotEntry;
 use serde::{Deserialize, Serialize};
-use std::process::Command;
 
 pub const SAFE_DEBLOAT_PATTERNS: &[&str] = &[
     "Microsoft.BingNews",
@@ -123,7 +122,7 @@ fn provisioned_packages_checked() -> Result<Vec<ProvisionedPackageInfo>> {
 
 fn query_packages<T: serde::de::DeserializeOwned>(query: &str) -> Result<Vec<T>> {
     let script = format!("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @({query}); ConvertTo-Json -Compress -InputObject $items");
-    let output = Command::new(crate::get_system32_exe("powershell.exe")?)
+    let output = crate::system32_command("powershell.exe")?
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()?;
     if !output.status.success() {
@@ -197,9 +196,8 @@ pub fn remove_uwp_bloatware(journal: &Journal) -> Result<Vec<String>> {
         .map(|p| p.package_full_name.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let ps = crate::get_system32_exe("powershell.exe")?;
     let ps_script = "$pkgs = $env:WTT_APPX_LIST -split \"`n\" | Where-Object { $_ -ne '' }; foreach ($p in $pkgs) { try { Remove-AppxPackage -Package $p -ErrorAction Stop; Write-Output \"OK:$p\" } catch { Write-Output \"ERR:$p|$($_.Exception.Message)\" } }";
-    let output = Command::new(ps)
+    let output = crate::system32_command("powershell.exe")?
         .env("WTT_APPX_LIST", &pkg_list)
         .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
         .output()
@@ -290,19 +288,22 @@ fn partition_provisioned_candidates(
 
 const PROVISIONED_PURGE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $pkgs = $env:WTT_PROVISIONED_LIST -split \"`n\" | Where-Object { $_ -ne '' }; foreach ($p in $pkgs) { try { Remove-AppxProvisionedPackage -Online -PackageName $p -ErrorAction Stop | Out-Null; Write-Output \"OK:$p\" } catch { $msg = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim(); Write-Output \"ERR:$p|$msg\" } }";
 
-/// Safely removes provisioned bloatware packages from the Windows image in a single batched PowerShell invocation,
-/// falling back to DISM only for failed packages.
-pub fn purge_provisioned_bloatware(journal: &Journal) -> Result<Vec<String>> {
+fn purge_provisioned_bloatware_with<FList, FPs, FDism>(
+    journal: &Journal,
+    list_provisioned: FList,
+    run_ps_batch: FPs,
+    mut run_dism_single: FDism,
+) -> Result<Vec<String>>
+where
+    FList: FnOnce() -> Result<Vec<ProvisionedPackageInfo>>,
+    FPs: FnOnce(&str) -> (BatchCommandResults, String),
+    FDism: FnMut(&str) -> std::result::Result<(), String>,
+{
     if journal.is_dry_run() {
         return Ok(Vec::new());
     }
-    let provisioned = provisioned_packages_checked()?;
+    let provisioned = list_provisioned()?;
     let (candidates, mut errors) = partition_provisioned_candidates(provisioned);
-
-    // Record each valid candidate in journal snapshot BEFORE invoking any subprocess
-    for pkg in &candidates {
-        journal.save_appx_original_state(&pkg.package_name, &pkg.display_name, true, None)?;
-    }
 
     if candidates.is_empty() {
         if !errors.is_empty() {
@@ -315,6 +316,15 @@ pub fn purge_provisioned_bloatware(journal: &Journal) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
 
+    use crate::models::ProvisionedRemovalOutcome;
+    for pkg in &candidates {
+        journal.record_provisioned_removal(
+            &pkg.package_name,
+            &pkg.display_name,
+            ProvisionedRemovalOutcome::AttemptedUnknown,
+        )?;
+    }
+
     // Batch provisioned removals in a single PowerShell invocation via env var (zero interpolation)
     let pkg_list = candidates
         .iter()
@@ -322,33 +332,16 @@ pub fn purge_provisioned_bloatware(journal: &Journal) -> Result<Vec<String>> {
         .collect::<Vec<_>>()
         .join("\n");
 
-    let ps_exec = match crate::get_system32_exe("powershell.exe") {
-        Ok(ps) => Command::new(ps)
-            .env("WTT_PROVISIONED_LIST", &pkg_list)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                PROVISIONED_PURGE_PS_SCRIPT,
-            ])
-            .output()
-            .map_err(|e| format!("PowerShell spawn error: {}", e)),
-        Err(e) => Err(e.to_string()),
-    };
-
-    let (batch_results, ps_fallback_summary) = match ps_exec {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let parsed = parse_batch_output(&stdout);
-            let summary = format!("PowerShell {}", format_cmd_failure(&out));
-            (parsed, summary)
-        }
-        Err(err) => (BatchCommandResults::default(), err),
-    };
+    let (batch_results, ps_fallback_summary) = run_ps_batch(&pkg_list);
 
     let mut purged = Vec::new();
     for pkg in candidates {
         if batch_results.ok.contains(&pkg.package_name) {
+            journal.record_provisioned_removal(
+                &pkg.package_name,
+                &pkg.display_name,
+                ProvisionedRemovalOutcome::ConfirmedRemoved,
+            )?;
             purged.push(pkg.display_name);
             continue;
         }
@@ -361,30 +354,14 @@ pub fn purge_provisioned_bloatware(journal: &Journal) -> Result<Vec<String>> {
             .unwrap_or_else(|| ps_fallback_summary.clone());
 
         // Fallback to DISM only for failed packages
-        let dism_res = match crate::get_system32_exe("dism.exe") {
-            Ok(dism) => Command::new(dism)
-                .args([
-                    "/Online",
-                    "/NoRestart",
-                    "/Remove-ProvisionedAppxPackage",
-                    &format!("/PackageName:{}", pkg.package_name),
-                ])
-                .output()
-                .map_err(|e| format!("DISM spawn error: {}", e)),
-            Err(e) => Err(e.to_string()),
-        };
-
-        match dism_res {
-            Ok(out) if out.status.success() => {
+        match run_dism_single(&pkg.package_name) {
+            Ok(()) => {
+                journal.record_provisioned_removal(
+                    &pkg.package_name,
+                    &pkg.display_name,
+                    ProvisionedRemovalOutcome::ConfirmedRemoved,
+                )?;
                 purged.push(pkg.display_name);
-            }
-            Ok(out) => {
-                errors.push(format!(
-                    "{}: {}; DISM {}",
-                    pkg.package_name,
-                    ps_err,
-                    format_cmd_failure(&out)
-                ));
             }
             Err(dism_err) => {
                 errors.push(format!("{}: {}; {}", pkg.package_name, ps_err, dism_err));
@@ -401,6 +378,60 @@ pub fn purge_provisioned_bloatware(journal: &Journal) -> Result<Vec<String>> {
     }
 
     Ok(purged)
+}
+
+/// Safely removes provisioned bloatware packages from the Windows image in a single batched PowerShell invocation,
+/// falling back to DISM only for failed packages.
+pub fn purge_provisioned_bloatware(journal: &Journal) -> Result<Vec<String>> {
+    purge_provisioned_bloatware_with(
+        journal,
+        provisioned_packages_checked,
+        |pkg_list| {
+            let ps_exec = match crate::system32_command("powershell.exe") {
+                Ok(mut cmd) => cmd
+                    .env("WTT_PROVISIONED_LIST", pkg_list)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        PROVISIONED_PURGE_PS_SCRIPT,
+                    ])
+                    .output()
+                    .map_err(|e| format!("PowerShell spawn error: {}", e)),
+                Err(e) => Err(e.to_string()),
+            };
+
+            match ps_exec {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let parsed = parse_batch_output(&stdout);
+                    let summary = format!("PowerShell {}", format_cmd_failure(&out));
+                    (parsed, summary)
+                }
+                Err(err) => (BatchCommandResults::default(), err),
+            }
+        },
+        |package_name| {
+            let dism_res = match crate::system32_command("dism.exe") {
+                Ok(mut cmd) => cmd
+                    .args([
+                        "/Online",
+                        "/NoRestart",
+                        "/Remove-ProvisionedAppxPackage",
+                        &format!("/PackageName:{}", package_name),
+                    ])
+                    .output()
+                    .map_err(|e| format!("DISM spawn error: {}", e)),
+                Err(e) => Err(e.to_string()),
+            };
+
+            match dism_res {
+                Ok(out) if out.status.success() => Ok(()),
+                Ok(out) => Err(format!("DISM {}", format_cmd_failure(&out))),
+                Err(dism_err) => Err(dism_err),
+            }
+        },
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -559,8 +590,8 @@ pub fn restore_appx_packages(entries: &[AppxSnapshotEntry]) -> Vec<Result<()>> {
         }
     };
 
-    let ps = match crate::get_system32_exe("powershell.exe") {
-        Ok(ps) => ps,
+    let mut ps_cmd = match crate::system32_command("powershell.exe") {
+        Ok(cmd) => cmd,
         Err(e) => {
             let msg = e.to_string();
             return resolve_appx_restore_results(
@@ -573,7 +604,7 @@ pub fn restore_appx_packages(entries: &[AppxSnapshotEntry]) -> Vec<Result<()>> {
         }
     };
 
-    let output = match Command::new(ps)
+    let output = match ps_cmd
         .env("WTT_APPX_RESTORE_JSON", &json_payload)
         .args([
             "-NoProfile",
@@ -793,5 +824,153 @@ mod tests {
             assert!(msg.contains("PowerShell spawn error: access denied"));
             assert!(!msg.contains("invalid AppX package family name"));
         }
+    }
+
+    #[test]
+    fn test_provisioned_batch_cannot_run_without_a_durable_attempt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+        let result = purge_provisioned_bloatware_with(
+            &journal,
+            || {
+                Ok(vec![ProvisionedPackageInfo {
+                    display_name: "Microsoft.BingNews".to_string(),
+                    package_name: "Microsoft.BingNews_4.55.0_neutral_~_8wekyb3d8bbwe".to_string(),
+                }])
+            },
+            |_| panic!("no PowerShell call is permitted without journaling"),
+            |_| panic!("no DISM call is permitted without journaling"),
+        );
+        assert!(matches!(result, Err(TweakError::Journal(_))));
+    }
+
+    #[test]
+    fn test_purge_provisioned_bloatware_keeps_failed_attempts_unconfirmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+        let snap_path = journal
+            .start_snapshot(&["provisioned_app".to_string()])
+            .unwrap();
+        journal.set_current_key(Some("provisioned_app".to_string()));
+
+        let res = purge_provisioned_bloatware_with(
+            &journal,
+            || {
+                Ok(vec![
+                    ProvisionedPackageInfo {
+                        display_name: "Microsoft.BingNews".to_string(),
+                        package_name: "Microsoft.BingNews_4.55.0_neutral_~_8wekyb3d8bbwe"
+                            .to_string(),
+                    },
+                    ProvisionedPackageInfo {
+                        display_name: "Microsoft.BingWeather".to_string(),
+                        package_name: "Microsoft.BingWeather_4.55.0_neutral_~_8wekyb3d8bbwe"
+                            .to_string(),
+                    },
+                ])
+            },
+            |_| {
+                (
+                    parse_batch_output(
+                        "ERR:Microsoft.BingNews_4.55.0_neutral_~_8wekyb3d8bbwe|Access denied\n\
+                         ERR:Microsoft.BingWeather_4.55.0_neutral_~_8wekyb3d8bbwe|Access denied\n",
+                    ),
+                    "PowerShell failed".to_string(),
+                )
+            },
+            |_| Err("DISM exit code 5".to_string()),
+        );
+
+        assert!(matches!(res, Err(TweakError::Debloat(_))));
+        journal
+            .complete_snapshot("CompletedWithErrors", &[])
+            .unwrap();
+
+        let snap: crate::models::Snapshot =
+            serde_json::from_str(&std::fs::read_to_string(&snap_path).unwrap()).unwrap();
+        assert_eq!(snap.appx.len(), 2);
+        assert_eq!(snap.provisioned_removal_outcomes.len(), 2);
+        assert!(snap.provisioned_removal_outcomes.values().all(|outcome| {
+            *outcome == crate::models::ProvisionedRemovalOutcome::AttemptedUnknown
+        }));
+    }
+
+    #[test]
+    fn test_purge_provisioned_bloatware_confirms_only_positive_results() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+        let snap_path = journal
+            .start_snapshot(&["provisioned_app".to_string()])
+            .unwrap();
+        journal.set_current_key(Some("provisioned_app".to_string()));
+
+        let ps_ok_pkg = "Microsoft.BingNews_4.55.0_neutral_~_8wekyb3d8bbwe";
+        let dism_ok_pkg = "Microsoft.BingWeather_4.55.0_neutral_~_8wekyb3d8bbwe";
+        let both_fail_pkg = "Microsoft.People_10.0.0_neutral_~_8wekyb3d8bbwe";
+
+        let res = purge_provisioned_bloatware_with(
+            &journal,
+            || {
+                Ok(vec![
+                    ProvisionedPackageInfo {
+                        display_name: "Microsoft.BingNews".to_string(),
+                        package_name: ps_ok_pkg.to_string(),
+                    },
+                    ProvisionedPackageInfo {
+                        display_name: "Microsoft.BingWeather".to_string(),
+                        package_name: dism_ok_pkg.to_string(),
+                    },
+                    ProvisionedPackageInfo {
+                        display_name: "Microsoft.People".to_string(),
+                        package_name: both_fail_pkg.to_string(),
+                    },
+                ])
+            },
+            |_| {
+                (
+                    parse_batch_output(&format!(
+                        "OK:{ps_ok_pkg}\nERR:{dism_ok_pkg}|PS failed\nERR:{both_fail_pkg}|PS failed\n"
+                    )),
+                    "PowerShell failed".to_string(),
+                )
+            },
+            |pkg| {
+                if pkg == dism_ok_pkg {
+                    Ok(())
+                } else {
+                    Err("DISM failed".to_string())
+                }
+            },
+        );
+
+        assert!(matches!(res, Err(TweakError::Debloat(_))));
+        journal
+            .complete_snapshot("CompletedWithErrors", &[])
+            .unwrap();
+
+        let snap: crate::models::Snapshot =
+            serde_json::from_str(&std::fs::read_to_string(&snap_path).unwrap()).unwrap();
+        assert_eq!(snap.appx.len(), 3);
+        assert!(snap
+            .appx
+            .get(ps_ok_pkg)
+            .is_some_and(|e| e.is_provisioned && e.owners == vec!["provisioned_app"]));
+        assert!(snap
+            .appx
+            .get(dism_ok_pkg)
+            .is_some_and(|e| e.is_provisioned && e.owners == vec!["provisioned_app"]));
+        use crate::models::ProvisionedRemovalOutcome::{AttemptedUnknown, ConfirmedRemoved};
+        assert_eq!(
+            snap.provisioned_removal_outcomes[&ps_ok_pkg.to_ascii_lowercase()],
+            ConfirmedRemoved
+        );
+        assert_eq!(
+            snap.provisioned_removal_outcomes[&dism_ok_pkg.to_ascii_lowercase()],
+            ConfirmedRemoved
+        );
+        assert_eq!(
+            snap.provisioned_removal_outcomes[&both_fail_pkg.to_ascii_lowercase()],
+            AttemptedUnknown
+        );
     }
 }

@@ -319,11 +319,24 @@ fn dry_run_restore_does_not_write_snapshot_or_create_a_lock() {
     let journal = Journal::new(Some(snap_dir.clone())).unwrap();
     journal.set_dry_run(true);
     let path = snap_dir.join("snapshot_preview.json");
-    let snapshot = Snapshot {
+    let mut snapshot = Snapshot {
         status: "Completed".into(),
         options: vec!["preview".into()],
         ..Default::default()
     };
+    snapshot.registry.insert(
+        r"hkcu:\software\microsoft\windows\currentversion\run_disabled|wintweaktest_dryrunpreview"
+            .to_string(),
+        win_tweak_core::models::RegistrySnapshotEntry {
+            path: r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run_Disabled".to_string(),
+            name: "WinTweakTest_DryRunPreview".to_string(),
+            key_existed: true,
+            exists: false,
+            kind: None,
+            value: None,
+            owners: vec!["preview".into()],
+        },
+    );
     let original = serde_json::to_vec(&snapshot).unwrap();
     fs::write(&path, &original).unwrap();
     journal.restore_snapshot(&path, &[]).unwrap();
@@ -361,7 +374,7 @@ fn failed_completion_keeps_transaction_locked_and_retryable() {
 }
 
 #[test]
-fn baseline_write_failure_must_be_retried_before_reuse() {
+fn failed_wal_capture_is_not_committed_and_requires_a_fresh_transaction() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
@@ -372,7 +385,10 @@ fn baseline_write_failure_must_be_retried_before_reuse() {
     let path = journal.start_snapshot(&["retry".into()]).unwrap();
     let wal_path = std::path::PathBuf::from(format!("{}.wal", path.display()));
     journal.set_current_key(Some("retry".into()));
-    let key = r"HKCU:\Software\WinTweakTest\ReadOnlyCapture";
+    let source = tmp.path().join("fixture.lnk");
+    let destination = tmp.path().join("fixture.lnk.disabled");
+    let src = source.to_str().unwrap();
+    let dst = destination.to_str().unwrap();
 
     let locker = fs::OpenOptions::new()
         .read(true)
@@ -384,14 +400,25 @@ fn baseline_write_failure_must_be_retried_before_reuse() {
         LockFile(HANDLE(locker.as_raw_handle()), 0, 0, u32::MAX, u32::MAX).unwrap();
     }
 
-    assert!(journal.save_registry_original_state(key, "value").is_err());
-    assert!(journal.save_registry_original_state(key, "value").is_err());
+    assert!(journal.record_file_move(src, dst).is_err());
+    assert!(journal.record_file_move(src, dst).is_err());
     drop(locker);
-    journal.save_registry_original_state(key, "value").unwrap();
-    assert_eq!(
-        Journal::read_json_snapshot(&path).unwrap().registry.len(),
-        1
-    );
+    assert!(journal.record_file_move(src, dst).is_err());
+    assert!(journal.complete_snapshot("Completed", &[]).is_err());
+    journal.abort_snapshot();
+    assert!(Journal::read_json_snapshot(&path)
+        .unwrap()
+        .file_moves
+        .is_empty());
+
+    let fresh = journal.start_snapshot(&["retry".into()]).unwrap();
+    journal.set_current_key(Some("retry".into()));
+    journal.record_file_move(src, dst).unwrap();
+    assert!(Journal::read_json_snapshot(&fresh)
+        .unwrap()
+        .file_moves
+        .contains_key(src));
+    journal.complete_snapshot("Completed", &[]).unwrap();
 }
 
 #[test]
@@ -813,6 +840,62 @@ fn abort_snapshot_guard_releases_lock_and_preserves_wal_for_restore() {
     assert!(src.exists() && !dst.exists());
     assert_eq!(fs::read(&src).unwrap(), b"guard demo payload");
     assert!(!wal_path.exists());
+}
+
+#[test]
+fn snapshot_list_distinguishes_ownerless_full_restore_from_an_empty_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let snaps = journal.snapshot_dir();
+    let original = tmp.path().join("fixture.lnk");
+    let moved = tmp.path().join("fixture.lnk.disabled");
+    let mut snapshot = win_tweak_core::models::Snapshot {
+        version: 3,
+        status: "Completed".to_string(),
+        ..Default::default()
+    };
+    snapshot.file_moves.insert(
+        original.to_string_lossy().into_owned(),
+        win_tweak_core::models::FileMoveSnapshotEntry {
+            source: original.to_string_lossy().into_owned(),
+            destination: moved.to_string_lossy().into_owned(),
+            owners: Vec::new(),
+        },
+    );
+    let save = |name, value: &win_tweak_core::models::Snapshot| {
+        std::fs::write(snaps.join(name), serde_json::to_vec(value).unwrap()).unwrap();
+    };
+    save("snapshot_000_pending.json", &snapshot);
+    snapshot.status = "PartiallyRestored".to_string();
+    snapshot.ownerless_reversible_restored = true;
+    save("snapshot_005_durable_marker.json", &snapshot);
+    snapshot.ownerless_reversible_restored = false;
+    snapshot.status = "Restored".to_string();
+    save("snapshot_001_restored.json", &snapshot);
+    snapshot.status = "Completed".to_string();
+    snapshot.file_moves.clear();
+    save("snapshot_002_empty.json", &snapshot);
+    std::fs::write(snaps.join("snapshot_003_corrupt.json"), b"{ broken").unwrap();
+    snapshot.appx.insert(
+        "fixture".to_string(),
+        win_tweak_core::models::AppxSnapshotEntry {
+            package_name: "fixture".to_string(),
+            package_family_name: "fixture".to_string(),
+            is_provisioned: true,
+            manifest_path: None,
+            owners: Vec::new(),
+        },
+    );
+    save("snapshot_004_provisioned.json", &snapshot);
+
+    let list = journal.list_snapshots().unwrap();
+    assert_eq!(list.len(), 6);
+    assert!(list.iter().all(|entry| entry.pending_keys.is_empty()));
+    for entry in list {
+        let expected = entry.filename == "snapshot_000_pending.json";
+        assert_eq!(entry.has_pending_ownerless, expected);
+        assert_eq!(entry.can_restore_full(), expected);
+    }
 }
 
 #[test]

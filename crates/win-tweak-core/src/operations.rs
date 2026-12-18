@@ -78,10 +78,9 @@ impl BatchResult {
         self.results
             .iter()
             .filter(|r| {
-                r.reversible
-                    && (r.status == BatchItemStatus::Applied
-                        || (r.status == BatchItemStatus::Failed
-                            && self.partial_rollback_key.as_ref() == Some(&r.key)))
+                (r.reversible && r.status == BatchItemStatus::Applied)
+                    || (r.status == BatchItemStatus::Failed
+                        && self.partial_rollback_key.as_ref() == Some(&r.key))
             })
             .map(|r| r.key.clone())
             .collect()
@@ -174,12 +173,14 @@ where
 
     let mut results = Vec::with_capacity(keys.len());
     let mut has_failure = false;
+    let mut probe_cache = crate::probe::ProbeCache::new();
 
     for (idx, key) in keys.iter().enumerate() {
         let def = find_tweak(key)
             .ok_or_else(|| TweakError::Catalog(format!("Unknown tweak: {}", key)))?;
 
         journal.set_current_key(Some(key.clone()));
+        journal.reset_tweak_write_tracking();
 
         match applier(def, journal) {
             Ok(()) => {
@@ -201,8 +202,23 @@ where
                         verified: false,
                         block_cause: None,
                     });
+                } else if crate::probe::is_pure_registry_tweak(key)
+                    && journal.completed_only_verified_reg_writes()
+                {
+                    // Every registry write for this pure-registry tweak already completed
+                    // post-write read-back verification inside `reg_set_raw`.
+                    results.push(BatchResultItem {
+                        key: key.clone(),
+                        status: BatchItemStatus::Applied,
+                        success: true,
+                        message: "Applied and verified".into(),
+                        reversible: def.reversible,
+                        verified: true,
+                        block_cause: None,
+                    });
                 } else {
-                    let probe = crate::probe::probe_tweak(key);
+                    probe_cache.invalidate_for_tweak(key);
+                    let probe = crate::probe::probe_tweak_with_cache(key, &mut probe_cache);
                     match probe.status {
                         TweakLiveStatus::Active | TweakLiveStatus::ActionOnly => {
                             results.push(BatchResultItem {
@@ -288,8 +304,39 @@ where
         "CompletedWithErrors"
     };
 
+    let failed_entry = results
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.status == BatchItemStatus::Failed);
+    let applied_prefix = failed_entry
+        .map(|(index, _)| index)
+        .unwrap_or(results.len());
+    let failed_key = failed_entry.map(|(_, r)| r.key.as_str());
+    let (failed_captured, zero_baseline_applied) =
+        journal.finish_batch_selection(applied_prefix, failed_key);
+
+    let partial_rollback_key = failed_key.filter(|_| failed_captured).map(str::to_string);
+
     let notes: Vec<String> = restore_point_note
         .into_iter()
+        .chain(
+            results
+                .iter()
+                .filter(|r| {
+                    r.status == BatchItemStatus::Applied
+                        && zero_baseline_applied.iter().any(|k| k == &r.key)
+                })
+                .map(|r| {
+                    if r.reversible {
+                        format!("No rollback baseline was captured for: {}", r.key)
+                    } else {
+                        format!(
+                            "Irreversible action applied (no rollback baseline): {}",
+                            r.key
+                        )
+                    }
+                }),
+        )
         .chain(
             results
                 .iter()
@@ -298,14 +345,15 @@ where
         )
         .collect();
 
-    let partial_rollback_key = results
-        .iter()
-        .enumerate()
-        .find(|(_, r)| r.status == BatchItemStatus::Failed)
-        .and_then(|(index, r)| {
-            let captured = journal.finish_batch_selection(index, &r.key);
-            (captured && r.reversible).then(|| r.key.clone())
-        });
+    for item in &mut results {
+        if item.status == BatchItemStatus::Applied
+            && zero_baseline_applied.iter().any(|key| key == &item.key)
+        {
+            // This execution cannot roll back changes without a matching baseline,
+            // even if the catalog ordinarily supports undoing this option.
+            item.reversible = false;
+        }
+    }
     journal.complete_snapshot(status, &notes)?;
     tx_guard.disarm();
 

@@ -82,22 +82,169 @@ pub(crate) fn validate_service_write_target(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates `name` and opens it with `access`. Returns (SCM, service) handles; keep both alive.
-fn open_service(name: &str, access: u32) -> Result<(ScHandle, ScHandle)> {
+fn validate_service_name(name: &str) -> Result<()> {
     if !crate::is_valid_service_name(name) {
         return Err(TweakError::Safety(format!(
             "Invalid Windows service name: '{}'",
             name
         )));
     }
-    let raw_sc = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-        .map_err(|e| TweakError::Service(format!("Failed to open SCManager: {}", e)))?;
-    let sc_guard = ScHandle::new(raw_sc);
+    Ok(())
+}
 
-    let wide_name: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
-    let raw_svc = unsafe { OpenServiceW(sc_guard.raw(), PCWSTR(wide_name.as_ptr()), access) }
-        .map_err(|e| TweakError::Service(format!("Failed to open service {}: {}", name, e)))?;
-    Ok((sc_guard, ScHandle::new(raw_svc)))
+fn validate_startup_type(name: &str, startup_type: u32) -> Result<()> {
+    if !matches!(startup_type, 2..=4) {
+        return Err(TweakError::Safety(format!(
+            "Invalid service startup type {} for '{}' (expected 2=Auto, 3=Manual, or 4=Disabled)",
+            startup_type, name
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn classify_service_open_error(name: &str, e: TweakError) -> TweakError {
+    let msg = e.to_string();
+    if msg.contains("0x80070005") || msg.to_ascii_lowercase().contains("access is denied") {
+        let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{name}");
+        let cause =
+            crate::registry::classify_write_block(&reg_path, Some(5), false, crate::is_elevated());
+        TweakError::WriteBlocked {
+            cause,
+            target: format!("Service\\{name}"),
+            detail: format!(
+                "Access denied changing service {} ({})",
+                name,
+                cause.description_en()
+            ),
+        }
+    } else {
+        e
+    }
+}
+
+pub(crate) fn query_service_status_handle(handle: SC_HANDLE, name: &str) -> Result<String> {
+    let mut status = SERVICE_STATUS::default();
+    unsafe { QueryServiceStatus(handle, &mut status) }
+        .map_err(|e| TweakError::Service(format!("Failed to query status for {}: {}", name, e)))?;
+
+    let status_str = match status.dwCurrentState {
+        SERVICE_RUNNING => "Running",
+        SERVICE_STOPPED => "Stopped",
+        SERVICE_START_PENDING => "StartPending",
+        SERVICE_STOP_PENDING => "StopPending",
+        SERVICE_PAUSED => "Paused",
+        _ => "Unknown",
+    };
+    Ok(status_str.to_string())
+}
+
+pub(crate) fn set_service_startup_handle(
+    handle: SC_HANDLE,
+    name: &str,
+    startup_type: u32,
+) -> Result<()> {
+    validate_service_write_target(name)?;
+    validate_startup_type(name, startup_type)?;
+    let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{name}");
+
+    let res = unsafe {
+        ChangeServiceConfigW(
+            handle,
+            ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+            SERVICE_START_TYPE(startup_type),
+            SERVICE_ERROR(SERVICE_NO_CHANGE),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+        )
+    };
+
+    if let Err(e) = res {
+        if is_win32_error_code(e.code().0, 5) {
+            let cause = crate::registry::classify_write_block(
+                &reg_path,
+                Some(5),
+                false,
+                crate::is_elevated(),
+            );
+            return Err(TweakError::WriteBlocked {
+                cause,
+                target: format!("Service\\{name}"),
+                detail: format!(
+                    "Access denied configuring service {} ({})",
+                    name,
+                    cause.description_en()
+                ),
+            });
+        }
+        return Err(TweakError::Service(format!(
+            "Failed to change config for {}: {}",
+            name, e
+        )));
+    }
+
+    // A successful SCM call is not proof of the persisted startup type.
+    match verify_service_start_readback(
+        crate::registry::reg_get_raw(&reg_path, "Start"),
+        startup_type,
+    ) {
+        StartReadback::Verified => Ok(()),
+        StartReadback::Mismatch(actual) => {
+            let cause =
+                crate::registry::classify_write_block(&reg_path, None, true, crate::is_elevated());
+            Err(TweakError::WriteBlocked {
+                cause,
+                target: format!("Service\\{name}\\Start"),
+                detail: format!(
+                    "Service {name} startup did not persist (expected {startup_type}, read back {actual}; {})",
+                    cause.description_en()
+                ),
+            })
+        }
+        StartReadback::Unavailable(detail) => Err(TweakError::Service(format!(
+            "Could not verify startup configuration for {name}: {detail}"
+        ))),
+    }
+}
+
+pub(crate) fn start_service_handle(handle: SC_HANDLE, name: &str) -> Result<()> {
+    let res = unsafe { StartServiceW(handle, None) };
+    if let Err(e) = res {
+        if !is_win32_error_code(e.code().0, 1056) {
+            return Err(TweakError::Service(format!(
+                "Failed to start service {}: {}",
+                name, e
+            )));
+        }
+    }
+    wait_for_state(handle, name, SERVICE_RUNNING, SERVICE_START_PENDING)
+}
+
+pub(crate) fn stop_service_handle(handle: SC_HANDLE, name: &str) -> Result<()> {
+    let mut status = SERVICE_STATUS::default();
+    let res = unsafe { ControlService(handle, SERVICE_CONTROL_STOP, &mut status) };
+    if let Err(e) = res {
+        if !is_win32_error_code(e.code().0, 1062) {
+            return Err(TweakError::Service(format!(
+                "Failed to stop service {}: {}",
+                name, e
+            )));
+        }
+    }
+
+    wait_for_state(handle, name, SERVICE_STOPPED, SERVICE_STOP_PENDING)
+}
+
+/// Validates `name` and opens it with `access`. Returns (SCM, service) handles; keep both alive.
+fn open_service(name: &str, access: u32) -> Result<(ScHandle, ScHandle)> {
+    validate_service_name(name)?;
+    let scm = ServiceManager::open_connect()?;
+    let svc_guard = scm.open_service(name, access)?;
+    Ok((scm.handle, svc_guard))
 }
 
 fn classify_scm_access_denied(name: &str, action: &str) -> TweakError {
@@ -167,110 +314,60 @@ impl ServiceManager {
         })
     }
 
+    pub(crate) fn open_connect() -> Result<Self> {
+        let raw_handle =
+            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+                .map_err(|e| TweakError::Service(format!("Failed to open SCManager: {}", e)))?;
+
+        Ok(Self {
+            handle: ScHandle::new(raw_handle),
+        })
+    }
+
+    pub fn open_service(&self, name: &str, access: u32) -> Result<ScHandle> {
+        validate_service_name(name)?;
+        let wide_name: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
+        let raw_svc =
+            unsafe { OpenServiceW(self.handle.raw(), PCWSTR(wide_name.as_ptr()), access) }
+                .map_err(|e| {
+                    TweakError::Service(format!("Failed to open service {}: {}", name, e))
+                })?;
+        Ok(ScHandle::new(raw_svc))
+    }
+
+    pub fn query_status(&self, name: &str) -> Result<String> {
+        let svc_guard = self.open_service(name, SERVICE_QUERY_STATUS)?;
+        query_service_status_handle(svc_guard.raw(), name)
+    }
+
+    pub fn set_startup(&self, name: &str, startup_type: u32) -> Result<()> {
+        validate_service_write_target(name)?;
+        validate_startup_type(name, startup_type)?;
+        let svc_guard = self
+            .open_service(name, SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS)
+            .map_err(|e| classify_service_open_error(name, e))?;
+        set_service_startup_handle(svc_guard.raw(), name, startup_type)
+    }
+
+    pub fn start(&self, name: &str) -> Result<()> {
+        let svc_guard = self.open_service(name, SERVICE_START | SERVICE_QUERY_STATUS)?;
+        start_service_handle(svc_guard.raw(), name)
+    }
+
+    pub fn stop(&self, name: &str) -> Result<()> {
+        let svc_guard = self.open_service(name, SERVICE_STOP | SERVICE_QUERY_STATUS)?;
+        stop_service_handle(svc_guard.raw(), name)
+    }
+
     pub fn set_service_startup(
         name: &str,
         startup_type: u32, // SERVICE_AUTO_START (2), SERVICE_DEMAND_START (3), SERVICE_DISABLED (4)
     ) -> Result<()> {
         validate_service_write_target(name)?;
-        if !matches!(startup_type, 2..=4) {
-            return Err(TweakError::Safety(format!(
-                "Invalid service startup type {} for '{}' (expected 2=Auto, 3=Manual, or 4=Disabled)",
-                startup_type, name
-            )));
-        }
-        let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{name}");
-        let (_scm, svc_guard) = open_service(name, SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS)
-            .map_err(|e| {
-                let msg = e.to_string();
-                if msg.contains("0x80070005")
-                    || msg.to_ascii_lowercase().contains("access is denied")
-                {
-                    let cause = crate::registry::classify_write_block(
-                        &reg_path,
-                        Some(5),
-                        false,
-                        crate::is_elevated(),
-                    );
-                    TweakError::WriteBlocked {
-                        cause,
-                        target: format!("Service\\{name}"),
-                        detail: format!(
-                            "Access denied changing service {} ({})",
-                            name,
-                            cause.description_en()
-                        ),
-                    }
-                } else {
-                    e
-                }
-            })?;
-
-        let res = unsafe {
-            ChangeServiceConfigW(
-                svc_guard.raw(),
-                ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
-                SERVICE_START_TYPE(startup_type),
-                SERVICE_ERROR(SERVICE_NO_CHANGE),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                None,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                PCWSTR::null(),
-            )
-        };
-
-        if let Err(e) = res {
-            if is_win32_error_code(e.code().0, 5) {
-                let cause = crate::registry::classify_write_block(
-                    &reg_path,
-                    Some(5),
-                    false,
-                    crate::is_elevated(),
-                );
-                return Err(TweakError::WriteBlocked {
-                    cause,
-                    target: format!("Service\\{name}"),
-                    detail: format!(
-                        "Access denied configuring service {} ({})",
-                        name,
-                        cause.description_en()
-                    ),
-                });
-            }
-            return Err(TweakError::Service(format!(
-                "Failed to change config for {}: {}",
-                name, e
-            )));
-        }
-
-        // A successful SCM call is not proof of the persisted startup type.
-        match verify_service_start_readback(
-            crate::registry::reg_get_raw(&reg_path, "Start"),
-            startup_type,
-        ) {
-            StartReadback::Verified => Ok(()),
-            StartReadback::Mismatch(actual) => {
-                let cause = crate::registry::classify_write_block(
-                    &reg_path,
-                    None,
-                    true,
-                    crate::is_elevated(),
-                );
-                Err(TweakError::WriteBlocked {
-                    cause,
-                    target: format!("Service\\{name}\\Start"),
-                    detail: format!(
-                        "Service {name} startup did not persist (expected {startup_type}, read back {actual}; {})",
-                        cause.description_en()
-                    ),
-                })
-            }
-            StartReadback::Unavailable(detail) => Err(TweakError::Service(format!(
-                "Could not verify startup configuration for {name}: {detail}"
-            ))),
-        }
+        validate_startup_type(name, startup_type)?;
+        Self::open_connect()
+            .map_err(|error| classify_service_open_error(name, error))?
+            .set_startup(name, startup_type)
     }
 
     pub fn query_service_delayed_autostart(name: &str) -> Result<bool> {
@@ -359,59 +456,18 @@ impl ServiceManager {
     }
 
     pub fn query_service_status(name: &str) -> Result<String> {
-        let (_scm, svc_guard) = open_service(name, SERVICE_QUERY_STATUS)?;
-
-        let mut status = SERVICE_STATUS::default();
-        unsafe { QueryServiceStatus(svc_guard.raw(), &mut status) }.map_err(|e| {
-            TweakError::Service(format!("Failed to query status for {}: {}", name, e))
-        })?;
-
-        let status_str = match status.dwCurrentState {
-            SERVICE_RUNNING => "Running",
-            SERVICE_STOPPED => "Stopped",
-            SERVICE_START_PENDING => "StartPending",
-            SERVICE_STOP_PENDING => "StopPending",
-            SERVICE_PAUSED => "Paused",
-            _ => "Unknown",
-        };
-        Ok(status_str.to_string())
+        validate_service_name(name)?;
+        Self::open_connect()?.query_status(name)
     }
 
     pub fn start_service(name: &str) -> Result<()> {
-        let (_scm, svc_guard) = open_service(name, SERVICE_START | SERVICE_QUERY_STATUS)?;
-
-        let res = unsafe { StartServiceW(svc_guard.raw(), None) };
-        if let Err(e) = res {
-            if !is_win32_error_code(e.code().0, 1056) {
-                return Err(TweakError::Service(format!(
-                    "Failed to start service {}: {}",
-                    name, e
-                )));
-            }
-        }
-        wait_for_state(
-            svc_guard.raw(),
-            name,
-            SERVICE_RUNNING,
-            SERVICE_START_PENDING,
-        )
+        validate_service_name(name)?;
+        Self::open_connect()?.start(name)
     }
 
     pub fn stop_service(name: &str) -> Result<()> {
-        let (_scm, svc_guard) = open_service(name, SERVICE_STOP | SERVICE_QUERY_STATUS)?;
-
-        let mut status = SERVICE_STATUS::default();
-        let res = unsafe { ControlService(svc_guard.raw(), SERVICE_CONTROL_STOP, &mut status) };
-        if let Err(e) = res {
-            if !is_win32_error_code(e.code().0, 1062) {
-                return Err(TweakError::Service(format!(
-                    "Failed to stop service {}: {}",
-                    name, e
-                )));
-            }
-        }
-
-        wait_for_state(svc_guard.raw(), name, SERVICE_STOPPED, SERVICE_STOP_PENDING)
+        validate_service_name(name)?;
+        Self::open_connect()?.stop(name)
     }
 }
 
@@ -448,6 +504,32 @@ mod tests {
     fn test_open_service_rejects_invalid_name_before_scm() {
         for bad in ["", "a\\b", "a/b", "a\0b", "a\nb"] {
             assert!(matches!(open_service(bad, 0), Err(TweakError::Safety(_))));
+            assert!(matches!(
+                ServiceManager::query_service_status(bad),
+                Err(TweakError::Safety(_))
+            ));
+            assert!(matches!(
+                ServiceManager::set_service_startup(bad, 3),
+                Err(TweakError::Safety(_))
+            ));
+            assert!(matches!(
+                ServiceManager::start_service(bad),
+                Err(TweakError::Safety(_))
+            ));
+            assert!(matches!(
+                ServiceManager::stop_service(bad),
+                Err(TweakError::Safety(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_set_service_startup_rejects_invalid_startup_type_before_scm() {
+        for bad_type in [0, 1, 5, u32::MAX] {
+            assert!(matches!(
+                ServiceManager::set_service_startup("DiagTrack", bad_type),
+                Err(TweakError::Safety(_))
+            ));
         }
     }
 

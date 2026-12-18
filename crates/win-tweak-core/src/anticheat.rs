@@ -52,7 +52,11 @@ pub struct AntiCheatCheckItem {
     pub name: String,
     pub status: ComplianceStatus,
     pub current_value: String,
+    #[serde(default)]
+    pub current_value_ar: String,
     pub requirement: String,
+    #[serde(default)]
+    pub requirement_ar: String,
     pub details_ar: String,
     pub details_en: String,
 }
@@ -305,6 +309,14 @@ pub fn parse_system_start_options(options: &str) -> (bool, bool) {
 
 /// Audits system configuration against leading esports Anti-Cheat engines
 pub fn audit_anticheat_compliance() -> AntiCheatComplianceReport {
+    audit_anticheat_compliance_with_bcd(&crate::bcd::SharedBcdSnapshot::new())
+}
+
+/// Audits system configuration using a shared `bcdedit.exe /enum {current}` snapshot
+/// so elevated startup avoids running `bcdedit.exe` twice across worker threads.
+pub fn audit_anticheat_compliance_with_bcd(
+    bcd_snapshot: &crate::bcd::SharedBcdSnapshot,
+) -> AntiCheatComplianceReport {
     let target_anticheats = vec![
         "Riot Vanguard (VALORANT / LoL)".to_string(),
         "Easy Anti-Cheat (Fortnite / Apex Legends)".to_string(),
@@ -350,7 +362,16 @@ pub fn audit_anticheat_compliance() -> AntiCheatComplianceReport {
         } else {
             "Disabled (0)".to_string()
         },
+        current_value_ar: if !sb_known {
+            "غير معروف (تعذرت قراءة الحالة)".to_string()
+        } else if secure_boot_enabled {
+            "مفعّل (1)".to_string()
+        } else {
+            "معطّل (0)".to_string()
+        },
         requirement: "Required on Windows 11 (Riot Vanguard), Strongly Recommended on Windows 10"
+            .to_string(),
+        requirement_ar: "مطلوب على Windows 11 (Riot Vanguard)، وموصى به بشدة على Windows 10"
             .to_string(),
         details_ar: if !sb_known {
             "تعذر التحقق من حالة الإقلاع الآمن SecureBoot بدقة من السجل.".to_string()
@@ -402,48 +423,41 @@ pub fn audit_anticheat_compliance() -> AntiCheatComplianceReport {
 
     // Tertiary: BCD current entry (catches pending-reboot changes when elevated)
     if (!testsigning_active || !dse_disabled) && crate::is_elevated() {
-        if let Ok(bcdedit) = crate::get_system32_exe("bcdedit.exe") {
-            if let Ok(out) = std::process::Command::new(bcdedit)
-                .args(["/enum", "{current}"])
-                .output()
-            {
-                if out.status.success() {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    for line in text.lines() {
-                        let trimmed = line.trim();
-                        let Some(ws_idx) = trimmed.find(char::is_whitespace) else {
-                            continue;
-                        };
-                        let key = &trimmed[..ws_idx];
-                        let is_ts = key.eq_ignore_ascii_case("testsigning");
-                        let is_dse = !is_ts
-                            && (key.eq_ignore_ascii_case("nointegritychecks")
-                                || key.eq_ignore_ascii_case("disable_integrity_checks"));
-                        if !is_ts && !is_dse {
-                            continue;
-                        }
-                        let val_trimmed = trimmed[ws_idx..].trim();
-                        let is_affirmative = val_trimmed.eq_ignore_ascii_case("yes")
-                            || val_trimmed.eq_ignore_ascii_case("on")
-                            || val_trimmed == "1"
-                            || val_trimmed.eq_ignore_ascii_case("true")
-                            || val_trimmed == "نعم"
-                            || val_trimmed.eq_ignore_ascii_case("ja")
-                            || val_trimmed.eq_ignore_ascii_case("oui")
-                            || val_trimmed.eq_ignore_ascii_case("sí")
-                            || val_trimmed.eq_ignore_ascii_case("si")
-                            || val_trimmed.eq_ignore_ascii_case("sim")
-                            || val_trimmed.eq_ignore_ascii_case("да");
+        if let crate::bcd::BcdSnapshotOutcome::Ok(snapshot) = bcd_snapshot.get_or_query() {
+            let text = snapshot.raw_stdout();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                let Some(ws_idx) = trimmed.find(char::is_whitespace) else {
+                    continue;
+                };
+                let key = &trimmed[..ws_idx];
+                let is_ts = key.eq_ignore_ascii_case("testsigning");
+                let is_dse = !is_ts
+                    && (key.eq_ignore_ascii_case("nointegritychecks")
+                        || key.eq_ignore_ascii_case("disable_integrity_checks"));
+                if !is_ts && !is_dse {
+                    continue;
+                }
+                let val_trimmed = trimmed[ws_idx..].trim();
+                let is_affirmative = val_trimmed.eq_ignore_ascii_case("yes")
+                    || val_trimmed.eq_ignore_ascii_case("on")
+                    || val_trimmed == "1"
+                    || val_trimmed.eq_ignore_ascii_case("true")
+                    || val_trimmed == "نعم"
+                    || val_trimmed.eq_ignore_ascii_case("ja")
+                    || val_trimmed.eq_ignore_ascii_case("oui")
+                    || val_trimmed.eq_ignore_ascii_case("sí")
+                    || val_trimmed.eq_ignore_ascii_case("si")
+                    || val_trimmed.eq_ignore_ascii_case("sim")
+                    || val_trimmed.eq_ignore_ascii_case("да");
 
-                        if is_ts && is_affirmative {
-                            testsigning_active = true;
-                        } else if is_dse && is_affirmative {
-                            dse_disabled = true;
-                        }
-                        if testsigning_active && dse_disabled {
-                            break;
-                        }
-                    }
+                if is_ts && is_affirmative {
+                    testsigning_active = true;
+                } else if is_dse && is_affirmative {
+                    dse_disabled = true;
+                }
+                if testsigning_active && dse_disabled {
+                    break;
                 }
             }
         }
@@ -465,7 +479,13 @@ pub fn audit_anticheat_compliance() -> AntiCheatComplianceReport {
         } else {
             "Disabled (0 - Safe)".to_string()
         },
+        current_value_ar: if testsigning_active {
+            "نشط (مفعّل)".to_string()
+        } else {
+            "معطّل (0 - آمن)".to_string()
+        },
         requirement: "Must be Disabled (0). All anti-cheat engines reject testsigning mode.".to_string(),
+        requirement_ar: "يجب أن يكون معطّلاً (0). جميع محركات مكافحة الغش ترفض وضع توقيع الاختبار.".to_string(),
         details_ar: if !testsigning_active {
             "وضع توقيع الاختبار معطّل. بيئة النواة نقية ومحمية من حظر مكافحة الغش.".to_string()
         } else {
@@ -497,7 +517,15 @@ pub fn audit_anticheat_compliance() -> AntiCheatComplianceReport {
         } else {
             "Enforced (Active)".to_string()
         },
+        current_value_ar: if dse_disabled {
+            "فحص سلامة التعريفات معطّل".to_string()
+        } else if kernel_debug_active {
+            "مصحّح أخطاء النواة نشط".to_string()
+        } else {
+            "مفروض (نشط)".to_string()
+        },
         requirement: "Must be Enforced. Unsigned driver bypasses or kernel debugging lead to immediate anti-cheat rejection.".to_string(),
+        requirement_ar: "يجب أن يكون مفروضاً. تجاوز توقيع التعريفات أو تصحيح النواة يؤدي إلى رفض فوري من مكافحة الغش.".to_string(),
         details_ar: if dse_disabled {
             "تم تعطيل فحص توقيع التعريفات. هذا الإعداد يعرّض حسابات الألعاب للحظر الدائم.".to_string()
         } else if kernel_debug_active {
@@ -541,7 +569,15 @@ pub fn audit_anticheat_compliance() -> AntiCheatComplianceReport {
         } else {
             "Not Enforced / Legacy Ports".to_string()
         },
+        current_value_ar: if dma_hw {
+            "محمي (حماية Kernel DMA Guard نشطة)".to_string()
+        } else if dma_pol {
+            "مفروض بالسياسة (DeviceEnumerationPolicy=0)".to_string()
+        } else {
+            "غير مفروض / منافذ تقليدية".to_string()
+        },
         requirement: "Recommended to block hardware PCIe DMA cheat leeches.".to_string(),
+        requirement_ar: "موصى به لحظر أجهزة الغش المعتمدة على PCIe DMA.".to_string(),
         details_ar: if dma_hw {
             "حماية منافذ الذاكرة المباشرة DMA مفعّلة على مستوى النواة والعتاد (IOMMU).".to_string()
         } else if dma_pol {
@@ -592,7 +628,15 @@ pub fn audit_anticheat_compliance() -> AntiCheatComplianceReport {
         } else {
             "Disabled (0)".to_string()
         },
+        current_value_ar: if hvci_kernel {
+            "مفعّل (نشط في النواة)".to_string()
+        } else if hvci_reg_enabled {
+            "مُعدّ (بانتظار إعادة التشغيل)".to_string()
+        } else {
+            "معطّل (0)".to_string()
+        },
         requirement: "Mandatory on Windows 11 24H2 for Riot Vanguard; optional on Win 10 for latency.".to_string(),
+        requirement_ar: "إلزامي على Windows 11 24H2 لـ Riot Vanguard؛ واختياري على Windows 10 لتقليل زمن التأخير.".to_string(),
         details_ar: if hvci_kernel {
             "عزل النواة وسلامة كود Hypervisor مفعّلان ونشطان في النواة.".to_string()
         } else if hvci_reg_enabled {

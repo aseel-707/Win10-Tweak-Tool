@@ -211,7 +211,7 @@ fn test_new_gaming_and_tcp_tweaks_catalog_presets_and_plan() {
 
 #[test]
 fn test_tcp_global_snapshot_and_cross_snapshot_conflict() {
-    let tcp_live = query_tcp_global_settings();
+    let tcp_live = query_tcp_global_settings().unwrap();
     assert!(!tcp_live.autotuninglevel.is_empty());
     assert!(!tcp_live.ecncapability.is_empty());
     assert!(!tcp_live.rss.is_empty());

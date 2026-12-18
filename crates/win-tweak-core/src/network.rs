@@ -2,9 +2,7 @@ use crate::error::{Result, TweakError};
 use crate::journal::Journal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,7 +189,7 @@ pub(crate) struct ActiveInterface {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DnsBatchTarget {
+pub struct DnsBatchTarget {
     pub index: u32,
     pub automatic: bool,
     pub servers: Vec<String>,
@@ -358,6 +356,14 @@ pub struct TcpGlobalSettings {
     pub congestionprovider: String,
 }
 
+#[derive(Default)]
+pub(crate) struct TcpGlobalFields {
+    pub(crate) autotuninglevel: Option<String>,
+    pub(crate) ecncapability: Option<String>,
+    pub(crate) rss: Option<String>,
+    pub(crate) congestionprovider: Option<String>,
+}
+
 fn is_valid_autotuning_token(v: &str) -> bool {
     matches!(
         v,
@@ -418,8 +424,7 @@ pub fn parse_netsh_tcp_supplemental_output(text: &str) -> Option<String> {
 }
 
 fn run_netsh_checked(args: &[&str]) -> Result<()> {
-    let netsh = crate::get_system32_exe("netsh.exe")?;
-    let output = Command::new(netsh)
+    let output = crate::system32_command("netsh.exe")?
         .args(args)
         .output()
         .map_err(|e| TweakError::Network(format!("Failed to execute netsh {:?}: {}", args, e)))?;
@@ -437,63 +442,49 @@ fn run_netsh_checked(args: &[&str]) -> Result<()> {
     }
 }
 
-fn run_netsh_script_checked(lines: &[String]) -> Result<()> {
-    if lines.is_empty() {
-        return Ok(());
-    }
-    if lines.iter().any(|line| {
-        line.is_empty() || line.contains('\0') || line.contains('\r') || line.contains('\n')
-    }) {
+fn parse_netsh_script_line_args(line: &str) -> Result<Vec<&str>> {
+    if line.is_empty()
+        || line.chars().any(char::is_control)
+        || line.contains('"')
+        || line.contains('\'')
+    {
         return Err(TweakError::Safety(
             "Invalid netsh script command line".into(),
         ));
     }
 
-    let netsh = crate::get_system32_exe("netsh.exe")?;
-    let mut child = Command::new(netsh)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| TweakError::Network(format!("Failed to spawn netsh batch script: {e}")))?;
-
-    let mut script = lines.join("\r\n");
-    script.push_str("\r\n");
-
-    let mut write_err: Option<std::io::Error> = None;
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(script.as_bytes()) {
-            if e.kind() != std::io::ErrorKind::BrokenPipe {
-                write_err = Some(e);
-            }
-        }
+    let args: Vec<&str> = line.split_whitespace().collect();
+    if args.is_empty() {
+        return Err(TweakError::Safety(
+            "Invalid netsh script command line".into(),
+        ));
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| TweakError::Network(format!("Failed waiting for netsh batch script: {e}")))?;
+    Ok(args)
+}
 
-    if output.status.success() && write_err.is_none() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else if let Some(e) = write_err {
-            e.to_string()
-        } else {
-            String::new()
-        };
-        Err(TweakError::Network(format!(
-            "netsh batch script ({} commands) failed ({}): {}",
-            lines.len(),
-            output.status,
-            detail
-        )))
+fn run_netsh_script_lines_with<F>(lines: &[String], mut run_cmd: F) -> Result<()>
+where
+    F: FnMut(&[&str]) -> Result<()>,
+{
+    if lines.is_empty() {
+        return Ok(());
     }
+
+    let parsed_commands = lines
+        .iter()
+        .map(|line| parse_netsh_script_line_args(line))
+        .collect::<Result<Vec<_>>>()?;
+
+    for args in parsed_commands {
+        run_cmd(&args)?;
+    }
+
+    Ok(())
+}
+
+fn run_netsh_script_checked(lines: &[String]) -> Result<()> {
+    run_netsh_script_lines_with(lines, run_netsh_checked)
 }
 
 fn is_english_ui_language_id(lang_id: u16) -> bool {
@@ -548,12 +539,12 @@ fn parse_ps_cim_tcp_json(
     }
 }
 
-fn query_tcp_global_settings_with<FG, FS, FP>(
+fn query_tcp_global_fields_with<FG, FS, FP>(
     is_english_ui: bool,
     run_netsh_global: FG,
     run_netsh_supplemental: FS,
     run_ps_cim: FP,
-) -> TcpGlobalSettings
+) -> TcpGlobalFields
 where
     FG: FnOnce() -> Option<String> + Send,
     FS: FnOnce() -> Option<String> + Send,
@@ -599,26 +590,92 @@ where
         }
     }
 
-    TcpGlobalSettings {
-        autotuninglevel: autotuninglevel.unwrap_or_else(|| "normal".to_string()),
-        ecncapability: ecncapability.unwrap_or_else(|| "disabled".to_string()),
-        rss: rss.unwrap_or_else(|| "enabled".to_string()),
-        congestionprovider: congestionprovider.unwrap_or_else(|| "cubic".to_string()),
+    TcpGlobalFields {
+        autotuninglevel,
+        ecncapability,
+        rss,
+        congestionprovider,
     }
 }
 
+impl TcpGlobalFields {
+    fn into_verified_baseline(self) -> Result<TcpGlobalSettings> {
+        match (
+            self.autotuninglevel,
+            self.ecncapability,
+            self.rss,
+            self.congestionprovider,
+        ) {
+            (Some(autotuninglevel), Some(ecncapability), Some(rss), Some(congestionprovider)) => {
+                Ok(TcpGlobalSettings {
+                    autotuninglevel,
+                    ecncapability,
+                    rss,
+                    congestionprovider,
+                })
+            }
+            (at, ecn, r, cp) => {
+                let mut missing = Vec::with_capacity(4);
+                if at.is_none() {
+                    missing.push("autotuninglevel");
+                }
+                if ecn.is_none() {
+                    missing.push("ecncapability");
+                }
+                if r.is_none() {
+                    missing.push("rss");
+                }
+                if cp.is_none() {
+                    missing.push("congestionprovider");
+                }
+                Err(TweakError::Network(format!(
+                    "Failed to query verified Windows TCP global settings baseline (missing or unparseable fields: {})",
+                    missing.join(", ")
+                )))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn query_tcp_global_settings_with<FG, FS, FP>(
+    is_english_ui: bool,
+    run_netsh_global: FG,
+    run_netsh_supplemental: FS,
+    run_ps_cim: FP,
+) -> Result<TcpGlobalSettings>
+where
+    FG: FnOnce() -> Option<String> + Send,
+    FS: FnOnce() -> Option<String> + Send,
+    FP: FnOnce() -> Option<Vec<u8>>,
+{
+    query_tcp_global_fields_with(
+        is_english_ui,
+        run_netsh_global,
+        run_netsh_supplemental,
+        run_ps_cim,
+    )
+    .into_verified_baseline()
+}
+
 /// Queries live Windows TCP global and supplemental congestion settings via parallel netsh on English UIs,
-/// or directly via PowerShell CIM on non-English OS UIs
-pub fn query_tcp_global_settings() -> TcpGlobalSettings {
+/// or directly via PowerShell CIM on non-English OS UIs. Returns an error if any required field
+/// cannot be queried or parsed rather than substituting guessed defaults.
+pub fn query_tcp_global_settings() -> Result<TcpGlobalSettings> {
+    query_tcp_global_fields().into_verified_baseline()
+}
+
+/// Collects only observed fields for read-only per-tweak verification.
+pub(crate) fn query_tcp_global_fields() -> TcpGlobalFields {
     let netsh_path = crate::get_system32_exe("netsh.exe").ok();
     let netsh_global = netsh_path.clone();
     let netsh_supp = netsh_path;
 
-    query_tcp_global_settings_with(
+    query_tcp_global_fields_with(
         is_english_ui_language(),
         move || {
             let netsh = netsh_global?;
-            let out = Command::new(netsh)
+            let out = crate::hidden_command(netsh)
                 .args(["int", "tcp", "show", "global"])
                 .output()
                 .ok()?;
@@ -628,7 +685,7 @@ pub fn query_tcp_global_settings() -> TcpGlobalSettings {
         },
         move || {
             let netsh = netsh_supp?;
-            let out = Command::new(netsh)
+            let out = crate::hidden_command(netsh)
                 .args(["int", "tcp", "show", "supplemental"])
                 .output()
                 .ok()?;
@@ -637,8 +694,8 @@ pub fn query_tcp_global_settings() -> TcpGlobalSettings {
                 .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
         },
         || {
-            let ps = crate::get_system32_exe("powershell.exe").ok()?;
-            let out = Command::new(ps)
+            let mut cmd = crate::system32_command("powershell.exe").ok()?;
+            let out = cmd
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -805,6 +862,20 @@ where
     )))
 }
 
+fn apply_tcp_global_with_baseline<FQ, FN>(
+    journal: &Journal,
+    params: &[(&str, &str)],
+    query_tcp: FQ,
+    run_netsh: FN,
+) -> Result<bool>
+where
+    FQ: FnOnce() -> Result<TcpGlobalSettings>,
+    FN: FnMut(&[&str]) -> Result<()>,
+{
+    journal.save_tcp_global_original_state_with(query_tcp)?;
+    apply_tcp_global_params_with(journal, params, run_netsh)
+}
+
 /// Enables global Receive-Side Scaling (RSS) using checked `netsh` execution,
 /// consistent with `apply_tcp_latency_engine` and `restore_tcp_global_settings`.
 pub fn enable_rss_checked() -> Result<()> {
@@ -837,15 +908,13 @@ pub fn apply_network_latency_tuning(journal: &Journal) -> Result<()> {
         return Ok(());
     }
 
-    // Save current netsh TCP state for atomic rollback
-    journal.save_tcp_global_original_state()?;
-
-    // Netsh global TCP settings coalesced into a single invocation. ECN is deliberately NOT
-    // forced on: many home routers and ISP middleboxes mishandle ECN-marked packets,
-    // causing stalled or dropped connections.
-    apply_tcp_global_params_with(
+    // Save current netsh TCP state for atomic rollback, then apply global TCP settings in a
+    // single coalesced invocation. ECN is deliberately NOT forced on: many home routers and ISP
+    // middleboxes mishandle ECN-marked packets, causing stalled or dropped connections.
+    apply_tcp_global_with_baseline(
         journal,
         &[("autotuninglevel", "normal"), ("rss", "enabled")],
+        query_tcp_global_settings,
         run_netsh_checked,
     )?;
 
@@ -881,12 +950,11 @@ pub fn apply_tcp_latency_engine(journal: &Journal) -> Result<()> {
         return Ok(());
     }
 
-    journal.save_tcp_global_original_state()?;
-
     // ECN intentionally not forced (see apply_network_latency_tuning).
-    apply_tcp_global_params_with(
+    apply_tcp_global_with_baseline(
         journal,
         &[("autotuninglevel", "normal"), ("rss", "enabled")],
+        query_tcp_global_settings,
         run_netsh_checked,
     )?;
 
@@ -916,10 +984,14 @@ pub fn apply_gaming_nic_tuning(journal: &Journal) -> Result<()> {
         return Ok(());
     }
 
-    journal.save_tcp_global_original_state()?;
-
-    // Enable Receive Side Scaling (RSS) via checked, transaction-deduplicated netsh execution
-    apply_tcp_global_params_with(journal, &[("rss", "enabled")], run_netsh_checked)?;
+    // Save current netsh TCP state for atomic rollback, then enable Receive Side Scaling (RSS)
+    // via checked, transaction-deduplicated netsh execution.
+    apply_tcp_global_with_baseline(
+        journal,
+        &[("rss", "enabled")],
+        query_tcp_global_settings,
+        run_netsh_checked,
+    )?;
 
     Ok(())
 }
@@ -1066,25 +1138,9 @@ fn apply_ipv4_dns_batch_results_with<F>(
 where
     F: FnMut(&[String]) -> Result<()>,
 {
-    if targets.is_empty() {
-        return Vec::new();
-    }
-
-    if targets.len() == 1 {
-        let res =
-            build_ipv4_dns_netsh_lines(targets[0].index, targets[0].automatic, &targets[0].servers)
-                .and_then(|lines| run_script(&lines));
-        return vec![res];
-    }
-
-    // Fast path: run all adapters in a single batched netsh invocation when all targets are valid.
-    if let Ok(lines) = build_ipv4_dns_netsh_script_lines(targets) {
-        if run_script(&lines).is_ok() {
-            return (0..targets.len()).map(|_| Ok(())).collect();
-        }
-    }
-
-    // Fallback: isolate per-adapter results so a failure on one adapter does not taint others.
+    // Direct argv execution is already one process per command. Group by
+    // adapter on the first pass so a failure cannot cause unrelated writes
+    // to be replayed, and keep each adapter's full result for the journal.
     targets
         .iter()
         .map(|target| {
@@ -1111,7 +1167,9 @@ pub fn restore_dns_interface(alias: &str, automatic: bool, servers: &[String]) -
     set_ipv4_dns(adapter_guid(alias)?, automatic, servers)
 }
 
-pub(crate) fn validate_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Result<()> {
+pub(crate) fn validate_dns_entry_static(
+    entry: &crate::models::DnsSnapshotEntry,
+) -> Result<uuid::Uuid> {
     if !entry.address_family.eq_ignore_ascii_case("IPv4")
         || !crate::is_valid_powershell_safe_str(&entry.interface_alias)
     {
@@ -1130,7 +1188,6 @@ pub(crate) fn validate_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Res
             entry.interface_guid
         ))
     })?;
-    verify_existing_adapter_guid(guid)?;
     if !entry.owners.is_empty()
         && !entry
             .owners
@@ -1142,7 +1199,8 @@ pub(crate) fn validate_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Res
             entry.owners
         )));
     }
-    validate_ipv4_dns(entry.automatic, &entry.server_addresses)
+    validate_ipv4_dns(entry.automatic, &entry.server_addresses)?;
+    Ok(guid)
 }
 
 pub(crate) fn validate_doh_entry(entry: &crate::models::DohSnapshotEntry) -> Result<()> {
@@ -1173,12 +1231,9 @@ pub(crate) fn validate_doh_entry(entry: &crate::models::DohSnapshotEntry) -> Res
     Ok(())
 }
 
-pub(crate) fn resolve_dns_entry_target(
-    entry: &crate::models::DnsSnapshotEntry,
-) -> Result<DnsBatchTarget> {
-    validate_dns_entry(entry)?;
-    let guid = uuid::Uuid::parse_str(&entry.interface_guid)
-        .map_err(|e| TweakError::Network(e.to_string()))?;
+pub fn resolve_dns_entry_target(entry: &crate::models::DnsSnapshotEntry) -> Result<DnsBatchTarget> {
+    let guid = validate_dns_entry_static(entry)?;
+    verify_existing_adapter_guid(guid)?;
     let index = interface_index_from_guid(guid)?;
     Ok(DnsBatchTarget {
         index,
@@ -1193,55 +1248,204 @@ pub(crate) fn restore_dns_entry(entry: &crate::models::DnsSnapshotEntry) -> Resu
     apply_ipv4_dns_batch(&[target])
 }
 
+#[derive(Serialize)]
+struct DohRestorePayloadItem<'a> {
+    idx: usize,
+    server_address: &'a str,
+    exists: bool,
+    doh_template: &'a str,
+    auto_upgrade: bool,
+    allow_fallback_to_udp: bool,
+}
+
+#[derive(Default)]
+struct DohBatchOutput {
+    ok: std::collections::HashSet<usize>,
+    err: std::collections::HashMap<usize, String>,
+}
+
+const DOH_RESTORE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @($env:WTT_DOH_RESTORE_JSON | ConvertFrom-Json); foreach ($item in $items) { try { if ($item.exists) { Set-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -DohTemplate ([string]$item.doh_template) -AutoUpgrade ([bool]$item.auto_upgrade) -AllowFallbackToUdp ([bool]$item.allow_fallback_to_udp) -ErrorAction Stop | Out-Null } else { Remove-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -ErrorAction Stop | Out-Null } Write-Output \"OK:$($item.idx)\" } catch { $msg = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim(); Write-Output \"ERR:$($item.idx)|$msg\" } }";
+
+fn parse_doh_batch_output(stdout: &str) -> DohBatchOutput {
+    let mut parsed = DohBatchOutput::default();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(id_str) = trimmed.strip_prefix("OK:") {
+            if let Ok(idx) = id_str.trim().parse::<usize>() {
+                parsed.ok.insert(idx);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("ERR:") {
+            if let Some((id_str, msg)) = rest.split_once('|') {
+                if let Ok(idx) = id_str.trim().parse::<usize>() {
+                    parsed.err.insert(idx, msg.trim().to_string());
+                }
+            }
+        }
+    }
+    parsed
+}
+
+fn prepare_doh_restore_batch(
+    entries: &[crate::models::DohSnapshotEntry],
+) -> (Vec<Option<Result<()>>>, Vec<DohRestorePayloadItem<'_>>) {
+    let mut results: Vec<Option<Result<()>>> = (0..entries.len()).map(|_| None).collect();
+    let mut runnable = Vec::with_capacity(entries.len());
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if let Err(err) = validate_doh_entry(entry) {
+            results[idx] = Some(Err(err));
+            continue;
+        }
+        runnable.push(DohRestorePayloadItem {
+            idx,
+            server_address: &entry.server_address,
+            exists: entry.exists,
+            doh_template: &entry.doh_template,
+            auto_upgrade: entry.auto_upgrade,
+            allow_fallback_to_udp: entry.allow_fallback_to_udp,
+        });
+    }
+
+    (results, runnable)
+}
+
+fn resolve_doh_restore_results(
+    entries: &[crate::models::DohSnapshotEntry],
+    mut results: Vec<Option<Result<()>>>,
+    runnable: &[DohRestorePayloadItem<'_>],
+    parsed: &DohBatchOutput,
+    fallback_err: Option<&str>,
+) -> Vec<Result<()>> {
+    for item in runnable {
+        let idx = item.idx;
+        let server = &entries[idx].server_address;
+        if parsed.ok.contains(&idx) {
+            results[idx] = Some(Ok(()));
+        } else if let Some(msg) = parsed.err.get(&idx).filter(|m| !m.is_empty()) {
+            results[idx] = Some(Err(TweakError::Network(format!(
+                "Failed to restore DoH configuration for server {}: {}",
+                server, msg
+            ))));
+        } else if let Some(err) = fallback_err.filter(|e| !e.is_empty()) {
+            results[idx] = Some(Err(TweakError::Network(format!(
+                "Failed to restore DoH configuration for server {}: {}",
+                server, err
+            ))));
+        } else {
+            results[idx] = Some(Err(TweakError::Network(format!(
+                "Failed to restore DoH configuration for server {}",
+                server
+            ))));
+        }
+    }
+
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            r.unwrap_or_else(|| {
+                Err(TweakError::Network(format!(
+                    "Failed to restore DoH configuration for server {}",
+                    entries[idx].server_address
+                )))
+            })
+        })
+        .collect()
+}
+
+fn restore_doh_servers_with<F>(
+    entries: &[crate::models::DohSnapshotEntry],
+    run_ps_batch: F,
+) -> Vec<Result<()>>
+where
+    F: FnOnce(&str) -> std::result::Result<(bool, String, String), String>,
+{
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    let (results, runnable) = prepare_doh_restore_batch(entries);
+    if runnable.is_empty() {
+        return resolve_doh_restore_results(
+            entries,
+            results,
+            &runnable,
+            &DohBatchOutput::default(),
+            None,
+        );
+    }
+
+    let json_payload = match serde_json::to_string(&runnable) {
+        Ok(json) => json,
+        Err(e) => {
+            let msg = format!("Failed to serialize DoH restore batch: {}", e);
+            return resolve_doh_restore_results(
+                entries,
+                results,
+                &runnable,
+                &DohBatchOutput::default(),
+                Some(&msg),
+            );
+        }
+    };
+
+    match run_ps_batch(&json_payload) {
+        Ok((success, stdout, stderr)) => {
+            let parsed = parse_doh_batch_output(&stdout);
+            let fallback = if !success {
+                let err_trim = stderr.trim();
+                let out_trim = stdout.trim();
+                if !err_trim.is_empty() {
+                    Some(err_trim.to_string())
+                } else if !out_trim.is_empty() {
+                    Some(out_trim.to_string())
+                } else {
+                    Some("PowerShell exited with a non-zero status".to_string())
+                }
+            } else {
+                None
+            };
+            resolve_doh_restore_results(entries, results, &runnable, &parsed, fallback.as_deref())
+        }
+        Err(err) => resolve_doh_restore_results(
+            entries,
+            results,
+            &runnable,
+            &DohBatchOutput::default(),
+            Some(&err),
+        ),
+    }
+}
+
+/// Restores a batch of DNS over HTTPS (DoH) entries in a single hidden `powershell.exe`
+/// invocation, validating every entry beforehand and returning per-server results.
+pub fn restore_doh_servers(entries: &[crate::models::DohSnapshotEntry]) -> Vec<Result<()>> {
+    restore_doh_servers_with(entries, |json_payload| {
+        let mut cmd = crate::system32_command("powershell.exe").map_err(|e| e.to_string())?;
+        let output = cmd
+            .env("WTT_DOH_RESTORE_JSON", json_payload)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                DOH_RESTORE_PS_SCRIPT,
+            ])
+            .output()
+            .map_err(|e| format!("Failed to execute DoH restore: {}", e))?;
+        Ok((
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    })
+}
+
 /// Restores DNS over HTTPS (DoH) configuration for a given server address
 pub fn restore_doh_server(entry: &crate::models::DohSnapshotEntry) -> Result<()> {
-    validate_doh_entry(entry)?;
-
-    let ps_exe = crate::get_system32_exe("powershell.exe")?;
-    let mut cmd = Command::new(ps_exe);
-    cmd.env("WTT_DOH_ADDR", &entry.server_address);
-
-    if entry.exists {
-        let auto_up = if entry.auto_upgrade {
-            "$true"
-        } else {
-            "$false"
-        };
-        let fallback = if entry.allow_fallback_to_udp {
-            "$true"
-        } else {
-            "$false"
-        };
-        let script = format!(
-            "Set-DnsClientDohServerAddress -ServerAddress $env:WTT_DOH_ADDR -DohTemplate $env:WTT_DOH_TPL -AutoUpgrade {} -AllowFallbackToUdp {} -ErrorAction Stop",
-            auto_up, fallback
-        );
-        cmd.env("WTT_DOH_TPL", &entry.doh_template).args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &script,
-        ]);
-    } else {
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Remove-DnsClientDohServerAddress -ServerAddress $env:WTT_DOH_ADDR -ErrorAction Stop",
-        ]);
-    }
-
-    let status = cmd
-        .status()
-        .map_err(|e| TweakError::Network(format!("Failed to execute DoH restore: {}", e)))?;
-
-    if !status.success() {
-        return Err(TweakError::Network(format!(
-            "Failed to restore DoH configuration for server {}",
-            entry.server_address
-        )));
-    }
-    Ok(())
+    restore_doh_servers(std::slice::from_ref(entry))
+        .into_iter()
+        .next()
+        .unwrap_or(Ok(()))
 }
 
 #[cfg(test)]
@@ -1342,6 +1546,18 @@ mod dns_baseline_tests {
     }
 
     #[test]
+    fn test_partial_tcp_observation_is_not_a_rollback_baseline() {
+        let fields = query_tcp_global_fields_with(
+            false,
+            || None,
+            || None,
+            || Some(br#"{"Rss":"Enabled"}"#.to_vec()),
+        );
+        assert_eq!(fields.rss.as_deref(), Some("enabled"));
+        assert!(fields.into_verified_baseline().is_err());
+    }
+
+    #[test]
     fn query_tcp_global_settings_parallel_english_and_direct_cim_non_english() {
         assert!(is_english_ui_language_id(0x0409)); // en-US
         assert!(is_english_ui_language_id(0x0809)); // en-GB
@@ -1370,7 +1586,8 @@ mod dns_baseline_tests {
                 ps_calls.fetch_add(1, Ordering::SeqCst);
                 None
             },
-        );
+        )
+        .unwrap();
         assert_eq!(netsh_calls.load(Ordering::SeqCst), 2);
         assert_eq!(ps_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -1403,7 +1620,8 @@ mod dns_baseline_tests {
                         .to_vec(),
                 )
             },
-        );
+        )
+        .unwrap();
         assert_eq!(netsh_calls.load(Ordering::SeqCst), 0);
         assert_eq!(ps_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -1414,6 +1632,127 @@ mod dns_baseline_tests {
                 rss: "disabled".into(),
                 congestionprovider: "ctcp".into(),
             }
+        );
+    }
+
+    #[test]
+    fn query_tcp_global_settings_rejects_query_failure_empty_and_partial_output() {
+        // 1. Both netsh and PowerShell CIM fail (None)
+        let err = query_tcp_global_settings_with(true, || None, || None, || None).unwrap_err();
+        assert!(matches!(err, TweakError::Network(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("autotuninglevel"), "unexpected error: {msg}");
+        assert!(msg.contains("ecncapability"), "unexpected error: {msg}");
+        assert!(msg.contains("rss"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("congestionprovider"),
+            "unexpected error: {msg}"
+        );
+
+        // 2. Empty / unparseable output from both netsh and PowerShell CIM
+        let err = query_tcp_global_settings_with(
+            true,
+            || Some(String::new()),
+            || Some("   \r\n".to_string()),
+            || Some(b"".to_vec()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, TweakError::Network(_)));
+
+        // 3. Partial netsh output with missing congestionprovider and empty/invalid CIM fallback
+        let err = query_tcp_global_settings_with(
+            true,
+            || {
+                Some(
+                    "Receive-Side Scaling State          : disabled\r\n\
+                     Receive Window Auto-Tuning Level    : restricted\r\n\
+                     ECN Capability                      : enabled\r\n"
+                        .to_string(),
+                )
+            },
+            || Some("Congestion Control Provider         : unknown_algo\r\n".to_string()),
+            || Some(br#"{"AutoTuning":"Normal","Congestion":""}"#.to_vec()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, TweakError::Network(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("congestionprovider"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            !msg.contains("autotuninglevel"),
+            "parsed field should not be reported missing: {msg}"
+        );
+
+        // 4. Partial PowerShell CIM output on non-English UI (missing RSS)
+        let err = query_tcp_global_settings_with(
+            false,
+            || None,
+            || None,
+            || Some(br#"{"AutoTuning":"Normal","Ecn":"Disabled","Congestion":"cubic"}"#.to_vec()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, TweakError::Network(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("rss"), "unexpected error: {msg}");
+        assert!(!msg.contains("autotuninglevel"), "unexpected error: {msg}");
+
+        // 5. Partial netsh complemented by valid PowerShell CIM fallback succeeds without guessing
+        let merged = query_tcp_global_settings_with(
+            true,
+            || Some("Receive-Side Scaling State : disabled\r\n".to_string()),
+            || None,
+            || {
+                Some(
+                    br#"{"AutoTuning":"HighlyRestricted","Ecn":"Enabled","Rss":"Enabled","Congestion":"ctcp"}"#
+                        .to_vec(),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            TcpGlobalSettings {
+                autotuninglevel: "highlyrestricted".into(),
+                ecncapability: "enabled".into(),
+                rss: "disabled".into(),
+                congestionprovider: "ctcp".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn apply_tcp_global_blocks_mutation_and_persists_nothing_when_baseline_capture_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+        let snap_path = journal.start_snapshot(&["network".to_string()]).unwrap();
+        journal.set_current_key(Some("network".to_string()));
+
+        let mut netsh_mutations = 0usize;
+        let err = apply_tcp_global_with_baseline(
+            &journal,
+            &[("autotuninglevel", "normal"), ("rss", "enabled")],
+            || query_tcp_global_settings_with(true, || None, || None, || None),
+            |_| {
+                netsh_mutations += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, TweakError::Network(_)));
+        assert_eq!(
+            netsh_mutations, 0,
+            "TCP mutation must not run when baseline capture fails"
+        );
+
+        journal.complete_snapshot("Failed", &[]).unwrap();
+        let snap_json = std::fs::read_to_string(&snap_path).unwrap();
+        let snap: crate::models::Snapshot = serde_json::from_str(&snap_json).unwrap();
+        assert!(
+            snap.tcp.is_none(),
+            "Snapshot must not persist guessed TCP defaults on baseline capture failure"
         );
     }
 
@@ -1665,18 +2004,17 @@ mod dns_baseline_tests {
             },
         ];
 
-        // Happy path: all adapters succeed in a single batched invocation
-        let mut happy_calls = 0usize;
+        // Happy path: all adapters succeed via one grouped invocation per adapter
+        let mut happy_call_lens: Vec<usize> = Vec::new();
         let happy_results = apply_ipv4_dns_batch_results_with(&targets, |lines| {
-            happy_calls += 1;
-            assert_eq!(lines.len(), 4);
+            happy_call_lens.push(lines.len());
             Ok(())
         });
-        assert_eq!(happy_calls, 1);
+        assert_eq!(happy_call_lens, vec![2, 1, 1]);
         assert_eq!(happy_results.len(), 3);
         assert!(happy_results.iter().all(Result::is_ok));
 
-        // Partial failure: adapter 19 fails in batch -> fallback isolates only adapter 19 as Err
+        // Partial failure: adapter 19 fails -> isolates only adapter 19 as Err without replaying others
         let mut partial_calls: Vec<Vec<String>> = Vec::new();
         let partial_results = apply_ipv4_dns_batch_results_with(&targets, |lines| {
             partial_calls.push(lines.to_vec());
@@ -1686,7 +2024,7 @@ mod dns_baseline_tests {
                 Ok(())
             }
         });
-        assert_eq!(partial_calls.len(), 4); // 1 batch + 3 isolated retries
+        assert_eq!(partial_calls.len(), 3); // 1 per-adapter invocation, no redundant replay
         assert!(partial_results[0].is_ok());
         assert!(partial_results[1].is_err());
         assert!(partial_results[1]
@@ -1723,5 +2061,282 @@ mod dns_baseline_tests {
         assert_eq!(mixed_calls, 1);
         assert!(mixed_results[0].is_ok());
         assert!(matches!(mixed_results[1], Err(TweakError::Safety(_))));
+    }
+
+    #[test]
+    fn netsh_script_lines_execute_directly_via_argv_and_fail_fast() {
+        // Empty input succeeds without invoking netsh.
+        let mut empty_calls = 0usize;
+        run_netsh_script_lines_with(&[], |_| {
+            empty_calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(empty_calls, 0);
+
+        let lines = vec![
+            "interface ipv4 set dnsservers name=12 source=static address=1.1.1.1 validate=no"
+                .to_string(),
+            "interface ipv4 add dnsservers name=12 address=1.0.0.1 index=2 validate=no".to_string(),
+            "interface ipv4 set dnsservers name=19 source=dhcp".to_string(),
+        ];
+
+        // Happy path passes tokenized argv slices in order.
+        let mut recorded_args: Vec<Vec<String>> = Vec::new();
+        run_netsh_script_lines_with(&lines, |args| {
+            recorded_args.push(args.iter().map(|s| (*s).to_string()).collect());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            recorded_args,
+            vec![
+                vec![
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "dnsservers",
+                    "name=12",
+                    "source=static",
+                    "address=1.1.1.1",
+                    "validate=no",
+                ],
+                vec![
+                    "interface",
+                    "ipv4",
+                    "add",
+                    "dnsservers",
+                    "name=12",
+                    "address=1.0.0.1",
+                    "index=2",
+                    "validate=no",
+                ],
+                vec![
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "dnsservers",
+                    "name=19",
+                    "source=dhcp"
+                ],
+            ]
+        );
+
+        // Mid-batch failure stops immediately and propagates the error without running later lines.
+        let mut executed_before_fail = 0usize;
+        let err = run_netsh_script_lines_with(&lines, |args| {
+            executed_before_fail += 1;
+            if args.contains(&"address=1.0.0.1") {
+                Err(TweakError::Network("secondary DNS failed".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(executed_before_fail, 2);
+        assert!(matches!(err, TweakError::Network(_)));
+        assert!(err.to_string().contains("secondary DNS failed"));
+    }
+
+    #[test]
+    fn netsh_script_lines_reject_malformed_commands_before_execution() {
+        let malformed_cases = [
+            "",
+            "   ",
+            "interface ipv4 set dnsservers name=12\0source=dhcp",
+            "interface ipv4 set dnsservers name=12\rsource=dhcp",
+            "interface ipv4 set dnsservers name=12\nsource=dhcp",
+            "interface ipv4 set dnsservers\tname=12 source=dhcp",
+            "interface ipv4 set dnsservers name=\"Ethernet\" source=dhcp",
+            "interface ipv4 set dnsservers name='Ethernet' source=dhcp",
+        ];
+
+        for bad_line in malformed_cases {
+            assert!(
+                matches!(
+                    parse_netsh_script_line_args(bad_line),
+                    Err(TweakError::Safety(_))
+                ),
+                "expected Safety error for malformed line: {bad_line:?}"
+            );
+
+            // Place a valid line before the malformed line to verify all lines are validated first.
+            let batch = vec![
+                "interface ipv4 set dnsservers name=12 source=dhcp".to_string(),
+                bad_line.to_string(),
+            ];
+            let mut executed = 0usize;
+            let res = run_netsh_script_lines_with(&batch, |_| {
+                executed += 1;
+                Ok(())
+            });
+            assert!(
+                matches!(res, Err(TweakError::Safety(_))),
+                "expected Safety error for batch containing: {bad_line:?}"
+            );
+            assert_eq!(
+                executed, 0,
+                "no command should execute when any line in batch is malformed: {bad_line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv4_dns_argv_failure_does_not_repeat_or_block_other_adapters() {
+        let targets = vec![
+            DnsBatchTarget {
+                index: 12,
+                automatic: false,
+                servers: vec!["1.1.1.1".into(), "1.0.0.1".into()],
+            },
+            DnsBatchTarget {
+                index: 19,
+                automatic: true,
+                servers: vec![],
+            },
+            DnsBatchTarget {
+                index: 24,
+                automatic: false,
+                servers: vec!["8.8.8.8".into()],
+            },
+        ];
+
+        let mut invoked_argvs: Vec<Vec<String>> = Vec::new();
+        let results = apply_ipv4_dns_batch_results_with(&targets, |lines| {
+            run_netsh_script_lines_with(lines, |args| {
+                invoked_argvs.push(args.iter().map(|s| (*s).to_string()).collect());
+                if args.contains(&"name=19") {
+                    Err(TweakError::Network(
+                        "netsh failed (exit code: 1): adapter 19 unavailable".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        });
+
+        assert_eq!(results.len(), 3);
+        assert!(results[0].is_ok());
+        assert!(results[1].is_err());
+        assert!(results[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("adapter 19 unavailable"));
+        assert!(results[2].is_ok());
+
+        // Two commands for adapter 12, one failure on 19, then one command for 24.
+        assert_eq!(invoked_argvs.len(), 4);
+        let args_for_adapter = |name: &str| {
+            invoked_argvs
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == name))
+                .count()
+        };
+        assert_eq!(args_for_adapter("name=12"), 2);
+        assert_eq!(args_for_adapter("name=19"), 1);
+        assert_eq!(args_for_adapter("name=24"), 1);
+    }
+
+    #[test]
+    fn restore_doh_servers_batches_multiple_entries_in_one_call_with_error_isolation() {
+        let entries = vec![
+            crate::models::DohSnapshotEntry {
+                server_address: "1.1.1.1".to_string(),
+                exists: true,
+                doh_template: "https://cloudflare-dns.com/dns-query".to_string(),
+                auto_upgrade: true,
+                allow_fallback_to_udp: false,
+                owners: vec!["dns_cf".to_string()],
+            },
+            crate::models::DohSnapshotEntry {
+                server_address: "8.8.8.8".to_string(),
+                exists: true,
+                doh_template: "https://dns.google/dns-query".to_string(),
+                auto_upgrade: true,
+                allow_fallback_to_udp: true,
+                owners: vec!["dns_gg".to_string()],
+            },
+            crate::models::DohSnapshotEntry {
+                server_address: "9.9.9.9".to_string(),
+                exists: false,
+                doh_template: String::new(),
+                auto_upgrade: false,
+                allow_fallback_to_udp: false,
+                owners: vec!["dns_quad9".to_string()],
+            },
+        ];
+
+        let calls = AtomicUsize::new(0);
+        let results = restore_doh_servers_with(&entries, |payload| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let parsed: serde_json::Value = serde_json::from_str(payload).unwrap();
+            let arr = parsed.as_array().unwrap();
+            assert_eq!(arr.len(), 3);
+            assert_eq!(arr[0]["server_address"], "1.1.1.1");
+            assert_eq!(arr[0]["exists"], true);
+            assert_eq!(arr[1]["server_address"], "8.8.8.8");
+            assert_eq!(arr[2]["server_address"], "9.9.9.9");
+            assert_eq!(arr[2]["exists"], false);
+            Ok((
+                true,
+                "OK:0\nERR:1|Access denied for 8.8.8.8\nOK:2\n".to_string(),
+                String::new(),
+            ))
+        });
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(results.len(), 3);
+        assert!(results[0].is_ok());
+        assert!(results[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("Access denied for 8.8.8.8"));
+        assert!(results[2].is_ok());
+    }
+
+    #[test]
+    fn restore_doh_servers_rejects_invalid_entries_before_spawning() {
+        let invalid = crate::models::DohSnapshotEntry {
+            server_address: "1.1.1.1; calc.exe".to_string(),
+            exists: true,
+            doh_template: "https://cloudflare-dns.com/dns-query".to_string(),
+            auto_upgrade: true,
+            allow_fallback_to_udp: false,
+            owners: vec!["dns_cf".to_string()],
+        };
+        let valid = crate::models::DohSnapshotEntry {
+            server_address: "1.1.1.1".to_string(),
+            exists: false,
+            doh_template: String::new(),
+            auto_upgrade: false,
+            allow_fallback_to_udp: false,
+            owners: vec!["dns_cf".to_string()],
+        };
+
+        // All-invalid batch never spawns PowerShell
+        let zero_calls = AtomicUsize::new(0);
+        let res_invalid = restore_doh_servers_with(std::slice::from_ref(&invalid), |_| {
+            zero_calls.fetch_add(1, Ordering::SeqCst);
+            Ok((true, String::new(), String::new()))
+        });
+        assert_eq!(zero_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(res_invalid[0], Err(TweakError::Safety(_))));
+
+        // Mixed invalid + valid batch excludes invalid entry from JSON payload
+        let mixed_calls = AtomicUsize::new(0);
+        let res_mixed = restore_doh_servers_with(&[invalid, valid], |payload| {
+            mixed_calls.fetch_add(1, Ordering::SeqCst);
+            let parsed: serde_json::Value = serde_json::from_str(payload).unwrap();
+            let arr = parsed.as_array().unwrap();
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0]["idx"], 1);
+            assert_eq!(arr[0]["server_address"], "1.1.1.1");
+            Ok((true, "OK:1\n".to_string(), String::new()))
+        });
+        assert_eq!(mixed_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(res_mixed[0], Err(TweakError::Safety(_))));
+        assert!(res_mixed[1].is_ok());
     }
 }

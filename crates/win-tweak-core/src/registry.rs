@@ -1,6 +1,7 @@
 use crate::error::{Result, TweakError};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::{PCWSTR, PWSTR};
@@ -20,6 +21,8 @@ pub type RegValueKind = String;
 
 const MAX_RESIZE_RETRIES: usize = 16;
 const MAX_ENUM_VALUE_NAME_CHARS: usize = 32_768;
+const QUERY_STACK_BUF_SIZE: usize = 256;
+const WIDE_STACK_CAP: usize = 128;
 
 #[inline]
 fn to_wide_nul(s: &str) -> Vec<u16> {
@@ -27,12 +30,75 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 }
 
 #[inline]
+fn with_wide_nul<R>(s: &str, f: impl FnOnce(PCWSTR) -> R) -> R {
+    if s.len() < WIDE_STACK_CAP {
+        let mut buf = [0u16; WIDE_STACK_CAP];
+        let mut idx = 0;
+        for w in OsStr::new(s).encode_wide() {
+            if idx + 1 >= WIDE_STACK_CAP {
+                let wide = to_wide_nul(s);
+                return f(PCWSTR(wide.as_ptr()));
+            }
+            buf[idx] = w;
+            idx += 1;
+        }
+        buf[idx] = 0;
+        f(PCWSTR(buf.as_ptr()))
+    } else {
+        let wide = to_wide_nul(s);
+        f(PCWSTR(wide.as_ptr()))
+    }
+}
+
+struct RawRegBytes {
+    stack: [u8; QUERY_STACK_BUF_SIZE],
+    len: usize,
+    heap: Option<Vec<u8>>,
+}
+
+impl RawRegBytes {
+    #[inline]
+    fn from_stack(stack: [u8; QUERY_STACK_BUF_SIZE], len: usize) -> Self {
+        Self {
+            stack,
+            len,
+            heap: None,
+        }
+    }
+
+    #[inline]
+    fn from_heap(buf: Vec<u8>) -> Self {
+        Self {
+            stack: [0u8; QUERY_STACK_BUF_SIZE],
+            len: 0,
+            heap: Some(buf),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match &self.heap {
+            Some(v) => v.as_slice(),
+            None => &self.stack[..self.len],
+        }
+    }
+
+    #[cfg(test)]
+    fn is_stack(&self) -> bool {
+        self.heap.is_none()
+    }
+}
+
+#[inline]
 fn win32_to_io_error(err: WIN32_ERROR) -> std::io::Error {
     std::io::Error::from_raw_os_error(err.0 as i32)
 }
 
-/// Private RAII guard for opened/created Win32 `HKEY` handles.
-struct OwnedRegKey(HKEY);
+/// RAII guard for opened/created Win32 `HKEY` handles.
+pub(crate) struct OwnedRegKey(HKEY);
+
+// Win32 HKEY handles are process-wide kernel handles and safe to send across threads.
+unsafe impl Send for OwnedRegKey {}
 
 impl OwnedRegKey {
     fn open(
@@ -40,13 +106,44 @@ impl OwnedRegKey {
         subpath: &str,
         access: REG_SAM_FLAGS,
     ) -> std::result::Result<Self, WIN32_ERROR> {
-        let wide = to_wide_nul(subpath);
         let mut handle = HKEY::default();
-        let err = unsafe { RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, access, &mut handle) };
+        let err = with_wide_nul(subpath, |wide_ptr| unsafe {
+            RegOpenKeyExW(root, wide_ptr, 0, access, &mut handle)
+        });
         if err == ERROR_SUCCESS {
             Ok(Self(handle))
         } else {
             Err(err)
+        }
+    }
+
+    pub(crate) fn open_read(path: &str) -> Result<Option<Self>> {
+        let (root, subpath) = parse_registry_path(path)?;
+        match Self::open(root, &subpath, KEY_READ) {
+            Ok(k) => Ok(Some(k)),
+            Err(ERROR_FILE_NOT_FOUND) => Ok(None),
+            Err(e) => Err(TweakError::Registry(format!(
+                "Failed to open registry key {}: {}",
+                path,
+                win32_to_io_error(e)
+            ))),
+        }
+    }
+
+    pub(crate) fn query_value(
+        &self,
+        path: &str,
+        name: &str,
+    ) -> Result<Option<(RegValueKind, Value)>> {
+        match query_raw_value(self.raw(), name) {
+            Ok((vtype, bytes)) => reg_value_to_kind_and_value(vtype, bytes.as_slice()).map(Some),
+            Err(ERROR_FILE_NOT_FOUND) => Ok(None),
+            Err(e) => Err(TweakError::Registry(format!(
+                "Failed to read registry value {}\\{}: {}",
+                path,
+                name,
+                win32_to_io_error(e)
+            ))),
         }
     }
 
@@ -55,12 +152,11 @@ impl OwnedRegKey {
         subpath: &str,
         access: REG_SAM_FLAGS,
     ) -> std::result::Result<Self, WIN32_ERROR> {
-        let wide = to_wide_nul(subpath);
         let mut handle = HKEY::default();
-        let err = unsafe {
+        let err = with_wide_nul(subpath, |wide_ptr| unsafe {
             RegCreateKeyExW(
                 root,
-                PCWSTR(wide.as_ptr()),
+                wide_ptr,
                 0,
                 PCWSTR::null(),
                 REG_OPTION_NON_VOLATILE,
@@ -69,7 +165,7 @@ impl OwnedRegKey {
                 &mut handle,
                 None,
             )
-        };
+        });
         if err == ERROR_SUCCESS {
             Ok(Self(handle))
         } else {
@@ -93,47 +189,33 @@ impl Drop for OwnedRegKey {
     }
 }
 
-fn query_raw_value(
-    hkey: HKEY,
-    name: &str,
-) -> std::result::Result<(REG_VALUE_TYPE, Vec<u8>), WIN32_ERROR> {
-    let name_wide = to_wide_nul(name);
+fn query_raw_value_with<F>(
+    mut query_fn: F,
+) -> std::result::Result<(REG_VALUE_TYPE, RawRegBytes), WIN32_ERROR>
+where
+    F: FnMut(&mut REG_VALUE_TYPE, &mut [u8], &mut u32) -> WIN32_ERROR,
+{
     let mut vtype = REG_VALUE_TYPE::default();
-    let mut data_len: u32 = 0;
+    let mut stack_buf = [0u8; QUERY_STACK_BUF_SIZE];
+    let mut data_len = QUERY_STACK_BUF_SIZE as u32;
 
-    let err = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(name_wide.as_ptr()),
-            None,
-            Some(&mut vtype),
-            None,
-            Some(&mut data_len),
-        )
-    };
-    if err != ERROR_SUCCESS {
+    let err = query_fn(&mut vtype, &mut stack_buf, &mut data_len);
+    if err == ERROR_SUCCESS {
+        let actual_len = (data_len as usize).min(QUERY_STACK_BUF_SIZE);
+        return Ok((vtype, RawRegBytes::from_stack(stack_buf, actual_len)));
+    }
+    if err != ERROR_MORE_DATA {
         return Err(err);
     }
-    if data_len == 0 {
-        return Ok((vtype, Vec::new()));
-    }
 
-    let mut buf = vec![0u8; data_len as usize];
+    let initial_len = (data_len as usize).max(QUERY_STACK_BUF_SIZE.saturating_mul(2));
+    let mut buf = vec![0u8; initial_len];
     for _ in 0..MAX_RESIZE_RETRIES {
         let mut len = buf.len() as u32;
-        let err = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(name_wide.as_ptr()),
-                None,
-                Some(&mut vtype),
-                Some(buf.as_mut_ptr()),
-                Some(&mut len),
-            )
-        };
+        let err = query_fn(&mut vtype, &mut buf, &mut len);
         if err == ERROR_SUCCESS {
-            buf.truncate(len as usize);
-            return Ok((vtype, buf));
+            buf.truncate((len as usize).min(buf.len()));
+            return Ok((vtype, RawRegBytes::from_heap(buf)));
         }
         if err == ERROR_MORE_DATA {
             let new_len = (len as usize).max(buf.len().saturating_mul(2).max(1));
@@ -144,6 +226,24 @@ fn query_raw_value(
     }
 
     Err(ERROR_MORE_DATA)
+}
+
+fn query_raw_value(
+    hkey: HKEY,
+    name: &str,
+) -> std::result::Result<(REG_VALUE_TYPE, RawRegBytes), WIN32_ERROR> {
+    with_wide_nul(name, |name_ptr| {
+        query_raw_value_with(|vtype, buf, len| unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_ptr,
+                None,
+                Some(vtype),
+                Some(buf.as_mut_ptr()),
+                Some(len),
+            )
+        })
+    })
 }
 
 fn has_any_value(hkey: HKEY) -> Result<bool> {
@@ -363,21 +463,135 @@ pub fn reg_get_raw_with_key_status(
         }
     };
 
-    let (kind_str, json_val) = reg_value_to_kind_and_value(vtype, &bytes).map_err(|err| {
-        let detail = match err {
-            TweakError::Registry(msg) => msg,
-            other => other.to_string(),
-        };
-        TweakError::Registry(format!(
-            "Failed to decode registry value {}\\{}: {}",
-            path, name, detail
-        ))
-    })?;
+    let (kind_str, json_val) =
+        reg_value_to_kind_and_value(vtype, bytes.as_slice()).map_err(|err| {
+            let detail = match err {
+                TweakError::Registry(msg) => msg,
+                other => other.to_string(),
+            };
+            TweakError::Registry(format!(
+                "Failed to decode registry value {}\\{}: {}",
+                path, name, detail
+            ))
+        })?;
     Ok((true, Some((kind_str, json_val))))
 }
 
 pub fn reg_get_raw(path: &str, name: &str) -> Result<Option<(String, Value)>> {
     Ok(reg_get_raw_with_key_status(path, name)?.1)
+}
+
+enum CachedRegKey {
+    Open(OwnedRegKey),
+    NotFound,
+}
+
+type CachedRegReadResult = (bool, Option<(RegValueKind, Value)>);
+
+/// Scan-scoped read-only registry cache that deduplicates `RegOpenKeyExW` handle opens
+/// by normalized `(HKEY, subpath)` and `RegQueryValueExW` reads by canonical `(path, name)`.
+///
+/// Must only be used for read-only scans and dry-run diffs, and dropped when the scan ends.
+/// Never use this cache for post-write verification reads.
+#[derive(Default)]
+pub struct RegistryReadCache {
+    keys: HashMap<(usize, String), CachedRegKey>,
+    values: HashMap<(String, String), CachedRegReadResult>,
+}
+
+impl RegistryReadCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn key_cache_id(root: HKEY, subpath: &str) -> (usize, String) {
+        (
+            root.0 as usize,
+            subpath.trim_matches('\\').to_ascii_lowercase(),
+        )
+    }
+
+    /// Reads `(key_existed, Option<(kind, value)>)` through the scan-scoped cache.
+    pub fn get_raw_with_key_status(
+        &mut self,
+        path: &str,
+        name: &str,
+    ) -> Result<CachedRegReadResult> {
+        let (root, subpath) = parse_registry_path(path)?;
+        let value_id = crate::models::registry_value_identity(path, name);
+        if let Some(cached) = self.values.get(&value_id) {
+            return Ok(cached.clone());
+        }
+
+        let key_id = Self::key_cache_id(root, &subpath);
+        if !self.keys.contains_key(&key_id) {
+            match OwnedRegKey::open(root, &subpath, KEY_READ) {
+                Ok(key) => {
+                    self.keys.insert(key_id.clone(), CachedRegKey::Open(key));
+                }
+                Err(ERROR_FILE_NOT_FOUND) => {
+                    self.keys.insert(key_id.clone(), CachedRegKey::NotFound);
+                }
+                Err(e) => {
+                    return Err(TweakError::Registry(format!(
+                        "Failed to open registry key {}: {}",
+                        path,
+                        win32_to_io_error(e)
+                    )));
+                }
+            }
+        }
+
+        let result = match self.keys.get(&key_id) {
+            Some(CachedRegKey::NotFound) => (false, None),
+            Some(CachedRegKey::Open(key)) => match query_raw_value(key.raw(), name) {
+                Ok((vtype, bytes)) => (
+                    true,
+                    Some(reg_value_to_kind_and_value(vtype, bytes.as_slice())?),
+                ),
+                Err(ERROR_FILE_NOT_FOUND) => (true, None),
+                Err(e) => {
+                    return Err(TweakError::Registry(format!(
+                        "Failed to read registry value {}\\{}: {}",
+                        path,
+                        name,
+                        win32_to_io_error(e)
+                    )));
+                }
+            },
+            None => unreachable!("key_id was just inserted"),
+        };
+
+        self.values.insert(value_id, result.clone());
+        Ok(result)
+    }
+
+    /// Reads `Option<(kind, value)>` through the scan-scoped cache.
+    pub fn get_raw(&mut self, path: &str, name: &str) -> Result<Option<(RegValueKind, Value)>> {
+        Ok(self.get_raw_with_key_status(path, name)?.1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_key_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_value_count(&self) -> usize {
+        self.values.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_value(
+        &mut self,
+        path: &str,
+        name: &str,
+        result: CachedRegReadResult,
+    ) {
+        let value_id = crate::models::registry_value_identity(path, name);
+        self.values.insert(value_id, result);
+    }
 }
 
 pub fn reg_value_to_kind_and_value(vtype: REG_VALUE_TYPE, bytes: &[u8]) -> Result<(String, Value)> {
@@ -758,22 +972,23 @@ pub fn reg_set_raw(path: &str, name: &str, value: &Value, kind: &str) -> Result<
     // Defender Tamper Protection, or Windows OS policies.
     match query_raw_value(key.raw(), name) {
         Ok((read_vtype, read_bytes)) => {
-            let (read_kind, read_val) = match reg_value_to_kind_and_value(read_vtype, &read_bytes) {
-                Ok(decoded) => decoded,
-                Err(decode_err) => {
-                    let cause = classify_write_block(path, None, true, crate::is_elevated());
-                    return Err(TweakError::WriteBlocked {
-                        cause,
-                        target,
-                        detail: format!(
-                            "{} could not be decoded after write ({}): {}",
-                            name,
-                            cause.description_en(),
-                            decode_err
-                        ),
-                    });
-                }
-            };
+            let (read_kind, read_val) =
+                match reg_value_to_kind_and_value(read_vtype, read_bytes.as_slice()) {
+                    Ok(decoded) => decoded,
+                    Err(decode_err) => {
+                        let cause = classify_write_block(path, None, true, crate::is_elevated());
+                        return Err(TweakError::WriteBlocked {
+                            cause,
+                            target,
+                            detail: format!(
+                                "{} could not be decoded after write ({}): {}",
+                                name,
+                                cause.description_en(),
+                                decode_err
+                            ),
+                        });
+                    }
+                };
             if !reg_values_equivalent(&read_kind, kind, &read_val, value) {
                 let cause = classify_write_block(path, None, true, crate::is_elevated());
                 return Err(TweakError::WriteBlocked {
@@ -1260,5 +1475,264 @@ mod tests {
             &json!("%SystemRoot%\\System32"),
             &json!("%ProgramFiles%\0System32"),
         ));
+    }
+
+    fn mock_query_from_bytes(
+        vtype: REG_VALUE_TYPE,
+        payload: &[u8],
+    ) -> impl FnMut(&mut REG_VALUE_TYPE, &mut [u8], &mut u32) -> WIN32_ERROR + '_ {
+        move |out_type, buf, len| {
+            *out_type = vtype;
+            let needed = payload.len() as u32;
+            if (*len as usize) < payload.len() {
+                *len = needed;
+                return ERROR_MORE_DATA;
+            }
+            buf[..payload.len()].copy_from_slice(payload);
+            *len = needed;
+            ERROR_SUCCESS
+        }
+    }
+
+    #[test]
+    fn test_query_raw_value_stack_fast_path_all_types() {
+        let sz_no_nul: Vec<u8> = "Hello"
+            .encode_utf16()
+            .flat_map(|w| w.to_ne_bytes())
+            .collect();
+        let sz_embedded_nul: Vec<u8> = "Hello\0Hidden\0"
+            .encode_utf16()
+            .flat_map(|w| w.to_ne_bytes())
+            .collect();
+        let expand_no_nul: Vec<u8> = "%SystemRoot%\\System32"
+            .encode_utf16()
+            .flat_map(|w| w.to_ne_bytes())
+            .collect();
+
+        let cases: Vec<(REG_VALUE_TYPE, Vec<u8>, &str, Value)> = vec![
+            (
+                REG_DWORD,
+                42u32.to_ne_bytes().to_vec(),
+                "DWord",
+                json!(42u32),
+            ),
+            (
+                REG_QWORD,
+                9_876_543_210u64.to_ne_bytes().to_vec(),
+                "QWord",
+                json!(9_876_543_210u64),
+            ),
+            (
+                REG_SZ,
+                encode_wide_nul_bytes("ShortString"),
+                "String",
+                json!("ShortString"),
+            ),
+            (REG_SZ, sz_no_nul, "String", json!("Hello")),
+            (REG_SZ, sz_embedded_nul, "String", json!("Hello")),
+            (
+                REG_EXPAND_SZ,
+                encode_wide_nul_bytes("%SystemRoot%\\System32"),
+                "ExpandString",
+                json!("%SystemRoot%\\System32"),
+            ),
+            (
+                REG_EXPAND_SZ,
+                expand_no_nul,
+                "ExpandString",
+                json!("%SystemRoot%\\System32"),
+            ),
+            (
+                REG_MULTI_SZ,
+                encode_reg_value(
+                    "HKCU:\\Software\\Test",
+                    "M",
+                    &json!(["a", "b"]),
+                    "MultiString",
+                )
+                .unwrap()
+                .1,
+                "MultiString",
+                json!(["a", "b"]),
+            ),
+            (
+                REG_BINARY,
+                vec![0u8, 1, 2, 255],
+                "Binary",
+                json!([0, 1, 2, 255]),
+            ),
+            (REG_BINARY, Vec::new(), "Binary", json!([])),
+        ];
+
+        for (vtype, payload, expected_kind, expected_val) in cases {
+            assert!(payload.len() <= QUERY_STACK_BUF_SIZE);
+            let mut calls = 0usize;
+            let mut inner = mock_query_from_bytes(vtype, &payload);
+            let (out_type, raw) = query_raw_value_with(|t, b, l| {
+                calls += 1;
+                inner(t, b, l)
+            })
+            .unwrap();
+
+            assert_eq!(calls, 1, "values <= 256 bytes must finish in one syscall");
+            assert!(raw.is_stack(), "values <= 256 bytes must stay on the stack");
+            assert_eq!(out_type, vtype);
+            let (kind, val) = reg_value_to_kind_and_value(out_type, raw.as_slice()).unwrap();
+            assert_eq!(kind, expected_kind);
+            assert_eq!(val, expected_val);
+        }
+    }
+
+    #[test]
+    fn test_query_raw_value_heap_fallback_on_more_data() {
+        let long_str = "X".repeat(200); // 400+ UTF-16 bytes (> 256)
+        let long_expand_no_nul: Vec<u8> = format!("%SystemRoot%\\{}", "A".repeat(180))
+            .encode_utf16()
+            .flat_map(|w| w.to_ne_bytes())
+            .collect();
+        let long_binary: Vec<u8> = (0..300).map(|i| (i % 251) as u8).collect();
+        let long_multi = encode_reg_value(
+            "HKCU:\\Software\\Test",
+            "M",
+            &json!(["A".repeat(80), "B".repeat(80)]),
+            "MultiString",
+        )
+        .unwrap()
+        .1;
+
+        let cases: Vec<(REG_VALUE_TYPE, Vec<u8>, &str, Value)> = vec![
+            (
+                REG_SZ,
+                encode_wide_nul_bytes(&long_str),
+                "String",
+                json!(long_str),
+            ),
+            (
+                REG_EXPAND_SZ,
+                long_expand_no_nul,
+                "ExpandString",
+                json!(format!("%SystemRoot%\\{}", "A".repeat(180))),
+            ),
+            (
+                REG_MULTI_SZ,
+                long_multi,
+                "MultiString",
+                json!(["A".repeat(80), "B".repeat(80)]),
+            ),
+            (
+                REG_BINARY,
+                long_binary.clone(),
+                "Binary",
+                Value::Array(long_binary.into_iter().map(Value::from).collect()),
+            ),
+        ];
+
+        for (vtype, payload, expected_kind, expected_val) in cases {
+            assert!(payload.len() > QUERY_STACK_BUF_SIZE);
+            let mut calls = 0usize;
+            let mut inner = mock_query_from_bytes(vtype, &payload);
+            let (out_type, raw) = query_raw_value_with(|t, b, l| {
+                calls += 1;
+                inner(t, b, l)
+            })
+            .unwrap();
+
+            assert_eq!(calls, 2, "oversized values should retry once after resize");
+            assert!(!raw.is_stack(), "values > 256 bytes must fall back to heap");
+            let (kind, val) = reg_value_to_kind_and_value(out_type, raw.as_slice()).unwrap();
+            assert_eq!(kind, expected_kind);
+            assert_eq!(val, expected_val);
+        }
+    }
+
+    #[test]
+    fn test_query_raw_value_error_and_retry_limit() {
+        let mut calls = 0usize;
+        let err = query_raw_value_with(|_, _, _| {
+            calls += 1;
+            ERROR_FILE_NOT_FOUND
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err, ERROR_FILE_NOT_FOUND);
+        assert_eq!(calls, 1);
+
+        let mut retry_calls = 0usize;
+        let err = query_raw_value_with(|_, _, len| {
+            retry_calls += 1;
+            *len = (*len).saturating_add(64);
+            ERROR_MORE_DATA
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err, ERROR_MORE_DATA);
+        assert_eq!(retry_calls, 1 + MAX_RESIZE_RETRIES);
+    }
+
+    #[test]
+    fn test_registry_read_cache_deduplicates_keys_and_values() {
+        let mut cache = RegistryReadCache::new();
+
+        // Invalid paths must still be rejected by parse_registry_path
+        assert!(matches!(
+            cache.get_raw_with_key_status("HKCU:\\Software\\Bad\0Key", "Val"),
+            Err(TweakError::Safety(_))
+        ));
+        assert!(matches!(
+            cache.get_raw_with_key_status("HKCR:\\Software\\Nope", "Val"),
+            Err(TweakError::Registry(_))
+        ));
+        assert_eq!(cache.cached_key_count(), 0);
+        assert_eq!(cache.cached_value_count(), 0);
+
+        // Missing key across multiple path spellings and value names caches one NotFound key entry
+        let missing_base = "Software\\Win10TweakTool_NonExistent_Cache_Test_9f8e7d6c";
+        let r1 = cache
+            .get_raw_with_key_status(&format!("HKCU:\\{missing_base}"), "Alpha")
+            .unwrap();
+        assert_eq!(r1, (false, None));
+        assert_eq!(cache.cached_key_count(), 1);
+        assert_eq!(cache.cached_value_count(), 1);
+
+        let r2 = cache
+            .get_raw_with_key_status(
+                &format!("HKEY_CURRENT_USER/{}/", missing_base.to_ascii_lowercase()),
+                "Beta",
+            )
+            .unwrap();
+        assert_eq!(r2, (false, None));
+        assert_eq!(
+            cache.cached_key_count(),
+            1,
+            "normalized path variants must share one key cache entry"
+        );
+        assert_eq!(cache.cached_value_count(), 2);
+
+        // Same canonical (path, name) reuses the cached value entry
+        let r3 = cache
+            .get_raw_with_key_status(
+                &format!("hkcu\\{}", missing_base.to_ascii_uppercase()),
+                "alpha",
+            )
+            .unwrap();
+        assert_eq!(r3, (false, None));
+        assert_eq!(cache.cached_key_count(), 1);
+        assert_eq!(cache.cached_value_count(), 2);
+
+        // Existing Windows key opens once across multiple value lookups
+        let existing_path = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion";
+        let (exists1, _) = cache
+            .get_raw_with_key_status(existing_path, "NonExistentProbeValueA")
+            .unwrap();
+        let (exists2, _) = cache
+            .get_raw_with_key_status(
+                "HKEY_CURRENT_USER/software/microsoft/windows/currentversion",
+                "NonExistentProbeValueB",
+            )
+            .unwrap();
+        assert!(exists1);
+        assert!(exists2);
+        assert_eq!(cache.cached_key_count(), 2);
+        assert_eq!(cache.cached_value_count(), 4);
     }
 }

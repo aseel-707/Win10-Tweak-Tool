@@ -12,13 +12,15 @@ use crate::models::{
     TweakScope, WriteBlockCause,
 };
 use crate::network::{
-    query_active_adapter_dns, query_tcp_global_settings, TcpGlobalSettings, DNS_PROVIDERS,
+    query_active_adapter_dns, query_tcp_global_fields, TcpGlobalFields, DNS_PROVIDERS,
 };
 use crate::power::{
     get_active_power_scheme, get_power_setting_value, CPMAXCORES, CPMINCORES, HETEROPOLICY,
     SCHEDPOLICY, SUB_PROCESSOR,
 };
+use crate::registry::RegistryReadCache;
 use indexmap::IndexMap;
+use std::sync::{Arc, Mutex};
 
 const SERVICES_STANDARD: &[&str] = &[
     "DiagTrack",
@@ -56,6 +58,30 @@ pub fn is_action_only_tweak(key: &str) -> bool {
             | "msimode"
             | "large_system_cache"
     )
+}
+
+pub(crate) fn is_pure_registry_tweak(key: &str) -> bool {
+    !is_action_only_tweak(key)
+        && !matches!(
+            key,
+            "services"
+                | "aggressive"
+                | "cpu_unpark"
+                | "cpu_pcores"
+                | "timerres"
+                | "network"
+                | "tcp_latency"
+                | "gaming_nic"
+                | "storage_latency"
+        )
+        && !key.starts_with("dns_")
+}
+
+fn tweak_needs_probe_cache(key: &str) -> bool {
+    matches!(
+        key,
+        "cpu_unpark" | "cpu_pcores" | "timerres" | "network" | "tcp_latency" | "gaming_nic"
+    ) || key.starts_with("dns_")
 }
 
 fn action_only_detail(key: &str) -> &'static str {
@@ -169,27 +195,151 @@ fn build_state_from_entries(
     }
 }
 
+fn build_tcp_probe_state(
+    key: &str,
+    mut entries: Vec<TweakProbeEntry>,
+    tcp: &TcpGlobalFields,
+) -> TweakLiveState {
+    let fields = [
+        (
+            "autotuninglevel",
+            tcp.autotuninglevel.as_deref(),
+            "normal",
+            matches!(key, "network" | "tcp_latency"),
+        ),
+        ("rss", tcp.rss.as_deref(), "enabled", true),
+        (
+            "congestionprovider",
+            tcp.congestionprovider.as_deref(),
+            "cubic",
+            key == "network",
+        ),
+    ];
+    let mut missing = Vec::new();
+    for (target, current, expected, required) in fields {
+        if !required {
+            continue;
+        }
+        if current.is_none() {
+            missing.push(target);
+        }
+        entries.push(TweakProbeEntry {
+            scope: "TCP".to_string(),
+            target: target.to_string(),
+            current: current.map(str::to_owned),
+            expected: expected.to_string(),
+            matched: current.is_some_and(|value| {
+                value.eq_ignore_ascii_case(expected)
+                    || (target == "congestionprovider" && value.eq_ignore_ascii_case("default"))
+            }),
+        });
+    }
+    if missing.is_empty() {
+        return build_state_from_entries(key, entries, true, None);
+    }
+    let detail = format!(
+        "Failed to verify required Windows TCP settings (missing or unparseable fields: {})",
+        missing.join(", ")
+    );
+    let mut state = build_state_from_entries(key, entries, true, Some(detail));
+    state.status = TweakLiveStatus::Error;
+    state
+}
+
 type AdapterDnsList = Vec<(String, Vec<String>)>;
 
-struct ProbeCache {
-    tcp: Option<TcpGlobalSettings>,
+pub(crate) struct ProbeCache {
+    tcp: Option<TcpGlobalFields>,
     power_scheme: Option<std::result::Result<String, String>>,
     adapter_dns: Option<std::result::Result<AdapterDnsList, String>>,
     bcd_dynamic_tick: Option<std::result::Result<Option<String>, TweakError>>,
+    reg_cache: Arc<Mutex<RegistryReadCache>>,
+    dry_journal: Journal,
 }
 
 impl ProbeCache {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
+        let reg_cache = Arc::new(Mutex::new(RegistryReadCache::new()));
+        let dry_journal = Journal::new_dry_run_with_cache(Arc::clone(&reg_cache));
         Self {
             tcp: None,
             power_scheme: None,
             adapter_dns: None,
             bcd_dynamic_tick: None,
+            reg_cache,
+            dry_journal,
         }
     }
 
-    fn tcp(&mut self) -> &TcpGlobalSettings {
-        self.tcp.get_or_insert_with(query_tcp_global_settings)
+    fn reg_get_raw_with_key_status(
+        &self,
+        path: &str,
+        name: &str,
+    ) -> crate::error::Result<(bool, Option<(String, serde_json::Value)>)> {
+        self.reg_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_raw_with_key_status(path, name)
+    }
+
+    fn reg_get_raw(
+        &self,
+        path: &str,
+        name: &str,
+    ) -> crate::error::Result<Option<(String, serde_json::Value)>> {
+        self.reg_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_raw(path, name)
+    }
+
+    fn from_prewarmed(
+        tcp: Option<TcpGlobalFields>,
+        power_scheme: std::result::Result<String, String>,
+        adapter_dns: std::result::Result<AdapterDnsList, String>,
+        bcd_dynamic_tick: std::result::Result<Option<String>, TweakError>,
+    ) -> Self {
+        Self {
+            tcp,
+            power_scheme: Some(power_scheme),
+            adapter_dns: Some(adapter_dns),
+            bcd_dynamic_tick: Some(bcd_dynamic_tick),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn invalidate_tcp(&mut self) {
+        self.tcp = None;
+    }
+
+    pub(crate) fn invalidate_power_scheme(&mut self) {
+        self.power_scheme = None;
+    }
+
+    pub(crate) fn invalidate_adapter_dns(&mut self) {
+        self.adapter_dns = None;
+    }
+
+    pub(crate) fn invalidate_bcd(&mut self) {
+        self.bcd_dynamic_tick = None;
+    }
+
+    /// Clears registry readback and invalidates the external slots affected by `key`.
+    /// TCP verification reads fresh state even if this process made no TCP write.
+    pub(crate) fn invalidate_for_tweak(&mut self, key: &str) {
+        // Keep the Arc shared with the dry-run journal, but discard pre-write reads.
+        *self.reg_cache.lock().unwrap_or_else(|p| p.into_inner()) = RegistryReadCache::new();
+        match key {
+            "network" | "tcp_latency" | "gaming_nic" => self.invalidate_tcp(),
+            "timerres" => self.invalidate_bcd(),
+            "cpu_unpark" | "cpu_pcores" => self.invalidate_power_scheme(),
+            k if k.starts_with("dns_") => self.invalidate_adapter_dns(),
+            _ => {}
+        }
+    }
+
+    fn tcp(&mut self) -> &TcpGlobalFields {
+        self.tcp.get_or_insert_with(query_tcp_global_fields)
     }
 
     fn power_scheme(&mut self) -> std::result::Result<&str, &str> {
@@ -217,11 +367,12 @@ fn probe_services(
     services: &[&str],
     target_start: u32,
     accept_disabled: bool,
+    cache: &ProbeCache,
 ) -> TweakLiveState {
     let mut entries = Vec::new();
     for &svc in services {
         let reg_path = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{svc}");
-        match crate::registry::reg_get_raw_with_key_status(&reg_path, "Start") {
+        match cache.reg_get_raw_with_key_status(&reg_path, "Start") {
             Ok((false, _)) => {
                 // Service not installed on this Windows SKU — skip just like apply_service_startup_batch
                 continue;
@@ -490,13 +641,14 @@ fn probe_dns_provider(provider_id: &str, cache: &mut ProbeCache) -> TweakLiveSta
 
 fn probe_registry_via_dry_run(
     def: &TweakDefinition,
+    cache: &ProbeCache,
 ) -> std::result::Result<Vec<TweakProbeEntry>, TweakError> {
-    let journal = Journal::new_dry_run();
-    journal.clear_recorded_diffs();
-    journal.set_current_key(Some(def.key.to_string()));
-    (def.apply)(&journal)?;
-    journal.set_current_key(None);
-    let diffs = journal.get_recorded_diffs();
+    cache.dry_journal.clear_recorded_diffs();
+    cache.dry_journal.set_current_key(Some(def.key.to_string()));
+    let apply_res = (def.apply)(&cache.dry_journal);
+    cache.dry_journal.set_current_key(None);
+    apply_res?;
+    let diffs = cache.dry_journal.get_recorded_diffs();
     Ok(entries_from_registry_diffs(&diffs))
 }
 
@@ -516,8 +668,8 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
     }
 
     match def.key {
-        "services" => probe_services(def.key, SERVICES_STANDARD, 3, true),
-        "aggressive" => probe_services(def.key, SERVICES_AGGRESSIVE, 4, false),
+        "services" => probe_services(def.key, SERVICES_STANDARD, 3, true, cache),
+        "aggressive" => probe_services(def.key, SERVICES_AGGRESSIVE, 4, false, cache),
         "cpu_unpark" => probe_power_tweak(
             def.key,
             &[
@@ -537,7 +689,7 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
         "timerres" => probe_bcd_timerres(cache),
         k if k.starts_with("dns_") => probe_dns_provider(k, cache),
         "network" | "tcp_latency" | "gaming_nic" => {
-            let mut entries = match probe_registry_via_dry_run(def) {
+            let entries = match probe_registry_via_dry_run(def, cache) {
                 Ok(e) => e,
                 Err(err) => {
                     return TweakLiveState {
@@ -553,37 +705,10 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
                     };
                 }
             };
-            let tcp = cache.tcp().clone();
-            if def.key == "network" || def.key == "tcp_latency" {
-                entries.push(TweakProbeEntry {
-                    scope: "TCP".to_string(),
-                    target: "autotuninglevel".to_string(),
-                    current: Some(tcp.autotuninglevel.clone()),
-                    expected: "normal".to_string(),
-                    matched: tcp.autotuninglevel.eq_ignore_ascii_case("normal"),
-                });
-            }
-            entries.push(TweakProbeEntry {
-                scope: "TCP".to_string(),
-                target: "rss".to_string(),
-                current: Some(tcp.rss.clone()),
-                expected: "enabled".to_string(),
-                matched: tcp.rss.eq_ignore_ascii_case("enabled"),
-            });
-            if def.key == "network" {
-                entries.push(TweakProbeEntry {
-                    scope: "TCP".to_string(),
-                    target: "congestionprovider".to_string(),
-                    current: Some(tcp.congestionprovider.clone()),
-                    expected: "cubic".to_string(),
-                    matched: tcp.congestionprovider.eq_ignore_ascii_case("cubic")
-                        || tcp.congestionprovider.eq_ignore_ascii_case("default"),
-                });
-            }
-            build_state_from_entries(def.key, entries, true, None)
+            build_tcp_probe_state(def.key, entries, cache.tcp())
         }
         "storage_latency" => {
-            let mut entries = match probe_registry_via_dry_run(def) {
+            let mut entries = match probe_registry_via_dry_run(def, cache) {
                 Ok(e) => e,
                 Err(err) => {
                     return TweakLiveState {
@@ -601,7 +726,8 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
             };
             // fsutil behavior set DisableDeleteNotify 0 writes DisableDeleteNotification = 0
             let trim_path = "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem";
-            let trim_val = crate::registry::reg_get_raw(trim_path, "DisableDeleteNotification")
+            let trim_val = cache
+                .reg_get_raw(trim_path, "DisableDeleteNotification")
                 .ok()
                 .flatten();
             let current_trim = trim_val.as_ref().map(|(_, v)| format_json_value(v));
@@ -620,7 +746,7 @@ fn probe_single_tweak(def: &TweakDefinition, cache: &mut ProbeCache) -> TweakLiv
             });
             build_state_from_entries(def.key, entries, true, None)
         }
-        _ => match probe_registry_via_dry_run(def) {
+        _ => match probe_registry_via_dry_run(def, cache) {
             Ok(entries) => build_state_from_entries(def.key, entries, false, None),
             Err(err) => TweakLiveState {
                 key: def.key.to_string(),
@@ -657,12 +783,57 @@ fn tally_report(states: IndexMap<String, TweakLiveState>) -> LiveStateReport {
 
 /// Evaluates the read-only live state of every tweak in the catalog (all 71 tweaks).
 pub fn probe_all_tweaks() -> LiveStateReport {
-    let mut cache = ProbeCache::new();
+    probe_all_tweaks_with_bcd(&crate::bcd::SharedBcdSnapshot::new())
+}
+
+/// Evaluates the read-only live state of every tweak in the catalog (all 71 tweaks),
+/// pre-warming TCP globals, active power scheme, active adapter DNS, and the shared BCD
+/// current entry in parallel while concurrently running registry and service probes.
+pub fn probe_all_tweaks_with_bcd(bcd_snapshot: &crate::bcd::SharedBcdSnapshot) -> LiveStateReport {
     let catalog = catalog_slice();
+    let mut probed: Vec<Option<TweakLiveState>> = vec![None; catalog.len()];
+
+    let mut cache = std::thread::scope(|s| {
+        let tcp_handle = s.spawn(query_tcp_global_fields);
+        let power_handle = s.spawn(|| get_active_power_scheme().map_err(|e| e.to_string()));
+        let dns_handle = s.spawn(|| query_active_adapter_dns().map_err(|e| e.to_string()));
+        let bcd_handle = s.spawn(|| bcd_snapshot.query_value("disabledynamictick"));
+
+        // Run all registry, service, and action-only probes concurrently with the 4 external queries.
+        let mut unused_cache = ProbeCache::new();
+        for (idx, def) in catalog.iter().enumerate() {
+            if !tweak_needs_probe_cache(def.key) {
+                probed[idx] = Some(probe_single_tweak(def, &mut unused_cache));
+            }
+        }
+
+        // A failed prewarm leaves the slot empty, so the first reader can
+        // retry instead of treating invented settings as observed values.
+        let tcp = tcp_handle.join().ok();
+        let power_scheme = power_handle
+            .join()
+            .unwrap_or_else(|_| Err("Active power scheme probe worker panicked".to_string()));
+        let adapter_dns = dns_handle
+            .join()
+            .unwrap_or_else(|_| Err("Adapter DNS probe worker panicked".to_string()));
+        let bcd_dynamic_tick = bcd_handle
+            .join()
+            .unwrap_or_else(|_| Err(TweakError::Bcd("BCD probe worker panicked".to_string())));
+
+        ProbeCache::from_prewarmed(tcp, power_scheme, adapter_dns, bcd_dynamic_tick)
+    });
+
+    for (idx, def) in catalog.iter().enumerate() {
+        if probed[idx].is_none() {
+            probed[idx] = Some(probe_single_tweak(def, &mut cache));
+        }
+    }
+
     let mut states = IndexMap::with_capacity(catalog.len());
-    for def in catalog {
-        let state = probe_single_tweak(def, &mut cache);
-        states.insert(def.key.to_string(), state);
+    for (def, state_opt) in catalog.iter().zip(probed) {
+        if let Some(state) = state_opt {
+            states.insert(def.key.to_string(), state);
+        }
     }
     tally_report(states)
 }
@@ -691,11 +862,10 @@ pub fn probe_tweaks(keys: &[String]) -> LiveStateReport {
     tally_report(states)
 }
 
-/// Evaluates the read-only live state of a single tweak by catalog key.
-pub fn probe_tweak(key: &str) -> TweakLiveState {
-    let mut cache = ProbeCache::new();
+/// Evaluates the read-only live state of a single tweak by catalog key, reusing `cache`.
+pub(crate) fn probe_tweak_with_cache(key: &str, cache: &mut ProbeCache) -> TweakLiveState {
     match find_tweak(key) {
-        Some(def) => probe_single_tweak(def, &mut cache),
+        Some(def) => probe_single_tweak(def, cache),
         None => TweakLiveState {
             key: key.to_string(),
             status: TweakLiveStatus::Error,
@@ -708,6 +878,12 @@ pub fn probe_tweak(key: &str) -> TweakLiveState {
             entries: Vec::new(),
         },
     }
+}
+
+/// Evaluates the read-only live state of a single tweak by catalog key.
+pub fn probe_tweak(key: &str) -> TweakLiveState {
+    let mut cache = ProbeCache::new();
+    probe_tweak_with_cache(key, &mut cache)
 }
 
 /// Classifies the first mismatched entry of a post-write probe into a `WriteBlockCause`.
@@ -815,6 +991,41 @@ mod tests {
             ),
             WriteBlockCause::RevertedByOs
         );
+    }
+
+    #[test]
+    fn test_live_tcp_probe_requires_only_fields_used_by_the_tweak() {
+        let mut tcp = TcpGlobalFields {
+            rss: Some("enabled".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_tcp_probe_state("gaming_nic", vec![], &tcp).status,
+            TweakLiveStatus::Active
+        );
+        assert_eq!(
+            build_tcp_probe_state("tcp_latency", vec![], &tcp).status,
+            TweakLiveStatus::Error
+        );
+        tcp.autotuninglevel = Some("normal".to_string());
+        assert_eq!(
+            build_tcp_probe_state("tcp_latency", vec![], &tcp).status,
+            TweakLiveStatus::Active
+        );
+        assert_eq!(
+            build_tcp_probe_state("network", vec![], &tcp).status,
+            TweakLiveStatus::Error
+        );
+        tcp.congestionprovider = Some("default".to_string());
+        assert_eq!(
+            build_tcp_probe_state("network", vec![], &tcp).status,
+            TweakLiveStatus::Active
+        );
+        tcp.rss = None;
+        let state = build_tcp_probe_state("network", vec![], &tcp);
+        assert_eq!(state.status, TweakLiveStatus::Error);
+        assert_eq!(state.entries.iter().filter(|e| e.matched).count(), 2);
+        assert!(state.detail.unwrap().contains("rss"));
     }
 
     #[test]
@@ -947,5 +1158,114 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_missing_tcp_prewarm_does_not_insert_default_settings() {
+        let cache = ProbeCache::from_prewarmed(
+            None,
+            Ok("active scheme".to_string()),
+            Ok(Vec::new()),
+            Ok(None),
+        );
+        assert!(cache.tcp.is_none());
+        assert!(cache.power_scheme.is_some());
+    }
+
+    #[test]
+    fn test_probe_cache_targeted_invalidation_preserves_unrelated_slots() {
+        let make_prewarmed = || {
+            ProbeCache::from_prewarmed(
+                Some(TcpGlobalFields {
+                    autotuninglevel: Some("normal".to_string()),
+                    ecncapability: Some("disabled".to_string()),
+                    rss: Some("enabled".to_string()),
+                    congestionprovider: Some("cubic".to_string()),
+                }),
+                Ok("381b4222-f694-41f0-9685-ff5bb260df2e".to_string()),
+                Ok(vec![("Ethernet".to_string(), vec!["1.1.1.1".to_string()])]),
+                Ok(Some("Yes".to_string())),
+            )
+        };
+
+        for key in ["network", "tcp_latency", "gaming_nic"] {
+            let mut cache = make_prewarmed();
+            cache.invalidate_for_tweak(key);
+            assert!(cache.tcp.is_none());
+            assert!(cache.power_scheme.is_some());
+            assert!(cache.adapter_dns.is_some());
+            assert!(cache.bcd_dynamic_tick.is_some());
+        }
+
+        // BCD tweak invalidates only BCD
+        let mut cache = make_prewarmed();
+        cache.invalidate_for_tweak("timerres");
+        assert!(cache.tcp.is_some());
+        assert!(cache.power_scheme.is_some());
+        assert!(cache.adapter_dns.is_some());
+        assert!(cache.bcd_dynamic_tick.is_none());
+
+        // Power tweak invalidates only power_scheme
+        let mut cache = make_prewarmed();
+        cache.invalidate_for_tweak("cpu_unpark");
+        assert!(cache.tcp.is_some());
+        assert!(cache.power_scheme.is_none());
+        assert!(cache.adapter_dns.is_some());
+        assert!(cache.bcd_dynamic_tick.is_some());
+
+        // DNS tweak invalidates only adapter_dns
+        let mut cache = make_prewarmed();
+        cache.invalidate_for_tweak("dns_cf");
+        assert!(cache.tcp.is_some());
+        assert!(cache.power_scheme.is_some());
+        assert!(cache.adapter_dns.is_none());
+        assert!(cache.bcd_dynamic_tick.is_some());
+
+        // Pure registry tweak invalidates no external cache slots
+        let mut cache = make_prewarmed();
+        cache.invalidate_for_tweak("telemetry");
+        assert!(cache.tcp.is_some());
+        assert!(cache.power_scheme.is_some());
+        assert!(cache.adapter_dns.is_some());
+        assert!(cache.bcd_dynamic_tick.is_some());
+    }
+
+    #[test]
+    fn test_is_pure_registry_tweak_classification() {
+        for pure in ["safe", "telemetry", "performance", "gamemode", "harden_smb"] {
+            assert!(
+                is_pure_registry_tweak(pure),
+                "expected '{pure}' to be a pure registry tweak"
+            );
+        }
+        for non_pure in [
+            "services",
+            "aggressive",
+            "cpu_unpark",
+            "cpu_pcores",
+            "timerres",
+            "dns_cf",
+            "network",
+            "tcp_latency",
+            "gaming_nic",
+            "storage_latency",
+            "cleanup",
+            "debloat",
+        ] {
+            assert!(
+                !is_pure_registry_tweak(non_pure),
+                "expected '{non_pure}' NOT to be classified as pure registry"
+            );
+        }
+    }
+
+    #[test]
+    fn test_timerres_probe_uses_prewarmed_typed_value() {
+        let mut cache = ProbeCache::new();
+        cache.bcd_dynamic_tick = Some(Ok(Some("yes".to_string())));
+        assert_eq!(
+            probe_bcd_timerres(&mut cache).status,
+            TweakLiveStatus::Active
+        );
     }
 }
