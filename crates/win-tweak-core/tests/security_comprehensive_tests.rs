@@ -1093,6 +1093,142 @@ fn test_powershell_unicode_quotes_and_metacharacters_rejected() {
     assert!(Journal::validate_snapshot_for_restore(&bad_appx_snap, &[]).is_err());
 }
 
+#[test]
+fn test_appx_manifest_static_validation_allows_missing_and_secondary_drive_but_rejects_tampering() {
+    use win_tweak_core::{
+        classify_appx_manifest_path, is_safe_appx_manifest_path_static, AppxManifestPathStatus,
+    };
+
+    let program_files =
+        std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+
+    let missing_winapps = format!(
+        r"{}\WindowsApps\Microsoft.NonExistentApp_1.0.0.0_x64__8wekyb3d8bbwe\AppxManifest.xml",
+        program_files.trim_end_matches('\\')
+    );
+    let missing_sysapps = format!(
+        r"{}\SystemApps\Microsoft.NonExistentSystemApp_8wekyb3d8bbwe\AppxManifest.xml",
+        system_root.trim_end_matches('\\')
+    );
+    let secondary_drive_manifest =
+        r"D:\WindowsApps\Microsoft.SecondaryApp_1.0.0.0_x64__8wekyb3d8bbwe\AppxManifest.xml"
+            .to_string();
+
+    for trusted_static in [
+        &missing_winapps,
+        &missing_sysapps,
+        &secondary_drive_manifest,
+    ] {
+        assert!(
+            is_safe_appx_manifest_path_static(Path::new(trusted_static)),
+            "Expected static validation to accept {:?}",
+            trusted_static
+        );
+    }
+
+    // Live missing-manifest classification uses standard system roots so the test
+    // does not depend on the host machine's D: drive layout (e.g. a D:\WindowsApps junction).
+    for trusted_missing in [&missing_winapps, &missing_sysapps] {
+        assert_eq!(
+            classify_appx_manifest_path(Path::new(trusted_missing)),
+            AppxManifestPathStatus::MissingInTrustedRoot,
+            "Expected MissingInTrustedRoot for {:?}",
+            trusted_missing
+        );
+    }
+
+    // Snapshot with missing trusted manifests (including empty family)
+    // must pass pre-restore validation so unrelated tweaks are not aborted.
+    let mut snap = Snapshot {
+        options: vec!["debloat".to_string()],
+        ..Snapshot::default()
+    };
+    snap.appx.insert(
+        "Microsoft.NonExistentApp_1.0.0.0_x64__8wekyb3d8bbwe".to_string(),
+        AppxSnapshotEntry {
+            package_name: "Microsoft.NonExistentApp_1.0.0.0_x64__8wekyb3d8bbwe".to_string(),
+            package_family_name: "Microsoft.NonExistentApp_8wekyb3d8bbwe".to_string(),
+            is_provisioned: false,
+            manifest_path: Some(missing_winapps.clone()),
+            owners: vec!["debloat".to_string()],
+        },
+    );
+    snap.appx.insert(
+        "Microsoft.EmptyFamilyApp_1.0.0.0_x64__8wekyb3d8bbwe".to_string(),
+        AppxSnapshotEntry {
+            package_name: "Microsoft.EmptyFamilyApp_1.0.0.0_x64__8wekyb3d8bbwe".to_string(),
+            package_family_name: String::new(),
+            is_provisioned: false,
+            manifest_path: Some(missing_sysapps.clone()),
+            owners: vec!["debloat".to_string()],
+        },
+    );
+    assert!(
+        Journal::validate_snapshot_for_restore(&snap, &[]).is_ok(),
+        "Snapshot with missing manifests under trusted roots must pass pre-restore validation"
+    );
+
+    // Missing manifest + empty family fails only that entry with TweakError::Debloat
+    // (and spawns no PowerShell process since there are zero runnable entries).
+    let empty_family_entry = AppxSnapshotEntry {
+        package_name: "Microsoft.EmptyFamilyApp_1.0.0.0_x64__8wekyb3d8bbwe".to_string(),
+        package_family_name: String::new(),
+        is_provisioned: false,
+        manifest_path: Some(missing_sysapps),
+        owners: vec!["debloat".to_string()],
+    };
+    let empty_family_res = restore_appx_packages(&[empty_family_entry]);
+    assert_eq!(empty_family_res.len(), 1);
+    assert!(matches!(empty_family_res[0], Err(TweakError::Debloat(_))));
+
+    // Tampered manifest paths must fail pre-restore validation with TweakError::Journal
+    // and fail restore_appx_packages with TweakError::Safety without spawning PowerShell.
+    let tampered_paths = [
+        r"C:\Temp\AppxManifest.xml",
+        r"C:\Program Files\WindowsApps\..\Temp\AppxManifest.xml",
+        r"D:\WindowsApps\..\Temp\AppxManifest.xml",
+        r"\\server\share\WindowsApps\Pkg\AppxManifest.xml",
+    ];
+    for tampered in tampered_paths {
+        assert!(!is_safe_appx_manifest_path_static(Path::new(tampered)));
+        assert_eq!(
+            classify_appx_manifest_path(Path::new(tampered)),
+            AppxManifestPathStatus::Unsafe
+        );
+
+        let entry = AppxSnapshotEntry {
+            package_name: "Microsoft.BingNews".to_string(),
+            package_family_name: "Microsoft.BingNews_8wekyb3d8bbwe".to_string(),
+            is_provisioned: false,
+            manifest_path: Some(tampered.to_string()),
+            owners: vec!["debloat".to_string()],
+        };
+
+        let mut bad_snap = Snapshot {
+            options: vec!["debloat".to_string()],
+            ..Snapshot::default()
+        };
+        bad_snap.appx.insert("evil".to_string(), entry.clone());
+        assert!(
+            matches!(
+                Journal::validate_snapshot_for_restore(&bad_snap, &[]),
+                Err(TweakError::Journal(_))
+            ),
+            "Expected TweakError::Journal for tampered manifest {:?}",
+            tampered
+        );
+
+        let restore_res = restore_appx_packages(&[entry]);
+        assert_eq!(restore_res.len(), 1);
+        assert!(
+            matches!(restore_res[0], Err(TweakError::Safety(_))),
+            "Expected TweakError::Safety for tampered manifest {:?}",
+            tampered
+        );
+    }
+}
+
 // =========================================================================
 // 8. Explorer Context Menu Hardening Audit
 // =========================================================================

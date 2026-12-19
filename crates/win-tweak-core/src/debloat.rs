@@ -145,6 +145,33 @@ fn format_cmd_failure(out: &std::process::Output) -> String {
     format!("exit code {:?}: {}", out.status.code(), detail)
 }
 
+fn capture_appx_manifest_path_with<F>(
+    install_location: Option<&str>,
+    is_safe_manifest: F,
+) -> Option<String>
+where
+    F: Fn(&std::path::Path) -> bool,
+{
+    let trimmed = install_location?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.trim_end_matches(['\\', '/']);
+    if normalized.is_empty() {
+        return None;
+    }
+    let candidate = format!("{normalized}\\AppxManifest.xml");
+    if is_safe_manifest(std::path::Path::new(&candidate)) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn capture_appx_manifest_path(install_location: Option<&str>) -> Option<String> {
+    capture_appx_manifest_path_with(install_location, crate::is_safe_appx_manifest_path)
+}
+
 /// Safely removes consumer bloatware UWP packages and records rollback metadata in Journal
 pub fn remove_uwp_bloatware(journal: &Journal) -> Result<Vec<String>> {
     if journal.is_dry_run() {
@@ -163,10 +190,7 @@ pub fn remove_uwp_bloatware(journal: &Journal) -> Result<Vec<String>> {
                 ));
                 continue;
             }
-            let manifest_path = pkg
-                .install_location
-                .as_ref()
-                .map(|p| format!("{}\\AppxManifest.xml", p));
+            let manifest_path = capture_appx_manifest_path(pkg.install_location.as_deref());
 
             // Record in journal snapshot BEFORE removing
             journal.save_appx_original_state(
@@ -443,10 +467,10 @@ struct AppxRestoreBatchItem {
 
 fn prepare_appx_restore_batch<F>(
     entries: &[AppxSnapshotEntry],
-    is_safe_manifest: F,
+    classify_manifest: F,
 ) -> (Vec<Option<Result<()>>>, Vec<AppxRestoreBatchItem>)
 where
-    F: Fn(&std::path::Path) -> bool,
+    F: Fn(&std::path::Path) -> crate::AppxManifestPathStatus,
 {
     let mut results: Vec<Option<Result<()>>> = (0..entries.len()).map(|_| None).collect();
     let mut runnable = Vec::new();
@@ -461,16 +485,17 @@ where
         }
 
         let validated_manifest = match &entry.manifest_path {
-            Some(manifest) => {
-                if !is_safe_manifest(std::path::Path::new(manifest)) {
+            Some(manifest) => match classify_manifest(std::path::Path::new(manifest)) {
+                crate::AppxManifestPathStatus::SafeExisting => Some(manifest.clone()),
+                crate::AppxManifestPathStatus::MissingInTrustedRoot => None,
+                crate::AppxManifestPathStatus::Unsafe => {
                     results[idx] = Some(Err(TweakError::Safety(format!(
                         "Refusing unsafe AppX manifest path during rollback: {}",
                         manifest
                     ))));
                     continue;
                 }
-                Some(manifest.clone())
-            }
+            },
             None => None,
         };
 
@@ -554,7 +579,7 @@ fn resolve_appx_restore_results(
         .collect()
 }
 
-const APPX_RESTORE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @($env:WTT_APPX_RESTORE_JSON | ConvertFrom-Json); foreach ($item in $items) { $restored = $false; $lastErr = ''; if ($null -ne $item.manifest -and $item.manifest -ne '') { try { Add-AppxPackage -DisableDevelopmentMode -Register $item.manifest -ErrorAction Stop | Out-Null; $restored = $true } catch { $lastErr = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim() } } if (-not $restored -and $null -ne $item.family -and $item.family -ne '') { try { Add-AppxPackage -RegisterByFamilyName -MainPackage $item.family -ErrorAction Stop | Out-Null; $restored = $true } catch { $lastErr = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim() } } if ($restored) { Write-Output \"OK:$($item.idx)\" } else { Write-Output \"ERR:$($item.idx)|$lastErr\" } }";
+const APPX_RESTORE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @(($env:WTT_APPX_RESTORE_JSON | ConvertFrom-Json)); foreach ($item in $items) { $restored = $false; $lastErr = ''; if ($null -ne $item.manifest -and $item.manifest -ne '') { try { Add-AppxPackage -DisableDevelopmentMode -Register $item.manifest -ErrorAction Stop | Out-Null; $restored = $true } catch { $lastErr = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim() } } if (-not $restored -and $null -ne $item.family -and $item.family -ne '') { try { Add-AppxPackage -RegisterByFamilyName -MainPackage $item.family -ErrorAction Stop | Out-Null; $restored = $true } catch { $lastErr = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim() } } if ($restored) { Write-Output \"OK:$($item.idx)\" } else { Write-Output \"ERR:$($item.idx)|$lastErr\" } }";
 
 /// Reinstalls or registers a batch of previously removed AppX packages in a single PowerShell invocation.
 /// Pre-validates `is_provisioned`, manifest paths, and package family names in Rust before spawning any subprocess.
@@ -564,7 +589,7 @@ pub fn restore_appx_packages(entries: &[AppxSnapshotEntry]) -> Vec<Result<()>> {
     }
 
     let (results, runnable) =
-        prepare_appx_restore_batch(entries, crate::is_safe_appx_manifest_path);
+        prepare_appx_restore_batch(entries, crate::classify_appx_manifest_path);
 
     if runnable.is_empty() {
         return resolve_appx_restore_results(
@@ -791,7 +816,8 @@ mod tests {
             },
         ];
 
-        let (pre_results, runnable) = prepare_appx_restore_batch(&entries, |_| true);
+        let (pre_results, runnable) =
+            prepare_appx_restore_batch(&entries, |_| crate::AppxManifestPathStatus::SafeExisting);
         assert_eq!(runnable.len(), 2);
         // Invalid family names must be stripped from the PowerShell JSON payload
         assert_eq!(runnable[0].family, None);
@@ -810,7 +836,8 @@ mod tests {
         assert!(!err_msg.contains("invalid AppX package family name"));
 
         // Fallback PowerShell error must also be preserved rather than overwritten
-        let (pre_results_fb, runnable_fb) = prepare_appx_restore_batch(&entries, |_| true);
+        let (pre_results_fb, runnable_fb) =
+            prepare_appx_restore_batch(&entries, |_| crate::AppxManifestPathStatus::SafeExisting);
         let fb_results = resolve_appx_restore_results(
             &entries,
             pre_results_fb,
@@ -824,6 +851,175 @@ mod tests {
             assert!(msg.contains("PowerShell spawn error: access denied"));
             assert!(!msg.contains("invalid AppX package family name"));
         }
+    }
+
+    #[test]
+    fn test_prepare_appx_restore_batch_missing_manifest_falls_back_to_family_and_isolates_empty_family(
+    ) {
+        let entries = vec![
+            // Missing manifest in trusted root + valid family -> falls back to RegisterByFamilyName
+            AppxSnapshotEntry {
+                package_name: "Microsoft.BingNews".to_string(),
+                package_family_name: "Microsoft.BingNews_8wekyb3d8bbwe".to_string(),
+                manifest_path: Some(
+                    r"C:\Program Files\WindowsApps\Microsoft.BingNews_1.0\AppxManifest.xml"
+                        .to_string(),
+                ),
+                is_provisioned: false,
+                owners: vec!["debloat".to_string()],
+            },
+            // Missing manifest in secondary-drive WindowsApps + valid family -> falls back
+            AppxSnapshotEntry {
+                package_name: "Microsoft.BingWeather".to_string(),
+                package_family_name: "Microsoft.BingWeather_8wekyb3d8bbwe".to_string(),
+                manifest_path: Some(
+                    r"D:\WindowsApps\Microsoft.BingWeather_1.0\AppxManifest.xml".to_string(),
+                ),
+                is_provisioned: false,
+                owners: vec!["debloat".to_string()],
+            },
+            // Missing manifest + empty family -> isolated per-entry Debloat error
+            AppxSnapshotEntry {
+                package_name: "Microsoft.Todos".to_string(),
+                package_family_name: String::new(),
+                manifest_path: Some(
+                    r"C:\Program Files\WindowsApps\Microsoft.Todos_1.0\AppxManifest.xml"
+                        .to_string(),
+                ),
+                is_provisioned: false,
+                owners: vec!["debloat".to_string()],
+            },
+            // Missing manifest + invalid family -> Safety error
+            AppxSnapshotEntry {
+                package_name: "Microsoft.People".to_string(),
+                package_family_name: "Bad;Family".to_string(),
+                manifest_path: Some(
+                    r"C:\Program Files\WindowsApps\Microsoft.People_1.0\AppxManifest.xml"
+                        .to_string(),
+                ),
+                is_provisioned: false,
+                owners: vec!["debloat".to_string()],
+            },
+            // Untrusted path -> Safety error
+            AppxSnapshotEntry {
+                package_name: "Microsoft.ZuneMusic".to_string(),
+                package_family_name: "Microsoft.ZuneMusic_8wekyb3d8bbwe".to_string(),
+                manifest_path: Some(r"C:\Temp\AppxManifest.xml".to_string()),
+                is_provisioned: false,
+                owners: vec!["debloat".to_string()],
+            },
+        ];
+
+        let (pre_results, runnable) = prepare_appx_restore_batch(&entries, |p| {
+            if p.to_string_lossy().contains(r"\Temp\") {
+                crate::AppxManifestPathStatus::Unsafe
+            } else {
+                crate::AppxManifestPathStatus::MissingInTrustedRoot
+            }
+        });
+
+        assert_eq!(runnable.len(), 2);
+        assert_eq!(runnable[0].idx, 0);
+        assert_eq!(runnable[0].manifest, None);
+        assert_eq!(
+            runnable[0].family.as_deref(),
+            Some("Microsoft.BingNews_8wekyb3d8bbwe")
+        );
+        assert_eq!(runnable[1].idx, 1);
+        assert_eq!(runnable[1].manifest, None);
+        assert_eq!(
+            runnable[1].family.as_deref(),
+            Some("Microsoft.BingWeather_8wekyb3d8bbwe")
+        );
+
+        assert!(pre_results[0].is_none());
+        assert!(pre_results[1].is_none());
+        assert!(matches!(pre_results[2], Some(Err(TweakError::Debloat(_)))));
+        assert!(matches!(pre_results[3], Some(Err(TweakError::Safety(_)))));
+        assert!(matches!(pre_results[4], Some(Err(TweakError::Safety(_)))));
+    }
+
+    #[test]
+    fn test_appx_restore_ps_script_unwraps_convertfrom_json_for_ps51_batches() {
+        const UNWRAP_PREFIX: &str =
+            "$items = @(($env:WTT_APPX_RESTORE_JSON | ConvertFrom-Json)); foreach ($item in $items)";
+        assert!(
+            APPX_RESTORE_PS_SCRIPT.contains(UNWRAP_PREFIX),
+            "APPX_RESTORE_PS_SCRIPT must unwrap ConvertFrom-Json with @((...)) for Windows PowerShell 5.1"
+        );
+
+        let payload = serde_json::to_string(&vec![
+            AppxRestoreBatchItem {
+                idx: 0,
+                manifest: None,
+                family: Some("Microsoft.BingNews_8wekyb3d8bbwe".to_string()),
+            },
+            AppxRestoreBatchItem {
+                idx: 1,
+                manifest: None,
+                family: Some("Microsoft.BingWeather_8wekyb3d8bbwe".to_string()),
+            },
+        ])
+        .unwrap();
+
+        if let Ok(mut cmd) = crate::system32_command("powershell.exe") {
+            let probe_script = format!(
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); {UNWRAP_PREFIX} {{ Write-Output \"OK:$($item.idx)\" }}"
+            );
+            let output = cmd
+                .env("WTT_APPX_RESTORE_JSON", &payload)
+                .args(["-NoProfile", "-NonInteractive", "-Command", &probe_script])
+                .output()
+                .expect("powershell.exe should execute multi-item JSON unwrap probe");
+            assert!(
+                output.status.success(),
+                "PowerShell probe failed: {}",
+                format_cmd_failure(&output)
+            );
+            let parsed = parse_batch_output(&String::from_utf8_lossy(&output.stdout));
+            assert!(
+                parsed.ok.contains("0") && parsed.ok.contains("1") && parsed.ok.len() == 2,
+                "Expected separate OK:0 and OK:1 outputs, got {:?}",
+                parsed.ok
+            );
+        }
+    }
+
+    #[test]
+    fn test_capture_appx_manifest_path_sanitizes_empty_whitespace_and_untrusted() {
+        assert_eq!(capture_appx_manifest_path_with(None, |_| true), None);
+        assert_eq!(capture_appx_manifest_path_with(Some(""), |_| true), None);
+        assert_eq!(
+            capture_appx_manifest_path_with(Some("   \t  "), |_| true),
+            None
+        );
+        assert_eq!(
+            capture_appx_manifest_path_with(Some(r"\\\"), |_| true),
+            None
+        );
+
+        // Untrusted paths are dropped to None when is_safe_manifest returns false
+        assert_eq!(
+            capture_appx_manifest_path_with(Some(r"C:\Temp\FakeApp"), |_| false),
+            None
+        );
+
+        // Trims surrounding whitespace and trailing slashes before formatting
+        assert_eq!(
+            capture_appx_manifest_path_with(
+                Some("  D:\\WindowsApps\\Microsoft.BingNews_1.0\\  "),
+                |p| p
+                    == std::path::Path::new(
+                        r"D:\WindowsApps\Microsoft.BingNews_1.0\AppxManifest.xml"
+                    ),
+            ),
+            Some(r"D:\WindowsApps\Microsoft.BingNews_1.0\AppxManifest.xml".to_string())
+        );
+
+        // Real capture_appx_manifest_path drops untrusted/non-existent paths to None
+        assert_eq!(capture_appx_manifest_path(Some("")), None);
+        assert_eq!(capture_appx_manifest_path(Some("   ")), None);
+        assert_eq!(capture_appx_manifest_path(Some(r"C:\Temp\FakeApp")), None);
     }
 
     #[test]
