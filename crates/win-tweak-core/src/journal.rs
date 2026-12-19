@@ -2787,7 +2787,8 @@ impl Journal {
                 .map_err(|e| TweakError::Journal(e.to_string()))?;
         }
 
-        // 7. Validate AppX entries
+        // 7. Validate AppX entries (static manifest path safety and reparse-point check only;
+        // live file existence is verified per-package in prepare_appx_restore_batch during restore)
         for appx_entry in snapshot.appx.values() {
             if !crate::is_valid_appx_name(&appx_entry.package_name) {
                 return Err(TweakError::Journal(format!(
@@ -2804,7 +2805,12 @@ impl Journal {
                 )));
             }
             if let Some(manifest) = &appx_entry.manifest_path {
-                if !crate::is_safe_appx_manifest_path(Path::new(manifest)) {
+                let manifest_path = Path::new(manifest);
+                if !crate::is_safe_appx_manifest_path_static(manifest_path)
+                    || manifest_path
+                        .ancestors()
+                        .any(crate::cleaner::is_reparse_point)
+                {
                     return Err(TweakError::Journal(format!(
                         "Unsafe or invalid AppX manifest path in snapshot: {:?}",
                         manifest

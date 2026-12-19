@@ -182,13 +182,148 @@ pub fn is_valid_ip_str(s: &str) -> bool {
     s.parse::<IpAddr>().is_ok()
 }
 
-/// Validates that `path` points to a canonical, non-reparse `AppxManifest.xml`
-/// inside `%ProgramFiles%\WindowsApps` or `%SystemRoot%\SystemApps`.
-pub fn is_safe_appx_manifest_path(path: &Path) -> bool {
+/// Live filesystem classification for a recorded AppX manifest path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppxManifestPathStatus {
+    /// Path is statically valid inside a trusted root, exists on disk as a
+    /// regular non-reparse file, and canonicalizes inside a trusted root with
+    /// no reparse-point ancestors.
+    SafeExisting,
+    /// Path is statically valid inside a trusted root and has no reparse-point
+    /// ancestors, but the manifest file is not currently present or accessible
+    /// on disk. Callers should fall back to `RegisterByFamilyName`.
+    MissingInTrustedRoot,
+    /// Path is syntactically invalid, outside trusted AppX roots, contains
+    /// traversal or reparse points, or does not resolve to a regular file
+    /// inside a trusted root.
+    Unsafe,
+}
+
+fn trusted_appx_manifest_roots() -> Vec<PathBuf> {
+    [
+        cleaner::shell_folder(windows::Win32::UI::Shell::CSIDL_PROGRAM_FILES)
+            .map(|p| p.join("WindowsApps")),
+        cleaner::windows_directory().map(|p| p.join("SystemApps")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn extract_local_disk_prefix(path: &Path) -> Option<u8> {
+    let mut comps = path.components();
+    let Component::Prefix(prefix) = comps.next()? else {
+        return None;
+    };
+    let std::path::Prefix::Disk(drive) = prefix.kind() else {
+        return None;
+    };
+    if !drive.is_ascii_alphabetic() {
+        return None;
+    }
+    if !matches!(comps.next(), Some(Component::RootDir)) {
+        return None;
+    }
+    Some(drive.to_ascii_uppercase())
+}
+
+fn components_eq_ignore_ascii_case(a: Component<'_>, b: Component<'_>) -> bool {
+    match (a, b) {
+        (Component::Prefix(pa), Component::Prefix(pb)) => match (pa.kind(), pb.kind()) {
+            (std::path::Prefix::Disk(da), std::path::Prefix::Disk(db)) => {
+                da.eq_ignore_ascii_case(&db)
+            }
+            _ => pa == pb,
+        },
+        (Component::RootDir, Component::RootDir)
+        | (Component::CurDir, Component::CurDir)
+        | (Component::ParentDir, Component::ParentDir) => true,
+        (Component::Normal(na), Component::Normal(nb)) => match (na.to_str(), nb.to_str()) {
+            (Some(sa), Some(sb)) => sa.eq_ignore_ascii_case(sb),
+            _ => na == nb,
+        },
+        _ => false,
+    }
+}
+
+fn path_is_within_root(path: &Path, root: &Path) -> bool {
+    let mut path_comps = path.components();
+    for root_comp in root.components() {
+        let Some(path_comp) = path_comps.next() else {
+            return false;
+        };
+        if !components_eq_ignore_ascii_case(path_comp, root_comp) {
+            return false;
+        }
+    }
+    path_comps.next().is_some()
+}
+
+fn local_drive_windowsapps_root(path: &Path) -> Option<PathBuf> {
+    let drive = extract_local_disk_prefix(path)?;
+    let mut comps = path.components().skip(2);
+    let Component::Normal(first_dir) = comps.next()? else {
+        return None;
+    };
+    if !first_dir
+        .to_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("WindowsApps"))
+    {
+        return None;
+    }
+    comps.next()?;
+    Some(PathBuf::from(format!("{}:\\WindowsApps", drive as char)))
+}
+
+fn is_within_trusted_appx_root_static(path: &Path, trusted_roots: &[PathBuf]) -> bool {
+    trusted_roots
+        .iter()
+        .any(|root| path_is_within_root(path, root))
+        || local_drive_windowsapps_root(path).is_some()
+}
+
+fn is_within_trusted_appx_root_live(path: &Path, trusted_roots: &[PathBuf]) -> bool {
+    if trusted_roots.iter().any(|root| {
+        if root.ancestors().any(cleaner::is_reparse_point) {
+            return false;
+        }
+        if path_is_within_root(path, root) {
+            return true;
+        }
+        if let Ok(canon_root) = dunce::canonicalize(root) {
+            return !canon_root.ancestors().any(cleaner::is_reparse_point)
+                && path_is_within_root(path, &canon_root);
+        }
+        false
+    }) {
+        return true;
+    }
+    if let Some(drive_root) = local_drive_windowsapps_root(path) {
+        return !drive_root.ancestors().any(cleaner::is_reparse_point);
+    }
+    false
+}
+
+fn is_missing_or_inaccessible_manifest_err(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    ) || matches!(e.raw_os_error(), Some(2 | 3 | 15 | 21))
+}
+
+fn is_safe_appx_manifest_path_static_with_roots(path: &Path, trusted_roots: &[PathBuf]) -> bool {
     let Some(raw) = path.to_str() else {
         return false;
     };
-    if raw.trim().is_empty() || raw.contains('\0') || !path.is_absolute() {
+    if raw.trim().is_empty()
+        || raw != raw.trim()
+        || raw.contains('\0')
+        || raw.ends_with(['\\', '/'])
+        || !path.is_absolute()
+    {
+        return false;
+    }
+    if extract_local_disk_prefix(path).is_none() {
         return false;
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -201,42 +336,74 @@ pub fn is_safe_appx_manifest_path(path: &Path) -> bool {
         return false;
     }
 
-    // Reject reparse points on the path or any ancestor before canonicalization
-    if cleaner::is_reparse_point(path) {
-        return false;
+    is_within_trusted_appx_root_static(path, trusted_roots)
+}
+
+fn classify_appx_manifest_path_with_roots(
+    path: &Path,
+    trusted_roots: &[PathBuf],
+) -> AppxManifestPathStatus {
+    if !is_safe_appx_manifest_path_static_with_roots(path, trusted_roots) {
+        return AppxManifestPathStatus::Unsafe;
     }
-    let mut anc = path.parent();
-    while let Some(a) = anc {
-        if cleaner::is_reparse_point(a) {
-            return false;
+
+    // Reject reparse points on the path or any ancestor before canonicalization
+    if path.ancestors().any(cleaner::is_reparse_point) {
+        return AppxManifestPathStatus::Unsafe;
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return AppxManifestPathStatus::Unsafe;
+            }
         }
-        anc = a.parent();
+        Err(e) if is_missing_or_inaccessible_manifest_err(&e) => {
+            return AppxManifestPathStatus::MissingInTrustedRoot;
+        }
+        Err(_) => {
+            return AppxManifestPathStatus::Unsafe;
+        }
     }
 
     let Ok(canon) = dunce::canonicalize(path) else {
-        return false;
+        return AppxManifestPathStatus::Unsafe;
     };
     if !canon.is_file() || cleaner::is_reparse_point(&canon) {
-        return false;
+        return AppxManifestPathStatus::Unsafe;
     }
-    let canon_lower = canon.to_string_lossy().to_ascii_lowercase();
 
-    [
-        cleaner::shell_folder(windows::Win32::UI::Shell::CSIDL_PROGRAM_FILES)
-            .map(|p| p.join("WindowsApps")),
-        cleaner::windows_directory().map(|p| p.join("SystemApps")),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|root| {
-        !root.ancestors().any(cleaner::is_reparse_point)
-            && canon_lower.starts_with(&format!(
-                "{}\\",
-                root.to_string_lossy()
-                    .to_ascii_lowercase()
-                    .trim_end_matches('\\')
-            ))
-    })
+    if is_within_trusted_appx_root_live(&canon, trusted_roots) {
+        AppxManifestPathStatus::SafeExisting
+    } else {
+        AppxManifestPathStatus::Unsafe
+    }
+}
+
+/// Statically validates that `path` is a non-empty UTF-8, NUL-free, absolute
+/// local-drive path without `..` segments whose filename is `AppxManifest.xml`
+/// under `%ProgramFiles%\WindowsApps`, `%SystemRoot%\SystemApps`, or a local
+/// drive `WindowsApps` root such as `D:\WindowsApps`.
+///
+/// Does not require the manifest file to currently exist on disk.
+pub fn is_safe_appx_manifest_path_static(path: &Path) -> bool {
+    let trusted_roots = trusted_appx_manifest_roots();
+    is_safe_appx_manifest_path_static_with_roots(path, &trusted_roots)
+}
+
+/// Classifies `path` against static AppX manifest safety rules and live
+/// filesystem checks (reparse points on the file and all ancestors, existence,
+/// and post-canonicalization trusted-root containment).
+pub fn classify_appx_manifest_path(path: &Path) -> AppxManifestPathStatus {
+    let trusted_roots = trusted_appx_manifest_roots();
+    classify_appx_manifest_path_with_roots(path, &trusted_roots)
+}
+
+/// Validates that `path` points to a canonical, existing, non-reparse
+/// `AppxManifest.xml` inside `%ProgramFiles%\WindowsApps`,
+/// `%SystemRoot%\SystemApps`, or a local drive `WindowsApps` root.
+pub fn is_safe_appx_manifest_path(path: &Path) -> bool {
+    classify_appx_manifest_path(path) == AppxManifestPathStatus::SafeExisting
 }
 
 fn resolve_system32_dir() -> Result<PathBuf> {
@@ -498,5 +665,122 @@ mod command_helper_tests {
             Err(TweakError::Safety(_))
         ));
         assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+    }
+
+    #[test]
+    fn test_static_appx_manifest_validation_accepts_trusted_and_secondary_drive_roots() {
+        let roots = vec![
+            PathBuf::from(r"C:\Program Files\WindowsApps"),
+            PathBuf::from(r"C:\Windows\SystemApps"),
+        ];
+
+        assert!(is_safe_appx_manifest_path_static_with_roots(
+            Path::new(r"C:\Program Files\WindowsApps\Microsoft.BingNews_1.0\AppxManifest.xml"),
+            &roots
+        ));
+        assert!(is_safe_appx_manifest_path_static_with_roots(
+            Path::new(r"C:\Windows\SystemApps\Microsoft.Windows.Search\appxmanifest.xml"),
+            &roots
+        ));
+        assert!(is_safe_appx_manifest_path_static_with_roots(
+            Path::new(r"D:\WindowsApps\Microsoft.BingWeather_1.0\AppxManifest.xml"),
+            &roots
+        ));
+        assert!(is_safe_appx_manifest_path_static_with_roots(
+            Path::new(r"e:\windowsapps\SpotifyAB.SpotifyMusic_1.0\AppxManifest.xml"),
+            &roots
+        ));
+    }
+
+    #[test]
+    fn test_static_appx_manifest_validation_rejects_untrusted_traversal_and_malformed() {
+        let roots = vec![
+            PathBuf::from(r"C:\Program Files\WindowsApps"),
+            PathBuf::from(r"C:\Windows\SystemApps"),
+        ];
+
+        let rejected = [
+            "",
+            "   ",
+            r"C:\Temp\AppxManifest.xml",
+            r"C:\Program Files\WindowsApps\..\Temp\AppxManifest.xml",
+            r"D:\WindowsApps\..\Temp\AppxManifest.xml",
+            r"D:\WindowsAppsEvil\Pkg\AppxManifest.xml",
+            r"D:\Other\WindowsApps\Pkg\AppxManifest.xml",
+            r"\\server\share\WindowsApps\Pkg\AppxManifest.xml",
+            r"\\?\C:\Program Files\WindowsApps\Pkg\AppxManifest.xml",
+            r"\\.\C:\Program Files\WindowsApps\Pkg\AppxManifest.xml",
+            r"C:\Program Files\WindowsApps\Pkg\Other.xml",
+            r"C:\Program Files\WindowsApps\Pkg\AppxManifest.xml\",
+            "C:\\Program Files\\WindowsApps\\Pkg\\AppxManifest.xml\0",
+            r"WindowsApps\Pkg\AppxManifest.xml",
+        ];
+
+        for path in rejected {
+            assert!(
+                !is_safe_appx_manifest_path_static_with_roots(Path::new(path), &roots),
+                "Expected static manifest validation to reject {:?}",
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn test_classify_appx_manifest_path_distinguishes_existing_missing_and_unsafe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = dunce::canonicalize(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
+        let trusted_root = base_dir.join("WindowsApps");
+        let pkg_dir = trusted_root.join("Microsoft.BingNews_1.0");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+
+        let existing_manifest = pkg_dir.join("AppxManifest.xml");
+        std::fs::write(&existing_manifest, "<Package/>").unwrap();
+
+        let missing_manifest = trusted_root
+            .join("Microsoft.DeletedApp_1.0")
+            .join("AppxManifest.xml");
+        let untrusted_manifest = base_dir.join("Temp").join("AppxManifest.xml");
+        std::fs::create_dir_all(untrusted_manifest.parent().unwrap()).unwrap();
+        std::fs::write(&untrusted_manifest, "<Package/>").unwrap();
+
+        let roots = vec![trusted_root.clone()];
+
+        assert_eq!(
+            classify_appx_manifest_path_with_roots(&existing_manifest, &roots),
+            AppxManifestPathStatus::SafeExisting
+        );
+        assert_eq!(
+            classify_appx_manifest_path_with_roots(&missing_manifest, &roots),
+            AppxManifestPathStatus::MissingInTrustedRoot
+        );
+        assert_eq!(
+            classify_appx_manifest_path_with_roots(&untrusted_manifest, &roots),
+            AppxManifestPathStatus::Unsafe
+        );
+
+        // A directory named AppxManifest.xml inside a trusted root must be Unsafe
+        let dir_manifest = trusted_root.join("FakeDirPkg").join("AppxManifest.xml");
+        std::fs::create_dir_all(&dir_manifest).unwrap();
+        assert_eq!(
+            classify_appx_manifest_path_with_roots(&dir_manifest, &roots),
+            AppxManifestPathStatus::Unsafe
+        );
+
+        // A junction ancestor inside a trusted root must be rejected as Unsafe
+        let junction_dir = trusted_root.join("EvilJunction");
+        let junction_created = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(junction_dir.as_os_str())
+            .arg(untrusted_manifest.parent().unwrap().as_os_str())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if junction_created {
+            let junction_manifest = junction_dir.join("AppxManifest.xml");
+            assert_eq!(
+                classify_appx_manifest_path_with_roots(&junction_manifest, &roots),
+                AppxManifestPathStatus::Unsafe
+            );
+        }
     }
 }
