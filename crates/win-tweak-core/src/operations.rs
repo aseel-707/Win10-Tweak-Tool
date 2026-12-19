@@ -4,7 +4,35 @@ use crate::journal::{Journal, SnapshotAbortGuard};
 use crate::models::{TweakLiveStatus, WriteBlockCause};
 use crate::plan::get_tweak_plan;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::path::PathBuf;
+
+thread_local! {
+    static CURRENT_TWEAK_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn record_current_tweak_warning(note: impl Into<String>) {
+    let note = note.into();
+    if !note.trim().is_empty() {
+        CURRENT_TWEAK_WARNINGS.with(|cell| cell.borrow_mut().push(note));
+    }
+}
+
+fn clear_current_tweak_warnings() {
+    CURRENT_TWEAK_WARNINGS.with(|cell| cell.borrow_mut().clear());
+}
+
+fn take_current_tweak_warnings() -> Vec<String> {
+    CURRENT_TWEAK_WARNINGS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+struct TweakWarningScopeGuard;
+
+impl Drop for TweakWarningScopeGuard {
+    fn drop(&mut self) {
+        clear_current_tweak_warnings();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatchItemStatus {
@@ -172,6 +200,7 @@ where
     let mut tx_guard = SnapshotAbortGuard::new(journal);
 
     let mut results = Vec::with_capacity(keys.len());
+    let mut batch_warnings: Vec<String> = Vec::new();
     let mut has_failure = false;
     let mut probe_cache = crate::probe::ProbeCache::new();
 
@@ -181,9 +210,22 @@ where
 
         journal.set_current_key(Some(key.clone()));
         journal.reset_tweak_write_tracking();
+        clear_current_tweak_warnings();
+        let _warning_guard = TweakWarningScopeGuard;
 
         match applier(def, journal) {
             Ok(()) => {
+                let tweak_warnings = take_current_tweak_warnings();
+                let warning_message = if tweak_warnings.is_empty() {
+                    None
+                } else {
+                    batch_warnings.extend(tweak_warnings.iter().cloned());
+                    Some(format!(
+                        "Applied with warning: {}",
+                        tweak_warnings.join("; ")
+                    ))
+                };
+
                 if !verify_read_back
                     || journal.is_dry_run()
                     || crate::probe::is_action_only_tweak(key)
@@ -192,12 +234,14 @@ where
                         key: key.clone(),
                         status: BatchItemStatus::Applied,
                         success: true,
-                        message: if journal.is_dry_run() {
-                            "Simulated"
-                        } else {
-                            "Applied without read-back"
-                        }
-                        .into(),
+                        message: warning_message.unwrap_or_else(|| {
+                            if journal.is_dry_run() {
+                                "Simulated"
+                            } else {
+                                "Applied without read-back"
+                            }
+                            .into()
+                        }),
                         reversible: def.reversible,
                         verified: false,
                         block_cause: None,
@@ -211,7 +255,7 @@ where
                         key: key.clone(),
                         status: BatchItemStatus::Applied,
                         success: true,
-                        message: "Applied and verified".into(),
+                        message: warning_message.unwrap_or_else(|| "Applied and verified".into()),
                         reversible: def.reversible,
                         verified: true,
                         block_cause: None,
@@ -225,12 +269,14 @@ where
                                 key: key.clone(),
                                 status: BatchItemStatus::Applied,
                                 success: true,
-                                message: if probe.status == TweakLiveStatus::Active {
-                                    "Applied and verified"
-                                } else {
-                                    "Applied without read-back"
-                                }
-                                .into(),
+                                message: warning_message.unwrap_or_else(|| {
+                                    if probe.status == TweakLiveStatus::Active {
+                                        "Applied and verified"
+                                    } else {
+                                        "Applied without read-back"
+                                    }
+                                    .into()
+                                }),
                                 reversible: def.reversible,
                                 verified: probe.status == TweakLiveStatus::Active,
                                 block_cause: None,
@@ -319,6 +365,7 @@ where
 
     let notes: Vec<String> = restore_point_note
         .into_iter()
+        .chain(batch_warnings.iter().cloned())
         .chain(
             results
                 .iter()
@@ -367,10 +414,15 @@ where
     let message = if is_success && journal.is_dry_run() {
         format!("Simulated {} option(s). No changes applied.", results.len())
     } else if is_success {
-        format!(
+        let base = format!(
             "Applied {} option(s). Verified {verified_count}. Some changes require a restart.",
             results.len()
-        )
+        );
+        if batch_warnings.is_empty() {
+            base
+        } else {
+            format!("{base}\nWarnings:\n{}", batch_warnings.join("\n"))
+        }
     } else {
         let applied = results
             .iter()
@@ -390,10 +442,21 @@ where
             .map(|r| format!("{}: {}", r.key, r.message))
             .collect::<Vec<_>>()
             .join("\n");
-        format!(
-            "Applied {}, Failed {}, Skipped {}.\n{}",
-            applied, failed, skipped, failure_details
-        )
+        if batch_warnings.is_empty() {
+            format!(
+                "Applied {}, Failed {}, Skipped {}.\n{}",
+                applied, failed, skipped, failure_details
+            )
+        } else {
+            format!(
+                "Applied {}, Failed {}, Skipped {}.\n{}\nWarnings:\n{}",
+                applied,
+                failed,
+                skipped,
+                failure_details,
+                batch_warnings.join("\n")
+            )
+        }
     };
 
     Ok(BatchResult {

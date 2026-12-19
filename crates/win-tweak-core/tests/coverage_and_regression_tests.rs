@@ -946,3 +946,166 @@ fn test_hardware_diagnostics_and_recommendation_edge_cases() {
     assert!(!rec.preset_id.is_empty());
     assert!(rec.confidence > 0.0 && rec.confidence <= 1.0);
 }
+
+#[test]
+fn test_best_effort_cleanup_skips_locked_file_and_completes_batch_with_warning_note() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use win_tweak_core::cleaner::clear_safe_directory_best_effort;
+    use win_tweak_core::operations::record_current_tweak_warning;
+
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let work_dir = tmp.path().join("temp_cache");
+    let nested_dir = work_dir.join("in_use_sub");
+    fs::create_dir_all(&nested_dir).unwrap();
+
+    let unlocked_root = work_dir.join("stale.tmp");
+    let unlocked_nested = nested_dir.join("old.tmp");
+    let locked_nested = nested_dir.join("active.lock");
+    fs::write(&unlocked_root, b"1234567890").unwrap();
+    fs::write(&unlocked_nested, b"abcdef").unwrap();
+    fs::write(&locked_nested, b"locked_data").unwrap();
+
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&locked_nested)
+        .unwrap();
+
+    let journal = Journal::new(Some(snap_dir)).unwrap();
+    let keys = vec!["cleanup".to_string(), "telemetry".to_string()];
+    let mut recycle_bin_ran = false;
+    let mut subsequent_tweak_ran = false;
+
+    let batch = invoke_tweak_batch_with_applier(&keys, false, &journal, |def, _j| match def.key {
+        "cleanup" => {
+            let stats = clear_safe_directory_best_effort(&work_dir)?;
+            assert_eq!(stats.files_removed, 2);
+            assert_eq!(stats.bytes_freed, 16);
+            assert_eq!(stats.files_skipped_locked, 1);
+            assert_eq!(stats.dirs_skipped_non_empty, 1);
+            if let Some(note) = stats.partial_skip_warning("cleanup") {
+                record_current_tweak_warning(note);
+            }
+            recycle_bin_ran = true;
+            Ok(())
+        }
+        "telemetry" => {
+            subsequent_tweak_ran = true;
+            Ok(())
+        }
+        other => panic!("Unexpected tweak key: {other}"),
+    })
+    .unwrap();
+
+    assert!(
+        batch.success,
+        "Batch must succeed when only locked files are skipped"
+    );
+    assert_eq!(batch.applied_count(), 2);
+    assert_eq!(batch.failed_count(), 0);
+    assert_eq!(batch.skipped_count(), 0);
+    assert!(
+        recycle_bin_ran,
+        "Later cleanup step (empty_recycle_bin) must still run"
+    );
+    assert!(
+        subsequent_tweak_ran,
+        "Subsequent tweaks in batch must still apply"
+    );
+
+    assert!(!unlocked_root.exists());
+    assert!(!unlocked_nested.exists());
+    assert!(locked_nested.exists());
+    assert!(nested_dir.exists());
+
+    let cleanup_item = &batch.results[0];
+    assert_eq!(cleanup_item.key, "cleanup");
+    assert_eq!(cleanup_item.status, BatchItemStatus::Applied);
+    assert!(
+        cleanup_item.message.contains("Applied with warning:")
+            && cleanup_item.message.contains("1 locked file(s)"),
+        "Expected partial-skip warning in cleanup item message, got: {}",
+        cleanup_item.message
+    );
+    assert!(
+        batch.message.contains("Warnings:") && batch.message.contains("cleanup: skipped"),
+        "Expected partial-skip warning in BatchResult.message, got: {}",
+        batch.message
+    );
+
+    let snap_path = batch
+        .snapshot_path
+        .as_ref()
+        .expect("Batch must persist a transaction snapshot");
+    let raw_snap = fs::read_to_string(snap_path).unwrap();
+    let snapshot: Snapshot = serde_json::from_str(&raw_snap).unwrap();
+    assert!(
+        snapshot
+            .notes
+            .iter()
+            .any(|n| n.contains("cleanup: skipped") && n.contains("1 locked file(s)")),
+        "Expected partial-skip warning note in snapshot notes, got: {:?}",
+        snapshot.notes
+    );
+}
+
+#[test]
+fn test_best_effort_cleanup_rejects_reparse_point_and_protected_path() {
+    use win_tweak_core::cleaner::{
+        clear_explorer_caches_best_effort, clear_safe_directory_best_effort,
+    };
+
+    let protected_err = clear_safe_directory_best_effort(Path::new(r"C:\Windows\System32"));
+    assert!(
+        matches!(protected_err, Err(TweakError::Safety(_))),
+        "Protected path must fail fast with Safety error, got: {:?}",
+        protected_err
+    );
+
+    let fixture = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let junction = fixture.path().join("junction_escape");
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            junction.to_str().unwrap(),
+            outside.path().to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "mklink /J failed");
+
+    let dir_err = clear_safe_directory_best_effort(fixture.path());
+    assert!(
+        matches!(dir_err, Err(TweakError::Safety(_))),
+        "Directory containing junction must fail fast with Safety error, got: {:?}",
+        dir_err
+    );
+
+    let local_fixture = tempdir().unwrap();
+    let win_dir = local_fixture.path().join(r"Microsoft\Windows");
+    fs::create_dir_all(&win_dir).unwrap();
+    let exp_junction = win_dir.join("Explorer");
+    let status2 = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            exp_junction.to_str().unwrap(),
+            outside.path().to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status2.success(), "mklink /J for Explorer failed");
+
+    let exp_err = clear_explorer_caches_best_effort(local_fixture.path());
+    assert!(
+        matches!(exp_err, Err(TweakError::Safety(_))),
+        "Explorer junction must fail fast with Safety error, got: {:?}",
+        exp_err
+    );
+}

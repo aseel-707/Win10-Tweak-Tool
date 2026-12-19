@@ -767,52 +767,28 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
 
         // Clean caches convenience action
         CliAction::CleanCaches => {
-            let mut total_freed = 0u64;
-            let mut errors: Vec<String> = Vec::new();
-            match win_tweak_core::cleaner::temporary_cache_dirs() {
-                Ok(dirs) => {
-                    for dir in dirs {
-                        match win_tweak_core::clear_safe_directory(&dir) {
-                            Ok(bytes) => total_freed += bytes,
-                            Err(e) => errors.push(format!("{}: {}", dir.display(), e)),
-                        }
-                    }
+            let summary = match win_tweak_core::cleaner::temporary_cache_dirs() {
+                Ok(dirs) => clean_cache_dirs_best_effort(&dirs, win_tweak_core::empty_recycle_bin),
+                Err(e) => {
+                    let mut summary =
+                        clean_cache_dirs_best_effort(&[], win_tweak_core::empty_recycle_bin);
+                    summary.errors.insert(0, e.to_string());
+                    summary
                 }
-                Err(e) => errors.push(e.to_string()),
-            }
-            if let Err(e) = win_tweak_core::empty_recycle_bin() {
-                errors.push(format!("Recycle Bin: {}", e));
-            }
-            let mb = total_freed as f64 / (1024.0 * 1024.0);
-            let success = errors.is_empty();
+            };
+            let success = summary.success();
             if args.json {
-                let msg = if success {
-                    format!("Cleaned safe temporary caches ({:.1} MB freed).", mb)
-                } else {
-                    format!(
-                        "Cleaned safe temporary caches ({:.1} MB freed) with {} error(s).",
-                        mb,
-                        errors.len()
-                    )
-                };
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "Success": success,
-                        "BytesFreed": total_freed,
-                        "MegabytesFreed": mb,
-                        "Errors": errors,
-                        "Message": msg
-                    })
-                );
+                println!("{}", summary.to_json_value());
             } else {
-                println!("Cleaned safe temporary caches ({:.1} MB freed).", mb);
-                if success {
+                println!("{}", summary.message());
+                for warning in &summary.warnings {
+                    println!("Warning: {}", warning);
+                }
+                if summary.recycle_bin_emptied && success {
                     println!("Recycle Bin emptied.");
-                } else {
-                    for err in &errors {
-                        eprintln!("Cleanup error: {}", err);
-                    }
+                }
+                for err in &summary.errors {
+                    eprintln!("Cleanup error: {}", err);
                 }
             }
             if success {
@@ -1775,6 +1751,99 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanCachesSummary {
+    pub bytes_freed: u64,
+    pub files_skipped_locked: u64,
+    pub dirs_skipped_non_empty: u64,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+    pub recycle_bin_emptied: bool,
+}
+
+impl CleanCachesSummary {
+    pub fn success(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    pub fn megabytes_freed(&self) -> f64 {
+        self.bytes_freed as f64 / (1024.0 * 1024.0)
+    }
+
+    pub fn message(&self) -> String {
+        let mb = self.megabytes_freed();
+        if !self.success() {
+            format!(
+                "Cleaned safe temporary caches ({:.1} MB freed) with {} error(s).",
+                mb,
+                self.errors.len()
+            )
+        } else if self.files_skipped_locked > 0 || self.dirs_skipped_non_empty > 0 {
+            format!(
+                "Cleaned safe temporary caches ({:.1} MB freed); skipped {} locked file(s) and {} non-empty folder(s) in use.",
+                mb, self.files_skipped_locked, self.dirs_skipped_non_empty
+            )
+        } else {
+            format!("Cleaned safe temporary caches ({:.1} MB freed).", mb)
+        }
+    }
+
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "Success": self.success(),
+            "BytesFreed": self.bytes_freed,
+            "MegabytesFreed": self.megabytes_freed(),
+            "FilesSkippedLocked": self.files_skipped_locked,
+            "DirsSkippedNonEmpty": self.dirs_skipped_non_empty,
+            "Warnings": self.warnings,
+            "Errors": self.errors,
+            "Message": self.message(),
+        })
+    }
+}
+
+pub fn clean_cache_dirs_best_effort<F>(
+    dirs: &[std::path::PathBuf],
+    empty_bin: F,
+) -> CleanCachesSummary
+where
+    F: FnOnce() -> win_tweak_core::Result<()>,
+{
+    let mut summary = CleanCachesSummary {
+        bytes_freed: 0,
+        files_skipped_locked: 0,
+        dirs_skipped_non_empty: 0,
+        warnings: Vec::new(),
+        errors: Vec::new(),
+        recycle_bin_emptied: false,
+    };
+
+    for dir in dirs {
+        match win_tweak_core::cleaner::clear_safe_directory_best_effort(dir) {
+            Ok(stats) => {
+                summary.bytes_freed = summary.bytes_freed.saturating_add(stats.bytes_freed);
+                summary.files_skipped_locked = summary
+                    .files_skipped_locked
+                    .saturating_add(stats.files_skipped_locked);
+                summary.dirs_skipped_non_empty = summary
+                    .dirs_skipped_non_empty
+                    .saturating_add(stats.dirs_skipped_non_empty);
+                if let Some(note) = stats.partial_skip_warning(&dir.display().to_string()) {
+                    summary.warnings.push(note);
+                }
+            }
+            Err(e) => summary.errors.push(format!("{}: {}", dir.display(), e)),
+        }
+    }
+
+    match empty_bin() {
+        Ok(()) => summary.recycle_bin_emptied = true,
+        Err(e) => summary.errors.push(format!("Recycle Bin: {}", e)),
+    }
+
+    summary
+}
+
 pub fn format_batch_result_text(res: &BatchResult) -> String {
     use std::fmt::Write as _;
 
@@ -1813,7 +1882,11 @@ pub fn format_batch_result_text(res: &BatchResult) -> String {
             let label = find_tweak(&item.key)
                 .map(|def| format!("{} ({})", def.name_en, item.key))
                 .unwrap_or_else(|| item.key.clone());
-            let _ = writeln!(out, "  - {}", label);
+            if item.message.starts_with("Applied with warning") {
+                let _ = writeln!(out, "  - {}: {}", label, item.message);
+            } else {
+                let _ = writeln!(out, "  - {}", label);
+            }
         }
     }
 

@@ -13,7 +13,9 @@ use windows::Wdk::Storage::FileSystem::{
     FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_OPTIONS,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, UNICODE_STRING,
+    CloseHandle, ERROR_DELETE_PENDING, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION,
+    ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
+    UNICODE_STRING,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileDispositionInfo, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
@@ -26,11 +28,45 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
 const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+pub(crate) const STATUS_ACCESS_DENIED_RAW: i32 = 0xC000_0022_u32 as i32;
 pub(crate) const STATUS_OBJECT_NAME_NOT_FOUND_RAW: i32 = 0xC000_0034_u32 as i32;
 pub(crate) const STATUS_OBJECT_PATH_NOT_FOUND_RAW: i32 = 0xC000_003A_u32 as i32;
+pub(crate) const STATUS_SHARING_VIOLATION_RAW: i32 = 0xC000_0043_u32 as i32;
+pub(crate) const STATUS_LOCK_NOT_GRANTED_RAW: i32 = 0xC000_0055_u32 as i32;
+pub(crate) const STATUS_DELETE_PENDING_RAW: i32 = 0xC000_0056_u32 as i32;
+pub(crate) const STATUS_CANNOT_DELETE_RAW: i32 = 0xC000_0121_u32 as i32;
 const MAX_CLEANUP_DEPTH: usize = 128;
 
 pub const FILE_ATTRIBUTE_REPARSE_POINT_MASK: u32 = 0x00000400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeletionFailureKind {
+    TransientLock,
+    HardSafety,
+}
+
+pub(crate) fn classify_deletion_ntstatus(status: NTSTATUS) -> DeletionFailureKind {
+    match status.0 {
+        STATUS_SHARING_VIOLATION_RAW
+        | STATUS_LOCK_NOT_GRANTED_RAW
+        | STATUS_DELETE_PENDING_RAW
+        | STATUS_CANNOT_DELETE_RAW => DeletionFailureKind::TransientLock,
+        STATUS_ACCESS_DENIED_RAW => DeletionFailureKind::HardSafety,
+        _ => DeletionFailureKind::HardSafety,
+    }
+}
+
+pub(crate) fn classify_disposition_error(err: &windows::core::Error) -> DeletionFailureKind {
+    let code = err.code();
+    if code == ERROR_SHARING_VIOLATION.to_hresult()
+        || code == ERROR_LOCK_VIOLATION.to_hresult()
+        || code == ERROR_DELETE_PENDING.to_hresult()
+    {
+        DeletionFailureKind::TransientLock
+    } else {
+        DeletionFailureKind::HardSafety
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -41,6 +77,57 @@ pub struct CleanupStats {
     pub files_failed: u64,
     pub dirs_failed: u64,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BestEffortCleanupStats {
+    pub bytes_freed: u64,
+    pub files_removed: u64,
+    pub dirs_removed: u64,
+    pub files_skipped_locked: u64,
+    pub dirs_skipped_non_empty: u64,
+    pub warnings: Vec<String>,
+}
+
+impl BestEffortCleanupStats {
+    pub fn merge(&mut self, other: Self) {
+        self.bytes_freed = self.bytes_freed.saturating_add(other.bytes_freed);
+        self.files_removed = self.files_removed.saturating_add(other.files_removed);
+        self.dirs_removed = self.dirs_removed.saturating_add(other.dirs_removed);
+        self.files_skipped_locked = self
+            .files_skipped_locked
+            .saturating_add(other.files_skipped_locked);
+        self.dirs_skipped_non_empty = self
+            .dirs_skipped_non_empty
+            .saturating_add(other.dirs_skipped_non_empty);
+        self.warnings.extend(other.warnings);
+    }
+
+    pub fn has_skipped(&self) -> bool {
+        self.files_skipped_locked > 0 || self.dirs_skipped_non_empty > 0
+    }
+
+    pub fn partial_skip_warning(&self, label: &str) -> Option<String> {
+        if !self.has_skipped() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.files_skipped_locked > 0 {
+            parts.push(format!("{} locked file(s)", self.files_skipped_locked));
+        }
+        if self.dirs_skipped_non_empty > 0 {
+            parts.push(format!(
+                "{} non-empty folder(s)",
+                self.dirs_skipped_non_empty
+            ));
+        }
+        Some(format!(
+            "{}: skipped {} still in use by running processes",
+            label,
+            parts.join(" and ")
+        ))
+    }
 }
 
 pub fn is_reparse_point(path: &Path) -> bool {
@@ -420,6 +507,194 @@ fn open_verified_dir_handle_relative(
             display_path, status.0 as u32
         ))),
     }
+}
+
+enum FileDeleteOutcome {
+    Removed(u64),
+    NotFound,
+    SkippedLocked(String),
+    NonRegularTarget(String),
+}
+
+enum DirDeleteOutcome {
+    Removed,
+    SkippedLocked(String),
+    NotEmpty(String),
+    NonRegularTarget(String),
+}
+
+fn safe_delete_file_via_handle_classified(
+    parent_handle: HANDLE,
+    child_name: &OsStr,
+    display_path: &Path,
+    allow_not_found: bool,
+) -> Result<FileDeleteOutcome> {
+    let handle = match open_child_handle_relative(
+        parent_handle,
+        child_name,
+        0x0001_0000 | 0x0080 | 0x0010_0000, // DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+    )? {
+        Ok(h) => h,
+        Err(status)
+            if allow_not_found
+                && (status.0 == STATUS_OBJECT_NAME_NOT_FOUND_RAW
+                    || status.0 == STATUS_OBJECT_PATH_NOT_FOUND_RAW) =>
+        {
+            return Ok(FileDeleteOutcome::NotFound);
+        }
+        Err(status) if classify_deletion_ntstatus(status) == DeletionFailureKind::TransientLock => {
+            return Ok(FileDeleteOutcome::SkippedLocked(format!(
+                "Skipped locked file {:?}: NTSTATUS(0x{:08X})",
+                display_path, status.0 as u32
+            )));
+        }
+        Err(status) => {
+            return Err(TweakError::Safety(format!(
+                "Failed to open handle for file deletion {:?}: NTSTATUS(0x{:08X})",
+                display_path, status.0 as u32
+            )));
+        }
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
+    if let Err(e) = ok {
+        return Err(TweakError::Safety(format!(
+            "Failed to query file information by handle for {:?}: {}",
+            display_path, e
+        )));
+    }
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
+        return Ok(FileDeleteOutcome::NonRegularTarget(format!(
+            "Target {:?} is a reparse point or junction",
+            display_path
+        )));
+    }
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Ok(FileDeleteOutcome::NonRegularTarget(format!(
+            "Target {:?} is a directory, not a regular file",
+            display_path
+        )));
+    }
+
+    let file_size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+
+    let disp = FILE_DISPOSITION_INFO {
+        DeleteFile: windows::Win32::Foundation::BOOLEAN(1),
+    };
+
+    let set_res = unsafe {
+        SetFileInformationByHandle(
+            handle.0,
+            FileDispositionInfo,
+            &disp as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+
+    if let Err(e) = set_res {
+        if classify_disposition_error(&e) == DeletionFailureKind::TransientLock {
+            return Ok(FileDeleteOutcome::SkippedLocked(format!(
+                "Skipped locked file {:?}: {}",
+                display_path, e
+            )));
+        }
+        return Err(TweakError::Safety(format!(
+            "Handle-based deletion (FileDispositionInfo) failed for {:?}: {}",
+            display_path, e
+        )));
+    }
+
+    Ok(FileDeleteOutcome::Removed(file_size))
+}
+
+fn safe_delete_dir_via_parent_handle_classified(
+    parent_handle: HANDLE,
+    child_name: &OsStr,
+    display_path: &Path,
+) -> Result<DirDeleteOutcome> {
+    let handle = match open_child_handle_relative(
+        parent_handle,
+        child_name,
+        0x0001_0000 | 0x0080 | 0x0010_0000, // DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+    )? {
+        Ok(h) => h,
+        Err(status) if classify_deletion_ntstatus(status) == DeletionFailureKind::TransientLock => {
+            return Ok(DirDeleteOutcome::SkippedLocked(format!(
+                "Skipped locked directory {:?}: NTSTATUS(0x{:08X})",
+                display_path, status.0 as u32
+            )));
+        }
+        Err(status) => {
+            return Err(TweakError::Safety(format!(
+                "Failed to open handle for directory deletion {:?}: NTSTATUS(0x{:08X})",
+                display_path, status.0 as u32
+            )));
+        }
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
+    if let Err(e) = ok {
+        return Err(TweakError::Safety(format!(
+            "Failed to query directory information by handle for {:?}: {}",
+            display_path, e
+        )));
+    }
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
+        return Ok(DirDeleteOutcome::NonRegularTarget(format!(
+            "Directory {:?} is a reparse point or junction",
+            display_path
+        )));
+    }
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+        return Ok(DirDeleteOutcome::NonRegularTarget(format!(
+            "Path {:?} is not a directory",
+            display_path
+        )));
+    }
+
+    let disp = FILE_DISPOSITION_INFO {
+        DeleteFile: windows::Win32::Foundation::BOOLEAN(1),
+    };
+
+    let set_res = unsafe {
+        SetFileInformationByHandle(
+            handle.0,
+            FileDispositionInfo,
+            &disp as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+
+    if let Err(e) = set_res {
+        if e.code() == ERROR_DIR_NOT_EMPTY.to_hresult() {
+            return Ok(DirDeleteOutcome::NotEmpty(format!(
+                "Skipped non-empty directory {:?} containing locked entries",
+                display_path
+            )));
+        }
+        if classify_disposition_error(&e) == DeletionFailureKind::TransientLock {
+            return Ok(DirDeleteOutcome::SkippedLocked(format!(
+                "Skipped locked directory {:?}: {}",
+                display_path, e
+            )));
+        }
+        return Err(TweakError::Safety(format!(
+            "Handle-based directory deletion (FileDispositionInfo) failed for {:?}: {}",
+            display_path, e
+        )));
+    }
+
+    Ok(DirDeleteOutcome::Removed)
 }
 
 /// Internal helper: deletes a file safely relative to an open parent directory handle without
@@ -1245,7 +1520,7 @@ pub(crate) fn lock_local_directory(path: &Path) -> Result<Vec<SafeHandle>> {
     lock_directory_chain(path, volume)
 }
 
-pub(crate) fn clear_explorer_caches(local: &Path) -> Result<()> {
+pub fn clear_explorer_caches(local: &Path) -> Result<()> {
     let icon_file = local.join("IconCache.db");
     validate_safe_cleanup_path(&icon_file)?;
     let local_guard = lock_local_directory(local)?;
@@ -1309,6 +1584,252 @@ pub(crate) fn clear_explorer_caches(local: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub fn clear_explorer_caches_best_effort(local: &Path) -> Result<BestEffortCleanupStats> {
+    let mut stats = BestEffortCleanupStats::default();
+    let icon_file = local.join("IconCache.db");
+    validate_safe_cleanup_path(&icon_file)?;
+    let local_guard = lock_local_directory(local)?;
+    let local_handle = local_guard
+        .last()
+        .ok_or_else(|| TweakError::Safety(format!("Failed to lock directory: {local:?}")))?
+        .0;
+
+    match safe_delete_file_via_handle_classified(
+        local_handle,
+        OsStr::new("IconCache.db"),
+        &icon_file,
+        true,
+    )? {
+        FileDeleteOutcome::Removed(size) => {
+            stats.bytes_freed = stats.bytes_freed.saturating_add(size);
+            stats.files_removed += 1;
+        }
+        FileDeleteOutcome::NotFound => {}
+        FileDeleteOutcome::SkippedLocked(reason) => {
+            stats.files_skipped_locked += 1;
+            stats.warnings.push(reason);
+        }
+        FileDeleteOutcome::NonRegularTarget(reason) => {
+            return Err(TweakError::Safety(format!(
+                "Skipped non-cache file: {icon_file:?} ({reason})"
+            )));
+        }
+    }
+
+    let explorer = local.join(r"Microsoft\Windows\Explorer");
+    validate_safe_cleanup_path(&explorer)?;
+
+    let mut current_handle = local_handle;
+    let mut current_path = local.to_path_buf();
+    let mut sub_guards = Vec::with_capacity(3);
+    for component in ["Microsoft", "Windows", "Explorer"] {
+        current_path.push(component);
+        match open_verified_dir_handle_relative_status(
+            current_handle,
+            OsStr::new(component),
+            &current_path,
+        )? {
+            Ok(guard) => {
+                current_handle = guard.0;
+                sub_guards.push(guard);
+            }
+            Err(status)
+                if status.0 == STATUS_OBJECT_NAME_NOT_FOUND_RAW
+                    || status.0 == STATUS_OBJECT_PATH_NOT_FOUND_RAW =>
+            {
+                return Ok(stats);
+            }
+            Err(status) => {
+                return Err(TweakError::Safety(format!(
+                    "Failed to open directory handle for {:?}: NTSTATUS(0x{:08X})",
+                    current_path, status.0 as u32
+                )));
+            }
+        }
+    }
+
+    for entry in enumerate_dir_entries_by_handle(current_handle)? {
+        let name = entry.name.to_string_lossy().to_ascii_lowercase();
+        if !((name.starts_with("iconcache_") || name.starts_with("thumbcache_"))
+            && name.ends_with(".db"))
+        {
+            continue;
+        }
+
+        let entry_path = explorer.join(&entry.name);
+        if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
+            return Err(TweakError::Safety(format!(
+                "Explorer cache target is a reparse point or junction: {entry_path:?}"
+            )));
+        }
+        if (entry.attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            return Err(TweakError::Safety(format!(
+                "Skipped non-cache file: {entry_path:?}"
+            )));
+        }
+
+        match safe_delete_file_via_handle_classified(
+            current_handle,
+            &entry.name,
+            &entry_path,
+            false,
+        )? {
+            FileDeleteOutcome::Removed(size) => {
+                stats.bytes_freed = stats.bytes_freed.saturating_add(size);
+                stats.files_removed += 1;
+            }
+            FileDeleteOutcome::NotFound => {}
+            FileDeleteOutcome::SkippedLocked(reason) => {
+                stats.files_skipped_locked += 1;
+                stats.warnings.push(reason);
+            }
+            FileDeleteOutcome::NonRegularTarget(reason) => {
+                return Err(TweakError::Safety(format!(
+                    "Skipped non-cache file: {entry_path:?} ({reason})"
+                )));
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+fn clear_dir_handle_best_effort_recursive(
+    dir_handle: HANDLE,
+    dir_path: &Path,
+    depth: usize,
+    stats: &mut BestEffortCleanupStats,
+) -> Result<()> {
+    if depth >= MAX_CLEANUP_DEPTH {
+        return Err(TweakError::Safety(format!(
+            "Maximum cleanup recursion depth ({}) exceeded at {:?}",
+            MAX_CLEANUP_DEPTH, dir_path
+        )));
+    }
+
+    let entries = enumerate_dir_entries_by_handle(dir_handle)?;
+    let mut subdirs = Vec::new();
+
+    for entry in entries {
+        let entry_path = dir_path.join(&entry.name);
+
+        if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT_MASK) != 0 {
+            return Err(TweakError::Safety(format!(
+                "Refusing to clean reparse point or symlink entry: {:?}",
+                entry_path
+            )));
+        }
+
+        if (entry.attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            subdirs.push(entry.name);
+        } else {
+            match safe_delete_file_via_handle_classified(
+                dir_handle,
+                &entry.name,
+                &entry_path,
+                false,
+            )? {
+                FileDeleteOutcome::Removed(size) => {
+                    stats.bytes_freed = stats.bytes_freed.saturating_add(size);
+                    stats.files_removed += 1;
+                }
+                FileDeleteOutcome::NotFound => {}
+                FileDeleteOutcome::SkippedLocked(reason) => {
+                    stats.files_skipped_locked += 1;
+                    stats.warnings.push(reason);
+                }
+                FileDeleteOutcome::NonRegularTarget(reason) => {
+                    return Err(TweakError::Safety(reason));
+                }
+            }
+        }
+    }
+
+    for subdir_name in subdirs {
+        let subdir_path = dir_path.join(&subdir_name);
+
+        let child_guard =
+            match open_verified_dir_handle_relative_status(dir_handle, &subdir_name, &subdir_path)?
+            {
+                Ok(h) => h,
+                Err(status)
+                    if classify_deletion_ntstatus(status) == DeletionFailureKind::TransientLock =>
+                {
+                    stats.dirs_skipped_non_empty += 1;
+                    stats.warnings.push(format!(
+                        "Skipped locked directory {:?}: NTSTATUS(0x{:08X})",
+                        subdir_path, status.0 as u32
+                    ));
+                    continue;
+                }
+                Err(status) => {
+                    return Err(TweakError::Safety(format!(
+                        "Failed to open directory handle for {:?}: NTSTATUS(0x{:08X})",
+                        subdir_path, status.0 as u32
+                    )));
+                }
+            };
+
+        let skipped_before = stats.files_skipped_locked + stats.dirs_skipped_non_empty;
+        clear_dir_handle_best_effort_recursive(child_guard.0, &subdir_path, depth + 1, stats)?;
+
+        // Release the FILE_SHARE_READ-only handle before opening with DELETE access relative to dir_handle.
+        drop(child_guard);
+
+        let subdir_had_locked_descendant =
+            (stats.files_skipped_locked + stats.dirs_skipped_non_empty) > skipped_before;
+
+        match safe_delete_dir_via_parent_handle_classified(dir_handle, &subdir_name, &subdir_path)?
+        {
+            DirDeleteOutcome::Removed => {
+                stats.dirs_removed += 1;
+            }
+            DirDeleteOutcome::SkippedLocked(reason) => {
+                stats.dirs_skipped_non_empty += 1;
+                stats.warnings.push(reason);
+            }
+            DirDeleteOutcome::NotEmpty(reason) if subdir_had_locked_descendant => {
+                stats.dirs_skipped_non_empty += 1;
+                stats.warnings.push(reason);
+            }
+            DirDeleteOutcome::NotEmpty(reason) => {
+                return Err(TweakError::Safety(format!(
+                    "Directory {:?} was unexpectedly non-empty during cleanup: {}",
+                    subdir_path, reason
+                )));
+            }
+            DirDeleteOutcome::NonRegularTarget(reason) => {
+                return Err(TweakError::Safety(reason));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn clear_safe_directory_best_effort(target_path: &Path) -> Result<BestEffortCleanupStats> {
+    let canonical = validate_safe_cleanup_path(target_path)?;
+    match fs::symlink_metadata(&canonical) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BestEffortCleanupStats::default());
+        }
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+
+    let root_guard = lock_local_directory(&canonical)?;
+    let root_handle = root_guard
+        .last()
+        .ok_or_else(|| {
+            TweakError::Safety(format!("Failed to lock root directory: {:?}", canonical))
+        })?
+        .0;
+
+    let mut stats = BestEffortCleanupStats::default();
+    clear_dir_handle_best_effort_recursive(root_handle, &canonical, 0, &mut stats)?;
+    Ok(stats)
 }
 
 fn clear_dir_handle_recursive(
@@ -1502,5 +2023,178 @@ mod explorer_tests {
         assert!(!explorer.join("thumbcache_32.db").exists());
         assert!(explorer.join("iconcache_notes.txt").exists());
         assert!(explorer.join("settings.db").exists());
+    }
+
+    #[test]
+    fn classifies_transient_lock_ntstatus_vs_hard_safety() {
+        assert_eq!(
+            classify_deletion_ntstatus(NTSTATUS(STATUS_SHARING_VIOLATION_RAW)),
+            DeletionFailureKind::TransientLock
+        );
+        assert_eq!(
+            classify_deletion_ntstatus(NTSTATUS(STATUS_LOCK_NOT_GRANTED_RAW)),
+            DeletionFailureKind::TransientLock
+        );
+        assert_eq!(
+            classify_deletion_ntstatus(NTSTATUS(STATUS_DELETE_PENDING_RAW)),
+            DeletionFailureKind::TransientLock
+        );
+        assert_eq!(
+            classify_deletion_ntstatus(NTSTATUS(STATUS_CANNOT_DELETE_RAW)),
+            DeletionFailureKind::TransientLock
+        );
+
+        assert_eq!(
+            classify_deletion_ntstatus(NTSTATUS(STATUS_ACCESS_DENIED_RAW)),
+            DeletionFailureKind::HardSafety
+        );
+        assert_eq!(
+            classify_deletion_ntstatus(NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND_RAW)),
+            DeletionFailureKind::HardSafety
+        );
+        assert_eq!(
+            classify_deletion_ntstatus(NTSTATUS(0xC000_0001_u32 as i32)),
+            DeletionFailureKind::HardSafety
+        );
+    }
+
+    #[test]
+    fn classifies_disposition_errors_strictly() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+        let sharing = windows::core::Error::from(ERROR_SHARING_VIOLATION.to_hresult());
+        let lock = windows::core::Error::from(ERROR_LOCK_VIOLATION.to_hresult());
+        let delete_pending = windows::core::Error::from(ERROR_DELETE_PENDING.to_hresult());
+        let access_denied = windows::core::Error::from(ERROR_ACCESS_DENIED.to_hresult());
+        let dir_not_empty = windows::core::Error::from(ERROR_DIR_NOT_EMPTY.to_hresult());
+
+        assert_eq!(
+            classify_disposition_error(&sharing),
+            DeletionFailureKind::TransientLock
+        );
+        assert_eq!(
+            classify_disposition_error(&lock),
+            DeletionFailureKind::TransientLock
+        );
+        assert_eq!(
+            classify_disposition_error(&delete_pending),
+            DeletionFailureKind::TransientLock
+        );
+        assert_eq!(
+            classify_disposition_error(&access_denied),
+            DeletionFailureKind::HardSafety
+        );
+        assert_eq!(
+            classify_disposition_error(&dir_not_empty),
+            DeletionFailureKind::HardSafety
+        );
+    }
+
+    #[test]
+    fn best_effort_clears_unlocked_files_and_tolerates_locked_nested_parent() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let nested = fixture.path().join("nested").join("deep");
+        fs::create_dir_all(&nested).unwrap();
+
+        let unlocked_root = fixture.path().join("unlocked.tmp");
+        let unlocked_nested = nested.join("deletable.tmp");
+        let locked_nested = nested.join("locked.tmp");
+        fs::write(&unlocked_root, b"12345").unwrap();
+        fs::write(&unlocked_nested, b"abcdef").unwrap();
+        fs::write(&locked_nested, b"held_open").unwrap();
+
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_nested)
+            .unwrap();
+
+        let stats = clear_safe_directory_best_effort(fixture.path()).unwrap();
+        assert_eq!(stats.files_removed, 2);
+        assert_eq!(stats.bytes_freed, 11);
+        assert_eq!(stats.files_skipped_locked, 1);
+        assert_eq!(stats.dirs_skipped_non_empty, 2);
+        assert!(stats.has_skipped());
+        assert!(stats.partial_skip_warning("cleanup").is_some());
+        assert!(!unlocked_root.exists());
+        assert!(!unlocked_nested.exists());
+        assert!(locked_nested.exists());
+    }
+
+    #[test]
+    fn best_effort_explorer_caches_skips_locked_db_and_removes_unlocked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let explorer = fixture.path().join(r"Microsoft\Windows\Explorer");
+        fs::create_dir_all(&explorer).unwrap();
+
+        let unlocked = explorer.join("iconcache_32.db");
+        let locked = explorer.join("thumbcache_96.db");
+        let unrelated = explorer.join("keep.txt");
+        fs::write(&unlocked, b"unlocked_cache").unwrap();
+        fs::write(&locked, b"locked_cache").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+
+        let stats = clear_explorer_caches_best_effort(fixture.path()).unwrap();
+        assert_eq!(stats.files_removed, 1);
+        assert_eq!(stats.bytes_freed, 14);
+        assert_eq!(stats.files_skipped_locked, 1);
+        assert!(!unlocked.exists());
+        assert!(locked.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn best_effort_still_rejects_protected_paths_and_junctions() {
+        let sys_err = clear_safe_directory_best_effort(Path::new(r"C:\Windows\System32"));
+        assert!(matches!(sys_err, Err(TweakError::Safety(_))));
+
+        let fixture = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let junction = fixture.path().join("link_out");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                outside.path().to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        let dir_err = clear_safe_directory_best_effort(fixture.path());
+        assert!(matches!(dir_err, Err(TweakError::Safety(_))));
+
+        let explorer_root = tempfile::tempdir().unwrap();
+        let windows_dir = explorer_root.path().join(r"Microsoft\Windows");
+        fs::create_dir_all(&windows_dir).unwrap();
+        let explorer_junction = windows_dir.join("Explorer");
+        let status2 = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                explorer_junction.to_str().unwrap(),
+                outside.path().to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status2.success(), "mklink /J for Explorer failed");
+
+        let exp_err = clear_explorer_caches_best_effort(explorer_root.path());
+        assert!(matches!(exp_err, Err(TweakError::Safety(_))));
     }
 }

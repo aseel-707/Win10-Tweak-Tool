@@ -785,3 +785,100 @@ fn test_cli_rejects_conflicting_primary_actions_and_invalid_modifiers() {
         );
     }
 }
+
+#[test]
+fn test_clean_cache_dirs_best_effort_warns_without_failing_on_locked_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = tempdir().unwrap();
+    let cache_dir = tmp.path().join("temp_cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let unlocked = cache_dir.join("stale.tmp");
+    let locked = cache_dir.join("in_use.tmp");
+    std::fs::write(&unlocked, b"unlocked_bytes").unwrap();
+    std::fs::write(&locked, b"locked").unwrap();
+
+    let _lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&locked)
+        .unwrap();
+
+    let summary =
+        win_tweak_cli::clean_cache_dirs_best_effort(std::slice::from_ref(&cache_dir), || Ok(()));
+    assert!(summary.success());
+    assert!(summary.recycle_bin_emptied);
+    assert_eq!(summary.bytes_freed, 14);
+    assert_eq!(summary.files_skipped_locked, 1);
+    assert_eq!(summary.dirs_skipped_non_empty, 0);
+    assert_eq!(summary.warnings.len(), 1);
+    assert!(summary.errors.is_empty());
+    assert!(!unlocked.exists());
+    assert!(locked.exists());
+
+    let json = summary.to_json_value();
+    assert_eq!(json["Success"], true);
+    assert_eq!(json["BytesFreed"], 14);
+    assert_eq!(json["FilesSkippedLocked"], 1);
+    assert_eq!(json["Errors"].as_array().unwrap().len(), 0);
+    assert_eq!(json["Warnings"].as_array().unwrap().len(), 1);
+    assert!(json["Message"]
+        .as_str()
+        .unwrap()
+        .contains("skipped 1 locked file(s)"));
+}
+
+#[test]
+fn test_clean_cache_dirs_best_effort_fails_on_protected_path() {
+    let summary = win_tweak_cli::clean_cache_dirs_best_effort(
+        &[std::path::PathBuf::from(r"C:\Windows\System32")],
+        || Ok(()),
+    );
+    assert!(!summary.success());
+    assert_eq!(summary.errors.len(), 1);
+    assert_eq!(summary.to_json_value()["Success"], false);
+}
+
+#[test]
+fn test_format_batch_result_text_includes_applied_partial_skip_warning() {
+    use win_tweak_core::operations::{BatchItemStatus, BatchResult, BatchResultItem};
+
+    let res = BatchResult {
+        success: true,
+        results: vec![
+            BatchResultItem {
+                key: "cleanup".to_string(),
+                status: BatchItemStatus::Applied,
+                success: true,
+                message: "Applied with warning: cleanup: skipped 2 locked file(s) still in use by running processes".to_string(),
+                reversible: false,
+                verified: false,
+                block_cause: None,
+            },
+            BatchResultItem {
+                key: "safe".to_string(),
+                status: BatchItemStatus::Applied,
+                success: true,
+                message: "Applied and verified".to_string(),
+                reversible: true,
+                verified: true,
+                block_cause: None,
+            },
+        ],
+        snapshot_path: None,
+        message: "Applied 2 option(s). Verified 1. Some changes require a restart.\nWarnings:\ncleanup: skipped 2 locked file(s) still in use by running processes".to_string(),
+        title: "Apply".to_string(),
+        icon: "Information".to_string(),
+        verified_count: 1,
+        blocked_count: 0,
+        partial_rollback_key: None,
+    };
+
+    let output = win_tweak_cli::format_batch_result_text(&res);
+    assert!(output.contains("Status: Success"));
+    assert!(output.contains("Applied (2):"));
+    assert!(output.contains("(cleanup): Applied with warning: cleanup: skipped 2 locked file(s)"));
+    assert!(output.contains("Warnings:"));
+}

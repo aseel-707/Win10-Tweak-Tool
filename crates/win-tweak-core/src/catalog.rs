@@ -1,4 +1,6 @@
-use crate::cleaner::clear_safe_directory;
+use crate::cleaner::{
+    clear_explorer_caches_best_effort, clear_safe_directory_best_effort, BestEffortCleanupStats,
+};
 use crate::error::Result;
 use crate::journal::Journal;
 use crate::power::{CPMAXCORES, CPMINCORES, HETEROPOLICY, SCHEDPOLICY, SUB_PROCESSOR};
@@ -1005,15 +1007,19 @@ static CATALOG: &[TweakDefinition] = &[
             if j.is_dry_run() {
                 return Ok(());
             }
+            let mut stats = BestEffortCleanupStats::default();
             for dir in crate::cleaner::temporary_cache_dirs()? {
-                clear_safe_directory(&dir)?;
+                stats.merge(clear_safe_directory_best_effort(&dir)?);
             }
-            clear_safe_directory(
+            stats.merge(clear_safe_directory_best_effort(
                 &crate::cleaner::windows_directory()?.join(r"SoftwareDistribution\Download"),
-            )?;
+            )?);
             let local = crate::cleaner::local_app_data()?;
-            clear_safe_directory(&local.join("CrashDumps"))?;
-            crate::cleaner::clear_explorer_caches(&local)?;
+            stats.merge(clear_safe_directory_best_effort(&local.join("CrashDumps"))?);
+            stats.merge(clear_explorer_caches_best_effort(&local)?);
+            if let Some(note) = stats.partial_skip_warning("cleanup") {
+                crate::operations::record_current_tweak_warning(note);
+            }
             crate::cleaner::empty_recycle_bin()
         },
     },
@@ -1033,15 +1039,21 @@ static CATALOG: &[TweakDefinition] = &[
             if j.is_dry_run() {
                 return Ok(());
             }
+            let mut stats = BestEffortCleanupStats::default();
             let local = crate::cleaner::local_app_data()?;
             for cache in [
                 r"Google\Chrome\User Data\Default\Cache",
                 r"Microsoft\Edge\User Data\Default\Cache",
                 r"Microsoft\Windows\WER",
             ] {
-                clear_safe_directory(&local.join(cache))?;
+                stats.merge(clear_safe_directory_best_effort(&local.join(cache))?);
             }
-            clear_safe_directory(&crate::cleaner::program_data()?.join(r"Microsoft\Windows\WER"))?;
+            stats.merge(clear_safe_directory_best_effort(
+                &crate::cleaner::program_data()?.join(r"Microsoft\Windows\WER"),
+            )?);
+            if let Some(note) = stats.partial_skip_warning("extcleanup") {
+                crate::operations::record_current_tweak_warning(note);
+            }
             Ok(())
         },
     },
@@ -1061,7 +1073,10 @@ static CATALOG: &[TweakDefinition] = &[
             if j.is_dry_run() {
                 return Ok(());
             }
-            crate::cleaner::clear_explorer_caches(&crate::cleaner::local_app_data()?)?;
+            let stats = clear_explorer_caches_best_effort(&crate::cleaner::local_app_data()?)?;
+            if let Some(note) = stats.partial_skip_warning("rebuildicons") {
+                crate::operations::record_current_tweak_warning(note);
+            }
             unsafe {
                 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
                 SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
@@ -1085,9 +1100,13 @@ static CATALOG: &[TweakDefinition] = &[
             if j.is_dry_run() {
                 return Ok(());
             }
+            let mut stats = BestEffortCleanupStats::default();
             let local = crate::cleaner::local_app_data()?;
             for cache in [r"NVIDIA\DXCache", "D3DSCache", r"AMD\DxCache"] {
-                clear_safe_directory(&local.join(cache))?;
+                stats.merge(clear_safe_directory_best_effort(&local.join(cache))?);
+            }
+            if let Some(note) = stats.partial_skip_warning("shadercache") {
+                crate::operations::record_current_tweak_warning(note);
             }
             Ok(())
         },
