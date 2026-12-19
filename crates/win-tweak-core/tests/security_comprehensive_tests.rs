@@ -1115,16 +1115,21 @@ fn test_appx_manifest_static_validation_allows_missing_and_secondary_drive_but_r
         r"D:\WindowsApps\Microsoft.SecondaryApp_1.0.0.0_x64__8wekyb3d8bbwe\AppxManifest.xml"
             .to_string();
 
-    for trusted_missing in [
+    for trusted_static in [
         &missing_winapps,
         &missing_sysapps,
         &secondary_drive_manifest,
     ] {
         assert!(
-            is_safe_appx_manifest_path_static(Path::new(trusted_missing)),
+            is_safe_appx_manifest_path_static(Path::new(trusted_static)),
             "Expected static validation to accept {:?}",
-            trusted_missing
+            trusted_static
         );
+    }
+
+    // Live missing-manifest classification uses standard system roots so the test
+    // does not depend on the host machine's D: drive layout (e.g. a D:\WindowsApps junction).
+    for trusted_missing in [&missing_winapps, &missing_sysapps] {
         assert_eq!(
             classify_appx_manifest_path(Path::new(trusted_missing)),
             AppxManifestPathStatus::MissingInTrustedRoot,
@@ -1133,7 +1138,7 @@ fn test_appx_manifest_static_validation_allows_missing_and_secondary_drive_but_r
         );
     }
 
-    // Snapshot with missing trusted manifests (including secondary drive and empty family)
+    // Snapshot with missing trusted manifests (including empty family)
     // must pass pre-restore validation so unrelated tweaks are not aborted.
     let mut snap = Snapshot {
         options: vec!["debloat".to_string()],
@@ -1146,16 +1151,6 @@ fn test_appx_manifest_static_validation_allows_missing_and_secondary_drive_but_r
             package_family_name: "Microsoft.NonExistentApp_8wekyb3d8bbwe".to_string(),
             is_provisioned: false,
             manifest_path: Some(missing_winapps.clone()),
-            owners: vec!["debloat".to_string()],
-        },
-    );
-    snap.appx.insert(
-        "Microsoft.SecondaryApp_1.0.0.0_x64__8wekyb3d8bbwe".to_string(),
-        AppxSnapshotEntry {
-            package_name: "Microsoft.SecondaryApp_1.0.0.0_x64__8wekyb3d8bbwe".to_string(),
-            package_family_name: "Microsoft.SecondaryApp_8wekyb3d8bbwe".to_string(),
-            is_provisioned: false,
-            manifest_path: Some(secondary_drive_manifest),
             owners: vec!["debloat".to_string()],
         },
     );

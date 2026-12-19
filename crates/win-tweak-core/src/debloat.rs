@@ -579,7 +579,7 @@ fn resolve_appx_restore_results(
         .collect()
 }
 
-const APPX_RESTORE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @($env:WTT_APPX_RESTORE_JSON | ConvertFrom-Json); foreach ($item in $items) { $restored = $false; $lastErr = ''; if ($null -ne $item.manifest -and $item.manifest -ne '') { try { Add-AppxPackage -DisableDevelopmentMode -Register $item.manifest -ErrorAction Stop | Out-Null; $restored = $true } catch { $lastErr = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim() } } if (-not $restored -and $null -ne $item.family -and $item.family -ne '') { try { Add-AppxPackage -RegisterByFamilyName -MainPackage $item.family -ErrorAction Stop | Out-Null; $restored = $true } catch { $lastErr = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim() } } if ($restored) { Write-Output \"OK:$($item.idx)\" } else { Write-Output \"ERR:$($item.idx)|$lastErr\" } }";
+const APPX_RESTORE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @(($env:WTT_APPX_RESTORE_JSON | ConvertFrom-Json)); foreach ($item in $items) { $restored = $false; $lastErr = ''; if ($null -ne $item.manifest -and $item.manifest -ne '') { try { Add-AppxPackage -DisableDevelopmentMode -Register $item.manifest -ErrorAction Stop | Out-Null; $restored = $true } catch { $lastErr = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim() } } if (-not $restored -and $null -ne $item.family -and $item.family -ne '') { try { Add-AppxPackage -RegisterByFamilyName -MainPackage $item.family -ErrorAction Stop | Out-Null; $restored = $true } catch { $lastErr = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim() } } if ($restored) { Write-Output \"OK:$($item.idx)\" } else { Write-Output \"ERR:$($item.idx)|$lastErr\" } }";
 
 /// Reinstalls or registers a batch of previously removed AppX packages in a single PowerShell invocation.
 /// Pre-validates `is_provisioned`, manifest paths, and package family names in Rust before spawning any subprocess.
@@ -937,6 +937,52 @@ mod tests {
         assert!(matches!(pre_results[2], Some(Err(TweakError::Debloat(_)))));
         assert!(matches!(pre_results[3], Some(Err(TweakError::Safety(_)))));
         assert!(matches!(pre_results[4], Some(Err(TweakError::Safety(_)))));
+    }
+
+    #[test]
+    fn test_appx_restore_ps_script_unwraps_convertfrom_json_for_ps51_batches() {
+        const UNWRAP_PREFIX: &str =
+            "$items = @(($env:WTT_APPX_RESTORE_JSON | ConvertFrom-Json)); foreach ($item in $items)";
+        assert!(
+            APPX_RESTORE_PS_SCRIPT.contains(UNWRAP_PREFIX),
+            "APPX_RESTORE_PS_SCRIPT must unwrap ConvertFrom-Json with @((...)) for Windows PowerShell 5.1"
+        );
+
+        let payload = serde_json::to_string(&vec![
+            AppxRestoreBatchItem {
+                idx: 0,
+                manifest: None,
+                family: Some("Microsoft.BingNews_8wekyb3d8bbwe".to_string()),
+            },
+            AppxRestoreBatchItem {
+                idx: 1,
+                manifest: None,
+                family: Some("Microsoft.BingWeather_8wekyb3d8bbwe".to_string()),
+            },
+        ])
+        .unwrap();
+
+        if let Ok(mut cmd) = crate::system32_command("powershell.exe") {
+            let probe_script = format!(
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); {UNWRAP_PREFIX} {{ Write-Output \"OK:$($item.idx)\" }}"
+            );
+            let output = cmd
+                .env("WTT_APPX_RESTORE_JSON", &payload)
+                .args(["-NoProfile", "-NonInteractive", "-Command", &probe_script])
+                .output()
+                .expect("powershell.exe should execute multi-item JSON unwrap probe");
+            assert!(
+                output.status.success(),
+                "PowerShell probe failed: {}",
+                format_cmd_failure(&output)
+            );
+            let parsed = parse_batch_output(&String::from_utf8_lossy(&output.stdout));
+            assert!(
+                parsed.ok.contains("0") && parsed.ok.contains("1") && parsed.ok.len() == 2,
+                "Expected separate OK:0 and OK:1 outputs, got {:?}",
+                parsed.ok
+            );
+        }
     }
 
     #[test]
