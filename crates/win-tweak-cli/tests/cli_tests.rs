@@ -812,6 +812,7 @@ fn test_clean_cache_dirs_best_effort_warns_without_failing_on_locked_file() {
     assert!(summary.recycle_bin_emptied);
     assert_eq!(summary.bytes_freed, 14);
     assert_eq!(summary.files_skipped_locked, 1);
+    assert_eq!(summary.dirs_skipped_locked, 0);
     assert_eq!(summary.dirs_skipped_non_empty, 0);
     assert_eq!(summary.warnings.len(), 1);
     assert!(summary.errors.is_empty());
@@ -822,6 +823,8 @@ fn test_clean_cache_dirs_best_effort_warns_without_failing_on_locked_file() {
     assert_eq!(json["Success"], true);
     assert_eq!(json["BytesFreed"], 14);
     assert_eq!(json["FilesSkippedLocked"], 1);
+    assert_eq!(json["DirsSkippedLocked"], 0);
+    assert_eq!(json["DirsSkippedNonEmpty"], 0);
     assert_eq!(json["Errors"].as_array().unwrap().len(), 0);
     assert_eq!(json["Warnings"].as_array().unwrap().len(), 1);
     assert!(json["Message"]

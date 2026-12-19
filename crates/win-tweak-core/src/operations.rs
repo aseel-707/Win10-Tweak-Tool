@@ -321,6 +321,8 @@ where
                 }
             }
             Err(e) => {
+                let tweak_warnings = take_current_tweak_warnings();
+                batch_warnings.extend(tweak_warnings);
                 has_failure = true;
                 let block_cause = match &e {
                     TweakError::WriteBlocked { cause, .. } => Some(*cause),

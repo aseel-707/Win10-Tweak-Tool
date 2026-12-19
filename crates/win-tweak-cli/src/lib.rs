@@ -1755,6 +1755,7 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
 pub struct CleanCachesSummary {
     pub bytes_freed: u64,
     pub files_skipped_locked: u64,
+    pub dirs_skipped_locked: u64,
     pub dirs_skipped_non_empty: u64,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
@@ -1778,10 +1779,27 @@ impl CleanCachesSummary {
                 mb,
                 self.errors.len()
             )
-        } else if self.files_skipped_locked > 0 || self.dirs_skipped_non_empty > 0 {
+        } else if self.files_skipped_locked > 0
+            || self.dirs_skipped_locked > 0
+            || self.dirs_skipped_non_empty > 0
+        {
+            let mut parts = Vec::new();
+            if self.files_skipped_locked > 0 {
+                parts.push(format!("{} locked file(s)", self.files_skipped_locked));
+            }
+            if self.dirs_skipped_locked > 0 {
+                parts.push(format!("{} locked folder(s)", self.dirs_skipped_locked));
+            }
+            if self.dirs_skipped_non_empty > 0 {
+                parts.push(format!(
+                    "{} non-empty folder(s)",
+                    self.dirs_skipped_non_empty
+                ));
+            }
             format!(
-                "Cleaned safe temporary caches ({:.1} MB freed); skipped {} locked file(s) and {} non-empty folder(s) in use.",
-                mb, self.files_skipped_locked, self.dirs_skipped_non_empty
+                "Cleaned safe temporary caches ({:.1} MB freed); skipped {} in use.",
+                mb,
+                parts.join(", ")
             )
         } else {
             format!("Cleaned safe temporary caches ({:.1} MB freed).", mb)
@@ -1794,6 +1812,7 @@ impl CleanCachesSummary {
             "BytesFreed": self.bytes_freed,
             "MegabytesFreed": self.megabytes_freed(),
             "FilesSkippedLocked": self.files_skipped_locked,
+            "DirsSkippedLocked": self.dirs_skipped_locked,
             "DirsSkippedNonEmpty": self.dirs_skipped_non_empty,
             "Warnings": self.warnings,
             "Errors": self.errors,
@@ -1812,6 +1831,7 @@ where
     let mut summary = CleanCachesSummary {
         bytes_freed: 0,
         files_skipped_locked: 0,
+        dirs_skipped_locked: 0,
         dirs_skipped_non_empty: 0,
         warnings: Vec::new(),
         errors: Vec::new(),
@@ -1825,6 +1845,9 @@ where
                 summary.files_skipped_locked = summary
                     .files_skipped_locked
                     .saturating_add(stats.files_skipped_locked);
+                summary.dirs_skipped_locked = summary
+                    .dirs_skipped_locked
+                    .saturating_add(stats.dirs_skipped_locked);
                 summary.dirs_skipped_non_empty = summary
                     .dirs_skipped_non_empty
                     .saturating_add(stats.dirs_skipped_non_empty);

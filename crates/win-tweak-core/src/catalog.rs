@@ -16,6 +16,18 @@ use std::sync::OnceLock;
 /// doubled, so folder names cannot inject commands.
 const OPEN_PS_ADMIN_COMMAND: &str = r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$c = 'Set-Location -LiteralPath ''' + ((Get-Location).ProviderPath -replace '''', '''''') + ''''; Start-Process -FilePath \"$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe\" -Verb RunAs -ArgumentList '-NoExit', '-EncodedCommand', ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)))""#;
 
+fn run_best_effort_cleanup_steps<F>(label: &str, f: F) -> Result<()>
+where
+    F: FnOnce(&mut BestEffortCleanupStats) -> Result<()>,
+{
+    let mut stats = BestEffortCleanupStats::default();
+    let result = f(&mut stats);
+    if let Some(note) = stats.partial_skip_warning(label) {
+        crate::operations::record_current_tweak_warning(note);
+    }
+    result
+}
+
 fn is_missing_service_error(err: &crate::error::TweakError) -> bool {
     let msg = err.to_string();
     msg.contains("1060") || msg.contains("0x80070424") || msg.contains("does not exist")
@@ -1007,20 +1019,18 @@ static CATALOG: &[TweakDefinition] = &[
             if j.is_dry_run() {
                 return Ok(());
             }
-            let mut stats = BestEffortCleanupStats::default();
-            for dir in crate::cleaner::temporary_cache_dirs()? {
-                stats.merge(clear_safe_directory_best_effort(&dir)?);
-            }
-            stats.merge(clear_safe_directory_best_effort(
-                &crate::cleaner::windows_directory()?.join(r"SoftwareDistribution\Download"),
-            )?);
-            let local = crate::cleaner::local_app_data()?;
-            stats.merge(clear_safe_directory_best_effort(&local.join("CrashDumps"))?);
-            stats.merge(clear_explorer_caches_best_effort(&local)?);
-            if let Some(note) = stats.partial_skip_warning("cleanup") {
-                crate::operations::record_current_tweak_warning(note);
-            }
-            crate::cleaner::empty_recycle_bin()
+            run_best_effort_cleanup_steps("cleanup", |stats| {
+                for dir in crate::cleaner::temporary_cache_dirs()? {
+                    stats.merge(clear_safe_directory_best_effort(&dir)?);
+                }
+                stats.merge(clear_safe_directory_best_effort(
+                    &crate::cleaner::windows_directory()?.join(r"SoftwareDistribution\Download"),
+                )?);
+                let local = crate::cleaner::local_app_data()?;
+                stats.merge(clear_safe_directory_best_effort(&local.join("CrashDumps"))?);
+                stats.merge(clear_explorer_caches_best_effort(&local)?);
+                crate::cleaner::empty_recycle_bin()
+            })
         },
     },
     TweakDefinition {
@@ -1039,22 +1049,20 @@ static CATALOG: &[TweakDefinition] = &[
             if j.is_dry_run() {
                 return Ok(());
             }
-            let mut stats = BestEffortCleanupStats::default();
-            let local = crate::cleaner::local_app_data()?;
-            for cache in [
-                r"Google\Chrome\User Data\Default\Cache",
-                r"Microsoft\Edge\User Data\Default\Cache",
-                r"Microsoft\Windows\WER",
-            ] {
-                stats.merge(clear_safe_directory_best_effort(&local.join(cache))?);
-            }
-            stats.merge(clear_safe_directory_best_effort(
-                &crate::cleaner::program_data()?.join(r"Microsoft\Windows\WER"),
-            )?);
-            if let Some(note) = stats.partial_skip_warning("extcleanup") {
-                crate::operations::record_current_tweak_warning(note);
-            }
-            Ok(())
+            run_best_effort_cleanup_steps("extcleanup", |stats| {
+                let local = crate::cleaner::local_app_data()?;
+                for cache in [
+                    r"Google\Chrome\User Data\Default\Cache",
+                    r"Microsoft\Edge\User Data\Default\Cache",
+                    r"Microsoft\Windows\WER",
+                ] {
+                    stats.merge(clear_safe_directory_best_effort(&local.join(cache))?);
+                }
+                stats.merge(clear_safe_directory_best_effort(
+                    &crate::cleaner::program_data()?.join(r"Microsoft\Windows\WER"),
+                )?);
+                Ok(())
+            })
         },
     },
     TweakDefinition {
@@ -1100,15 +1108,13 @@ static CATALOG: &[TweakDefinition] = &[
             if j.is_dry_run() {
                 return Ok(());
             }
-            let mut stats = BestEffortCleanupStats::default();
-            let local = crate::cleaner::local_app_data()?;
-            for cache in [r"NVIDIA\DXCache", "D3DSCache", r"AMD\DxCache"] {
-                stats.merge(clear_safe_directory_best_effort(&local.join(cache))?);
-            }
-            if let Some(note) = stats.partial_skip_warning("shadercache") {
-                crate::operations::record_current_tweak_warning(note);
-            }
-            Ok(())
+            run_best_effort_cleanup_steps("shadercache", |stats| {
+                let local = crate::cleaner::local_app_data()?;
+                for cache in [r"NVIDIA\DXCache", "D3DSCache", r"AMD\DxCache"] {
+                    stats.merge(clear_safe_directory_best_effort(&local.join(cache))?);
+                }
+                Ok(())
+            })
         },
     },
     TweakDefinition {

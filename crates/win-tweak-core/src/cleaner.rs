@@ -86,6 +86,7 @@ pub struct BestEffortCleanupStats {
     pub files_removed: u64,
     pub dirs_removed: u64,
     pub files_skipped_locked: u64,
+    pub dirs_skipped_locked: u64,
     pub dirs_skipped_non_empty: u64,
     pub warnings: Vec<String>,
 }
@@ -98,6 +99,9 @@ impl BestEffortCleanupStats {
         self.files_skipped_locked = self
             .files_skipped_locked
             .saturating_add(other.files_skipped_locked);
+        self.dirs_skipped_locked = self
+            .dirs_skipped_locked
+            .saturating_add(other.dirs_skipped_locked);
         self.dirs_skipped_non_empty = self
             .dirs_skipped_non_empty
             .saturating_add(other.dirs_skipped_non_empty);
@@ -105,7 +109,9 @@ impl BestEffortCleanupStats {
     }
 
     pub fn has_skipped(&self) -> bool {
-        self.files_skipped_locked > 0 || self.dirs_skipped_non_empty > 0
+        self.files_skipped_locked > 0
+            || self.dirs_skipped_locked > 0
+            || self.dirs_skipped_non_empty > 0
     }
 
     pub fn partial_skip_warning(&self, label: &str) -> Option<String> {
@@ -116,6 +122,9 @@ impl BestEffortCleanupStats {
         if self.files_skipped_locked > 0 {
             parts.push(format!("{} locked file(s)", self.files_skipped_locked));
         }
+        if self.dirs_skipped_locked > 0 {
+            parts.push(format!("{} locked folder(s)", self.dirs_skipped_locked));
+        }
         if self.dirs_skipped_non_empty > 0 {
             parts.push(format!(
                 "{} non-empty folder(s)",
@@ -125,7 +134,7 @@ impl BestEffortCleanupStats {
         Some(format!(
             "{}: skipped {} still in use by running processes",
             label,
-            parts.join(" and ")
+            parts.join(", ")
         ))
     }
 }
@@ -609,7 +618,40 @@ fn safe_delete_file_via_handle_classified(
         )));
     }
 
-    Ok(FileDeleteOutcome::Removed(file_size))
+    // Close our handle so NTFS unlinks the file immediately if no other handle is open.
+    // If another process holds the file open with FILE_SHARE_DELETE, the entry remains in
+    // STATUS_DELETE_PENDING until that handle closes; probing relative to parent_handle
+    // distinguishes completed removal from a pending deletion.
+    drop(handle);
+
+    match open_child_handle_relative(
+        parent_handle,
+        child_name,
+        0x0080 | 0x0010_0000, // FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+    )? {
+        Err(status)
+            if status.0 == STATUS_OBJECT_NAME_NOT_FOUND_RAW
+                || status.0 == STATUS_OBJECT_PATH_NOT_FOUND_RAW =>
+        {
+            Ok(FileDeleteOutcome::Removed(file_size))
+        }
+        Err(status) if classify_deletion_ntstatus(status) == DeletionFailureKind::TransientLock => {
+            Ok(FileDeleteOutcome::SkippedLocked(format!(
+                "Skipped file {:?} pending deletion (held open by another process): NTSTATUS(0x{:08X})",
+                display_path, status.0 as u32
+            )))
+        }
+        Ok(_reopened_handle) => Ok(FileDeleteOutcome::SkippedLocked(format!(
+            "Skipped file {:?} still present after deletion disposition",
+            display_path
+        ))),
+        Err(status) => Err(TweakError::Safety(format!(
+            "Failed to verify deletion of {:?}: NTSTATUS(0x{:08X})",
+            display_path, status.0 as u32
+        ))),
+    }
 }
 
 fn safe_delete_dir_via_parent_handle_classified(
@@ -1757,7 +1799,7 @@ fn clear_dir_handle_best_effort_recursive(
                 Err(status)
                     if classify_deletion_ntstatus(status) == DeletionFailureKind::TransientLock =>
                 {
-                    stats.dirs_skipped_non_empty += 1;
+                    stats.dirs_skipped_locked += 1;
                     stats.warnings.push(format!(
                         "Skipped locked directory {:?}: NTSTATUS(0x{:08X})",
                         subdir_path, status.0 as u32
@@ -1772,14 +1814,16 @@ fn clear_dir_handle_best_effort_recursive(
                 }
             };
 
-        let skipped_before = stats.files_skipped_locked + stats.dirs_skipped_non_empty;
+        let skipped_before =
+            stats.files_skipped_locked + stats.dirs_skipped_locked + stats.dirs_skipped_non_empty;
         clear_dir_handle_best_effort_recursive(child_guard.0, &subdir_path, depth + 1, stats)?;
 
         // Release the FILE_SHARE_READ-only handle before opening with DELETE access relative to dir_handle.
         drop(child_guard);
 
         let subdir_had_locked_descendant =
-            (stats.files_skipped_locked + stats.dirs_skipped_non_empty) > skipped_before;
+            (stats.files_skipped_locked + stats.dirs_skipped_locked + stats.dirs_skipped_non_empty)
+                > skipped_before;
 
         match safe_delete_dir_via_parent_handle_classified(dir_handle, &subdir_name, &subdir_path)?
         {
@@ -1787,7 +1831,7 @@ fn clear_dir_handle_best_effort_recursive(
                 stats.dirs_removed += 1;
             }
             DirDeleteOutcome::SkippedLocked(reason) => {
-                stats.dirs_skipped_non_empty += 1;
+                stats.dirs_skipped_locked += 1;
                 stats.warnings.push(reason);
             }
             DirDeleteOutcome::NotEmpty(reason) if subdir_had_locked_descendant => {
@@ -2116,12 +2160,76 @@ mod explorer_tests {
         assert_eq!(stats.files_removed, 2);
         assert_eq!(stats.bytes_freed, 11);
         assert_eq!(stats.files_skipped_locked, 1);
+        assert_eq!(stats.dirs_skipped_locked, 0);
         assert_eq!(stats.dirs_skipped_non_empty, 2);
         assert!(stats.has_skipped());
         assert!(stats.partial_skip_warning("cleanup").is_some());
         assert!(!unlocked_root.exists());
         assert!(!unlocked_nested.exists());
         assert!(locked_nested.exists());
+    }
+
+    #[test]
+    fn best_effort_handles_file_share_delete_pending_deletion_without_safety_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let nested = fixture.path().join("nested").join("deep");
+        fs::create_dir_all(&nested).unwrap();
+
+        let unlocked = nested.join("deletable.tmp");
+        let shared_delete = nested.join("pending_delete.tmp");
+        fs::write(&unlocked, b"abcdef").unwrap();
+        fs::write(&shared_delete, b"held_with_share_delete").unwrap();
+
+        // FILE_SHARE_READ (1) | FILE_SHARE_WRITE (2) | FILE_SHARE_DELETE (4) = 7
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(7)
+            .open(&shared_delete)
+            .unwrap();
+
+        let stats = clear_safe_directory_best_effort(fixture.path()).unwrap();
+        assert_eq!(stats.files_removed, 1);
+        assert_eq!(stats.bytes_freed, 6);
+        assert_eq!(stats.files_skipped_locked, 1);
+        assert_eq!(stats.dirs_skipped_locked, 0);
+        assert_eq!(stats.dirs_skipped_non_empty, 2);
+        assert!(stats.has_skipped());
+        assert!(stats.partial_skip_warning("cleanup").is_some());
+        assert!(!unlocked.exists());
+        assert!(nested.exists());
+    }
+
+    #[test]
+    fn best_effort_stats_separates_locked_and_non_empty_dirs() {
+        let mut a = BestEffortCleanupStats {
+            files_skipped_locked: 1,
+            dirs_skipped_locked: 2,
+            dirs_skipped_non_empty: 0,
+            ..Default::default()
+        };
+        assert!(a.has_skipped());
+        let warn_a = a.partial_skip_warning("cleanup").unwrap();
+        assert!(warn_a.contains("1 locked file(s)"));
+        assert!(warn_a.contains("2 locked folder(s)"));
+        assert!(!warn_a.contains("non-empty folder(s)"));
+
+        let b = BestEffortCleanupStats {
+            dirs_skipped_locked: 1,
+            dirs_skipped_non_empty: 3,
+            ..Default::default()
+        };
+        assert!(b.has_skipped());
+        a.merge(b);
+        assert_eq!(a.files_skipped_locked, 1);
+        assert_eq!(a.dirs_skipped_locked, 3);
+        assert_eq!(a.dirs_skipped_non_empty, 3);
+        let warn_merged = a.partial_skip_warning("extcleanup").unwrap();
+        assert!(warn_merged.contains("1 locked file(s)"));
+        assert!(warn_merged.contains("3 locked folder(s)"));
+        assert!(warn_merged.contains("3 non-empty folder(s)"));
     }
 
     #[test]

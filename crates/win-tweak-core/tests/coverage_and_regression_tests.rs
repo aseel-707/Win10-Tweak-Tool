@@ -984,6 +984,7 @@ fn test_best_effort_cleanup_skips_locked_file_and_completes_batch_with_warning_n
             assert_eq!(stats.files_removed, 2);
             assert_eq!(stats.bytes_freed, 16);
             assert_eq!(stats.files_skipped_locked, 1);
+            assert_eq!(stats.dirs_skipped_locked, 0);
             assert_eq!(stats.dirs_skipped_non_empty, 1);
             if let Some(note) = stats.partial_skip_warning("cleanup") {
                 record_current_tweak_warning(note);
@@ -1107,5 +1108,95 @@ fn test_best_effort_cleanup_rejects_reparse_point_and_protected_path() {
         matches!(exp_err, Err(TweakError::Safety(_))),
         "Explorer junction must fail fast with Safety error, got: {:?}",
         exp_err
+    );
+}
+
+#[test]
+fn test_batch_preserves_earlier_cleanup_warnings_when_later_step_fails() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use win_tweak_core::cleaner::{clear_safe_directory_best_effort, BestEffortCleanupStats};
+    use win_tweak_core::models::Snapshot;
+    use win_tweak_core::operations::{
+        invoke_tweak_batch_with_applier, record_current_tweak_warning, BatchItemStatus,
+    };
+
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let cache_dir = tmp.path().join("cache_dir");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let locked_file = cache_dir.join("active.lock");
+    fs::write(&locked_file, b"locked").unwrap();
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&locked_file)
+        .unwrap();
+
+    let journal = Journal::new(Some(snap_dir)).unwrap();
+    let keys = vec!["cleanup".to_string(), "telemetry".to_string()];
+
+    let batch = invoke_tweak_batch_with_applier(&keys, false, &journal, |def, _j| match def.key {
+        "cleanup" => {
+            let mut stats = BestEffortCleanupStats::default();
+            let step_result = (|| -> win_tweak_core::Result<()> {
+                stats.merge(clear_safe_directory_best_effort(&cache_dir)?);
+                Err(TweakError::System(
+                    "Simulated empty_recycle_bin failure".to_string(),
+                ))
+            })();
+            if let Some(note) = stats.partial_skip_warning("cleanup") {
+                record_current_tweak_warning(note);
+            }
+            step_result
+        }
+        other => panic!("Unexpected tweak key executed after failure: {other}"),
+    })
+    .unwrap();
+
+    assert!(!batch.success, "Batch must fail when later step fails");
+    assert_eq!(batch.applied_count(), 0);
+    assert_eq!(batch.failed_count(), 1);
+    assert_eq!(batch.skipped_count(), 1);
+    assert_eq!(batch.results[0].status, BatchItemStatus::Failed);
+    assert!(
+        batch.results[0]
+            .message
+            .contains("Simulated empty_recycle_bin failure"),
+        "Failed item must keep fatal error message, got: {}",
+        batch.results[0].message
+    );
+    assert!(
+        batch
+            .message
+            .contains("Simulated empty_recycle_bin failure")
+            && batch.message.contains("Warnings:")
+            && batch.message.contains("cleanup: skipped 1 locked file(s)"),
+        "BatchResult.message must retain both fatal error and earlier skip warning, got: {}",
+        batch.message
+    );
+
+    let snap_path = batch
+        .snapshot_path
+        .as_ref()
+        .expect("Batch must persist a transaction snapshot");
+    let raw_snap = fs::read_to_string(snap_path).unwrap();
+    let snapshot: Snapshot = serde_json::from_str(&raw_snap).unwrap();
+    assert!(
+        snapshot
+            .notes
+            .iter()
+            .any(|n| n.contains("cleanup: skipped 1 locked file(s)")),
+        "Snapshot notes must preserve earlier skip warning on failure, got: {:?}",
+        snapshot.notes
+    );
+    assert!(
+        snapshot
+            .notes
+            .iter()
+            .any(|n| n.contains("Simulated empty_recycle_bin failure")),
+        "Snapshot notes must also retain fatal failure message, got: {:?}",
+        snapshot.notes
     );
 }
