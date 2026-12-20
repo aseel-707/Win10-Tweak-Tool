@@ -2251,6 +2251,9 @@ impl TweakToolApp {
                         Ok(count) => {
                             self.last_apply_blocks.clear();
                             self.show_batch_results_modal = false;
+                            self.last_batch_result = None;
+                            self.last_batch_result_is_worker_produced = false;
+                            self.pending_restart_keys.clear();
                             self.set_status(
                                 format!(
                                     "تم استرجاع {} خياراً مسجلاً بنجاح إلى حالتها الأصلية.",
@@ -2730,6 +2733,10 @@ impl TweakToolApp {
                             self.snapshot_checked_keys.clear();
                             if requested_keys.is_empty() {
                                 self.last_apply_blocks.clear();
+                                self.pending_restart_keys.clear();
+                                self.last_batch_result = None;
+                                self.last_batch_result_is_worker_produced = false;
+                                self.show_batch_results_modal = false;
                                 self.set_status(
                                     format!(
                                         "تم استرجاع اللقطة بالكامل بنجاح: {}",
@@ -2744,6 +2751,22 @@ impl TweakToolApp {
                             } else {
                                 for key in &requested_keys {
                                     self.last_apply_blocks.remove(key);
+                                }
+                                self.pending_restart_keys
+                                    .retain(|k| !requested_keys.contains(k));
+                                let matches_restored_snapshot = self
+                                    .last_batch_result
+                                    .as_ref()
+                                    .and_then(|batch| batch.snapshot_path.as_deref())
+                                    .and_then(|path| path.file_name())
+                                    .and_then(|name| name.to_str())
+                                    .is_some_and(|name| {
+                                        name.eq_ignore_ascii_case(&snapshot_filename)
+                                    });
+                                if matches_restored_snapshot {
+                                    self.last_batch_result = None;
+                                    self.last_batch_result_is_worker_produced = false;
+                                    self.show_batch_results_modal = false;
                                 }
                                 let n = requested_keys.len();
                                 self.set_status(
@@ -2823,6 +2846,7 @@ impl TweakToolApp {
                     }
                     if clears_busy {
                         self.is_busy = false;
+                        self.active_bg_task = None;
                     }
                     if clears_daemon_stopping {
                         self.daemon_stopping = false;
@@ -17536,5 +17560,225 @@ mod tests {
             assert_eq!(fonts.families, bundled.families);
             assert!(fonts.font_data.keys().eq(bundled.font_data.keys()));
         }
+    }
+
+    #[test]
+    fn test_worker_panicked_clears_active_bg_task_only_when_clears_busy() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        // Non-busy background panic must not disturb an unrelated active busy task.
+        app.is_busy = true;
+        app.active_bg_task = Some(ActiveBackgroundTask::DpcTest);
+        app.anticheat_probing = true;
+
+        let _ = app.worker_tx.send(WorkerMessage::WorkerPanicked {
+            kind: WorkerKind::AntiCheat,
+            worker_name: "win-tweak-anticheat-audit",
+            clears_busy: false,
+            clears_daemon_stopping: false,
+            details: "simulated non-busy panic".to_string(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.anticheat_probing);
+        assert!(app.is_busy);
+        assert_eq!(app.active_bg_task, Some(ActiveBackgroundTask::DpcTest));
+
+        // Panicking busy worker clears both is_busy and active_bg_task.
+        let _ = app.worker_tx.send(WorkerMessage::WorkerPanicked {
+            kind: WorkerKind::Busy,
+            worker_name: "win-tweak-dpc-test",
+            clears_busy: true,
+            clears_daemon_stopping: false,
+            details: "simulated busy panic".to_string(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert_eq!(app.active_bg_task, None);
+        assert!(app.status_is_error);
+    }
+
+    #[test]
+    fn test_restore_complete_clears_stale_batch_and_restart_state_on_ok_only() {
+        use std::path::PathBuf;
+
+        let make_batch = |filename: &str| BatchResult {
+            partial_rollback_key: None,
+            verified_count: 1,
+            blocked_count: 0,
+            success: true,
+            results: Vec::new(),
+            snapshot_path: Some(PathBuf::from(format!("C:\\Snapshots\\{}", filename))),
+            message: "Applied 1".to_string(),
+            title: "Apply".to_string(),
+            icon: "Info".to_string(),
+        };
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        // Err(_) preserves last_batch_result, modal flag, and pending_restart_keys.
+        app.is_busy = true;
+        app.last_batch_result = Some(make_batch("snapshot_20261211_103012.json"));
+        app.last_batch_result_is_worker_produced = true;
+        app.show_batch_results_modal = true;
+        app.pending_restart_keys = vec!["fast_startup".to_string(), "timerres".to_string()];
+
+        let _ = app.worker_tx.send(WorkerMessage::RestoreComplete {
+            result: Err("simulated restore failure".to_string()),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.last_batch_result.is_some());
+        assert!(app.last_batch_result_is_worker_produced);
+        assert!(app.show_batch_results_modal);
+        assert_eq!(
+            app.pending_restart_keys,
+            vec!["fast_startup".to_string(), "timerres".to_string()]
+        );
+
+        // Ok(_) clears last_batch_result, worker-produced flag, modal, and pending_restart_keys.
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::RestoreComplete {
+            result: Ok(2),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.status_is_error);
+        assert!(app.last_batch_result.is_none());
+        assert!(!app.last_batch_result_is_worker_produced);
+        assert!(!app.show_batch_results_modal);
+        assert!(app.pending_restart_keys.is_empty());
+    }
+
+    #[test]
+    fn test_snapshot_restore_complete_full_clears_stale_batch_and_restart_state() {
+        use std::path::PathBuf;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        let batch = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 1,
+            blocked_count: 0,
+            success: true,
+            results: Vec::new(),
+            snapshot_path: Some(PathBuf::from(
+                "C:\\Snapshots\\snapshot_20261211_103012.json",
+            )),
+            message: "Applied 1".to_string(),
+            title: "Apply".to_string(),
+            icon: "Info".to_string(),
+        };
+
+        // Err(_) preserves batch result and pending_restart_keys.
+        app.is_busy = true;
+        app.last_batch_result = Some(batch.clone());
+        app.last_batch_result_is_worker_produced = true;
+        app.show_batch_results_modal = true;
+        app.pending_restart_keys = vec!["fast_startup".to_string()];
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
+            snapshot_filename: "snapshot_20261211_103012.json".to_string(),
+            requested_keys: Vec::new(),
+            result: Err("simulated snapshot restore error".to_string()),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.last_batch_result.is_some());
+        assert!(app.last_batch_result_is_worker_produced);
+        assert!(app.show_batch_results_modal);
+        assert_eq!(app.pending_restart_keys, vec!["fast_startup".to_string()]);
+
+        // Full restore Ok(()) clears batch result, modal, and pending_restart_keys.
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
+            snapshot_filename: "snapshot_20261211_103012.json".to_string(),
+            requested_keys: Vec::new(),
+            result: Ok(()),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.status_is_error);
+        assert!(app.last_batch_result.is_none());
+        assert!(!app.last_batch_result_is_worker_produced);
+        assert!(!app.show_batch_results_modal);
+        assert!(app.pending_restart_keys.is_empty());
+    }
+
+    #[test]
+    fn test_snapshot_restore_complete_selective_prunes_restart_keys_and_matching_batch_result() {
+        use std::path::PathBuf;
+
+        let make_batch = |filename: &str| BatchResult {
+            partial_rollback_key: None,
+            verified_count: 1,
+            blocked_count: 0,
+            success: true,
+            results: Vec::new(),
+            snapshot_path: Some(PathBuf::from(format!("C:\\Snapshots\\{}", filename))),
+            message: "Applied 1".to_string(),
+            title: "Apply".to_string(),
+            icon: "Info".to_string(),
+        };
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+
+        // 1. Selective restore of an unrelated snapshot removes only restored keys and keeps last_batch_result.
+        app.is_busy = true;
+        app.last_batch_result = Some(make_batch("snapshot_20261212_090000.json"));
+        app.last_batch_result_is_worker_produced = true;
+        app.show_batch_results_modal = true;
+        app.pending_restart_keys = vec!["fast_startup".to_string(), "timerres".to_string()];
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
+            snapshot_filename: "snapshot_20261210_184210.json".to_string(),
+            requested_keys: vec!["timerres".to_string()],
+            result: Ok(()),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.status_is_error);
+        assert_eq!(app.pending_restart_keys, vec!["fast_startup".to_string()]);
+        assert!(app.last_batch_result.is_some());
+        assert!(app.last_batch_result_is_worker_produced);
+        assert!(app.show_batch_results_modal);
+
+        // 2. Selective restore matching last_batch_result's snapshot clears last_batch_result and modal too.
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
+            snapshot_filename: "snapshot_20261212_090000.json".to_string(),
+            requested_keys: vec!["fast_startup".to_string()],
+            result: Ok(()),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(!app.status_is_error);
+        assert!(app.pending_restart_keys.is_empty());
+        assert!(app.last_batch_result.is_none());
+        assert!(!app.last_batch_result_is_worker_produced);
+        assert!(!app.show_batch_results_modal);
     }
 }
