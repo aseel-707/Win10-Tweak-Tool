@@ -276,11 +276,10 @@ struct RestoreSnapshotOutcome {
 ///
 /// - When `keys` is empty, returns `(Vec::new(), Vec::new())` to preserve full-snapshot
 ///   restore semantics.
-/// - Always-non-journalable keys are moved to `skipped_irreversible_keys` (deduplicated,
-///   in deterministic first-seen order).
-/// - Conditional `reversible: false` keys (`debloat`, `provisioned_app`) are kept in
-///   `restorable_keys` when pending in `snapshot.options` (with captured entries for v3),
-///   and moved to `skipped_irreversible_keys` otherwise.
+/// - Non-journalable keys (`AlwaysNonJournalable` and `ConditionalIrreversible`) are kept
+///   in `restorable_keys` when pending in `snapshot.options` with captured baseline entries
+///   (e.g., partial-rollback baselines or AppX entries), and moved to
+///   `skipped_irreversible_keys` otherwise (deduplicated, in deterministic first-seen order).
 /// - Reversible and unknown keys are kept in `restorable_keys` so validation still rejects
 ///   missing, already-restored, or unknown keys.
 /// - If `keys` is non-empty and zero restorable keys remain, returns an explicit error
@@ -297,12 +296,8 @@ fn partition_snapshot_restore_keys(
     let mut skipped = Vec::new();
     for key in keys {
         match crate::probe::classify_rollback_key(key) {
-            crate::probe::RollbackKeyKind::AlwaysNonJournalable => {
-                if !skipped.contains(key) {
-                    skipped.push(key.clone());
-                }
-            }
-            crate::probe::RollbackKeyKind::ConditionalIrreversible => {
+            crate::probe::RollbackKeyKind::AlwaysNonJournalable
+            | crate::probe::RollbackKeyKind::ConditionalIrreversible => {
                 let captured_in_snapshot = snapshot.options.contains(key)
                     && (snapshot.version != 3 || snapshot.key_has_captured_entries(key));
                 if captured_in_snapshot {
@@ -331,47 +326,21 @@ fn partition_snapshot_restore_keys(
     Ok((restorable, skipped))
 }
 
-/// Partitions a selective `revert` `keys` slice before scanning snapshots into
-/// `(remaining_keys, skipped_irreversible_keys)`.
+/// Deduplicates a selective `revert` `keys` slice in deterministic first-seen order before
+/// scanning snapshots.
 ///
-/// - When `keys` is empty, returns `(Vec::new(), Vec::new())` to preserve full-journal
-///   restore semantics.
-/// - Always-non-journalable keys move to `skipped_irreversible_keys` up front.
-/// - Conditional `reversible: false` keys (`debloat`, `provisioned_app`) and reversible/
-///   unknown keys stay in `remaining_keys` for snapshot scanning.
-/// - If `keys` is non-empty and `remaining_keys` is empty, returns an explicit error
-///   instead of falling through to `&[]` full rollback.
-fn partition_revert_keys(keys: &[String]) -> Result<(Vec<String>, Vec<String>)> {
-    if keys.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-
-    let mut remaining = Vec::new();
-    let mut skipped = Vec::new();
+/// Non-journalable keys (`AlwaysNonJournalable` and `ConditionalIrreversible`) remain in the
+/// scan set so any snapshot that captured a rollback baseline for them (e.g., AppX entries or
+/// partial-rollback baselines) is still restored; any non-journalable keys not found in any
+/// snapshot are moved to `skipped_irreversible_keys` after scanning.
+fn dedup_revert_keys(keys: &[String]) -> Vec<String> {
+    let mut remaining = Vec::with_capacity(keys.len());
     for key in keys {
-        match crate::probe::classify_rollback_key(key) {
-            crate::probe::RollbackKeyKind::AlwaysNonJournalable => {
-                if !skipped.contains(key) {
-                    skipped.push(key.clone());
-                }
-            }
-            crate::probe::RollbackKeyKind::ConditionalIrreversible
-            | crate::probe::RollbackKeyKind::Journaled => {
-                if !remaining.contains(key) {
-                    remaining.push(key.clone());
-                }
-            }
+        if !remaining.contains(key) {
+            remaining.push(key.clone());
         }
     }
-
-    if remaining.is_empty() {
-        return Err(TweakError::Journal(format!(
-            "No restorable keys selected; skipped non-journalable key(s): {}",
-            skipped.join(", ")
-        )));
-    }
-
-    Ok((remaining, skipped))
+    remaining
 }
 
 struct RestoreFlagGuard<'a>(&'a AtomicBool);
@@ -3843,7 +3812,8 @@ impl Journal {
             None
         };
 
-        let (mut remaining, mut skipped_irreversible_keys) = partition_revert_keys(keys)?;
+        let mut remaining = dedup_revert_keys(keys);
+        let mut skipped_irreversible_keys: Vec<String> = Vec::new();
         let mut restored_keys: Vec<String> = Vec::new();
         let mut restored_count = 0;
 
@@ -4023,7 +3993,7 @@ impl Journal {
             let mut unfound_reversible = Vec::new();
             for key in remaining {
                 if crate::probe::classify_rollback_key(&key)
-                    == crate::probe::RollbackKeyKind::ConditionalIrreversible
+                    != crate::probe::RollbackKeyKind::Journaled
                 {
                     if !skipped_irreversible_keys.contains(&key) {
                         skipped_irreversible_keys.push(key);
@@ -6708,5 +6678,51 @@ mod power_rollback_tests {
                 "Expected {label} error message, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn test_partition_snapshot_restore_keys_retains_always_non_journalable_with_captured_baseline()
+    {
+        let mut snap = Snapshot {
+            version: 3,
+            status: "CompletedWithErrors".to_string(),
+            options: vec!["cleanup".to_string()],
+            ..Default::default()
+        };
+        snap.file_moves.insert(
+            "move1".to_string(),
+            crate::models::FileMoveSnapshotEntry {
+                source: r"C:\Users\Demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\irrev_partial.lnk".to_string(),
+                destination: r"C:\Users\Demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\irrev_partial.lnk.disabled".to_string(),
+                owners: vec!["cleanup".to_string()],
+            },
+        );
+
+        let keys = vec!["cleanup".to_string()];
+        let (restorable, skipped) = partition_snapshot_restore_keys(&snap, &keys)
+            .expect("captured baseline for cleanup must be restorable, not skipped");
+        assert_eq!(restorable, vec!["cleanup".to_string()]);
+        assert!(skipped.is_empty());
+
+        // When cleanup has NO captured baseline in the snapshot, it must be skipped.
+        let mut snap_without_cleanup = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["startup".to_string()],
+            ..Default::default()
+        };
+        snap_without_cleanup.file_moves.insert(
+            "move1".to_string(),
+            crate::models::FileMoveSnapshotEntry {
+                source: r"C:\Users\Demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\demo.lnk".to_string(),
+                destination: r"C:\Users\Demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\demo.lnk.disabled".to_string(),
+                owners: vec!["startup".to_string()],
+            },
+        );
+        let mixed = vec!["startup".to_string(), "cleanup".to_string()];
+        let (restorable, skipped) =
+            partition_snapshot_restore_keys(&snap_without_cleanup, &mixed).unwrap();
+        assert_eq!(restorable, vec!["startup".to_string()]);
+        assert_eq!(skipped, vec!["cleanup".to_string()]);
     }
 }
