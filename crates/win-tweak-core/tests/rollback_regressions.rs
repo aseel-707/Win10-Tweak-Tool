@@ -1320,3 +1320,297 @@ fn storage_latency_mid_tweak_fsutil_failure_rolls_back_and_unblocks_older_restor
     assert_eq!(j.revert_with_startup_dir(&[], t.path()).unwrap(), 1);
     assert!(t.path().join("demo.lnk").exists());
 }
+
+#[test]
+fn restore_snapshot_with_report_skips_max_action_only_and_zero_baseline_debloat() {
+    let (t, j, p) = fixture();
+    fs::write(t.path().join("demo.lnk.disabled"), b"sample").unwrap();
+
+    // Mixed selection containing a recorded reversible key plus Max preset action-only
+    // keys (with duplicates) and zero-baseline debloat.
+    let keys: Vec<String> = [
+        "startup",
+        "cleanup",
+        "extcleanup",
+        "shadercache",
+        "ramopt",
+        "cleanup",
+        "debloat",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let outcome = j
+        .restore_snapshot_with_startup_dir_report(&p, &keys, t.path())
+        .unwrap();
+    assert_eq!(outcome.restored_keys, vec!["startup".to_string()]);
+    assert_eq!(outcome.restored_count, 1);
+    assert_eq!(
+        outcome.skipped_irreversible_keys,
+        vec![
+            "cleanup".to_string(),
+            "extcleanup".to_string(),
+            "shadercache".to_string(),
+            "ramopt".to_string(),
+            "debloat".to_string(),
+        ]
+    );
+    assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"sample");
+
+    let snap = Journal::read_json_snapshot(&p).unwrap();
+    assert_eq!(snap.status, "Restored");
+    assert_eq!(snap.restored_keys, vec!["startup".to_string()]);
+}
+
+#[test]
+fn revert_with_report_skips_max_action_only_and_zero_baseline_debloat() {
+    let (t, j, p) = fixture();
+    fs::write(t.path().join("demo.lnk.disabled"), b"sample").unwrap();
+
+    let keys: Vec<String> = [
+        "startup",
+        "cleanup",
+        "extcleanup",
+        "shadercache",
+        "ramopt",
+        "debloat",
+        "ramopt",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let outcome = j.revert_with_startup_dir_report(&keys, t.path()).unwrap();
+    assert_eq!(outcome.restored_keys, vec!["startup".to_string()]);
+    assert_eq!(outcome.restored_count, 1);
+    assert_eq!(
+        outcome.skipped_irreversible_keys,
+        vec![
+            "cleanup".to_string(),
+            "extcleanup".to_string(),
+            "shadercache".to_string(),
+            "ramopt".to_string(),
+            "debloat".to_string(),
+        ]
+    );
+    assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"sample");
+
+    let snap = Journal::read_json_snapshot(&p).unwrap();
+    assert_eq!(snap.status, "Restored");
+}
+
+#[test]
+fn action_only_selection_errors_without_falling_through_to_full_restore() {
+    let (t, j, p) = fixture();
+    fs::write(t.path().join("demo.lnk.disabled"), b"untouched").unwrap();
+
+    let action_only = vec!["cleanup".to_string(), "ramopt".to_string()];
+
+    let snap_err = j
+        .restore_snapshot_with_startup_dir_report(&p, &action_only, t.path())
+        .unwrap_err();
+    assert!(
+        snap_err.to_string().contains("No restorable keys selected"),
+        "unexpected restore_snapshot error: {snap_err}"
+    );
+    assert!(
+        !t.path().join("demo.lnk").exists(),
+        "action-only restore_snapshot must never trigger full restore"
+    );
+
+    let revert_err = j
+        .revert_with_startup_dir_report(&action_only, t.path())
+        .unwrap_err();
+    assert!(
+        revert_err
+            .to_string()
+            .contains("No restorable keys selected"),
+        "unexpected revert error: {revert_err}"
+    );
+    assert!(
+        !t.path().join("demo.lnk").exists(),
+        "action-only revert must never trigger full restore"
+    );
+
+    // Selecting only zero-baseline debloat must also fail instead of full restore.
+    let debloat_only = vec!["debloat".to_string()];
+    assert!(j
+        .restore_snapshot_with_startup_dir_report(&p, &debloat_only, t.path())
+        .is_err());
+    assert!(j
+        .revert_with_startup_dir_report(&debloat_only, t.path())
+        .is_err());
+    assert!(!t.path().join("demo.lnk").exists());
+
+    // Empty slice (&[]) full-snapshot restore semantics remain intact.
+    let full_outcome = j
+        .restore_snapshot_with_startup_dir_report(&p, &[], t.path())
+        .unwrap();
+    assert_eq!(full_outcome.restored_keys, vec!["startup".to_string()]);
+    assert_eq!(full_outcome.restored_count, 1);
+    assert!(full_outcome.skipped_irreversible_keys.is_empty());
+    assert_eq!(fs::read(t.path().join("demo.lnk")).unwrap(), b"untouched");
+}
+
+#[test]
+fn debloat_with_captured_appx_baseline_is_restored_not_skipped() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+
+    let res = invoke_tweak_batch_with_applier(
+        &["startup".into(), "debloat".into(), "cleanup".into()],
+        false,
+        &j,
+        |def, j| {
+            if def.key == "startup" {
+                j.record_file_move(
+                    t.path().join("demo.lnk").to_str().unwrap(),
+                    t.path().join("demo.lnk.disabled").to_str().unwrap(),
+                )?;
+            } else if def.key == "debloat" {
+                j.save_appx_original_state(
+                    "Microsoft.BingNews_4.0.0.0_x64__8wekyb3d8bbwe",
+                    "Microsoft.BingNews_8wekyb3d8bbwe",
+                    false,
+                    None,
+                )?;
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(res.success);
+
+    let snap_path = res.snapshot_path.as_ref().unwrap();
+    let snap = Journal::read_json_snapshot(snap_path).unwrap();
+    assert_eq!(
+        snap.options,
+        vec!["startup".to_string(), "debloat".to_string()]
+    );
+
+    let keys: Vec<String> = ["startup", "debloat", "cleanup", "extcleanup", "ramopt"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+    // Validation must accept mixed keys while keeping debloat in restorable keys.
+    Journal::validate_snapshot_for_restore_with_startup_dir(&snap, &keys, Some(t.path())).unwrap();
+
+    // Use dry-run mode to verify both snapshot and revert outcomes without invoking PowerShell.
+    j.set_dry_run(true);
+
+    let snap_outcome = j
+        .restore_snapshot_with_startup_dir_report(snap_path, &keys, t.path())
+        .unwrap();
+    assert_eq!(
+        snap_outcome.restored_keys,
+        vec!["startup".to_string(), "debloat".to_string()]
+    );
+    assert_eq!(snap_outcome.restored_count, 2);
+    assert_eq!(
+        snap_outcome.skipped_irreversible_keys,
+        vec![
+            "cleanup".to_string(),
+            "extcleanup".to_string(),
+            "ramopt".to_string(),
+        ]
+    );
+
+    let revert_outcome = j.revert_with_startup_dir_report(&keys, t.path()).unwrap();
+    assert_eq!(
+        revert_outcome.restored_keys,
+        vec!["startup".to_string(), "debloat".to_string()]
+    );
+    assert_eq!(revert_outcome.restored_count, 2);
+    assert_eq!(
+        revert_outcome.skipped_irreversible_keys,
+        vec![
+            "cleanup".to_string(),
+            "extcleanup".to_string(),
+            "ramopt".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn unknown_or_unapplied_reversible_keys_still_fail_when_mixed_with_action_only() {
+    let (t, j, p) = fixture();
+    fs::write(t.path().join("demo.lnk.disabled"), b"sample").unwrap();
+
+    let with_unknown = vec![
+        "startup".to_string(),
+        "cleanup".to_string(),
+        "unknown_key".to_string(),
+    ];
+    let with_unapplied = vec![
+        "startup".to_string(),
+        "cleanup".to_string(),
+        "telemetry".to_string(),
+    ];
+
+    assert!(j
+        .restore_snapshot_with_startup_dir_report(&p, &with_unknown, t.path())
+        .is_err());
+    assert!(j
+        .restore_snapshot_with_startup_dir_report(&p, &with_unapplied, t.path())
+        .is_err());
+    assert!(!t.path().join("demo.lnk").exists());
+
+    let revert_err = j
+        .revert_with_startup_dir_report(&with_unknown, t.path())
+        .unwrap_err();
+    assert!(
+        revert_err.to_string().contains("unknown_key"),
+        "expected missing-journal error mentioning unknown_key, got: {revert_err}"
+    );
+}
+
+#[test]
+fn provisioned_app_with_pending_entry_is_not_silently_skipped() {
+    let t = tempdir().unwrap();
+    let j = Journal::new(Some(t.path().join("journal"))).unwrap();
+
+    let res = invoke_tweak_batch_with_applier(
+        &["startup".into(), "provisioned_app".into()],
+        false,
+        &j,
+        |def, j| {
+            if def.key == "startup" {
+                j.record_file_move(
+                    t.path().join("demo.lnk").to_str().unwrap(),
+                    t.path().join("demo.lnk.disabled").to_str().unwrap(),
+                )?;
+            } else if def.key == "provisioned_app" {
+                j.save_appx_original_state(
+                    "Microsoft.BingWeather_4.0.0.0_neutral_~_8wekyb3d8bbwe",
+                    "Microsoft.BingWeather",
+                    true,
+                    None,
+                )?;
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(res.success);
+    fs::write(t.path().join("demo.lnk.disabled"), b"sample").unwrap();
+
+    let snap_path = res.snapshot_path.as_ref().unwrap();
+    let keys = vec![
+        "startup".to_string(),
+        "provisioned_app".to_string(),
+        "cleanup".to_string(),
+    ];
+
+    let snap_err = j
+        .restore_snapshot_with_startup_dir_report(snap_path, &keys, t.path())
+        .unwrap_err();
+    assert!(
+        snap_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("provisioned"),
+        "expected provisioned-package protection error, got: {snap_err}"
+    );
+}

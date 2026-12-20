@@ -1,8 +1,8 @@
 use clap::Parser;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use win_tweak_core::catalog::{catalog_slice, find_tweak};
 use win_tweak_core::is_elevated;
-use win_tweak_core::journal::Journal;
+use win_tweak_core::journal::{Journal, RestoreOutcome};
 use win_tweak_core::operations::{invoke_tweak_batch, BatchItemStatus, BatchResult};
 use win_tweak_core::plan::{get_catalog_readiness, get_tweak_plan};
 use win_tweak_core::presets::presets_map;
@@ -1618,29 +1618,26 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             };
             if let Some(snapshot_arg) = &snapshot {
                 let resolved_path = resolve_snapshot_path(&journal, snapshot_arg);
-                return match journal.restore_snapshot(&resolved_path, &selected_keys) {
-                    Ok(()) => {
-                        let msg = if selected_keys.is_empty() {
-                            format!("Restored full snapshot: {}", resolved_path.display())
-                        } else {
-                            format!(
-                                "Restored {} selected option(s) from snapshot: {}",
-                                selected_keys.len(),
-                                resolved_path.display()
-                            )
-                        };
+                return match journal.restore_snapshot_with_report(&resolved_path, &selected_keys) {
+                    Ok(outcome) => {
                         if args.json {
                             println!(
                                 "{}",
-                                serde_json::json!({
-                                    "Success": true,
-                                    "Snapshot": resolved_path.display().to_string(),
-                                    "SelectedKeys": selected_keys,
-                                    "Message": msg
-                                })
+                                format_restore_outcome_json(
+                                    Some(&resolved_path),
+                                    &selected_keys,
+                                    &outcome
+                                )
                             );
                         } else {
-                            println!("{}", msg);
+                            print!(
+                                "{}",
+                                format_restore_outcome_text(
+                                    Some(&resolved_path),
+                                    &selected_keys,
+                                    &outcome
+                                )
+                            );
                         }
                         0
                     }
@@ -1662,20 +1659,18 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                 };
             }
 
-            match journal.revert(&selected_keys) {
-                Ok(count) => {
+            match journal.revert_with_report(&selected_keys) {
+                Ok(outcome) => {
                     if args.json {
                         println!(
                             "{}",
-                            serde_json::json!({
-                                "Success": true,
-                                "RestoredCount": count,
-                                "SelectedKeys": selected_keys,
-                                "Message": format!("Restored {} recorded option(s).", count)
-                            })
+                            format_restore_outcome_json(None, &selected_keys, &outcome)
                         );
                     } else {
-                        println!("Restored {} recorded option(s) from journal.", count);
+                        print!(
+                            "{}",
+                            format_restore_outcome_text(None, &selected_keys, &outcome)
+                        );
                     }
                     0
                 }
@@ -1935,6 +1930,82 @@ pub fn format_batch_result_text(res: &BatchResult) -> String {
 
     if let Some(snap) = &res.snapshot_path {
         let _ = writeln!(out, "\nTransaction snapshot saved: {}", snap.display());
+    }
+
+    out
+}
+
+pub fn format_restore_outcome_json(
+    snapshot: Option<&Path>,
+    selected_keys: &[String],
+    outcome: &RestoreOutcome,
+) -> serde_json::Value {
+    match snapshot {
+        Some(resolved_path) => {
+            let msg = if selected_keys.is_empty() {
+                format!("Restored full snapshot: {}", resolved_path.display())
+            } else {
+                format!(
+                    "Restored {} selected option(s) from snapshot: {}",
+                    outcome.restored_count,
+                    resolved_path.display()
+                )
+            };
+            serde_json::json!({
+                "Success": true,
+                "Snapshot": resolved_path.display().to_string(),
+                "RestoredCount": outcome.restored_count,
+                "SelectedKeys": selected_keys,
+                "SkippedKeys": outcome.skipped_irreversible_keys,
+                "Message": msg
+            })
+        }
+        None => serde_json::json!({
+            "Success": true,
+            "RestoredCount": outcome.restored_count,
+            "SelectedKeys": selected_keys,
+            "SkippedKeys": outcome.skipped_irreversible_keys,
+            "Message": format!("Restored {} recorded option(s).", outcome.restored_count)
+        }),
+    }
+}
+
+pub fn format_restore_outcome_text(
+    snapshot: Option<&Path>,
+    selected_keys: &[String],
+    outcome: &RestoreOutcome,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    match snapshot {
+        Some(resolved_path) => {
+            if selected_keys.is_empty() {
+                let _ = writeln!(out, "Restored full snapshot: {}", resolved_path.display());
+            } else {
+                let _ = writeln!(
+                    out,
+                    "Restored {} selected option(s) from snapshot: {}",
+                    outcome.restored_count,
+                    resolved_path.display()
+                );
+            }
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "Restored {} recorded option(s) from journal.",
+                outcome.restored_count
+            );
+        }
+    }
+
+    if !outcome.skipped_irreversible_keys.is_empty() {
+        let _ = writeln!(
+            out,
+            "Skipped irreversible/action-only key(s): {}",
+            outcome.skipped_irreversible_keys.join(", ")
+        );
     }
 
     out

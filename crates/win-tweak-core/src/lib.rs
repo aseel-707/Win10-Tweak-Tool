@@ -53,7 +53,7 @@ pub use hardware::{
     HardwareDiagnostics, HardwareProfile, LatencyRating, PresetRecommendation, SystemCapabilities,
     SystemTelemetrySampler, SystemTelemetrySnapshot,
 };
-pub use journal::Journal;
+pub use journal::{Journal, RestoreOutcome};
 pub use maintenance::{
     export_html_benchmark_report, export_system_report, install_directx_runtimes,
     install_selected_winget_apps, install_visual_cpp_all_in_one, repair_audio_and_network,
@@ -67,7 +67,9 @@ pub use presets::{
     ImportedProfileInfo,
 };
 pub use probe::{
-    is_action_only_tweak, probe_all_tweaks, probe_all_tweaks_with_bcd, probe_tweak, probe_tweaks,
+    classify_rollback_key, is_action_only_tweak, is_always_non_journalable_tweak,
+    is_conditional_irreversible_tweak, probe_all_tweaks, probe_all_tweaks_with_bcd, probe_tweak,
+    probe_tweaks, RollbackKeyKind,
 };
 pub use restore_point::{create_system_restore_point, RestorePointResult};
 pub use startup::{get_startup_programs, set_startup_program_state, StartupProgram};

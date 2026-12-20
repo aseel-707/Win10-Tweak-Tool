@@ -885,3 +885,95 @@ fn test_format_batch_result_text_includes_applied_partial_skip_warning() {
     assert!(output.contains("(cleanup): Applied with warning: cleanup: skipped 2 locked file(s)"));
     assert!(output.contains("Warnings:"));
 }
+
+#[test]
+fn test_format_restore_outcome_json_and_text_with_skipped_keys() {
+    use std::path::Path;
+    use win_tweak_core::RestoreOutcome;
+
+    let selected_keys: Vec<String> = [
+        "safe",
+        "telemetry",
+        "cleanup",
+        "extcleanup",
+        "shadercache",
+        "ramopt",
+        "debloat",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let outcome = RestoreOutcome {
+        restored_keys: vec!["safe".to_string(), "telemetry".to_string()],
+        restored_count: 2,
+        skipped_irreversible_keys: vec![
+            "cleanup".to_string(),
+            "extcleanup".to_string(),
+            "shadercache".to_string(),
+            "ramopt".to_string(),
+            "debloat".to_string(),
+        ],
+    };
+
+    // 1. Default journal mode (no --snapshot)
+    let json = win_tweak_cli::format_restore_outcome_json(None, &selected_keys, &outcome);
+    assert_eq!(json["Success"], true);
+    assert_eq!(json["RestoredCount"], 2);
+    assert_eq!(json["SelectedKeys"], serde_json::json!(selected_keys));
+    assert_eq!(
+        json["SkippedKeys"],
+        serde_json::json!(["cleanup", "extcleanup", "shadercache", "ramopt", "debloat"])
+    );
+    assert_eq!(json["Message"], "Restored 2 recorded option(s).");
+    assert!(json.get("Snapshot").is_none());
+
+    let text = win_tweak_cli::format_restore_outcome_text(None, &selected_keys, &outcome);
+    assert!(text.contains("Restored 2 recorded option(s) from journal."));
+    assert!(text.contains(
+        "Skipped irreversible/action-only key(s): cleanup, extcleanup, shadercache, ramopt, debloat"
+    ));
+
+    // 2. Explicit --snapshot mode
+    let snap_path = Path::new(r"C:\ProgramData\Win10TweakTool\Snapshots\snapshot_test.json");
+    let snap_json =
+        win_tweak_cli::format_restore_outcome_json(Some(snap_path), &selected_keys, &outcome);
+    assert_eq!(snap_json["Success"], true);
+    assert_eq!(snap_json["Snapshot"], snap_path.display().to_string());
+    assert_eq!(snap_json["RestoredCount"], 2);
+    assert_eq!(snap_json["SelectedKeys"], serde_json::json!(selected_keys));
+    assert_eq!(
+        snap_json["SkippedKeys"],
+        serde_json::json!(["cleanup", "extcleanup", "shadercache", "ramopt", "debloat"])
+    );
+    assert!(snap_json["Message"]
+        .as_str()
+        .unwrap()
+        .contains("Restored 2 selected option(s) from snapshot:"));
+
+    let snap_text =
+        win_tweak_cli::format_restore_outcome_text(Some(snap_path), &selected_keys, &outcome);
+    assert!(snap_text.contains("Restored 2 selected option(s) from snapshot:"));
+    assert!(snap_text.contains(
+        "Skipped irreversible/action-only key(s): cleanup, extcleanup, shadercache, ramopt, debloat"
+    ));
+
+    // 3. Full restore (no skipped keys) omits the skipped line in plain text
+    let full_outcome = RestoreOutcome {
+        restored_keys: vec!["safe".to_string()],
+        restored_count: 1,
+        skipped_irreversible_keys: Vec::new(),
+    };
+    let full_json = win_tweak_cli::format_restore_outcome_json(Some(snap_path), &[], &full_outcome);
+    assert_eq!(full_json["Success"], true);
+    assert_eq!(full_json["RestoredCount"], 1);
+    assert_eq!(full_json["SelectedKeys"], serde_json::json!([]));
+    assert_eq!(full_json["SkippedKeys"], serde_json::json!([]));
+    assert!(full_json["Message"]
+        .as_str()
+        .unwrap()
+        .contains("Restored full snapshot:"));
+
+    let full_text = win_tweak_cli::format_restore_outcome_text(Some(snap_path), &[], &full_outcome);
+    assert!(full_text.contains("Restored full snapshot:"));
+    assert!(!full_text.contains("Skipped irreversible/action-only"));
+}

@@ -40,9 +40,23 @@ const SERVICES_STANDARD: &[&str] = &[
 
 const SERVICES_AGGRESSIVE: &[&str] = &["SysMain", "WSearch", "WerSvc", "PcaSvc"];
 
-/// Returns `true` if `key` is a one-shot action, package-removal, GUI daemon, or retired
-/// tweak that does not have a persistent toggleable Windows configuration state.
-pub fn is_action_only_tweak(key: &str) -> bool {
+/// Journalability classification for a tweak key during selective rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackKeyKind {
+    /// Standard reversible tweak (or unknown key) that must be present in a snapshot
+    /// when explicitly requested for rollback.
+    Journaled,
+    /// Action-only, runtime/GUI-only, or retired tweak that never captures rollback
+    /// baselines and is always skipped as non-restorable during selective rollback.
+    AlwaysNonJournalable,
+    /// Irreversible (`reversible: false`) tweak (`debloat`, `provisioned_app`) that may
+    /// conditionally capture AppX baseline entries in a snapshot.
+    ConditionalIrreversible,
+}
+
+/// Returns `true` if `key` is an always-non-journalable action-only, runtime/GUI-only,
+/// or retired tweak that never captures rollback baselines in a snapshot.
+pub fn is_always_non_journalable_tweak(key: &str) -> bool {
     matches!(
         key,
         "cleanup"
@@ -51,13 +65,36 @@ pub fn is_action_only_tweak(key: &str) -> bool {
             | "shadercache"
             | "winsxs"
             | "ramopt"
-            | "debloat"
-            | "provisioned_app"
             | "autoBooster"
             | "autoRamClean"
             | "msimode"
             | "large_system_cache"
     )
+}
+
+/// Returns `true` if `key` is a conditional `reversible: false` tweak that may capture
+/// AppX baseline entries in a snapshot (`debloat`, `provisioned_app`).
+pub fn is_conditional_irreversible_tweak(key: &str) -> bool {
+    matches!(key, "debloat" | "provisioned_app")
+}
+
+/// Classifies how `key` participates in journal snapshot capture and rollback.
+pub fn classify_rollback_key(key: &str) -> RollbackKeyKind {
+    if is_always_non_journalable_tweak(key) {
+        RollbackKeyKind::AlwaysNonJournalable
+    } else if is_conditional_irreversible_tweak(key)
+        || find_tweak(key).is_some_and(|def| !def.reversible)
+    {
+        RollbackKeyKind::ConditionalIrreversible
+    } else {
+        RollbackKeyKind::Journaled
+    }
+}
+
+/// Returns `true` if `key` is a one-shot action, package-removal, GUI daemon, or retired
+/// tweak that does not have a persistent toggleable Windows configuration state.
+pub fn is_action_only_tweak(key: &str) -> bool {
+    is_always_non_journalable_tweak(key) || is_conditional_irreversible_tweak(key)
 }
 
 pub(crate) fn is_pure_registry_tweak(key: &str) -> bool {
@@ -1267,5 +1304,66 @@ mod tests {
             probe_bcd_timerres(&mut cache).status,
             TweakLiveStatus::Active
         );
+    }
+
+    #[test]
+    fn test_classify_rollback_key_distinguishes_always_and_conditional_non_journalable() {
+        let always_keys = [
+            "cleanup",
+            "extcleanup",
+            "rebuildicons",
+            "shadercache",
+            "winsxs",
+            "ramopt",
+            "autoBooster",
+            "autoRamClean",
+            "msimode",
+            "large_system_cache",
+        ];
+        for key in always_keys {
+            assert!(is_always_non_journalable_tweak(key), "{key}");
+            assert!(!is_conditional_irreversible_tweak(key), "{key}");
+            assert!(is_action_only_tweak(key), "{key}");
+            assert_eq!(
+                classify_rollback_key(key),
+                RollbackKeyKind::AlwaysNonJournalable,
+                "{key}"
+            );
+        }
+
+        for key in ["debloat", "provisioned_app"] {
+            assert!(!is_always_non_journalable_tweak(key), "{key}");
+            assert!(is_conditional_irreversible_tweak(key), "{key}");
+            assert!(is_action_only_tweak(key), "{key}");
+            assert_eq!(
+                classify_rollback_key(key),
+                RollbackKeyKind::ConditionalIrreversible,
+                "{key}"
+            );
+        }
+
+        for key in ["safe", "telemetry", "startup", "dns_cf", "unknown_key"] {
+            assert!(!is_always_non_journalable_tweak(key), "{key}");
+            assert!(!is_conditional_irreversible_tweak(key), "{key}");
+            assert!(!is_action_only_tweak(key), "{key}");
+            assert_eq!(
+                classify_rollback_key(key),
+                RollbackKeyKind::Journaled,
+                "{key}"
+            );
+        }
+
+        // Every catalog tweak marked `reversible: false` must be classified as non-journalable
+        // (either AlwaysNonJournalable or ConditionalIrreversible).
+        for def in catalog_slice() {
+            if !def.reversible {
+                assert_ne!(
+                    classify_rollback_key(def.key),
+                    RollbackKeyKind::Journaled,
+                    "irreversible catalog key '{}' must not be classified as Journaled",
+                    def.key
+                );
+            }
+        }
     }
 }
