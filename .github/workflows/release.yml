@@ -223,6 +223,15 @@ jobs:
             Write-Host "  verified  $fileName  $actualHash"
           }
 
+      - name: Package portable Windows release
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $stageDir = Join-Path 'dist' $env:TARGET
+          $zip = & .\scripts\package-portable.ps1 -BinaryPath (Join-Path $stageDir "win-tweak-tool-$env:TARGET.exe") -OutputDir $stageDir -Target $env:TARGET
+          Get-Content -LiteralPath "$zip.sha256" | Add-Content -LiteralPath (Join-Path $stageDir 'SHA256SUMS.txt') -Encoding ascii
+
       - name: Upload staged release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -251,7 +260,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          find release-artifacts -type f -name '*.exe' -exec cp -v {} release-assets/ \;
+          find release-artifacts -type f \( -name '*.exe' -o -name '*.zip' \) -exec cp -v {} release-assets/ \;
           find release-artifacts -type f -name 'SHA256SUMS.txt' -exec cat {} + | sort -k2,2 > release-assets/SHA256SUMS.txt
           (
             cd release-assets
@@ -261,7 +270,9 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: 'release-assets/*.exe'
+          subject-path: |
+            release-assets/*.exe
+            release-assets/*.zip
 
       - name: Create or update GitHub Release
         shell: bash
@@ -277,7 +288,7 @@ jobs:
           fi
 
           shopt -s nullglob
-          assets=(release-assets/*.exe release-assets/SHA256SUMS.txt)
+          assets=(release-assets/*.exe release-assets/*.zip release-assets/SHA256SUMS.txt)
           if [[ ${#assets[@]} -eq 0 ]]; then
             echo "No release assets found to publish." >&2
             exit 1
