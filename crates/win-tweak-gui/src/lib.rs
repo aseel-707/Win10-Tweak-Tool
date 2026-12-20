@@ -50,7 +50,7 @@ use win_tweak_core::maintenance::{
     CURATED_WINGET_SOURCE,
 };
 use win_tweak_core::measure_system_responsiveness;
-use win_tweak_core::models::ProfileDiffReport;
+use win_tweak_core::models::{ProfileDiffReport, Snapshot};
 use win_tweak_core::network::benchmark_dns_providers;
 use win_tweak_core::network::DnsBenchmarkResult;
 use win_tweak_core::operations::{invoke_tweak_batch, BatchItemStatus, BatchResult};
@@ -2265,7 +2265,6 @@ impl TweakToolApp {
                                 ),
                                 false,
                             );
-                            self.start_live_state_probe(ctx, false);
                         }
                         Err(e) => {
                             self.set_status(
@@ -2275,6 +2274,7 @@ impl TweakToolApp {
                             );
                         }
                     }
+                    self.start_live_state_probe(ctx, false);
                 }
                 WorkerMessage::DpcMeasured(report) => {
                     self.is_busy = false;
@@ -2689,6 +2689,21 @@ impl TweakToolApp {
                                         }
                                     }
                                 }
+                                if !self.last_apply_blocks.is_empty() {
+                                    let pending_anywhere: HashSet<&str> = list
+                                        .iter()
+                                        .flat_map(|snap| {
+                                            snap.pending_keys.iter().map(String::as_str)
+                                        })
+                                        .collect();
+                                    for snap in &list {
+                                        for key in &snap.restored_keys {
+                                            if !pending_anywhere.contains(key.as_str()) {
+                                                self.last_apply_blocks.remove(key);
+                                            }
+                                        }
+                                    }
+                                }
                                 self.snapshots = Some(list);
                                 if announce {
                                     self.set_status(
@@ -2781,8 +2796,6 @@ impl TweakToolApp {
                                     false,
                                 );
                             }
-                            self.invalidate_and_refresh_snapshots(ctx);
-                            self.start_live_state_probe(ctx, false);
                         }
                         Err(e) => {
                             self.set_status(
@@ -2792,6 +2805,8 @@ impl TweakToolApp {
                             );
                         }
                     }
+                    self.invalidate_and_refresh_snapshots(ctx);
+                    self.start_live_state_probe(ctx, false);
                 }
                 WorkerMessage::WorkerPanicked {
                     kind,
@@ -4016,10 +4031,70 @@ impl TweakToolApp {
         self.apply_keys(ctx, remaining);
     }
 
+    fn find_loaded_snapshot(&self, snapshot_path: &std::path::Path) -> Option<&SnapshotSummary> {
+        let snaps = self.snapshots.as_deref()?;
+        if let Some(exact) = snaps.iter().find(|s| s.path == snapshot_path) {
+            return Some(exact);
+        }
+        let target_name = snapshot_path.file_name().and_then(|n| n.to_str())?;
+        snaps
+            .iter()
+            .find(|s| s.filename.eq_ignore_ascii_case(target_name))
+    }
+
+    fn pending_batch_rollback_keys(&self, batch: &BatchResult) -> Vec<String> {
+        let keys = batch.rollback_applied_keys();
+        let Some(snapshot_path) = batch.snapshot_path.as_deref() else {
+            return Vec::new();
+        };
+        let Some(snap) = self.find_loaded_snapshot(snapshot_path) else {
+            return keys;
+        };
+        if snap.is_corrupt() || snap.status == "Restored" {
+            return Vec::new();
+        }
+        keys.into_iter()
+            .filter(|k| snap.pending_keys.contains(k))
+            .collect()
+    }
+
+    fn filter_pending_snapshot_keys(snapshot: &Snapshot, requested_keys: &[String]) -> Vec<String> {
+        if snapshot.status == "Restored" {
+            return Vec::new();
+        }
+        requested_keys
+            .iter()
+            .filter(|key| {
+                snapshot.options.contains(key)
+                    && !snapshot.restored_keys.contains(key)
+                    && (snapshot.version != 3 || snapshot.key_has_captured_entries(key))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn restore_pending_batch_keys_from_snapshot(
+        journal: &Journal,
+        snapshot_path: &std::path::Path,
+        requested_keys: &[String],
+    ) -> Result<usize, String> {
+        let snapshot = Journal::read_json_snapshot(snapshot_path).map_err(|e| e.to_string())?;
+        let pending_keys = Self::filter_pending_snapshot_keys(&snapshot, requested_keys);
+        if pending_keys.is_empty() {
+            return Ok(0);
+        }
+        let count = pending_keys.len();
+        journal
+            .restore_snapshot(snapshot_path, &pending_keys)
+            .map(|()| count)
+            .map_err(|e| e.to_string())
+    }
+
     fn rollback_applied_batch(&mut self, ctx: &egui::Context) {
         if !self.last_batch_result_is_worker_produced
             || self.is_busy
             || self.daemon_stopping
+            || self.snapshots_loading
             || !self.is_admin
         {
             return;
@@ -4030,7 +4105,7 @@ impl TweakToolApp {
         let Some(snapshot) = batch.snapshot_path.clone() else {
             return;
         };
-        let rollback_keys = batch.rollback_applied_keys();
+        let rollback_keys = self.pending_batch_rollback_keys(batch);
         if rollback_keys.is_empty() {
             return;
         }
@@ -4062,10 +4137,11 @@ impl TweakToolApp {
                     s.active_games.clear();
                     s.timer_locked = false;
                 }
-                let result = journal
-                    .restore_snapshot(&snapshot, &rollback_keys)
-                    .map(|()| count)
-                    .map_err(|e| e.to_string());
+                let result = Self::restore_pending_batch_keys_from_snapshot(
+                    &journal,
+                    &snapshot,
+                    &rollback_keys,
+                );
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::RestoreComplete { result, timer });
             },
@@ -4180,7 +4256,7 @@ impl TweakToolApp {
         snapshot_filename: String,
         keys: Vec<String>,
     ) {
-        if !self.is_admin || self.is_busy || self.daemon_stopping {
+        if !self.is_admin || self.is_busy || self.daemon_stopping || self.snapshots_loading {
             return;
         }
         self.is_busy = true;
@@ -5587,13 +5663,14 @@ impl TweakToolApp {
         let applied_count = res.applied_count();
         let failed_count = res.failed_count();
         let skipped_count = res.skipped_count();
-        let rollback_keys = res.rollback_applied_keys();
+        let rollback_keys = self.pending_batch_rollback_keys(&res);
         let remaining_keys = res.remaining_keys();
         let can_rollback = self.last_batch_result_is_worker_produced
             && res.snapshot_path.is_some()
             && !rollback_keys.is_empty()
             && !self.is_busy
             && !self.daemon_stopping
+            && !self.snapshots_loading
             && self.is_admin;
         let can_retry = self.last_batch_result_is_worker_produced
             && !remaining_keys.is_empty()
@@ -9250,9 +9327,11 @@ impl TweakToolApp {
                     // Footer Actions
                     let checked_count =
                         snap.pending_keys.iter().filter(|k| checked_keys.contains(*k)).count();
-                    let can_restore_selected =
-                        can_mutate && snap.supports_selective_restore() && checked_count > 0;
-                    let can_restore_full = can_mutate && snap.can_restore_full();
+                    let can_restore_snapshot = can_mutate && !snapshots_loading;
+                    let can_restore_selected = can_restore_snapshot
+                        && snap.supports_selective_restore()
+                        && checked_count > 0;
+                    let can_restore_full = can_restore_snapshot && snap.can_restore_full();
 
                     layout::horizontal_wrapped_dir(ui, rtl, |ui| {
                         let restore_sel_text = tr_text_lazy(
@@ -9307,7 +9386,7 @@ impl TweakToolApp {
                             VectorIcon::Rollback,
                             lang.is_rtl(),
                             &restore_all_text,
-                            can_mutate,
+                            can_restore_snapshot,
                             |rt| rt,
                         )
                         .clicked()
@@ -9335,7 +9414,7 @@ impl TweakToolApp {
                         VectorIcon::Rollback,
                         lang.is_rtl(),
                         &restore_all_text,
-                        can_mutate,
+                        can_mutate && !snapshots_loading,
                         |rt| rt,
                     )
                     .clicked()
@@ -17780,5 +17859,409 @@ mod tests {
         assert!(app.last_batch_result.is_none());
         assert!(!app.last_batch_result_is_worker_produced);
         assert!(!app.show_batch_results_modal);
+    }
+
+    #[test]
+    fn test_snapshot_restore_complete_err_refreshes_snapshots_probes_live_state_and_prunes_checks()
+    {
+        use std::path::PathBuf;
+
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        let ctx = egui::Context::default();
+
+        let snap_path = PathBuf::from("C:\\Snapshots\\snapshot_20261218_100000.json");
+        let initial_snap = SnapshotSummary {
+            filename: "snapshot_20261218_100000.json".to_string(),
+            path: snap_path.clone(),
+            created_at: Some("2026-12-18T10:00:00Z".to_string()),
+            version: Some(3),
+            status: "Completed".to_string(),
+            options: vec!["gamemode".to_string(), "timerres".to_string()],
+            restored_keys: Vec::new(),
+            pending_keys: vec!["gamemode".to_string(), "timerres".to_string()],
+            has_pending_ownerless: false,
+            error: None,
+        };
+        app.snapshots = Some(vec![initial_snap]);
+        app.selected_snapshot_path = Some(snap_path.clone());
+        app.snapshot_checked_keys.insert("gamemode".to_string());
+        app.snapshot_checked_keys.insert("timerres".to_string());
+        app.last_apply_blocks.insert(
+            "gamemode".to_string(),
+            (
+                WriteBlockCause::InsufficientPrivileges,
+                "blocked".to_string(),
+            ),
+        );
+        app.last_apply_blocks.insert(
+            "timerres".to_string(),
+            (
+                WriteBlockCause::InsufficientPrivileges,
+                "blocked".to_string(),
+            ),
+        );
+        app.is_busy = true;
+        // Simulate in-flight snapshot/live-state workers so we can deterministically observe
+        // the queued refresh/probe without relying on host disk snapshots.
+        app.snapshots_loading = true;
+        app.live_state_probing = true;
+        let prev_snap_gen = app.snapshots_generation;
+        let prev_live_gen = app.live_state_generation;
+
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
+            snapshot_filename: "snapshot_20261218_100000.json".to_string(),
+            requested_keys: vec!["gamemode".to_string(), "timerres".to_string()],
+            result: Err("partial restore failure on timerres".to_string()),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(Some(&ctx));
+
+        // Error banner preserved, snapshot refresh & live probe scheduled, checks kept until reload.
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app
+            .status_message
+            .contains("partial restore failure on timerres"));
+        assert!(app.snapshots_generation > prev_snap_gen);
+        assert_eq!(app.pending_snapshots_load, Some(false));
+        assert!(app.live_state_generation > prev_live_gen);
+        assert_eq!(app.pending_live_state_probe, Some(false));
+        assert!(app.snapshot_checked_keys.contains("gamemode"));
+        assert!(app.snapshot_checked_keys.contains("timerres"));
+
+        // When SnapshotsLoaded arrives with the partially restored snapshot, restored keys are
+        // pruned from snapshot_checked_keys and last_apply_blocks while failed pending keys stay.
+        app.pending_snapshots_load = None;
+        let partially_restored = SnapshotSummary {
+            filename: "snapshot_20261218_100000.json".to_string(),
+            path: snap_path,
+            created_at: Some("2026-12-18T10:00:00Z".to_string()),
+            version: Some(3),
+            status: "PartiallyRestored".to_string(),
+            options: vec!["gamemode".to_string(), "timerres".to_string()],
+            restored_keys: vec!["gamemode".to_string()],
+            pending_keys: vec!["timerres".to_string()],
+            has_pending_ownerless: false,
+            error: None,
+        };
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotsLoaded {
+            generation: app.snapshots_generation,
+            result: Ok(vec![partially_restored]),
+            announce: false,
+            clears_busy: false,
+        });
+        app.poll_worker_results(Some(&ctx));
+
+        assert!(!app.snapshots_loading);
+        assert!(app.status_is_error);
+        assert!(app
+            .status_message
+            .contains("partial restore failure on timerres"));
+        assert!(!app.snapshot_checked_keys.contains("gamemode"));
+        assert!(app.snapshot_checked_keys.contains("timerres"));
+        assert!(!app.last_apply_blocks.contains_key("gamemode"));
+        assert!(app.last_apply_blocks.contains_key("timerres"));
+    }
+
+    #[test]
+    fn test_restore_complete_err_schedules_live_state_probe_and_preserves_error_banner() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(5));
+        app.set_lang(AppLang::English);
+        let ctx = egui::Context::default();
+
+        app.is_busy = true;
+        app.snapshots_loading = true;
+        app.live_state_probing = true;
+        let prev_snap_gen = app.snapshots_generation;
+        let prev_live_gen = app.live_state_generation;
+
+        let _ = app.worker_tx.send(WorkerMessage::RestoreComplete {
+            result: Err("partial batch rollback failure".to_string()),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(Some(&ctx));
+
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app
+            .status_message
+            .contains("partial batch rollback failure"));
+        assert!(app.snapshots_generation > prev_snap_gen);
+        assert_eq!(app.pending_snapshots_load, Some(false));
+        assert!(app.live_state_generation > prev_live_gen);
+        assert_eq!(app.pending_live_state_probe, Some(false));
+    }
+
+    #[test]
+    fn test_snapshots_loading_gates_snapshot_and_batch_rollback_retries() {
+        use std::path::PathBuf;
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::new_without_background_workers();
+        app.set_lang(AppLang::English);
+        app.is_admin = true;
+        app.active_tab = ActiveTab::Restore;
+
+        let snap_path = PathBuf::from("C:\\Snapshots\\snapshot_20261218_110000.json");
+        app.snapshots = Some(vec![SnapshotSummary {
+            filename: "snapshot_20261218_110000.json".to_string(),
+            path: snap_path.clone(),
+            created_at: Some("2026-12-18T11:00:00Z".to_string()),
+            version: Some(3),
+            status: "PartiallyRestored".to_string(),
+            options: vec!["gamemode".to_string(), "timerres".to_string()],
+            restored_keys: vec!["gamemode".to_string()],
+            pending_keys: vec!["timerres".to_string()],
+            has_pending_ownerless: false,
+            error: None,
+        }]);
+        app.selected_snapshot_path = Some(snap_path.clone());
+        app.snapshot_checked_keys.insert("timerres".to_string());
+        app.last_batch_result = Some(BatchResult {
+            partial_rollback_key: None,
+            verified_count: 2,
+            blocked_count: 0,
+            success: false,
+            results: vec![
+                BatchResultItem {
+                    key: "gamemode".to_string(),
+                    status: BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                    verified: true,
+                    block_cause: None,
+                },
+                BatchResultItem {
+                    key: "timerres".to_string(),
+                    status: BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                    verified: true,
+                    block_cause: None,
+                },
+            ],
+            snapshot_path: Some(snap_path.clone()),
+            message: "Partial".to_string(),
+            title: "Batch".to_string(),
+            icon: "Warning".to_string(),
+        });
+        app.last_batch_result_is_worker_produced = true;
+        app.show_batch_results_modal = true;
+        app.snapshots_loading = true;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        // Direct invocations must be gated while snapshots_loading is true.
+        app.start_snapshot_restore(
+            &ctx,
+            snap_path.clone(),
+            "snapshot_20261218_110000.json".to_string(),
+            vec!["timerres".to_string()],
+        );
+        assert!(!app.is_busy);
+
+        app.rollback_applied_batch(&ctx);
+        assert!(!app.is_busy);
+
+        // Rendered modal must disable batch rollback button while loading.
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 820.0),
+            )),
+            ..Default::default()
+        };
+        let out_loading = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        assert!(find_text_center(&out_loading.shapes, "Undo Changes (1)").is_some());
+        let upd_loading = out_loading
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update should be present when enabled");
+        let undo_btn = upd_loading
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.name() == Some("Undo Changes (1)"));
+        assert!(undo_btn.is_some_and(|n| n.is_disabled()));
+
+        // Once snapshots_loading clears, the batch rollback button becomes enabled.
+        app.snapshots_loading = false;
+        let out_ready = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let upd_ready = out_ready
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update should be present when enabled");
+        let undo_btn = upd_ready
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.name() == Some("Undo Changes (1)"));
+        assert!(undo_btn.is_some_and(|n| !n.is_disabled()));
+
+        // Snapshot view restore buttons must also be disabled while snapshots_loading is true.
+        app.show_batch_results_modal = false;
+        app.snapshots_loading = true;
+        let out_snap_loading = ctx.run(raw_input.clone(), |ctx| app.render_ui(ctx));
+        let upd_snap_loading = out_snap_loading
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update should be present when enabled");
+        let sel_btn =
+            upd_snap_loading.nodes.iter().map(|(_, n)| n).find(|n| {
+                n.role() == Role::Button && n.name() == Some("Restore Selected Tweaks (1)")
+            });
+        let full_btn = upd_snap_loading
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.name() == Some("Restore Full Snapshot"));
+        assert!(sel_btn.is_some_and(|n| n.is_disabled()));
+        assert!(full_btn.is_some_and(|n| n.is_disabled()));
+
+        // Once snapshots_loading clears, snapshot view restore buttons become enabled.
+        app.snapshots_loading = false;
+        let out_snap_ready = ctx.run(raw_input, |ctx| app.render_ui(ctx));
+        let upd_snap_ready = out_snap_ready
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update should be present when enabled");
+        let sel_btn =
+            upd_snap_ready.nodes.iter().map(|(_, n)| n).find(|n| {
+                n.role() == Role::Button && n.name() == Some("Restore Selected Tweaks (1)")
+            });
+        let full_btn = upd_snap_ready
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.name() == Some("Restore Full Snapshot"));
+        assert!(sel_btn.is_some_and(|n| !n.is_disabled()));
+        assert!(full_btn.is_some_and(|n| !n.is_disabled()));
+    }
+
+    #[test]
+    fn test_batch_rollback_filters_pending_keys_in_modal_and_on_disk() {
+        use std::path::PathBuf;
+        use win_tweak_core::models::RegistrySnapshotEntry;
+        use win_tweak_core::operations::BatchResultItem;
+
+        let mut app = TweakToolApp::new_without_background_workers();
+        let snap_path = PathBuf::from("C:\\Snapshots\\snapshot_20261218_120000.json");
+        let batch = BatchResult {
+            partial_rollback_key: None,
+            verified_count: 2,
+            blocked_count: 0,
+            success: false,
+            results: vec![
+                BatchResultItem {
+                    key: "gamemode".to_string(),
+                    status: BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                    verified: true,
+                    block_cause: None,
+                },
+                BatchResultItem {
+                    key: "timerres".to_string(),
+                    status: BatchItemStatus::Applied,
+                    success: true,
+                    message: "Applied".to_string(),
+                    reversible: true,
+                    verified: true,
+                    block_cause: None,
+                },
+            ],
+            snapshot_path: Some(snap_path.clone()),
+            message: "Partial".to_string(),
+            title: "Batch".to_string(),
+            icon: "Warning".to_string(),
+        };
+
+        // Intersect with loaded SnapshotSummary.pending_keys
+        app.snapshots = Some(vec![SnapshotSummary {
+            filename: "snapshot_20261218_120000.json".to_string(),
+            path: snap_path,
+            created_at: Some("2026-12-18T12:00:00Z".to_string()),
+            version: Some(3),
+            status: "PartiallyRestored".to_string(),
+            options: vec!["gamemode".to_string(), "timerres".to_string()],
+            restored_keys: vec!["gamemode".to_string()],
+            pending_keys: vec!["timerres".to_string()],
+            has_pending_ownerless: false,
+            error: None,
+        }]);
+        assert_eq!(
+            app.pending_batch_rollback_keys(&batch),
+            vec!["timerres".to_string()]
+        );
+
+        // Disk-level filter retains only pending keys with captured entries
+        let mut snap = Snapshot {
+            version: 3,
+            created_at: "2026-12-18T12:00:00Z".to_string(),
+            status: "PartiallyRestored".to_string(),
+            options: vec!["gamemode".to_string(), "timerres".to_string()],
+            restored_keys: vec!["gamemode".to_string()],
+            ..Snapshot::default()
+        };
+        snap.registry.insert(
+            "hkcu\\software\\test|val".to_string(),
+            RegistrySnapshotEntry {
+                path: "HKCU:\\Software\\Test".to_string(),
+                name: "Val".to_string(),
+                key_existed: true,
+                exists: false,
+                kind: None,
+                value: None,
+                owners: vec!["timerres".to_string()],
+            },
+        );
+        assert_eq!(
+            TweakToolApp::filter_pending_snapshot_keys(
+                &snap,
+                &["gamemode".to_string(), "timerres".to_string()],
+            ),
+            vec!["timerres".to_string()]
+        );
+
+        // Re-verifying against a fully restored snapshot on disk returns Ok(0) instead of failing
+        let temp_dir = std::env::temp_dir().join(format!(
+            "win_tweak_gui_batch_retry_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let disk_snap_path = temp_dir.join("snapshot_20261218_120000.json");
+        let restored_snap = Snapshot {
+            version: 3,
+            created_at: "2026-12-18T12:00:00Z".to_string(),
+            status: "Restored".to_string(),
+            options: vec!["gamemode".to_string(), "timerres".to_string()],
+            restored_keys: vec!["gamemode".to_string(), "timerres".to_string()],
+            ..Snapshot::default()
+        };
+        std::fs::write(
+            &disk_snap_path,
+            serde_json::to_string_pretty(&restored_snap).unwrap(),
+        )
+        .unwrap();
+
+        let journal = Journal::new(Some(temp_dir.clone())).unwrap();
+        let res = TweakToolApp::restore_pending_batch_keys_from_snapshot(
+            &journal,
+            &disk_snap_path,
+            &["gamemode".to_string(), "timerres".to_string()],
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert_eq!(res, Ok(0));
     }
 }
