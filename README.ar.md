@@ -164,7 +164,7 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1
 ## الحفظ والاسترجاع الآمن (Snapshots & Rollbacks)
 
 - قبل إجراء أي تغيير على السجل أو الخدمات أو النظام، يتم تسجيل القيمة والنوع والبيانات الحالية تلقائياً في ملف لقطة JSON (`snapshot_*.json`) ضمن مجلد `%USERPROFILE%\WindowsTweakTool_Backup`.
-- عند استخدام خيار `--restore-defaults`، يُعاد النظام إلى حالته المحفوظة بدقة، مع مراعاة تبعيات التعديلات ومطابقة الأنواع المسجلة (`REG_DWORD`, `REG_SZ`, `REG_QWORD`, `REG_EXPAND_SZ`, إلخ).
+- عند استخدام خيار `--restore-defaults`، تُسترجع التعديلات القابلة للتراجع من السجل مع مراعاة التبعيات والأنواع المسجلة (`REG_DWORD`, `REG_SZ`, `REG_QWORD`, `REG_EXPAND_SZ`, إلخ). قد تتطلب تغييرات تطبيقات ويندوز المضمّنة مراجعة يدوية؛ يعرض البرنامج تنبيهًا عند الاسترجاع الجزئي.
 
 ---
 

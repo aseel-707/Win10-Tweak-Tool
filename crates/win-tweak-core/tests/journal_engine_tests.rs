@@ -926,9 +926,10 @@ fn test_full_revert_skips_provisioned_appx_in_mixed_snapshot_and_restores_older_
         .unwrap();
     journal.complete_snapshot("Completed", &[]).unwrap();
 
-    // Full rollback must restore both reversible tweaks and return Ok(2)
-    let restored = journal.revert(&[]).unwrap();
-    assert_eq!(restored, 2);
+    // Full rollback restores both reversible tweaks and reports the manual package.
+    let report = journal.revert_with_report(&[]).unwrap();
+    assert_eq!(report.restored_count, 2);
+    assert!(report.manual_appx_pending);
 
     let (_, final_older) = reg_get_raw(test_key, older_val).unwrap().unwrap();
     let (_, final_newer) = reg_get_raw(test_key, newer_val).unwrap().unwrap();

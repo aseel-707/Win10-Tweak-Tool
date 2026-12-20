@@ -256,10 +256,18 @@ enum TrackedNewerSnapshot {
     },
 }
 
+/// Result of restoring recorded options, including manual follow-up for a full rollback.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RevertReport {
+    pub restored_count: usize,
+    pub manual_appx_pending: bool,
+}
+
 struct RestoreSnapshotOutcome {
     snapshot: Snapshot,
     newly_restored_keys: Vec<String>,
     errors: Vec<String>,
+    skipped_provisioned: bool,
 }
 
 struct RestoreFlagGuard<'a>(&'a AtomicBool);
@@ -3177,6 +3185,7 @@ impl Journal {
                 snapshot,
                 newly_restored_keys: simulated_keys,
                 errors: Vec::new(),
+                skipped_provisioned: false,
             });
         }
 
@@ -3591,15 +3600,22 @@ impl Journal {
             snapshot,
             newly_restored_keys,
             errors,
+            skipped_provisioned: had_skipped_provisioned,
         })
     }
 
     pub fn revert(&self, keys: &[String]) -> Result<usize> {
+        self.revert_with_report(keys)
+            .map(|report| report.restored_count)
+    }
+
+    pub fn revert_with_report(&self, keys: &[String]) -> Result<RevertReport> {
         self.revert_inner(keys, None)
     }
 
     pub fn revert_with_startup_dir(&self, keys: &[String], startup_dir: &Path) -> Result<usize> {
         self.revert_inner(keys, Some(startup_dir))
+            .map(|report| report.restored_count)
     }
 
     fn has_untrusted_legacy_user_backups() -> bool {
@@ -3652,7 +3668,11 @@ impl Journal {
         }
     }
 
-    fn revert_inner(&self, keys: &[String], startup_dir_override: Option<&Path>) -> Result<usize> {
+    fn revert_inner(
+        &self,
+        keys: &[String],
+        startup_dir_override: Option<&Path>,
+    ) -> Result<RevertReport> {
         let verified_dir = if !self.is_dry_run() {
             Some(crate::snapshot_security::VerifiedJournalDir::open(
                 &self.snapshot_dir,
@@ -3677,7 +3697,7 @@ impl Journal {
 
         let mut newer_snapshots: Vec<TrackedNewerSnapshot> = Vec::new();
         let mut revert_errors: Vec<String> = Vec::new();
-        let mut skipped_irreversible_provisioned_snapshots = 0usize;
+        let mut manual_appx_pending = false;
 
         for (name, path) in files {
             let snap = match Self::read_snapshot_with_optional_session(verified_dir.as_ref(), &path)
@@ -3711,7 +3731,7 @@ impl Journal {
                 continue;
             }
             if keys.is_empty() && has_only_irreversible_provisioned_pending(&snap) {
-                skipped_irreversible_provisioned_snapshots += 1;
+                manual_appx_pending = true;
                 newer_snapshots.push(TrackedNewerSnapshot::Loaded {
                     filename: name,
                     snapshot: Box::new(snap),
@@ -3774,7 +3794,7 @@ impl Journal {
                 let mut disjoint = Vec::with_capacity(selected.len());
                 for group in groups {
                     if group.iter().any(|key| provisioned_owners.contains(key)) {
-                        skipped_irreversible_provisioned_snapshots += 1;
+                        manual_appx_pending = true;
                         continue;
                     }
                     let label = group.join(", ");
@@ -3810,6 +3830,7 @@ impl Journal {
                 Some(&newer_snapshots),
                 verified_dir.as_ref(),
             )?;
+            manual_appx_pending |= outcome.skipped_provisioned;
             let ownerless_restored = usize::from(
                 needs_full_restore
                     && ownerless_was_pending
@@ -3843,7 +3864,7 @@ impl Journal {
                 ""
             };
             let msg = if remaining.is_empty() {
-                if skipped_irreversible_provisioned_snapshots > 0 {
+                if manual_appx_pending {
                     format!("No unrestored journal found (only provisioned package changes or unconfirmed attempts remain). No guessed defaults written.{legacy_note}")
                 } else {
                     format!(
@@ -3859,7 +3880,10 @@ impl Journal {
             return Err(TweakError::Journal(msg));
         }
 
-        Ok(restored_count)
+        Ok(RevertReport {
+            restored_count,
+            manual_appx_pending,
+        })
     }
 }
 

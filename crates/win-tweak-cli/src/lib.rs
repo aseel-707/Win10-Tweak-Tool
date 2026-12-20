@@ -1662,8 +1662,16 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                 };
             }
 
-            match journal.revert(&selected_keys) {
-                Ok(count) => {
+            match journal.revert_with_report(&selected_keys) {
+                Ok(report) => {
+                    let count = report.restored_count;
+                    let message = if report.manual_appx_pending {
+                        format!(
+                            "Restored {count} recorded option(s) from journal. Restore is partial: provisioned package changes need manual review."
+                        )
+                    } else {
+                        format!("Restored {count} recorded option(s) from journal.")
+                    };
                     if args.json {
                         println!(
                             "{}",
@@ -1671,11 +1679,12 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                                 "Success": true,
                                 "RestoredCount": count,
                                 "SelectedKeys": selected_keys,
-                                "Message": format!("Restored {} recorded option(s).", count)
+                                "ManualAppxPending": report.manual_appx_pending,
+                                "Message": message
                             })
                         );
                     } else {
-                        println!("Restored {} recorded option(s) from journal.", count);
+                        println!("{message}");
                     }
                     0
                 }

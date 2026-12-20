@@ -164,7 +164,7 @@ The tool uses native Win32 APIs for the registry, services, memory monitoring, f
 ## Snapshots & Rollbacks
 
 - Before any registry, service or system change, the current value, type and data are recorded automatically in a JSON snapshot (`snapshot_*.json`) under `%USERPROFILE%\WindowsTweakTool_Backup`.
-- `--restore-defaults` returns the system to its saved state exactly, respecting change dependencies and the recorded value types (`REG_DWORD`, `REG_SZ`, `REG_QWORD`, `REG_EXPAND_SZ`, etc.).
+- `--restore-defaults` restores reversible changes from its journal, respecting dependencies and the recorded value types (`REG_DWORD`, `REG_SZ`, `REG_QWORD`, `REG_EXPAND_SZ`, etc.). Provisioned Windows package changes may require manual review; if only the reversible work could be restored, the tool reports a partial restore.
 
 ---
 
