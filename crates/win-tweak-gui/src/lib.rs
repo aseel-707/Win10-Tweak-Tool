@@ -18233,13 +18233,15 @@ mod tests {
             vec!["timerres".to_string()]
         );
 
-        // Re-verifying against a fully restored snapshot on disk returns Ok(0) instead of failing
+        // Re-verifying against a fully restored snapshot on disk returns Ok(0) instead of failing.
+        // Initialize via Journal::new before writing the snapshot file so elevated Windows runs
+        // create the directory with the protected Admin/SYSTEM DACL required by Journal::new.
         let temp_dir = std::env::temp_dir().join(format!(
             "win_tweak_gui_batch_retry_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
+        let journal = Journal::new(Some(temp_dir.clone())).unwrap();
         let disk_snap_path = temp_dir.join("snapshot_20261218_120000.json");
         let restored_snap = Snapshot {
             version: 3,
@@ -18255,7 +18257,6 @@ mod tests {
         )
         .unwrap();
 
-        let journal = Journal::new(Some(temp_dir.clone())).unwrap();
         let res = TweakToolApp::restore_pending_batch_keys_from_snapshot(
             &journal,
             &disk_snap_path,
