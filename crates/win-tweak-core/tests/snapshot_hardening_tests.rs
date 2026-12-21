@@ -956,13 +956,19 @@ fn test_v3_dns_snapshot_json_omitting_guid_or_automatic_still_fails_static_valid
     let v3_missing_guid: Snapshot = serde_json::from_str(v3_missing_guid_json)
         .expect("v3 snapshot JSON omitting InterfaceGuid should deserialize before validation");
     assert!(v3_missing_guid.dns["Ethernet"].interface_guid.is_empty());
-    assert!(
-        matches!(
-            Journal::validate_snapshot_for_restore_with_startup_dir(&v3_missing_guid, &[], None),
-            Err(TweakError::Safety(_))
+    match Journal::validate_snapshot_for_restore_with_startup_dir(&v3_missing_guid, &[], None) {
+        Err(TweakError::Journal(msg)) => {
+            assert!(
+                msg.contains("DNS snapshot entry must specify a valid existing adapter GUID"),
+                "Unexpected error for v3 DNS snapshot omitting InterfaceGuid: {}",
+                msg
+            );
+        }
+        other => panic!(
+            "v3 DNS snapshot omitting InterfaceGuid must still fail static validation with TweakError::Journal, got: {:?}",
+            other
         ),
-        "v3 DNS snapshot omitting InterfaceGuid must still fail static validation"
-    );
+    }
 
     // 2. v3 DNS snapshot omitting Automatic with empty ServerAddresses defaults Automatic=false
     // and must still fail static validation in validate_ipv4_dns.
@@ -984,11 +990,17 @@ fn test_v3_dns_snapshot_json_omitting_guid_or_automatic_still_fails_static_valid
     let v3_missing_auto: Snapshot = serde_json::from_str(v3_missing_auto_empty_servers_json)
         .expect("v3 snapshot JSON omitting Automatic should deserialize before validation");
     assert!(!v3_missing_auto.dns["Ethernet"].automatic);
-    assert!(
-        matches!(
-            Journal::validate_snapshot_for_restore_with_startup_dir(&v3_missing_auto, &[], None),
-            Err(TweakError::Safety(_))
+    match Journal::validate_snapshot_for_restore_with_startup_dir(&v3_missing_auto, &[], None) {
+        Err(TweakError::Journal(msg)) => {
+            assert!(
+                msg.contains("Invalid IPv4 DNS configuration"),
+                "Unexpected error for v3 DNS snapshot omitting Automatic with empty ServerAddresses: {}",
+                msg
+            );
+        }
+        other => panic!(
+            "v3 DNS snapshot omitting Automatic with empty ServerAddresses must still fail static validation with TweakError::Journal, got: {:?}",
+            other
         ),
-        "v3 DNS snapshot omitting Automatic with empty ServerAddresses must still fail static validation"
-    );
+    }
 }
