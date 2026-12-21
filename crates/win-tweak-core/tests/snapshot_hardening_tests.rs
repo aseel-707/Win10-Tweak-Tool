@@ -933,3 +933,62 @@ fn test_restore_service_entries_records_error_and_failed_keys_for_unexpected_sta
         );
     }
 }
+
+#[test]
+fn test_v3_dns_snapshot_json_omitting_guid_or_automatic_still_fails_static_validation() {
+    // 1. v3 DNS snapshot omitting InterfaceGuid deserializes with empty GUID and must fail
+    // static validation.
+    let v3_missing_guid_json = r#"{
+        "Version": 3,
+        "CreatedAt": "2026-01-03T00:00:01Z",
+        "Status": "Completed",
+        "Options": ["dns_cf"],
+        "Dns": {
+            "Ethernet": {
+                "InterfaceAlias": "Ethernet",
+                "AddressFamily": "IPv4",
+                "Automatic": false,
+                "ServerAddresses": ["1.1.1.1"],
+                "Owners": ["dns_cf"]
+            }
+        }
+    }"#;
+    let v3_missing_guid: Snapshot = serde_json::from_str(v3_missing_guid_json)
+        .expect("v3 snapshot JSON omitting InterfaceGuid should deserialize before validation");
+    assert!(v3_missing_guid.dns["Ethernet"].interface_guid.is_empty());
+    assert!(
+        matches!(
+            Journal::validate_snapshot_for_restore_with_startup_dir(&v3_missing_guid, &[], None),
+            Err(TweakError::Safety(_))
+        ),
+        "v3 DNS snapshot omitting InterfaceGuid must still fail static validation"
+    );
+
+    // 2. v3 DNS snapshot omitting Automatic with empty ServerAddresses defaults Automatic=false
+    // and must still fail static validation in validate_ipv4_dns.
+    let v3_missing_auto_empty_servers_json = r#"{
+        "Version": 3,
+        "CreatedAt": "2026-01-03T00:00:02Z",
+        "Status": "Completed",
+        "Options": ["dns_cf"],
+        "Dns": {
+            "Ethernet": {
+                "InterfaceAlias": "Ethernet",
+                "InterfaceGuid": "11111111-2222-3333-4444-555555555555",
+                "AddressFamily": "IPv4",
+                "ServerAddresses": [],
+                "Owners": ["dns_cf"]
+            }
+        }
+    }"#;
+    let v3_missing_auto: Snapshot = serde_json::from_str(v3_missing_auto_empty_servers_json)
+        .expect("v3 snapshot JSON omitting Automatic should deserialize before validation");
+    assert!(!v3_missing_auto.dns["Ethernet"].automatic);
+    assert!(
+        matches!(
+            Journal::validate_snapshot_for_restore_with_startup_dir(&v3_missing_auto, &[], None),
+            Err(TweakError::Safety(_))
+        ),
+        "v3 DNS snapshot omitting Automatic with empty ServerAddresses must still fail static validation"
+    );
+}

@@ -579,6 +579,96 @@ fn test_corrupt_newer_snapshot_blocks_selective_restore_of_older_snapshot() {
     );
 }
 
+#[test]
+fn test_legacy_v2_dns_snapshot_json_without_guid_or_automatic_deserializes_and_does_not_block_older_rollback(
+) {
+    let tmp = tempdir().unwrap();
+    let snap_dir = tmp.path().join("snapshots");
+    let journal = Journal::new(Some(snap_dir.clone())).unwrap();
+
+    // Create an older non-overlapping v3 snapshot with a startup file move.
+    let older_src = tmp.path().join("older_startup.lnk");
+    let older_dst = tmp.path().join("older_startup.lnk.disabled");
+    fs::write(&older_dst, b"older-startup-payload").unwrap();
+
+    let older_path = snap_dir.join("snapshot_20260101_000001.json");
+    {
+        let p = journal
+            .start_snapshot(&["startup_item:older".to_string()])
+            .unwrap();
+        journal.set_current_key(Some("startup_item:older".to_string()));
+        journal
+            .record_file_move(older_src.to_str().unwrap(), older_dst.to_str().unwrap())
+            .unwrap();
+        journal.complete_snapshot("Completed", &[]).unwrap();
+        fs::rename(p, &older_path).unwrap();
+    }
+
+    // Write a newer raw legacy v2 DNS snapshot omitting InterfaceGuid, Automatic, and Owners.
+    let newer_v2_path = snap_dir.join("snapshot_20260102_000001.json");
+    let raw_v2_dns_json = r#"{
+        "Version": 2,
+        "CreatedAt": "2026-01-02T00:00:01Z",
+        "Status": "Completed",
+        "Options": ["dns_cf"],
+        "Dns": {
+            "Ethernet|IPv4": {
+                "InterfaceAlias": "Ethernet",
+                "AddressFamily": "IPv4",
+                "ServerAddresses": ["1.1.1.1", "1.0.0.1"]
+            }
+        }
+    }"#;
+    fs::write(&newer_v2_path, raw_v2_dns_json).unwrap();
+
+    // 1. Direct JSON deserialization succeeds with default values for missing legacy fields.
+    let parsed_v2 = Journal::read_json_snapshot(&newer_v2_path)
+        .expect("Legacy v2 DNS snapshot omitting InterfaceGuid/Automatic must deserialize cleanly");
+    assert_eq!(parsed_v2.version, 2);
+    let dns_entry = parsed_v2
+        .dns
+        .get("Ethernet|IPv4")
+        .expect("Legacy v2 DNS entry must be present");
+    assert!(dns_entry.interface_guid.is_empty());
+    assert!(!dns_entry.automatic);
+    assert!(dns_entry.owners.is_empty());
+    assert_eq!(
+        dns_entry.server_addresses,
+        vec!["1.1.1.1".to_string(), "1.0.0.1".to_string()]
+    );
+
+    // 2. list_snapshots_in_dir reports the v2 snapshot's real status, NOT "Corrupt".
+    let summaries = Journal::list_snapshots_in_dir(&snap_dir).unwrap();
+    let v2_summary = summaries
+        .iter()
+        .find(|s| s.path == newer_v2_path)
+        .expect("Legacy v2 DNS snapshot must be listed");
+    assert_eq!(v2_summary.status, "Completed");
+    assert_eq!(v2_summary.version, Some(2));
+    assert!(
+        v2_summary.error.is_none(),
+        "Legacy v2 DNS snapshot must not have a parse error, got: {:?}",
+        v2_summary.error
+    );
+
+    // 3. validate_snapshot_for_restore returns the explicit legacy DNS rejection error.
+    let v2_validate_err = Journal::validate_snapshot_for_restore(&parsed_v2, &[])
+        .expect_err("Legacy v2 DNS snapshot must be rejected by validate_snapshot_for_restore");
+    let v2_err_msg = v2_validate_err.to_string();
+    assert!(
+        v2_err_msg.contains("Legacy snapshot did not record DNS automatic/static mode"),
+        "Expected explicit legacy DNS rejection message, got: {}",
+        v2_err_msg
+    );
+
+    // 4. An older non-overlapping snapshot can still be rolled back with the newer v2 DNS
+    // snapshot present in the journal directory.
+    journal
+        .restore_snapshot_with_startup_dir(&older_path, &[], tmp.path())
+        .expect("Older non-overlapping snapshot must roll back cleanly");
+    assert_eq!(fs::read(&older_src).unwrap(), b"older-startup-payload");
+}
+
 // =========================================================================
 // 4. Startup Item Sandbox & Traversal Security
 // =========================================================================
