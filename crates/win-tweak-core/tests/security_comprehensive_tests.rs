@@ -661,11 +661,64 @@ fn test_legacy_v2_dns_snapshot_json_without_guid_or_automatic_deserializes_and_d
         v2_err_msg
     );
 
-    // 4. An older non-overlapping snapshot can still be rolled back with the newer v2 DNS
-    // snapshot present in the journal directory.
+    // 4a. While the newer legacy v2 DNS snapshot is still "Completed", full rollback of the
+    // older snapshot is blocked by the normal v2 ordering guard (NOT a corrupt-snapshot error).
+    let blocked_res = journal.restore_snapshot_with_startup_dir(&older_path, &[], tmp.path());
+    match blocked_res {
+        Err(TweakError::Journal(msg)) => {
+            assert!(
+                msg.contains("Restore newer snapshot first: snapshot_20260102_000001.json"),
+                "Expected v2 ordering guard error, got: {}",
+                msg
+            );
+            assert!(
+                !msg.to_lowercase().contains("corrupt")
+                    && !msg.contains("Cannot evaluate rollback safety"),
+                "Legacy v2 DNS snapshot must not fail as corrupt, got: {}",
+                msg
+            );
+        }
+        other => panic!(
+            "Expected Err(TweakError::Journal(\"Restore newer snapshot first: ...\")), got: {:?}",
+            other
+        ),
+    }
+
+    // 4b. Once the newer legacy v2 DNS snapshot is "Restored" (still omitting InterfaceGuid,
+    // Automatic, and Owners), it lists cleanly as "Restored" and no longer blocks rolling back
+    // the older snapshot.
+    let raw_v2_dns_restored_json = r#"{
+        "Version": 2,
+        "CreatedAt": "2026-01-02T00:00:01Z",
+        "Status": "Restored",
+        "Options": ["dns_cf"],
+        "Dns": {
+            "Ethernet|IPv4": {
+                "InterfaceAlias": "Ethernet",
+                "AddressFamily": "IPv4",
+                "ServerAddresses": ["1.1.1.1", "1.0.0.1"]
+            }
+        }
+    }"#;
+    fs::write(&newer_v2_path, raw_v2_dns_restored_json).unwrap();
+
+    let summaries_restored = Journal::list_snapshots_in_dir(&snap_dir).unwrap();
+    let v2_restored_summary = summaries_restored
+        .iter()
+        .find(|s| s.path == newer_v2_path)
+        .expect("Restored legacy v2 DNS snapshot must be listed");
+    assert_eq!(v2_restored_summary.status, "Restored");
+    assert!(
+        v2_restored_summary.error.is_none(),
+        "Restored legacy v2 DNS snapshot must not have a parse error, got: {:?}",
+        v2_restored_summary.error
+    );
+
     journal
         .restore_snapshot_with_startup_dir(&older_path, &[], tmp.path())
-        .expect("Older non-overlapping snapshot must roll back cleanly");
+        .expect(
+            "Older snapshot must roll back cleanly once newer legacy v2 DNS snapshot is Restored",
+        );
     assert_eq!(fs::read(&older_src).unwrap(), b"older-startup-payload");
 }
 
