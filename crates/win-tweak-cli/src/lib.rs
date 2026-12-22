@@ -1618,9 +1618,14 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             };
             if let Some(snapshot_arg) = &snapshot {
                 let resolved_path = resolve_snapshot_path(&journal, snapshot_arg);
-                return match journal.restore_snapshot(&resolved_path, &selected_keys) {
-                    Ok(()) => {
-                        let msg = if selected_keys.is_empty() {
+                return match journal.restore_snapshot_with_report(&resolved_path, &selected_keys) {
+                    Ok(report) => {
+                        let msg = if report.manual_appx_pending {
+                            format!(
+                                "Partial restore of {}: restored {} recorded option(s). Provisioned package changes need manual review.",
+                                resolved_path.display(), report.restored_count
+                            )
+                        } else if selected_keys.is_empty() {
                             format!("Restored full snapshot: {}", resolved_path.display())
                         } else {
                             format!(
@@ -1633,16 +1638,18 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                             println!(
                                 "{}",
                                 serde_json::json!({
-                                    "Success": true,
+                                    "Success": !report.manual_appx_pending,
                                     "Snapshot": resolved_path.display().to_string(),
                                     "SelectedKeys": selected_keys,
+                                    "ManualAppxPending": report.manual_appx_pending,
+                                    "RestoredCount": report.restored_count,
                                     "Message": msg
                                 })
                             );
                         } else {
                             println!("{}", msg);
                         }
-                        0
+                        i32::from(report.manual_appx_pending)
                     }
                     Err(e) => {
                         if args.json {
@@ -1662,8 +1669,16 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                 };
             }
 
-            match journal.revert(&selected_keys) {
-                Ok(count) => {
+            match journal.revert_with_report(&selected_keys) {
+                Ok(report) => {
+                    let count = report.restored_count;
+                    let message = if report.manual_appx_pending {
+                        format!(
+                            "Restored {count} recorded option(s) from journal. Restore is partial: provisioned package changes need manual review."
+                        )
+                    } else {
+                        format!("Restored {count} recorded option(s) from journal.")
+                    };
                     if args.json {
                         println!(
                             "{}",
@@ -1671,11 +1686,12 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                                 "Success": true,
                                 "RestoredCount": count,
                                 "SelectedKeys": selected_keys,
-                                "Message": format!("Restored {} recorded option(s).", count)
+                                "ManualAppxPending": report.manual_appx_pending,
+                                "Message": message
                             })
                         );
                     } else {
-                        println!("Restored {} recorded option(s) from journal.", count);
+                        println!("{message}");
                     }
                     0
                 }
