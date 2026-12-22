@@ -51,7 +51,7 @@ trait RestorePointBackend {
 /// PowerShell script invoking Checkpoint-Computer without interpolating description.
 /// Captures non-terminating warnings (such as the 24-hour throttle) via `-WarningVariable`
 /// and emits `STATUS:WARN:<warnings>` instead of `STATUS:CREATED` when any warning occurs.
-const CHECKPOINT_PS_SCRIPT: &str = "& { try { $rpWarn = @(); Checkpoint-Computer -Description $env:WTT_RP_DESC -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop -WarningVariable rpWarn -WarningAction SilentlyContinue; if ($rpWarn.Count -gt 0) { $w = ($rpWarn | ForEach-Object { $_.ToString() }) -join ' '; \"STATUS:WARN:$w\" } else { 'STATUS:CREATED' } } catch { $hr = [int]$_.Exception.HResult; $id = [string]$_.FullyQualifiedErrorId; $msg = [string]$_.Exception.Message; \"STATUS:FAILED:$hr:$id:$msg\" } }";
+const CHECKPOINT_PS_SCRIPT: &str = "& { try { $rpWarn = @(); Checkpoint-Computer -Description $env:WTT_RP_DESC -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop -WarningVariable rpWarn -WarningAction SilentlyContinue; if ($rpWarn.Count -gt 0) { $w = ($rpWarn | ForEach-Object { $_.ToString() }) -join ' '; \"STATUS:WARN:$w\" } else { 'STATUS:CREATED' } } catch { $hr = [int]$_.Exception.HResult; $id = [string]$_.FullyQualifiedErrorId; $msg = [string]$_.Exception.Message; ('STATUS:FAILED:{0}:{1}:{2}' -f $hr, $id, $msg) } }";
 
 fn has_disabled_indicator(text_lower: &str) -> bool {
     text_lower.contains("-2147023838")
@@ -62,13 +62,14 @@ fn has_disabled_indicator(text_lower: &str) -> bool {
 }
 
 fn has_throttle_indicator(text_lower: &str) -> bool {
-    text_lower.contains("-2147216616")
-        || text_lower.contains("80042318")
-        || text_lower.contains("systemrestorepointcreationfrequency")
+    text_lower.contains("systemrestorepointcreationfrequency")
         || text_lower.contains("1440")
         || text_lower.contains("24 hours")
         || text_lower.contains("24-hour")
-        || text_lower.contains("frequency")
+        || text_lower.contains("24 ساعة")
+        || text_lower.contains("already been created recently")
+        || text_lower.contains("vor kurzem bereits ein punkt erstellt")
+        || text_lower.contains("frequency limit reached")
 }
 
 /// Pure classifier for `Checkpoint-Computer` stdout/stderr output.
@@ -97,11 +98,17 @@ fn parse_checkpoint_output(stdout: &str, stderr: &str) -> RestorePointResult {
         return RestorePointResult::SkippedDisabled;
     }
 
-    if has_warn || is_throttled {
+    if is_throttled {
         return RestorePointResult::Throttled;
     }
 
-    if stdout.contains("STATUS:CREATED") {
+    // Only a known throttle can proceed without a fresh checkpoint. Unknown
+    // warnings must not tell the GUI that a usable recent checkpoint exists.
+    if has_warn || !stderr.trim().is_empty() {
+        return RestorePointResult::Failed;
+    }
+
+    if stdout.trim() == "STATUS:CREATED" {
         return RestorePointResult::Created;
     }
 
@@ -160,6 +167,9 @@ impl RestorePointBackend for WindowsRestorePointBackend {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
+        if !output.status.success() {
+            return Ok(RestorePointResult::Failed);
+        }
         Ok(parse_checkpoint_output(&stdout, &stderr))
     }
 }
@@ -327,7 +337,19 @@ mod tests {
             "WARNING: Ein neuer Systemwiederherstellungspunkt konnte nicht erstellt werden.\r\n";
         assert_eq!(
             parse_checkpoint_output("STATUS:CREATED\r\n", stderr),
-            RestorePointResult::Throttled
+            RestorePointResult::Failed
+        );
+    }
+
+    #[test]
+    fn test_unknown_checkpoint_warning_cannot_authorize_apply() {
+        assert_eq!(
+            parse_checkpoint_output("STATUS:WARN:provider unavailable", ""),
+            RestorePointResult::Failed
+        );
+        assert_eq!(
+            parse_checkpoint_output("STATUS:CREATED", "provider unavailable"),
+            RestorePointResult::Failed
         );
     }
 
@@ -351,6 +373,15 @@ mod tests {
             RestorePointResult::Throttled
         );
 
+        // A VSS writer infrastructure error is not a frequency limit.
+        assert_eq!(
+            parse_checkpoint_output(
+                "STATUS:FAILED:-2147212520:CheckpointComputer:0x80042318",
+                ""
+            ),
+            RestorePointResult::Failed
+        );
+
         // Generic failure
         assert_eq!(
             parse_checkpoint_output(
@@ -362,6 +393,66 @@ mod tests {
 
         // Empty output without STATUS:CREATED must not report Created
         assert_eq!(parse_checkpoint_output("", ""), RestorePointResult::Failed);
+    }
+
+    #[test]
+    fn test_windows_powershell_can_parse_checkpoint_command_without_executing_it() {
+        let output = crate::system32_command("powershell.exe")
+            .unwrap()
+            .env("WTT_TEST_CHECKPOINT_SCRIPT", CHECKPOINT_PS_SCRIPT)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:WTT_TEST_CHECKPOINT_SCRIPT,[ref]$t,[ref]$e); if ($e.Count) { [Console]::Error.WriteLine(($e -join [Environment]::NewLine)); exit 1 }",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_script_handles_real_warning_stream_from_harmless_stub() {
+        // Replace the command name before PowerShell sees the script. Even if
+        // the fixture failed to load, no real Windows checkpoint can execute.
+        let fixture = CHECKPOINT_PS_SCRIPT.replace("Checkpoint-Computer", "Invoke-WttFixture");
+        assert!(!fixture.contains("Checkpoint-Computer"));
+        let runner = r#"
+function Invoke-WttFixture {
+    [CmdletBinding()] param([string]$Description, [string]$RestorePointType)
+    if ($script:mode -eq 'throttle') { Write-Warning 'SystemRestorePointCreationFrequency: 1440 minutes' }
+    if ($script:mode -eq 'unknown') { Write-Warning 'provider unavailable' }
+    if ($script:mode -eq 'error') { throw 'fixture error' }
+}
+$run = [ScriptBlock]::Create($env:WTT_TEST_CHECKPOINT_SCRIPT)
+foreach ($modeName in @('success','throttle','unknown','error')) { $script:mode = $modeName; & $run }
+"#;
+        let output = crate::system32_command("powershell.exe")
+            .unwrap()
+            .env("WTT_TEST_CHECKPOINT_SCRIPT", fixture)
+            .args(["-NoProfile", "-NonInteractive", "-Command", runner])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let results: Vec<_> = stdout
+            .lines()
+            .map(|line| parse_checkpoint_output(line, ""))
+            .collect();
+        assert_eq!(
+            results,
+            [
+                RestorePointResult::Created,
+                RestorePointResult::Throttled,
+                RestorePointResult::Failed,
+                RestorePointResult::Failed
+            ],
+            "{stdout}"
+        );
     }
 
     #[test]

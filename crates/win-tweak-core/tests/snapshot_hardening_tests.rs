@@ -33,6 +33,58 @@ fn test_default_dir_resolves_to_program_data_not_userprofile() {
 }
 
 #[test]
+fn test_v3_dns_snapshot_json_omitting_guid_or_automatic_fails_deserialization() {
+    // A nonempty static server list and valid GUID must not authorize a write when
+    // Automatic was omitted. Place Version last to ensure field order is irrelevant.
+    let fixture = json!({
+        "CreatedAt": "2026-01-03T00:00:01Z",
+        "Status": "Completed",
+        "Options": ["dns_cf"],
+        "Dns": {
+            "Ethernet": {
+                "InterfaceAlias": "Ethernet",
+                "InterfaceGuid": "11111111-2222-3333-4444-555555555555",
+                "AddressFamily": "IPv4",
+                "Automatic": false,
+                "ServerAddresses": ["1.1.1.1"],
+                "Owners": ["dns_cf"]
+            }
+        },
+        "Version": 3
+    });
+    let valid: Snapshot = serde_json::from_value(fixture.clone()).unwrap();
+    assert!(!valid.dns["Ethernet"].automatic);
+
+    for field in ["InterfaceGuid", "Automatic"] {
+        let mut missing = fixture.clone();
+        missing["Dns"]["Ethernet"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        let error = serde_json::from_value::<Snapshot>(missing.clone()).unwrap_err();
+        assert!(error.to_string().contains(field));
+
+        // The same missing field is readable only in v2; restoration is still prohibited.
+        missing["Version"] = json!(2);
+        let legacy: Snapshot = serde_json::from_value(missing).unwrap();
+        assert!(Journal::validate_snapshot_for_restore(&legacy, &[]).is_err());
+    }
+
+    let mut automatic_null = fixture.clone();
+    automatic_null["Dns"]["Ethernet"]["Automatic"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Snapshot>(automatic_null).is_err());
+
+    let raw = serde_json::to_string(&fixture["Dns"]["Ethernet"]).unwrap();
+    let snapshot = format!(
+        r#"{{"CreatedAt":"2026-01-03T00:00:01Z","Status":"Completed","Options":["dns_cf"],"Dns":{{"Ethernet":{raw},"Ethernet":{raw}}},"Version":3}}"#
+    );
+    assert!(serde_json::from_str::<Snapshot>(&snapshot)
+        .unwrap_err()
+        .to_string()
+        .contains("Duplicate DNS snapshot key"));
+}
+
+#[test]
 fn test_dry_run_journal_isolated_from_program_data() {
     let dry = Journal::new_dry_run();
     assert!(dry.is_dry_run());
