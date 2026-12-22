@@ -67,33 +67,35 @@ jobs:
           $cert = Join-Path $env:RUNNER_TEMP 'recipient.pem'
           @'
           -----BEGIN CERTIFICATE-----
-          MIIEKTCCApGgAwIBAgIUNaZESVHdIyX+803IC093bpPRzaMwDQYJKoZIhvcNAQEL
+          MIIEKTCCApGgAwIBAgIUBSPtt6y9YSM6/IO4k6FGzoKAJS4wDQYJKoZIhvcNAQEL
           BQAwJDEiMCAGA1UEAwwZV2luVHdlYWstUHJpdmF0ZS1EZWxpdmVyeTAeFw0yNjEy
-          MjIxODMxNDBaFw0yNjEyMjUxODMxNDBaMCQxIjAgBgNVBAMMGVdpblR3ZWFrLVBy
-          aXZhdGUtRGVsaXZlcnkwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQDW
-          3MMVQDiNLrPftbz0dqptk67AWJK4lZb5QClw9TqJF9MaSadtl/exczEvhK+dFC0N
-          JC9nMWfDZrgf8utr3BJ5a9WRWXfNs3R1r+YjRLXLquUBZLbtKOXEmA40FWqGaIIC
-          c9cEKVNSbYCiWv8MCZdkIOuK/mJ8PdZ4TOKUx2R0z2ngzfwqxo5rdTCxgGL/3cy5
-          M1ENZg6SbtRioUTLAp3KYeSPkV7R2n13qLpOaws3FVv40wmdQxdlymaM+Pa3/ZUs
-          d7PYxP46z9NABsOnAPgY5ksb/yeHeAPcCATuXYa9y9kM9+jw9ZLf4epGToKx563i
-          0S8p+xb9uU49ulHVedoDwJN35lK36EgS42/vpm10fhiP7u2TVlVUHYcg45efdetR
-          juIt3Trx2MQ9PXoA5OSqu4mhS4SWUsMAQ6tsmh7c3FG+YU4n79w0C3U8OylzPaZE
-          kN7ppXRu0pa18igKWaGZmdgYBZB0fvd0+65iUSep7dB1Vj4w6BBHWZ+hd18LkRcC
-          AwEAAaNTMFEwHQYDVR0OBBYEFHEJMCY5GBb58mBb7Th+bp66TJ6XMB8GA1UdIwQY
-          MBaAFHEJMCY5GBb58mBb7Th+bp66TJ6XMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZI
-          hvcNAQELBQADggGBAL4Ib6piuwFqOzgiXde1fnj0RPM6M9M+v9LYE1NmdiX0dP4K
-          3bx/T0nRRKOqoqgLA8iNFE12WEhJr0anCwkYxcRt2CNdNl5WqmE1OEbO6Bh0Dzak
-          QvkXVX9i6EpOZ0RhK6YR/3e+QzPvtzVRvdstSH8siZVy13GBEZaXT8K8NvlALL9p
-          oAS/2sa64G75PEYHXxzsvElFBHohsIrv3cxonmaAHqx6yW2FzFaVu7E9Z38cBCCJ
-          B8UlMK4LvrgkCFJyX1eLW1gjrw/0Bf/9ji3yvQXKF9B/jzVJhHvMJgwi3IE47r5o
-          9Uqo131VInSVCtwdba05P87VA3ZTRyUvmBDxmCWhHQbMOtAz9BhESWrHsjicauPb
-          L4oll0cWoNBPUQz5aFnjgufoYlRcssWD7L3PE994j0PhTg9JjuS4FZF9rgS0NzH0
-          iI1ZsxkEhuC4r3/Pg4bQgEF1C1b5w+NKlsollH9uJRQxqMHCD25PO7mwYu4RGIue
-          cw+0hRwPWNFTyoQZvA==
+          MjIxODQ5MjlaFw0yNjEyMjUxODQ5MjlaMCQxIjAgBgNVBAMMGVdpblR3ZWFrLVBy
+          aXZhdGUtRGVsaXZlcnkwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQCk
+          Wju8s3cySeItjwh2PbTkRL2xHdfQ9P8RkpJNbu6JgTZP/VNNTgyJp6CaTIbsxeTi
+          do9C5vnPf5VsQjoxqwx+N1kti4YBV+CKXQ1bubvqQBL0FuBhBwmbe+KEiv6CVvHq
+          ZZT3uywb0o8CtQJyeLVlT0HpWHT1ClgE6nXdtCgW2D0FQM8+yv8TpddB0YGFg9Uw
+          rwmMFHEKtfZuTN+rHsknMQoHq5yZhyAXSTFxc96Eybn0NoXqsVe66jMPbQipHs9/
+          DNgM6+hj9qnROqa1o6ioMNALjuZxyXXpUwR/e4s5BsAllGbWNJQkOuEDIde80rW6
+          IWI+434cbnuQ1lYLFn/dX1OgCnwID8rzCa9g5bZZoGAUO/alp4jh4rgbngK1P+Qc
+          1OxLaJMVCpLevfeXqXCzvKiMVrsB5LBpClsSCiJ+8jtLoJD2ywYkQLeyOHm6cGAv
+          2CJ6sfscBaHWZSyXOphNc28F/IuNuEFsEKI+7oAqqxxwuDF8LXYN5u/YeUw80b0C
+          AwEAAaNTMFEwHQYDVR0OBBYEFL+JfsSkRhEH3jGTrcAjGipaGMzBMB8GA1UdIwQY
+          MBaAFL+JfsSkRhEH3jGTrcAjGipaGMzBMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZI
+          hvcNAQELBQADggGBABcgtnJezcRoYvOvc0zoesXrRq4322p1UV2EH2muoB7/230R
+          wwaLQ+sFq2Tr9s5NJ5qkpYc4BkBJ85oogJGtDxcfDTViIr8LsCRvpNTR08hVLENT
+          gshQ52ThC2kFUMrMsoAbrR9CGduFln0vblIxGysOFtNkbv6zwBzpBDh8a7inkixi
+          r/kwnNBRE98ISuaIrUDjw/BbA3VRmyHwSfoQF+SRuM8P1cyWYulcx9R64uEaCFHM
+          366/zq66wI/xYUfIIrkiNiezqBEWKpD3XlcD3ZY53Dnvgproya7hVn0QJhWjvG6y
+          nYMz9SJUgvOd/9l+XNlokc2szRxK7RxBOE5RtfRGq99A7Oh6hetpxJHPJjuVopCF
+          JyCl2TBlPEPuIYtLOwCd4WQhcbg7EZfbx5C+gnCK7K4a0L+XAoI0pI28SuxhfHg9
+          eZeV5iswEUWiUv1pUbL5KTldFNY/fXAKemw/PgdDm9VJsye5jn0N3iqiaRxOPaso
+          P6p2em+2RPU/a4GKww==
           -----END CERTIFICATE-----
           '@ | Set-Content -Encoding ascii -LiteralPath $cert
           $out = Join-Path $env:RUNNER_TEMP 'private-portable.cms'
           $openssl = Join-Path $env:ProgramFiles 'Git/usr/bin/openssl.exe'
+          if (!(Test-Path -LiteralPath $openssl)) { $openssl = Join-Path $env:ProgramFiles 'Git/mingw64/bin/openssl.exe' }
+          if (!(Test-Path -LiteralPath $openssl)) { $openssl = (Get-Command openssl.exe -ErrorAction Stop).Source }
           & $openssl cms -encrypt -binary -aes-256-gcm -in $zipPath -outform DER -out $out -recip $cert -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
           if ($LASTEXITCODE -or !(Test-Path -LiteralPath $out)) { throw 'Archive encryption failed' }
       - name: Upload encrypted delivery file only
