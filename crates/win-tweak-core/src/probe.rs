@@ -12,7 +12,8 @@ use crate::models::{
     TweakScope, WriteBlockCause,
 };
 use crate::network::{
-    query_active_adapter_dns, query_tcp_global_fields, TcpGlobalFields, DNS_PROVIDERS,
+    query_active_adapter_dns, query_tcp_global_fields, AdapterDnsList, TcpGlobalFields,
+    DNS_PROVIDERS,
 };
 use crate::power::{
     get_active_power_scheme, get_power_setting_value, CPMAXCORES, CPMINCORES, HETEROPOLICY,
@@ -246,8 +247,6 @@ fn build_tcp_probe_state(
     state
 }
 
-type AdapterDnsList = Vec<(String, Vec<String>)>;
-
 pub(crate) struct ProbeCache {
     tcp: Option<TcpGlobalFields>,
     power_scheme: Option<std::result::Result<String, String>>,
@@ -349,10 +348,10 @@ impl ProbeCache {
             .map_err(String::as_str)
     }
 
-    fn adapter_dns(&mut self) -> std::result::Result<&[(String, Vec<String>)], &str> {
+    fn adapter_dns(&mut self) -> std::result::Result<&AdapterDnsList, &str> {
         self.adapter_dns
             .get_or_insert_with(|| query_active_adapter_dns().map_err(|e| e.to_string()))
-            .as_deref()
+            .as_ref()
             .map_err(String::as_str)
     }
 
@@ -627,16 +626,35 @@ fn probe_dns_provider(provider_id: &str, cache: &mut ProbeCache) -> TweakLiveSta
     }
 
     let mut entries = Vec::with_capacity(adapters.len());
+    let mut errors = Vec::new();
     for (alias, servers) in adapters {
-        entries.push(build_dns_probe_entry(
-            alias,
-            &servers,
-            provider.primary_ipv4,
-            provider.secondary_ipv4,
-        ));
+        match servers {
+            Ok(servers) => entries.push(build_dns_probe_entry(
+                alias,
+                &servers,
+                provider.primary_ipv4,
+                provider.secondary_ipv4,
+            )),
+            Err(error) => {
+                errors.push(format!("{alias}: {error}"));
+                let mut entry = build_dns_probe_entry(
+                    alias,
+                    &[],
+                    provider.primary_ipv4,
+                    provider.secondary_ipv4,
+                );
+                entry.current = None;
+                entries.push(entry);
+            }
+        }
     }
 
-    build_state_from_entries(provider_id, entries, true, None)
+    let mut state = build_state_from_entries(provider_id, entries, true, None);
+    if !errors.is_empty() {
+        state.status = TweakLiveStatus::Error;
+        state.detail = Some(format!("Failed to read adapter DNS: {}", errors.join("; ")));
+    }
+    state
 }
 
 fn probe_registry_via_dry_run(
@@ -1127,6 +1145,33 @@ mod tests {
     }
 
     #[test]
+    fn test_dns_probe_errors_do_not_hide_valid_adapters_or_become_dhcp() {
+        let mut cache = ProbeCache::from_prewarmed(
+            None,
+            Ok("active scheme".to_string()),
+            Ok(vec![
+                (
+                    "Ethernet".to_string(),
+                    Ok(vec!["1.1.1.1".to_string(), "1.0.0.1".to_string()]),
+                ),
+                ("Wi-Fi".to_string(), Err("Invalid static DNS".to_string())),
+                ("Other".to_string(), Ok(Vec::new())),
+            ]),
+            Ok(None),
+        );
+        let state = probe_dns_provider("dns_cf", &mut cache);
+        assert_eq!(state.status, TweakLiveStatus::Error);
+        assert_eq!(state.matched_checks, 1);
+        assert_eq!(state.total_checks, 3);
+        assert_eq!(state.entries.len(), 3);
+        assert!(state.entries[0].matched);
+        assert_eq!(state.entries[1].current, None);
+        assert!(!state.entries[1].matched);
+        assert_eq!(state.entries[2].current.as_deref(), Some("DHCP (Automatic)"));
+        assert!(state.detail.unwrap().contains("Wi-Fi: Invalid static DNS"));
+    }
+
+    #[test]
     fn test_probe_all_tweaks_covers_entire_catalog() {
         let catalog = catalog_slice();
         assert_eq!(catalog.len(), 71, "Catalog must contain all 71 tweaks");
@@ -1183,7 +1228,7 @@ mod tests {
                     congestionprovider: Some("cubic".to_string()),
                 }),
                 Ok("381b4222-f694-41f0-9685-ff5bb260df2e".to_string()),
-                Ok(vec![("Ethernet".to_string(), vec!["1.1.1.1".to_string()])]),
+                Ok(vec![("Ethernet".to_string(), Ok(vec!["1.1.1.1".to_string()]))]),
                 Ok(Some("Yes".to_string())),
             )
         };
