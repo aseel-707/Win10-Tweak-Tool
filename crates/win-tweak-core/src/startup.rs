@@ -402,6 +402,75 @@ pub(crate) fn move_file_no_overwrite(src: &Path, dst: &Path) -> Result<()> {
         .map_err(|e| TweakError::System(format!("Failed to rename startup file: {}", e)))
 }
 
+// Registry values have no atomic compare-and-move operation. Validate both
+// sides before making any changes, and recheck the source before deleting it.
+// If another writer changes the source during the copy, leave it untouched.
+// The journal retains the baseline for the destination already written.
+fn move_startup_registry_value<Read, Set, Remove>(
+    item: &StartupProgram,
+    source: &str,
+    destination: &str,
+    dry_run: bool,
+    mut read: Read,
+    mut set: Set,
+    mut remove: Remove,
+) -> Result<()>
+where
+    Read: FnMut(&str, &str) -> Result<Option<(String, Value)>>,
+    Set: FnMut(&str, &str, &Value, &str) -> Result<()>,
+    Remove: FnMut(&str, &str) -> Result<()>,
+{
+    let kind = if item.command_kind.is_empty() {
+        "String"
+    } else {
+        &item.command_kind
+    };
+    let expected = Value::String(item.command.clone());
+    let validate_source = |current: Option<(String, Value)>| match current {
+        Some((current_kind, current_value))
+            if current_kind.eq_ignore_ascii_case(kind) && current_value == expected =>
+        {
+            Ok(())
+        }
+        _ => Err(TweakError::Safety(format!(
+            "Startup registry source changed or disappeared: {}. Refresh the startup list before retrying.",
+            item.name
+        ))),
+    };
+
+    // A Run command must be a string, with or without expansion.
+    if !kind.eq_ignore_ascii_case("String") && !kind.eq_ignore_ascii_case("ExpandString") {
+        return Err(TweakError::Safety(format!(
+            "Unsupported startup registry value type: {}",
+            kind
+        )));
+    }
+
+    validate_source(read(source, &item.name)?)?;
+    if read(destination, &item.name)?.is_some() {
+        return Err(TweakError::Safety(format!(
+            "Destination startup registry value already exists: {}. Refresh the startup list before retrying.",
+            item.name
+        )));
+    }
+    set(destination, &item.name, &expected, kind)?;
+    if dry_run {
+        return remove(source, &item.name);
+    }
+    match read(destination, &item.name)? {
+        Some((current_kind, current_value))
+            if current_kind.eq_ignore_ascii_case(kind) && current_value == expected => {}
+        _ => {
+            return Err(TweakError::Safety(format!(
+                "Destination startup registry value changed during toggle: {}. Refresh the startup list before retrying.",
+                item.name
+            )));
+        }
+    }
+    validate_source(read(source, &item.name)?)?;
+    remove(source, &item.name)
+}
+
 fn apply_startup_program_state(
     item: &StartupProgram,
     enable: bool,
@@ -412,20 +481,21 @@ fn apply_startup_program_state(
         let active_path = resolve_allowed_run_key(&item.reg_path)?;
         let disabled_path = format!("{}_Disabled", active_path);
 
-        let kind = if item.command_kind.is_empty() {
-            "String"
+        let (source, destination) = if enable {
+            (disabled_path.as_str(), active_path)
         } else {
-            &item.command_kind
+            (active_path, disabled_path.as_str())
         };
-        let val = Value::String(item.command.clone());
 
-        if enable {
-            journal.set_reg(active_path, &item.name, &val, kind)?;
-            journal.remove_reg_value(&disabled_path, &item.name)?;
-        } else {
-            journal.set_reg(&disabled_path, &item.name, &val, kind)?;
-            journal.remove_reg_value(active_path, &item.name)?;
-        }
+        move_startup_registry_value(
+            item,
+            source,
+            destination,
+            journal.is_dry_run(),
+            crate::registry::reg_get_raw,
+            |path, name, value, kind| journal.set_reg(path, name, value, kind),
+            |path, name| journal.remove_reg_value(path, name),
+        )?;
         Ok(())
     } else if item.location == "Startup Folder" {
         if item.reg_path.contains('\0') {
@@ -562,6 +632,137 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    fn registry_program() -> StartupProgram {
+        StartupProgram {
+            name: "example".to_string(),
+            command: "%APPDATA%\\example.exe".to_string(),
+            command_kind: "ExpandString".to_string(),
+            location: "HKCU Run".to_string(),
+            reg_path: ALLOWED_RUN_KEYS[0].to_string(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn startup_registry_preflight_never_writes_on_conflict() {
+        let item = registry_program();
+        let expected = (
+            item.command_kind.clone(),
+            Value::String(item.command.clone()),
+        );
+        let changed = (
+            item.command_kind.clone(),
+            Value::String("new-command".to_string()),
+        );
+        let wrong_kind = ("String".to_string(), expected.1.clone());
+
+        for (source, destination) in [
+            (None, None),
+            (Some(changed), None),
+            (Some(wrong_kind), None),
+            (Some(expected.clone()), Some(expected.clone())),
+            (
+                Some(expected.clone()),
+                Some(("String".to_string(), Value::Null)),
+            ),
+        ] {
+            let result = move_startup_registry_value(
+                &item,
+                "source",
+                "destination",
+                false,
+                |path, _| {
+                    Ok(if path == "source" {
+                        source.clone()
+                    } else {
+                        destination.clone()
+                    })
+                },
+                |_, _, _, _| panic!("must not write on conflict"),
+                |_, _| panic!("must not remove on conflict"),
+            );
+            assert!(matches!(result, Err(TweakError::Safety(_))));
+        }
+    }
+
+    #[test]
+    fn startup_registry_success_preserves_type_and_value() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        let item = registry_program();
+        let expected = (
+            item.command_kind.clone(),
+            Value::String(item.command.clone()),
+        );
+        let values = RefCell::new(HashMap::from([("source".to_string(), expected.clone())]));
+        move_startup_registry_value(
+            &item,
+            "source",
+            "destination",
+            false,
+            |path, _| Ok(values.borrow().get(path).cloned()),
+            |path, _, value, kind| {
+                values
+                    .borrow_mut()
+                    .insert(path.to_string(), (kind.to_string(), value.clone()));
+                Ok(())
+            },
+            |path, _| {
+                values.borrow_mut().remove(path);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            values.into_inner(),
+            HashMap::from([("destination".to_string(), expected)])
+        );
+    }
+
+    #[test]
+    fn startup_registry_does_not_remove_source_changed_during_copy() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        let item = registry_program();
+        let expected = (
+            item.command_kind.clone(),
+            Value::String(item.command.clone()),
+        );
+        let changed = (
+            "String".to_string(),
+            Value::String("new-command".to_string()),
+        );
+        let values = RefCell::new(HashMap::from([("source".to_string(), expected.clone())]));
+        let result = move_startup_registry_value(
+            &item,
+            "source",
+            "destination",
+            false,
+            |path, _| Ok(values.borrow().get(path).cloned()),
+            |path, _, value, kind| {
+                values
+                    .borrow_mut()
+                    .insert(path.to_string(), (kind.to_string(), value.clone()));
+                values
+                    .borrow_mut()
+                    .insert("source".to_string(), changed.clone());
+                Ok(())
+            },
+            |_, _| panic!("must not remove changed source"),
+        );
+        assert!(matches!(result, Err(TweakError::Safety(_))));
+        assert_eq!(
+            values.into_inner(),
+            HashMap::from([
+                ("destination".to_string(), expected),
+                ("source".to_string(), changed),
+            ])
+        );
+    }
 
     #[test]
     fn test_lock_local_directory_blocks_renaming_startup_and_ancestors() {
