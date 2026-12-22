@@ -1,0 +1,105 @@
+name: Private Windows portable handoff
+on:
+  push:
+    branches: ['delivery/private-portable-1edf592cc93c']
+    paths: ['.github/workflows/private-portable-handoff.yml']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      SOURCE_SHA: 1edf592cc93c047c016dc340cff09acc19bb678e
+      VERIFIED_CI: https://github.com/aseel-707/Win10-Tweak-Tool/actions/runs/51137212432
+    steps:
+      - name: Check out exact verified source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1edf592cc93c047c016dc340cff09acc19bb678e
+          persist-credentials: false
+      - name: Verify exact source and create isolated output
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne $env:SOURCE_SHA) { throw 'Unverified source' }
+          if ((git rev-parse 'HEAD^{tree}').Trim() -ne '64ea5c9dda7eb55bc740f121dab97028faa07c74') { throw 'Tree identity mismatch' }
+          if (git status --porcelain) { throw 'Unexpected changes in source checkout' }
+          rustup toolchain install 1.89.0 --profile minimal
+          if ($LASTEXITCODE) { throw 'Pinned Rust toolchain is unavailable' }
+          $sdk = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$sdk) { throw 'Windows resource compiler unavailable' }
+          $sdk.Directory.FullName | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Build and privately verify the actual release-gui archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo +1.89.0 build --profile release-gui --locked -p win-tweak-tool
+          if ($LASTEXITCODE) { throw 'Windows build failed' }
+          $d = Join-Path $env:RUNNER_TEMP 'private-portable-output'
+          $exe = (Resolve-Path 'target/release-gui/win-tweak-tool.exe').Path
+          & ./scripts/package-portable.ps1 -BinaryPath $exe -OutputDir $d
+          $zip = @(Get-ChildItem -LiteralPath $d -Filter '*.zip')
+          if ($zip.Count -ne 1) { throw 'Expected exactly one candidate ZIP' }
+          $zipPath = $zip[0].FullName
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $a = [IO.Compression.ZipFile]::Open($zipPath,[IO.Compression.ZipArchiveMode]::Update)
+          try {
+            $e = $a.GetEntry('BUILD-INFO.txt')
+            $sr = [IO.StreamReader]::new($e.Open())
+            try { $info = $sr.ReadToEnd() } finally { $sr.Dispose() }
+            if (!$info.Contains($env:SOURCE_SHA)) { throw 'Package is not from the requested revision' }
+            $e.Delete()
+            $e = $a.CreateEntry('BUILD-INFO.txt')
+            $sw = [IO.StreamWriter]::new($e.Open(),[Text.UTF8Encoding]::new($false))
+            try { $sw.Write($info); $sw.WriteLine("Verified CI: $env:VERIFIED_CI"); $sw.WriteLine("Post-merge CI: https://github.com/aseel-707/Win10-Tweak-Tool/actions/runs/51139670614"); $sw.WriteLine("Source tree: 64ea5c9dda7eb55bc740f121dab97028faa07c74"); $sw.WriteLine("Build run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID") } finally { $sw.Dispose() }
+          } finally { $a.Dispose() }
+          $extract = Join-Path $env:RUNNER_TEMP 'verified-package'
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $extract
+          $copy = Join-Path $extract 'win-tweak-tool.exe'
+          . ./scripts/file-sha256.ps1
+          $exeSha = Get-PortableFileSha256 -LiteralPath $exe
+          if ((Get-PortableFileSha256 -LiteralPath $copy) -ne $exeSha) { throw 'Packaged binary mismatch' }
+          & $copy --version
+          if ($LASTEXITCODE) { throw 'Extracted executable smoke failed' }
+          $zipSha = Get-PortableFileSha256 -LiteralPath $zipPath
+          Write-Host ("Verified ZIP SHA256: {0}; EXE SHA256: {1}" -f $zipSha,$exeSha)
+          $cert = Join-Path $env:RUNNER_TEMP 'recipient.pem'
+          @'
+          -----BEGIN CERTIFICATE-----
+          MIIEKTCCApGgAwIBAgIUNaZESVHdIyX+803IC093bpPRzaMwDQYJKoZIhvcNAQEL
+          BQAwJDEiMCAGA1UEAwwZV2luVHdlYWstUHJpdmF0ZS1EZWxpdmVyeTAeFw0yNjEy
+          MjIxODMxNDBaFw0yNjEyMjUxODMxNDBaMCQxIjAgBgNVBAMMGVdpblR3ZWFrLVBy
+          aXZhdGUtRGVsaXZlcnkwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQDW
+          3MMVQDiNLrPftbz0dqptk67AWJK4lZb5QClw9TqJF9MaSadtl/exczEvhK+dFC0N
+          JC9nMWfDZrgf8utr3BJ5a9WRWXfNs3R1r+YjRLXLquUBZLbtKOXEmA40FWqGaIIC
+          c9cEKVNSbYCiWv8MCZdkIOuK/mJ8PdZ4TOKUx2R0z2ngzfwqxo5rdTCxgGL/3cy5
+          M1ENZg6SbtRioUTLAp3KYeSPkV7R2n13qLpOaws3FVv40wmdQxdlymaM+Pa3/ZUs
+          d7PYxP46z9NABsOnAPgY5ksb/yeHeAPcCATuXYa9y9kM9+jw9ZLf4epGToKx563i
+          0S8p+xb9uU49ulHVedoDwJN35lK36EgS42/vpm10fhiP7u2TVlVUHYcg45efdetR
+          juIt3Trx2MQ9PXoA5OSqu4mhS4SWUsMAQ6tsmh7c3FG+YU4n79w0C3U8OylzPaZE
+          kN7ppXRu0pa18igKWaGZmdgYBZB0fvd0+65iUSep7dB1Vj4w6BBHWZ+hd18LkRcC
+          AwEAAaNTMFEwHQYDVR0OBBYEFHEJMCY5GBb58mBb7Th+bp66TJ6XMB8GA1UdIwQY
+          MBaAFHEJMCY5GBb58mBb7Th+bp66TJ6XMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZI
+          hvcNAQELBQADggGBAL4Ib6piuwFqOzgiXde1fnj0RPM6M9M+v9LYE1NmdiX0dP4K
+          3bx/T0nRRKOqoqgLA8iNFE12WEhJr0anCwkYxcRt2CNdNl5WqmE1OEbO6Bh0Dzak
+          QvkXVX9i6EpOZ0RhK6YR/3e+QzPvtzVRvdstSH8siZVy13GBEZaXT8K8NvlALL9p
+          oAS/2sa64G75PEYHXxzsvElFBHohsIrv3cxonmaAHqx6yW2FzFaVu7E9Z38cBCCJ
+          B8UlMK4LvrgkCFJyX1eLW1gjrw/0Bf/9ji3yvQXKF9B/jzVJhHvMJgwi3IE47r5o
+          9Uqo131VInSVCtwdba05P87VA3ZTRyUvmBDxmCWhHQbMOtAz9BhESWrHsjicauPb
+          L4oll0cWoNBPUQz5aFnjgufoYlRcssWD7L3PE994j0PhTg9JjuS4FZF9rgS0NzH0
+          iI1ZsxkEhuC4r3/Pg4bQgEF1C1b5w+NKlsollH9uJRQxqMHCD25PO7mwYu4RGIue
+          cw+0hRwPWNFTyoQZvA==
+          -----END CERTIFICATE-----
+          '@ | Set-Content -Encoding ascii -LiteralPath $cert
+          $out = Join-Path $env:RUNNER_TEMP 'private-portable.cms'
+          $openssl = Join-Path $env:ProgramFiles 'Git/usr/bin/openssl.exe'
+          & $openssl cms -encrypt -binary -aes-256-gcm -in $zipPath -outform DER -out $out -recip $cert -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          if ($LASTEXITCODE -or !(Test-Path -LiteralPath $out)) { throw 'Archive encryption failed' }
+      - name: Upload encrypted delivery file only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: private-portable-ciphertext
+          path: ${{ runner.temp }}/private-portable.cms
+          if-no-files-found: error
+          retention-days: 1
