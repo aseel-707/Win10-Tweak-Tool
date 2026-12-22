@@ -2,8 +2,13 @@
 # Never applies tweaks, never modifies the repository root, and never needs elevation. Windows PowerShell 5.1 compatible.
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'file-sha256.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
+if ($env:WIN_TWEAK_ALLOW_MISSING_MANIFEST -eq '1') {
+    throw 'Public release requires the Windows application manifest and icon. Clear WIN_TWEAK_ALLOW_MISSING_MANIFEST before building.'
+}
 
 function Invoke-Step([string]$Name, [scriptblock]$Body) {
     Write-Host "==> $Name" -ForegroundColor Cyan
@@ -14,7 +19,9 @@ function Invoke-Step([string]$Name, [scriptblock]$Body) {
 Invoke-Step 'cargo fmt --check' { cargo fmt --all -- --check }
 Invoke-Step 'cargo clippy'      { cargo clippy --workspace --all-targets --locked -- -D warnings }
 Invoke-Step 'cargo test'        { cargo test --workspace --locked }
-Invoke-Step 'cargo build'       { cargo build --release --locked --workspace }
+Invoke-Step 'build GUI release binaries' { cargo build --profile release-gui --locked -p win-tweak-tool -p win-tweak-gui }
+Invoke-Step 'build standalone CLI' { cargo build --release --locked -p win-tweak-cli }
+Invoke-Step 'verify GUI worker panic recovery' { cargo run --profile release-gui --locked -p win-tweak-gui --features worker-panic-smoke --example worker_panic_smoke }
 
 $distDir = Join-Path $root 'dist'
 if (Test-Path $distDir) {
@@ -28,7 +35,8 @@ $sumLines = @()
 
 Write-Host '==> staging binaries and generating SHA-256 checksums in dist/' -ForegroundColor Cyan
 foreach ($binName in $binaries) {
-    $src = Join-Path $root (Join-Path 'target\release' $binName)
+    $profileDir = if ($binName -eq 'win-tweak-cli.exe') { 'target\release' } else { 'target\release-gui' }
+    $src = Join-Path $root (Join-Path $profileDir $binName)
     if (-not (Test-Path $src)) {
         throw "Expected release binary not found: $src"
     }
@@ -36,7 +44,7 @@ foreach ($binName in $binaries) {
     $staged = Join-Path $distDir $binName
     Copy-Item -Path $src -Destination $staged -Force
 
-    $hash = (Get-FileHash -Algorithm SHA256 -Path $staged).Hash.ToLowerInvariant()
+    $hash = Get-PortableFileSha256 -LiteralPath $staged
     $line = "$hash  $binName"
     $sumLines += $line
 
@@ -54,9 +62,9 @@ foreach ($entry in (Get-Content -Path $sumsPath)) {
     }
     $expectedHash = $Matches[1]
     $fileName = $Matches[2]
-    $actualHash = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $distDir $fileName)).Hash.ToLowerInvariant()
+    $actualHash = Get-PortableFileSha256 -LiteralPath (Join-Path $distDir $fileName)
     if ($actualHash -ne $expectedHash) {
-        throw "Checksum mismatch for $fileName: expected $expectedHash, got $actualHash"
+        throw "Checksum mismatch for ${fileName}: expected $expectedHash, got $actualHash"
     }
 }
 
@@ -102,5 +110,7 @@ foreach ($binName in @('win-tweak-tool.exe', 'win-tweak-cli.exe')) {
 
 $guiExe = Join-Path $distDir 'win-tweak-gui.exe'
 Assert-Smoke ((Test-Path $guiExe) -and (Get-Item $guiExe).Length -gt 0) 'win-tweak-gui.exe staged and non-empty' $guiExe
+
+& (Join-Path $PSScriptRoot 'package-portable.ps1') -BinaryPath (Join-Path $distDir 'win-tweak-tool.exe') -OutputDir $distDir
 
 Write-Host "Release dry-run OK: $expectedVersion (staged in $distDir)" -ForegroundColor Green

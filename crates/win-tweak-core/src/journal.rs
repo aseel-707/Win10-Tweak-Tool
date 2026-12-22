@@ -256,19 +256,37 @@ enum TrackedNewerSnapshot {
     },
 }
 
-/// Structured result returned by [`Journal::restore_snapshot_with_report`] and
-/// [`Journal::revert_with_report`].
+/// Result of restoring recorded options, including manual follow-up for a full rollback.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RevertReport {
+    pub restored_count: usize,
+    pub manual_appx_pending: bool,
+}
+
+/// Structured result returned by [`Journal::restore_snapshot_with_outcome`] and
+/// [`Journal::revert_with_outcome`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RestoreOutcome {
     pub restored_keys: Vec<String>,
     pub restored_count: usize,
     pub skipped_irreversible_keys: Vec<String>,
+    pub manual_appx_pending: bool,
+}
+
+impl RestoreOutcome {
+    pub fn as_revert_report(&self) -> RevertReport {
+        RevertReport {
+            restored_count: self.restored_count,
+            manual_appx_pending: self.manual_appx_pending,
+        }
+    }
 }
 
 struct RestoreSnapshotOutcome {
     snapshot: Snapshot,
     newly_restored_keys: Vec<String>,
     errors: Vec<String>,
+    skipped_provisioned: bool,
 }
 
 /// Partitions a selective rollback `keys` slice against `snapshot` into
@@ -3020,11 +3038,25 @@ impl Journal {
     }
 
     pub fn restore_snapshot(&self, snapshot_path: &Path, keys: &[String]) -> Result<()> {
-        self.restore_snapshot_with_report(snapshot_path, keys)
-            .map(|_| ())
+        Self::require_complete_snapshot_restore(
+            self.restore_snapshot_with_report(snapshot_path, keys)?,
+        )
     }
 
+    /// Report actual restored keys and any irreversible provisioned package work.
+    /// Existing restore_snapshot callers keep their strict completion contract.
     pub fn restore_snapshot_with_report(
+        &self,
+        snapshot_path: &Path,
+        keys: &[String],
+    ) -> Result<RevertReport> {
+        self.restore_snapshot_inner(snapshot_path, keys, None)
+            .map(|outcome| outcome.as_revert_report())
+    }
+
+    /// Structured restore outcome including restored keys, skipped non-journalable keys,
+    /// and any irreversible provisioned package work.
+    pub fn restore_snapshot_with_outcome(
         &self,
         snapshot_path: &Path,
         keys: &[String],
@@ -3038,8 +3070,10 @@ impl Journal {
         keys: &[String],
         startup_dir: &Path,
     ) -> Result<()> {
-        self.restore_snapshot_with_startup_dir_report(snapshot_path, keys, startup_dir)
-            .map(|_| ())
+        Self::require_complete_snapshot_restore(
+            self.restore_snapshot_with_startup_dir_report(snapshot_path, keys, startup_dir)?
+                .as_revert_report(),
+        )
     }
 
     pub fn restore_snapshot_with_startup_dir_report(
@@ -3049,6 +3083,15 @@ impl Journal {
         startup_dir: &Path,
     ) -> Result<RestoreOutcome> {
         self.restore_snapshot_inner(snapshot_path, keys, Some(startup_dir))
+    }
+
+    fn require_complete_snapshot_restore(report: RevertReport) -> Result<()> {
+        if report.manual_appx_pending {
+            return Err(TweakError::Journal(
+                "Provisioned package changes or unconfirmed attempts cannot be restored automatically; review separately.".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn restore_snapshot_inner(
@@ -3090,7 +3133,7 @@ impl Journal {
             partition_snapshot_restore_keys(&snapshot, keys)?;
         let ownerless_was_pending = snapshot.has_pending_ownerless_reversible();
 
-        let mut outcome = self.restore_snapshot_unlocked(
+        let outcome = self.restore_snapshot_unlocked(
             snapshot_path,
             Some(snapshot),
             &restorable_keys,
@@ -3098,24 +3141,6 @@ impl Journal {
             None,
             verified_dir.as_ref(),
         )?;
-        if keys.is_empty() && !self.is_dry_run() && outcome.snapshot.status != "Restored" {
-            let done: HashSet<&str> = outcome
-                .snapshot
-                .restored_keys
-                .iter()
-                .map(String::as_str)
-                .collect();
-            if outcome
-                .snapshot
-                .appx
-                .values()
-                .any(|entry| entry.is_provisioned && is_entry_pending(&entry.owners, &done))
-            {
-                outcome.errors.push(
-                    "Provisioned package changes or unconfirmed attempts cannot be restored automatically; review separately.".to_string(),
-                );
-            }
-        }
         if !outcome.errors.is_empty() {
             return Err(TweakError::Journal(outcome.errors.join("; ")));
         }
@@ -3125,10 +3150,25 @@ impl Journal {
                 && (outcome.snapshot.ownerless_reversible_restored || self.is_dry_run()),
         );
         let restored_count = outcome.newly_restored_keys.len().max(ownerless_restored);
+        let manual_appx_pending =
+            keys.is_empty() && !self.is_dry_run() && outcome.snapshot.status != "Restored" && {
+                let done: HashSet<&str> = outcome
+                    .snapshot
+                    .restored_keys
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                outcome
+                    .snapshot
+                    .appx
+                    .values()
+                    .any(|entry| entry.is_provisioned && is_entry_pending(&entry.owners, &done))
+            };
         Ok(RestoreOutcome {
             restored_keys: outcome.newly_restored_keys,
             restored_count,
             skipped_irreversible_keys,
+            manual_appx_pending,
         })
     }
 
@@ -3305,6 +3345,7 @@ impl Journal {
                 snapshot,
                 newly_restored_keys: simulated_keys,
                 errors: Vec::new(),
+                skipped_provisioned: false,
             });
         }
 
@@ -3719,15 +3760,21 @@ impl Journal {
             snapshot,
             newly_restored_keys,
             errors,
+            skipped_provisioned: had_skipped_provisioned,
         })
     }
 
     pub fn revert(&self, keys: &[String]) -> Result<usize> {
         self.revert_with_report(keys)
-            .map(|outcome| outcome.restored_count)
+            .map(|report| report.restored_count)
     }
 
-    pub fn revert_with_report(&self, keys: &[String]) -> Result<RestoreOutcome> {
+    pub fn revert_with_report(&self, keys: &[String]) -> Result<RevertReport> {
+        self.revert_inner(keys, None)
+            .map(|outcome| outcome.as_revert_report())
+    }
+
+    pub fn revert_with_outcome(&self, keys: &[String]) -> Result<RestoreOutcome> {
         self.revert_inner(keys, None)
     }
 
@@ -3825,7 +3872,7 @@ impl Journal {
 
         let mut newer_snapshots: Vec<TrackedNewerSnapshot> = Vec::new();
         let mut revert_errors: Vec<String> = Vec::new();
-        let mut skipped_irreversible_provisioned_snapshots = 0usize;
+        let mut manual_appx_pending = false;
 
         for (name, path) in files {
             let snap = match Self::read_snapshot_with_optional_session(verified_dir.as_ref(), &path)
@@ -3859,7 +3906,7 @@ impl Journal {
                 continue;
             }
             if keys.is_empty() && has_only_irreversible_provisioned_pending(&snap) {
-                skipped_irreversible_provisioned_snapshots += 1;
+                manual_appx_pending = true;
                 newer_snapshots.push(TrackedNewerSnapshot::Loaded {
                     filename: name,
                     snapshot: Box::new(snap),
@@ -3922,7 +3969,7 @@ impl Journal {
                 let mut disjoint = Vec::with_capacity(selected.len());
                 for group in groups {
                     if group.iter().any(|key| provisioned_owners.contains(key)) {
-                        skipped_irreversible_provisioned_snapshots += 1;
+                        manual_appx_pending = true;
                         continue;
                     }
                     let label = group.join(", ");
@@ -3958,6 +4005,7 @@ impl Journal {
                 Some(&newer_snapshots),
                 verified_dir.as_ref(),
             )?;
+            manual_appx_pending |= outcome.skipped_provisioned;
             let ownerless_restored = usize::from(
                 needs_full_restore
                     && ownerless_was_pending
@@ -4018,7 +4066,7 @@ impl Journal {
                 ""
             };
             let msg = if remaining.is_empty() {
-                if skipped_irreversible_provisioned_snapshots > 0 {
+                if manual_appx_pending {
                     format!("No unrestored journal found (only provisioned package changes or unconfirmed attempts remain). No guessed defaults written.{legacy_note}")
                 } else {
                     format!(
@@ -4038,6 +4086,7 @@ impl Journal {
             restored_keys,
             restored_count,
             skipped_irreversible_keys,
+            manual_appx_pending,
         })
     }
 }
@@ -5434,6 +5483,30 @@ mod power_rollback_tests {
         }
         Journal::validate_snapshot_for_restore(&snap, &["storage_latency".to_string()])
             .expect("Both storage_latency registry entries must pass allowlist validation");
+    }
+
+    #[test]
+    fn test_wal_replay_rejects_missing_dns_mode_before_mutation() {
+        let record = serde_json::json!({
+            "op": "Dns",
+            "key": "Ethernet",
+            "entry": {
+                "InterfaceAlias": "Ethernet",
+                "InterfaceGuid": "11111111-2222-3333-4444-555555555555",
+                "AddressFamily": "IPv4",
+                "ServerAddresses": ["1.1.1.1"],
+                "Owners": ["dns_cf"]
+            }
+        });
+        for version in [2, 3] {
+            let mut snapshot = Snapshot {
+                version,
+                ..Snapshot::default()
+            };
+            let line = format!("{record}\n");
+            assert!(Journal::replay_wal_bytes(&mut snapshot, line.as_bytes()).is_err());
+            assert!(snapshot.dns.is_empty());
+        }
     }
 
     #[test]

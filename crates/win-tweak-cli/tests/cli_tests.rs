@@ -913,6 +913,7 @@ fn test_format_restore_outcome_json_and_text_with_skipped_keys() {
             "ramopt".to_string(),
             "debloat".to_string(),
         ],
+        manual_appx_pending: false,
     };
 
     // 1. Default journal mode (no --snapshot)
@@ -924,6 +925,7 @@ fn test_format_restore_outcome_json_and_text_with_skipped_keys() {
         json["SkippedKeys"],
         serde_json::json!(["cleanup", "extcleanup", "shadercache", "ramopt", "debloat"])
     );
+    assert_eq!(json["ManualAppxPending"], false);
     assert_eq!(json["Message"], "Restored 2 recorded option(s).");
     assert!(json.get("Snapshot").is_none());
 
@@ -945,6 +947,7 @@ fn test_format_restore_outcome_json_and_text_with_skipped_keys() {
         snap_json["SkippedKeys"],
         serde_json::json!(["cleanup", "extcleanup", "shadercache", "ramopt", "debloat"])
     );
+    assert_eq!(snap_json["ManualAppxPending"], false);
     assert!(snap_json["Message"]
         .as_str()
         .unwrap()
@@ -962,12 +965,14 @@ fn test_format_restore_outcome_json_and_text_with_skipped_keys() {
         restored_keys: vec!["safe".to_string()],
         restored_count: 1,
         skipped_irreversible_keys: Vec::new(),
+        manual_appx_pending: false,
     };
     let full_json = win_tweak_cli::format_restore_outcome_json(Some(snap_path), &[], &full_outcome);
     assert_eq!(full_json["Success"], true);
     assert_eq!(full_json["RestoredCount"], 1);
     assert_eq!(full_json["SelectedKeys"], serde_json::json!([]));
     assert_eq!(full_json["SkippedKeys"], serde_json::json!([]));
+    assert_eq!(full_json["ManualAppxPending"], false);
     assert!(full_json["Message"]
         .as_str()
         .unwrap()
@@ -976,4 +981,29 @@ fn test_format_restore_outcome_json_and_text_with_skipped_keys() {
     let full_text = win_tweak_cli::format_restore_outcome_text(Some(snap_path), &[], &full_outcome);
     assert!(full_text.contains("Restored full snapshot:"));
     assert!(!full_text.contains("Skipped irreversible/action-only"));
+
+    // 4. Partial restore with pending manual AppX work
+    let manual_outcome = RestoreOutcome {
+        restored_keys: vec!["safe".to_string()],
+        restored_count: 1,
+        skipped_irreversible_keys: Vec::new(),
+        manual_appx_pending: true,
+    };
+    let manual_snap_json =
+        win_tweak_cli::format_restore_outcome_json(Some(snap_path), &[], &manual_outcome);
+    assert_eq!(manual_snap_json["Success"], false);
+    assert_eq!(manual_snap_json["ManualAppxPending"], true);
+    assert!(manual_snap_json["Message"]
+        .as_str()
+        .unwrap()
+        .contains("Partial restore of"));
+
+    let manual_journal_json =
+        win_tweak_cli::format_restore_outcome_json(None, &[], &manual_outcome);
+    assert_eq!(manual_journal_json["Success"], true);
+    assert_eq!(manual_journal_json["ManualAppxPending"], true);
+    assert!(manual_journal_json["Message"]
+        .as_str()
+        .unwrap()
+        .contains("Restore is partial: provisioned package changes need manual review."));
 }

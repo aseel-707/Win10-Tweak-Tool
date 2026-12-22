@@ -1618,7 +1618,7 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
             };
             if let Some(snapshot_arg) = &snapshot {
                 let resolved_path = resolve_snapshot_path(&journal, snapshot_arg);
-                return match journal.restore_snapshot_with_report(&resolved_path, &selected_keys) {
+                return match journal.restore_snapshot_with_outcome(&resolved_path, &selected_keys) {
                     Ok(outcome) => {
                         if args.json {
                             println!(
@@ -1639,7 +1639,7 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                                 )
                             );
                         }
-                        0
+                        i32::from(outcome.manual_appx_pending)
                     }
                     Err(e) => {
                         if args.json {
@@ -1659,7 +1659,7 @@ pub fn run_cli_with_args(args: CliArgs) -> i32 {
                 };
             }
 
-            match journal.revert_with_report(&selected_keys) {
+            match journal.revert_with_outcome(&selected_keys) {
                 Ok(outcome) => {
                     if args.json {
                         println!(
@@ -1942,7 +1942,13 @@ pub fn format_restore_outcome_json(
 ) -> serde_json::Value {
     match snapshot {
         Some(resolved_path) => {
-            let msg = if selected_keys.is_empty() {
+            let msg = if outcome.manual_appx_pending {
+                format!(
+                    "Partial restore of {}: restored {} recorded option(s). Provisioned package changes need manual review.",
+                    resolved_path.display(),
+                    outcome.restored_count
+                )
+            } else if selected_keys.is_empty() {
                 format!("Restored full snapshot: {}", resolved_path.display())
             } else {
                 format!(
@@ -1952,21 +1958,33 @@ pub fn format_restore_outcome_json(
                 )
             };
             serde_json::json!({
-                "Success": true,
+                "Success": !outcome.manual_appx_pending,
                 "Snapshot": resolved_path.display().to_string(),
                 "RestoredCount": outcome.restored_count,
                 "SelectedKeys": selected_keys,
                 "SkippedKeys": outcome.skipped_irreversible_keys,
+                "ManualAppxPending": outcome.manual_appx_pending,
                 "Message": msg
             })
         }
-        None => serde_json::json!({
-            "Success": true,
-            "RestoredCount": outcome.restored_count,
-            "SelectedKeys": selected_keys,
-            "SkippedKeys": outcome.skipped_irreversible_keys,
-            "Message": format!("Restored {} recorded option(s).", outcome.restored_count)
-        }),
+        None => {
+            let msg = if outcome.manual_appx_pending {
+                format!(
+                    "Restored {} recorded option(s) from journal. Restore is partial: provisioned package changes need manual review.",
+                    outcome.restored_count
+                )
+            } else {
+                format!("Restored {} recorded option(s).", outcome.restored_count)
+            };
+            serde_json::json!({
+                "Success": true,
+                "RestoredCount": outcome.restored_count,
+                "SelectedKeys": selected_keys,
+                "SkippedKeys": outcome.skipped_irreversible_keys,
+                "ManualAppxPending": outcome.manual_appx_pending,
+                "Message": msg
+            })
+        }
     }
 }
 
@@ -1980,7 +1998,14 @@ pub fn format_restore_outcome_text(
     let mut out = String::new();
     match snapshot {
         Some(resolved_path) => {
-            if selected_keys.is_empty() {
+            if outcome.manual_appx_pending {
+                let _ = writeln!(
+                    out,
+                    "Partial restore of {}: restored {} recorded option(s). Provisioned package changes need manual review.",
+                    resolved_path.display(),
+                    outcome.restored_count
+                );
+            } else if selected_keys.is_empty() {
                 let _ = writeln!(out, "Restored full snapshot: {}", resolved_path.display());
             } else {
                 let _ = writeln!(
@@ -1992,11 +2017,19 @@ pub fn format_restore_outcome_text(
             }
         }
         None => {
-            let _ = writeln!(
-                out,
-                "Restored {} recorded option(s) from journal.",
-                outcome.restored_count
-            );
+            if outcome.manual_appx_pending {
+                let _ = writeln!(
+                    out,
+                    "Restored {} recorded option(s) from journal. Restore is partial: provisioned package changes need manual review.",
+                    outcome.restored_count
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "Restored {} recorded option(s) from journal.",
+                    outcome.restored_count
+                );
+            }
         }
     }
 
