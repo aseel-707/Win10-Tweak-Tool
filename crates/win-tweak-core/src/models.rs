@@ -30,10 +30,8 @@ pub struct ServiceSnapshotEntry {
 #[serde(rename_all = "PascalCase")]
 pub struct DnsSnapshotEntry {
     pub interface_alias: String,
-    #[serde(default)]
     pub interface_guid: String,
     pub address_family: String,
-    #[serde(default)]
     pub automatic: bool,
     pub server_addresses: Vec<String>,
     #[serde(default)]
@@ -295,7 +293,7 @@ pub struct LiveStateReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", try_from = "SnapshotInput")]
 pub struct Snapshot {
     pub version: u32,
     pub created_at: String,
@@ -327,6 +325,149 @@ pub struct Snapshot {
     pub restored_keys: Vec<String>,
     #[serde(default)]
     pub notes: Vec<String>,
+}
+
+// DNS entries predating v3 are readable for listing and rollback ordering,
+// but their missing mode/GUID cannot be used to restore DNS.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DnsSnapshotEntryInput {
+    interface_alias: String,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    interface_guid: Option<String>,
+    address_family: String,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    automatic: Option<bool>,
+    server_addresses: Vec<String>,
+    #[serde(default)]
+    owners: Vec<String>,
+}
+
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_dns_input_map<'de, D>(
+    deserializer: D,
+) -> Result<IndexMap<String, DnsSnapshotEntryInput>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct DnsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for DnsVisitor {
+        type Value = IndexMap<String, DnsSnapshotEntryInput>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of original DNS values")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut entries = IndexMap::new();
+            while let Some((key, entry)) = map.next_entry::<String, DnsSnapshotEntryInput>()? {
+                if entries.insert(key, entry).is_some() {
+                    return Err(serde::de::Error::custom("Duplicate DNS snapshot key"));
+                }
+            }
+            Ok(entries)
+        }
+    }
+
+    deserializer.deserialize_map(DnsVisitor)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SnapshotInput {
+    version: u32,
+    created_at: String,
+    status: String,
+    options: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_registry_map")]
+    registry: IndexMap<String, RegistrySnapshotEntry>,
+    #[serde(default)]
+    services: IndexMap<String, ServiceSnapshotEntry>,
+    #[serde(default, deserialize_with = "deserialize_dns_input_map")]
+    dns: IndexMap<String, DnsSnapshotEntryInput>,
+    #[serde(default)]
+    doh: IndexMap<String, DohSnapshotEntry>,
+    #[serde(default)]
+    bcd: IndexMap<String, BcdSnapshotEntry>,
+    #[serde(default)]
+    file_moves: IndexMap<String, FileMoveSnapshotEntry>,
+    #[serde(default)]
+    appx: IndexMap<String, AppxSnapshotEntry>,
+    #[serde(default)]
+    provisioned_removal_outcomes: IndexMap<String, ProvisionedRemovalOutcome>,
+    #[serde(default)]
+    ownerless_reversible_restored: bool,
+    #[serde(default, deserialize_with = "deserialize_power_opt")]
+    power: Option<PowerSnapshot>,
+    #[serde(default)]
+    tcp: Option<TcpGlobalSnapshotEntry>,
+    #[serde(default)]
+    restored_keys: Vec<String>,
+    #[serde(default)]
+    notes: Vec<String>,
+}
+
+impl TryFrom<SnapshotInput> for Snapshot {
+    type Error = &'static str;
+
+    fn try_from(input: SnapshotInput) -> Result<Self, Self::Error> {
+        let legacy = input.version == 2;
+        let mut dns = IndexMap::with_capacity(input.dns.len());
+        for (key, entry) in input.dns {
+            let interface_guid = match entry.interface_guid {
+                Some(guid) => guid,
+                None if legacy => String::new(),
+                None => return Err("Missing DNS snapshot field InterfaceGuid"),
+            };
+            let automatic = match entry.automatic {
+                Some(automatic) => automatic,
+                None if legacy => false,
+                None => return Err("Missing DNS snapshot field Automatic"),
+            };
+            dns.insert(
+                key,
+                DnsSnapshotEntry {
+                    interface_alias: entry.interface_alias,
+                    interface_guid,
+                    address_family: entry.address_family,
+                    automatic,
+                    server_addresses: entry.server_addresses,
+                    owners: entry.owners,
+                },
+            );
+        }
+
+        Ok(Self {
+            version: input.version,
+            created_at: input.created_at,
+            status: input.status,
+            options: input.options,
+            registry: input.registry,
+            services: input.services,
+            dns,
+            doh: input.doh,
+            bcd: input.bcd,
+            file_moves: input.file_moves,
+            appx: input.appx,
+            provisioned_removal_outcomes: input.provisioned_removal_outcomes,
+            ownerless_reversible_restored: input.ownerless_reversible_restored,
+            power: input.power,
+            tcp: input.tcp,
+            restored_keys: input.restored_keys,
+            notes: input.notes,
+        })
+    }
 }
 
 impl Default for Snapshot {
