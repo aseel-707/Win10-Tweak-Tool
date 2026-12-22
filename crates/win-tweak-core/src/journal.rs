@@ -5304,6 +5304,30 @@ mod power_rollback_tests {
     }
 
     #[test]
+    fn test_wal_replay_rejects_missing_dns_mode_before_mutation() {
+        let record = serde_json::json!({
+            "op": "Dns",
+            "key": "Ethernet",
+            "entry": {
+                "InterfaceAlias": "Ethernet",
+                "InterfaceGuid": "11111111-2222-3333-4444-555555555555",
+                "AddressFamily": "IPv4",
+                "ServerAddresses": ["1.1.1.1"],
+                "Owners": ["dns_cf"]
+            }
+        });
+        for version in [2, 3] {
+            let mut snapshot = Snapshot {
+                version,
+                ..Snapshot::default()
+            };
+            let line = format!("{record}\n");
+            assert!(Journal::replay_wal_bytes(&mut snapshot, line.as_bytes()).is_err());
+            assert!(snapshot.dns.is_empty());
+        }
+    }
+
+    #[test]
     fn test_wal_replay_keeps_shared_baseline_and_rejects_conflicting_alias() {
         let record = |path: &str, value: u32, owner: &str| WalRecord::Registry {
             id: path.to_string(),
