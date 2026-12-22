@@ -43,11 +43,10 @@ class ReleasePackagingTests(unittest.TestCase):
     def test_portable_zip_bytes_manifest_and_hash(self):
         with tempfile.TemporaryDirectory() as temp:
             tmp = Path(temp)
-            exe = ROOT / "target/release/win-tweak-tool.exe"
-            if not exe.exists():
-                # A package helper can be checked without launching any executable.
-                exe = tmp / "fixture.exe"
-                exe.write_bytes(b"portable package byte fixture")
+            subprocess.run(["cargo", "build", "--profile", "release-gui", "--locked",
+                            "-p", "win-tweak-tool"], cwd=ROOT, check=True)
+            exe = ROOT / "target/release-gui/win-tweak-tool.exe"
+            self.assertTrue(exe.is_file(), f"Missing release-gui executable: {exe}")
             subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive",
                             "-ExecutionPolicy", "Bypass", "-File",
                             str(ROOT / "scripts/package-portable.ps1"),
@@ -58,6 +57,9 @@ class ReleasePackagingTests(unittest.TestCase):
                 self.assertEqual(set(files.namelist()), {
                     "win-tweak-tool.exe", "BUILD-INFO.txt", "LICENSE", "START-HERE.md"})
                 self.assertEqual(files.read("win-tweak-tool.exe"), exe.read_bytes())
+                extracted = files.extract("win-tweak-tool.exe", tmp / "unpacked")
+                version = subprocess.check_output([extracted, "--version"], cwd=tmp)
+                self.assertTrue(version.strip(), "Extracted GUI binary did not report a version")
                 sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT).strip()
                 self.assertIn(b"Source HEAD: " + sha + b"\n", files.read("BUILD-INFO.txt"))
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()

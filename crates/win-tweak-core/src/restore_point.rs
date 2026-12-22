@@ -51,7 +51,7 @@ trait RestorePointBackend {
 /// PowerShell script invoking Checkpoint-Computer without interpolating description.
 /// Captures non-terminating warnings (such as the 24-hour throttle) via `-WarningVariable`
 /// and emits `STATUS:WARN:<warnings>` instead of `STATUS:CREATED` when any warning occurs.
-const CHECKPOINT_PS_SCRIPT: &str = "& { try { $rpWarn = @(); Checkpoint-Computer -Description $env:WTT_RP_DESC -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop -WarningVariable rpWarn -WarningAction SilentlyContinue; if ($rpWarn.Count -gt 0) { $w = ($rpWarn | ForEach-Object { $_.ToString() }) -join ' '; \"STATUS:WARN:$w\" } else { 'STATUS:CREATED' } } catch { $hr = [int]$_.Exception.HResult; $id = [string]$_.FullyQualifiedErrorId; $msg = [string]$_.Exception.Message; \"STATUS:FAILED:$hr:$id:$msg\" } }";
+const CHECKPOINT_PS_SCRIPT: &str = "& { try { $rpWarn = @(); Checkpoint-Computer -Description $env:WTT_RP_DESC -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop -WarningVariable rpWarn -WarningAction SilentlyContinue; if ($rpWarn.Count -gt 0) { $w = ($rpWarn | ForEach-Object { $_.ToString() }) -join ' '; \"STATUS:WARN:$w\" } else { 'STATUS:CREATED' } } catch { $hr = [int]$_.Exception.HResult; $id = [string]$_.FullyQualifiedErrorId; $msg = [string]$_.Exception.Message; ('STATUS:FAILED:{0}:{1}:{2}' -f $hr, $id, $msg) } }";
 
 fn has_disabled_indicator(text_lower: &str) -> bool {
     text_lower.contains("-2147023838")
@@ -373,6 +373,12 @@ mod tests {
             RestorePointResult::Throttled
         );
 
+        // A VSS writer infrastructure error is not a frequency limit.
+        assert_eq!(
+            parse_checkpoint_output("STATUS:FAILED:-2147212520:CheckpointComputer:0x80042318", ""),
+            RestorePointResult::Failed
+        );
+
         // Generic failure
         assert_eq!(
             parse_checkpoint_output(
@@ -384,6 +390,26 @@ mod tests {
 
         // Empty output without STATUS:CREATED must not report Created
         assert_eq!(parse_checkpoint_output("", ""), RestorePointResult::Failed);
+    }
+
+    #[test]
+    fn test_windows_powershell_can_parse_checkpoint_command_without_executing_it() {
+        let output = crate::system32_command("powershell.exe")
+            .unwrap()
+            .env("WTT_TEST_CHECKPOINT_SCRIPT", CHECKPOINT_PS_SCRIPT)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:WTT_TEST_CHECKPOINT_SCRIPT,[ref]$t,[ref]$e); if ($e.Count) { [Console]::Error.WriteLine(($e -join [Environment]::NewLine)); exit 1 }",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

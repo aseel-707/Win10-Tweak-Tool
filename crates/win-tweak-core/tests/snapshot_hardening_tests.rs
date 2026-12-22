@@ -33,46 +33,11 @@ fn test_default_dir_resolves_to_program_data_not_userprofile() {
 }
 
 #[test]
-fn test_v3_dns_snapshot_json_omitting_guid_or_automatic_still_fails_static_validation() {
-    // 1. v3 DNS snapshot omitting InterfaceGuid deserializes with empty GUID and must fail
-    // static validation.
-    let v3_missing_guid_json = r#"{
-        "Version": 3,
+fn test_v3_dns_snapshot_json_omitting_guid_or_automatic_fails_deserialization() {
+    // A nonempty static server list and valid GUID must not authorize a write when
+    // Automatic was omitted. Place Version last to ensure field order is irrelevant.
+    let fixture = json!({
         "CreatedAt": "2026-01-03T00:00:01Z",
-        "Status": "Completed",
-        "Options": ["dns_cf"],
-        "Dns": {
-            "Ethernet": {
-                "InterfaceAlias": "Ethernet",
-                "AddressFamily": "IPv4",
-                "Automatic": false,
-                "ServerAddresses": ["1.1.1.1"],
-                "Owners": ["dns_cf"]
-            }
-        }
-    }"#;
-    let v3_missing_guid: Snapshot = serde_json::from_str(v3_missing_guid_json)
-        .expect("v3 snapshot JSON omitting InterfaceGuid should deserialize before validation");
-    assert!(v3_missing_guid.dns["Ethernet"].interface_guid.is_empty());
-    match Journal::validate_snapshot_for_restore_with_startup_dir(&v3_missing_guid, &[], None) {
-        Err(TweakError::Journal(msg)) => {
-            assert!(
-                msg.contains("DNS snapshot entry must specify a valid existing adapter GUID"),
-                "Unexpected error for v3 DNS snapshot omitting InterfaceGuid: {}",
-                msg
-            );
-        }
-        other => panic!(
-            "v3 DNS snapshot omitting InterfaceGuid must still fail static validation with TweakError::Journal, got: {:?}",
-            other
-        ),
-    }
-
-    // 2. v3 DNS snapshot omitting Automatic with empty ServerAddresses defaults Automatic=false
-    // and must still fail static validation in validate_ipv4_dns.
-    let v3_missing_auto_empty_servers_json = r#"{
-        "Version": 3,
-        "CreatedAt": "2026-01-03T00:00:02Z",
         "Status": "Completed",
         "Options": ["dns_cf"],
         "Dns": {
@@ -80,27 +45,43 @@ fn test_v3_dns_snapshot_json_omitting_guid_or_automatic_still_fails_static_valid
                 "InterfaceAlias": "Ethernet",
                 "InterfaceGuid": "11111111-2222-3333-4444-555555555555",
                 "AddressFamily": "IPv4",
-                "ServerAddresses": [],
+                "Automatic": false,
+                "ServerAddresses": ["1.1.1.1"],
                 "Owners": ["dns_cf"]
             }
-        }
-    }"#;
-    let v3_missing_auto: Snapshot = serde_json::from_str(v3_missing_auto_empty_servers_json)
-        .expect("v3 snapshot JSON omitting Automatic should deserialize before validation");
-    assert!(!v3_missing_auto.dns["Ethernet"].automatic);
-    match Journal::validate_snapshot_for_restore_with_startup_dir(&v3_missing_auto, &[], None) {
-        Err(TweakError::Journal(msg)) => {
-            assert!(
-                msg.contains("Invalid IPv4 DNS configuration"),
-                "Unexpected error for v3 DNS snapshot omitting Automatic with empty ServerAddresses: {}",
-                msg
-            );
-        }
-        other => panic!(
-            "v3 DNS snapshot omitting Automatic with empty ServerAddresses must still fail static validation with TweakError::Journal, got: {:?}",
-            other
-        ),
+        },
+        "Version": 3
+    });
+    let valid: Snapshot = serde_json::from_value(fixture.clone()).unwrap();
+    assert!(!valid.dns["Ethernet"].automatic);
+
+    for field in ["InterfaceGuid", "Automatic"] {
+        let mut missing = fixture.clone();
+        missing["Dns"]["Ethernet"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        let error = serde_json::from_value::<Snapshot>(missing.clone()).unwrap_err();
+        assert!(error.to_string().contains(field));
+
+        // The same missing field is readable only in v2; restoration is still prohibited.
+        missing["Version"] = json!(2);
+        let legacy: Snapshot = serde_json::from_value(missing).unwrap();
+        assert!(Journal::validate_snapshot_for_restore(&legacy, &[]).is_err());
     }
+
+    let mut automatic_null = fixture.clone();
+    automatic_null["Dns"]["Ethernet"]["Automatic"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Snapshot>(automatic_null).is_err());
+
+    let raw = serde_json::to_string(&fixture["Dns"]["Ethernet"]).unwrap();
+    let snapshot = format!(
+        r#"{{"CreatedAt":"2026-01-03T00:00:01Z","Status":"Completed","Options":["dns_cf"],"Dns":{{"Ethernet":{raw},"Ethernet":{raw}}},"Version":3}}"#
+    );
+    assert!(serde_json::from_str::<Snapshot>(&snapshot)
+        .unwrap_err()
+        .to_string()
+        .contains("Duplicate DNS snapshot key"));
 }
 
 #[test]
