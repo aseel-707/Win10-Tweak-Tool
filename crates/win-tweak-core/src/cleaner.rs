@@ -9,13 +9,16 @@ use std::sync::{Arc, Mutex};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::{
-    NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT,
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_OPTIONS,
+    FileDispositionInformation, NtCreateFile, NtSetInformationFile, FILE_DIRECTORY_FILE,
+    FILE_DISPOSITION_INFORMATION, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_OPTIONS,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_DELETE_PENDING, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION,
-    ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
-    UNICODE_STRING,
+    CloseHandle, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, UNICODE_STRING,
+};
+#[cfg(test)]
+use windows::Win32::Foundation::{
+    ERROR_DELETE_PENDING, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileDispositionInfo, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
@@ -34,7 +37,9 @@ pub(crate) const STATUS_OBJECT_PATH_NOT_FOUND_RAW: i32 = 0xC000_003A_u32 as i32;
 pub(crate) const STATUS_SHARING_VIOLATION_RAW: i32 = 0xC000_0043_u32 as i32;
 pub(crate) const STATUS_LOCK_NOT_GRANTED_RAW: i32 = 0xC000_0055_u32 as i32;
 pub(crate) const STATUS_DELETE_PENDING_RAW: i32 = 0xC000_0056_u32 as i32;
+pub(crate) const STATUS_DIRECTORY_NOT_EMPTY_RAW: i32 = 0xC000_0101_u32 as i32;
 pub(crate) const STATUS_CANNOT_DELETE_RAW: i32 = 0xC000_0121_u32 as i32;
+pub(crate) const STATUS_FILE_DELETED_RAW: i32 = 0xC000_0123_u32 as i32;
 const MAX_CLEANUP_DEPTH: usize = 128;
 
 pub const FILE_ATTRIBUTE_REPARSE_POINT_MASK: u32 = 0x00000400;
@@ -56,6 +61,7 @@ pub(crate) fn classify_deletion_ntstatus(status: NTSTATUS) -> DeletionFailureKin
     }
 }
 
+#[cfg(test)]
 pub(crate) fn classify_disposition_error(err: &windows::core::Error) -> DeletionFailureKind {
     let code = err.code();
     if code == ERROR_SHARING_VIOLATION.to_hresult()
@@ -533,6 +539,83 @@ enum DirDeleteOutcome {
     NonRegularTarget(String),
 }
 
+fn set_delete_disposition_ntstatus(handle: HANDLE) -> NTSTATUS {
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let disp = FILE_DISPOSITION_INFORMATION {
+        DeleteFile: windows::Win32::Foundation::BOOLEAN(1),
+    };
+    unsafe {
+        NtSetInformationFile(
+            handle,
+            &mut iosb,
+            &disp as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFORMATION>() as u32,
+            FileDispositionInformation,
+        )
+    }
+}
+
+fn delete_opened_file_handle_classified(
+    handle: SafeHandle,
+    parent_handle: HANDLE,
+    child_name: &OsStr,
+    display_path: &Path,
+    file_size: u64,
+    allow_not_found: bool,
+) -> Result<FileDeleteOutcome> {
+    let status = set_delete_disposition_ntstatus(handle.0);
+    if status.is_err() {
+        if allow_not_found && status.0 == STATUS_FILE_DELETED_RAW {
+            return Ok(FileDeleteOutcome::NotFound);
+        }
+        if classify_deletion_ntstatus(status) == DeletionFailureKind::TransientLock {
+            return Ok(FileDeleteOutcome::SkippedLocked(format!(
+                "Skipped locked file {:?}: NTSTATUS(0x{:08X})",
+                display_path, status.0 as u32
+            )));
+        }
+        return Err(TweakError::Safety(format!(
+            "Handle-based deletion (FileDispositionInformation) failed for {:?}: NTSTATUS(0x{:08X})",
+            display_path, status.0 as u32
+        )));
+    }
+
+    // Close our handle so NTFS unlinks the file immediately if no other handle is open.
+    // If another process holds the file open with FILE_SHARE_DELETE, the entry remains in
+    // STATUS_DELETE_PENDING until that handle closes; probing relative to parent_handle
+    // distinguishes completed removal from a pending deletion.
+    drop(handle);
+
+    match open_child_handle_relative(
+        parent_handle,
+        child_name,
+        0x0080 | 0x0010_0000, // FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+    )? {
+        Err(status)
+            if status.0 == STATUS_OBJECT_NAME_NOT_FOUND_RAW
+                || status.0 == STATUS_OBJECT_PATH_NOT_FOUND_RAW =>
+        {
+            Ok(FileDeleteOutcome::Removed(file_size))
+        }
+        Err(status) if classify_deletion_ntstatus(status) == DeletionFailureKind::TransientLock => {
+            Ok(FileDeleteOutcome::SkippedLocked(format!(
+                "Skipped file {:?} pending deletion (held open by another process): NTSTATUS(0x{:08X})",
+                display_path, status.0 as u32
+            )))
+        }
+        Ok(_reopened_handle) => Ok(FileDeleteOutcome::SkippedLocked(format!(
+            "Skipped file {:?} still present after deletion disposition",
+            display_path
+        ))),
+        Err(status) => Err(TweakError::Safety(format!(
+            "Failed to verify deletion of {:?}: NTSTATUS(0x{:08X})",
+            display_path, status.0 as u32
+        ))),
+    }
+}
+
 fn safe_delete_file_via_handle_classified(
     parent_handle: HANDLE,
     child_name: &OsStr,
@@ -593,66 +676,14 @@ fn safe_delete_file_via_handle_classified(
 
     let file_size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
 
-    let disp = FILE_DISPOSITION_INFO {
-        DeleteFile: windows::Win32::Foundation::BOOLEAN(1),
-    };
-
-    let set_res = unsafe {
-        SetFileInformationByHandle(
-            handle.0,
-            FileDispositionInfo,
-            &disp as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
-
-    if let Err(e) = set_res {
-        if classify_disposition_error(&e) == DeletionFailureKind::TransientLock {
-            return Ok(FileDeleteOutcome::SkippedLocked(format!(
-                "Skipped locked file {:?}: {}",
-                display_path, e
-            )));
-        }
-        return Err(TweakError::Safety(format!(
-            "Handle-based deletion (FileDispositionInfo) failed for {:?}: {}",
-            display_path, e
-        )));
-    }
-
-    // Close our handle so NTFS unlinks the file immediately if no other handle is open.
-    // If another process holds the file open with FILE_SHARE_DELETE, the entry remains in
-    // STATUS_DELETE_PENDING until that handle closes; probing relative to parent_handle
-    // distinguishes completed removal from a pending deletion.
-    drop(handle);
-
-    match open_child_handle_relative(
+    delete_opened_file_handle_classified(
+        handle,
         parent_handle,
         child_name,
-        0x0080 | 0x0010_0000, // FILE_READ_ATTRIBUTES | SYNCHRONIZE
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-    )? {
-        Err(status)
-            if status.0 == STATUS_OBJECT_NAME_NOT_FOUND_RAW
-                || status.0 == STATUS_OBJECT_PATH_NOT_FOUND_RAW =>
-        {
-            Ok(FileDeleteOutcome::Removed(file_size))
-        }
-        Err(status) if classify_deletion_ntstatus(status) == DeletionFailureKind::TransientLock => {
-            Ok(FileDeleteOutcome::SkippedLocked(format!(
-                "Skipped file {:?} pending deletion (held open by another process): NTSTATUS(0x{:08X})",
-                display_path, status.0 as u32
-            )))
-        }
-        Ok(_reopened_handle) => Ok(FileDeleteOutcome::SkippedLocked(format!(
-            "Skipped file {:?} still present after deletion disposition",
-            display_path
-        ))),
-        Err(status) => Err(TweakError::Safety(format!(
-            "Failed to verify deletion of {:?}: NTSTATUS(0x{:08X})",
-            display_path, status.0 as u32
-        ))),
-    }
+        display_path,
+        file_size,
+        allow_not_found,
+    )
 }
 
 fn safe_delete_dir_via_parent_handle_classified(
@@ -713,35 +744,26 @@ fn safe_delete_dir_via_parent_handle_classified(
         )));
     }
 
-    let disp = FILE_DISPOSITION_INFO {
-        DeleteFile: windows::Win32::Foundation::BOOLEAN(1),
-    };
-
-    let set_res = unsafe {
-        SetFileInformationByHandle(
-            handle.0,
-            FileDispositionInfo,
-            &disp as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
-
-    if let Err(e) = set_res {
-        if e.code() == ERROR_DIR_NOT_EMPTY.to_hresult() {
+    let status = set_delete_disposition_ntstatus(handle.0);
+    if status.is_err() {
+        if status.0 == STATUS_DIRECTORY_NOT_EMPTY_RAW {
             return Ok(DirDeleteOutcome::NotEmpty(format!(
                 "Skipped non-empty directory {:?} containing locked entries",
                 display_path
             )));
         }
-        if classify_disposition_error(&e) == DeletionFailureKind::TransientLock {
+        if allow_not_found && status.0 == STATUS_FILE_DELETED_RAW {
+            return Ok(DirDeleteOutcome::NotFound);
+        }
+        if classify_deletion_ntstatus(status) == DeletionFailureKind::TransientLock {
             return Ok(DirDeleteOutcome::SkippedLocked(format!(
-                "Skipped locked directory {:?}: {}",
-                display_path, e
+                "Skipped locked directory {:?}: NTSTATUS(0x{:08X})",
+                display_path, status.0 as u32
             )));
         }
         return Err(TweakError::Safety(format!(
-            "Handle-based directory deletion (FileDispositionInfo) failed for {:?}: {}",
-            display_path, e
+            "Handle-based directory deletion (FileDispositionInformation) failed for {:?}: NTSTATUS(0x{:08X})",
+            display_path, status.0 as u32
         )));
     }
 
@@ -2538,5 +2560,120 @@ mod explorer_tests {
 
         stop_exp.store(true, Ordering::Relaxed);
         exp_worker.join().unwrap();
+    }
+
+    #[test]
+    fn classified_file_disposition_tolerates_concurrent_unlink_and_delete_pending_but_rejects_access_denied(
+    ) {
+        let fixture = tempfile::tempdir().unwrap();
+        let guard = lock_local_directory(fixture.path()).unwrap();
+        let parent_handle = guard.last().unwrap().0;
+
+        // 1. Deterministic FileDispositionInformation race: another thread/process removes the
+        // file (e.g. POSIX unlink via fs::remove_file) after open_child_handle_relative succeeds
+        // and before NtSetInformationFile(FileDispositionInformation) runs.
+        // Win32 SetFileInformationByHandle maps STATUS_FILE_DELETED (0xC0000123) to
+        // ERROR_ACCESS_DENIED (0x80070005); calling NtSetInformationFile directly preserves the
+        // exact NTSTATUS so allow_not_found = true treats it as NotFound instead of Safety error.
+        let unlinked_path = fixture.path().join("concurrently_unlinked.db");
+        fs::write(&unlinked_path, b"cache_bytes").unwrap();
+        let opened_handle = open_child_handle_relative(
+            parent_handle,
+            OsStr::new("concurrently_unlinked.db"),
+            0x0001_0000 | 0x0080 | 0x0010_0000, // DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+        .unwrap()
+        .unwrap();
+
+        fs::remove_file(&unlinked_path).unwrap();
+
+        let race_outcome = delete_opened_file_handle_classified(
+            opened_handle,
+            parent_handle,
+            OsStr::new("concurrently_unlinked.db"),
+            &unlinked_path,
+            11,
+            true,
+        )
+        .expect("concurrent unlink between handle open and disposition must not abort with Safety");
+        assert!(
+            matches!(
+                race_outcome,
+                FileDeleteOutcome::NotFound
+                    | FileDeleteOutcome::Removed(_)
+                    | FileDeleteOutcome::SkippedLocked(_)
+            ),
+            "unexpected outcome for concurrently unlinked handle"
+        );
+
+        // 2. File already marked DeletePending on another open handle when
+        // safe_delete_file_via_handle_classified(..., allow_not_found = true) runs.
+        let pending_path = fixture.path().join("already_delete_pending.db");
+        fs::write(&pending_path, b"pending_bytes").unwrap();
+        let other_handle = open_child_handle_relative(
+            parent_handle,
+            OsStr::new("already_delete_pending.db"),
+            0x0001_0000 | 0x0080 | 0x0010_0000,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+        .unwrap()
+        .unwrap();
+        let disp_status = set_delete_disposition_ntstatus(other_handle.0);
+        assert!(
+            disp_status.is_ok(),
+            "failed to mark other_handle DeletePending: 0x{:08X}",
+            disp_status.0 as u32
+        );
+
+        let pending_outcome = safe_delete_file_via_handle_classified(
+            parent_handle,
+            OsStr::new("already_delete_pending.db"),
+            &pending_path,
+            true,
+        )
+        .expect("already DeletePending file must not abort with Safety");
+        assert!(
+            matches!(pending_outcome, FileDeleteOutcome::SkippedLocked(_)),
+            "expected SkippedLocked for file held open in DeletePending state"
+        );
+        drop(other_handle);
+
+        // 3. Security invariant: genuine STATUS_ACCESS_DENIED (0xC0000022) on
+        // FileDispositionInformation (here via a handle lacking DELETE access) MUST remain a
+        // hard TweakError::Safety even when allow_not_found is true.
+        let denied_path = fixture.path().join("no_delete_right.db");
+        fs::write(&denied_path, b"protected").unwrap();
+        let no_delete_handle = open_child_handle_relative(
+            parent_handle,
+            OsStr::new("no_delete_right.db"),
+            0x0080 | 0x0010_0000, // FILE_READ_ATTRIBUTES | SYNCHRONIZE (no DELETE right)
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+        .unwrap()
+        .unwrap();
+
+        let denied_err = delete_opened_file_handle_classified(
+            no_delete_handle,
+            parent_handle,
+            OsStr::new("no_delete_right.db"),
+            &denied_path,
+            9,
+            true,
+        );
+        match denied_err {
+            Err(TweakError::Safety(msg)) => {
+                assert!(
+                    msg.contains("0xC0000022"),
+                    "expected STATUS_ACCESS_DENIED (0xC0000022) in Safety error, got: {msg}"
+                );
+            }
+            Ok(_) => panic!("genuine STATUS_ACCESS_DENIED must never succeed"),
+            Err(other) => panic!("expected TweakError::Safety, got: {other:?}"),
+        }
+        assert!(denied_path.exists());
     }
 }
