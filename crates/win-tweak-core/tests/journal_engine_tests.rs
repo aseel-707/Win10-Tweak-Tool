@@ -926,9 +926,10 @@ fn test_full_revert_skips_provisioned_appx_in_mixed_snapshot_and_restores_older_
         .unwrap();
     journal.complete_snapshot("Completed", &[]).unwrap();
 
-    // Full rollback must restore both reversible tweaks and return Ok(2)
-    let restored = journal.revert(&[]).unwrap();
-    assert_eq!(restored, 2);
+    // Full rollback restores both reversible tweaks and reports the manual package.
+    let report = journal.revert_with_report(&[]).unwrap();
+    assert_eq!(report.restored_count, 2);
+    assert!(report.manual_appx_pending);
 
     let (_, final_older) = reg_get_raw(test_key, older_val).unwrap().unwrap();
     let (_, final_newer) = reg_get_raw(test_key, newer_val).unwrap().unwrap();
@@ -1031,6 +1032,34 @@ fn test_full_revert_skips_preexisting_provisioned_only_snapshot_and_restores_old
     );
 
     let _ = reg_remove_value(test_key, older_val);
+}
+
+#[test]
+fn test_named_snapshot_reports_manual_provisioned_work_without_claiming_completion() {
+    let tmp = tempdir().unwrap();
+    let journal = Journal::new(Some(tmp.path().join("snapshots"))).unwrap();
+    let path = journal
+        .start_snapshot(&["provisioned_app".to_string()])
+        .unwrap();
+    journal.set_current_key(Some("provisioned_app".to_string()));
+    journal
+        .save_appx_original_state(
+            "Microsoft.BingNews_4.55.0_neutral_~_8wekyb3d8bbwe",
+            "Microsoft.BingNews",
+            true,
+            None,
+        )
+        .unwrap();
+    journal.complete_snapshot("Completed", &[]).unwrap();
+
+    let report = journal.restore_snapshot_with_report(&path, &[]).unwrap();
+    assert_eq!(report.restored_count, 0);
+    assert!(report.manual_appx_pending);
+
+    let snap = Journal::read_json_snapshot(&path).unwrap();
+    assert_ne!(snap.status, "Restored");
+    assert!(!snap.restored_keys.contains(&"provisioned_app".to_string()));
+    assert!(journal.restore_snapshot(&path, &[]).is_err());
 }
 
 #[test]
