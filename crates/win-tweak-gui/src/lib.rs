@@ -41,7 +41,7 @@ use widgets::{
 use win_tweak_core::catalog::{catalog_slice, find_tweak, RiskTier, TweakDefinition};
 use win_tweak_core::get_hardware_profile;
 use win_tweak_core::is_elevated;
-use win_tweak_core::journal::Journal;
+use win_tweak_core::journal::{Journal, RevertReport};
 use win_tweak_core::maintenance::{
     export_html_benchmark_report, export_system_report, install_curated_winget_apps,
     install_directx_runtimes, install_visual_cpp_all_in_one, repair_audio_and_network,
@@ -779,7 +779,7 @@ enum WorkerMessage {
         restore_daemon_on_failure: Option<DaemonConfig>,
     },
     RestoreComplete {
-        result: std::result::Result<usize, String>,
+        result: std::result::Result<RevertReport, String>,
         timer: TimerResolutionInfo,
     },
     DpcMeasured(DpcLatencyReport),
@@ -820,7 +820,7 @@ enum WorkerMessage {
     SnapshotRestoreComplete {
         snapshot_filename: String,
         requested_keys: Vec<String>,
-        result: std::result::Result<(), String>,
+        result: std::result::Result<RevertReport, String>,
         timer: TimerResolutionInfo,
     },
     LiveStateProbed {
@@ -2259,23 +2259,26 @@ impl TweakToolApp {
                     self.snapshot_checked_keys.clear();
                     self.invalidate_and_refresh_snapshots(ctx);
                     match result {
-                        Ok(count) => {
+                        Ok(report) => {
+                            let count = report.restored_count;
                             self.last_apply_blocks.clear();
                             self.show_batch_results_modal = false;
                             self.last_batch_result = None;
                             self.last_batch_result_is_worker_produced = false;
                             self.pending_restart_keys.clear();
-                            self.set_status(
-                                format!(
-                                    "تم استرجاع {} خياراً مسجلاً بنجاح إلى حالتها الأصلية.",
-                                    count
-                                ),
-                                format!(
-                                    "Successfully restored {} recorded setting(s) to original state.",
-                                    count
-                                ),
-                                false,
-                            );
+                            if report.manual_appx_pending {
+                                self.set_status(
+                                    format!("استرجاع جزئي: تمت استعادة إعدادات مسجلة (العدد: {count}). بعض تغييرات تطبيقات ويندوز تحتاج مراجعة يدوية."),
+                                    format!("Partial restore: restored {count} recorded setting(s). Provisioned package changes need manual review."),
+                                    false,
+                                );
+                            } else {
+                                self.set_status(
+                                    format!("تم استرجاع {count} خياراً مسجلاً بنجاح إلى حالتها الأصلية."),
+                                    format!("Successfully restored {count} recorded setting(s) to original state."),
+                                    false,
+                                );
+                            }
                         }
                         Err(e) => {
                             self.set_status(
@@ -2772,9 +2775,16 @@ impl TweakToolApp {
                     self.daemon_stopping = false;
                     self.timer_info = Some(timer);
                     match result {
-                        Ok(()) => {
+                        Ok(report) => {
                             self.snapshot_checked_keys.clear();
-                            if requested_keys.is_empty() {
+                            if report.manual_appx_pending {
+                                let count = report.restored_count;
+                                self.set_status(
+                                    format!("استرجاع جزئي للقطة {snapshot_filename}: تمت استعادة {count} إعدادات مسجلة. بعض تغييرات تطبيقات ويندوز تحتاج مراجعة يدوية."),
+                                    format!("Partial restore of {snapshot_filename}: restored {count} recorded setting(s). Provisioned package changes need manual review."),
+                                    true,
+                                );
+                            } else if requested_keys.is_empty() {
                                 self.last_apply_blocks.clear();
                                 self.pending_restart_keys.clear();
                                 self.last_batch_result = None;
@@ -4171,7 +4181,11 @@ impl TweakToolApp {
                     &journal,
                     &snapshot,
                     &rollback_keys,
-                );
+                )
+                .map(|count| RevertReport {
+                    restored_count: count,
+                    manual_appx_pending: false,
+                });
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::RestoreComplete { result, timer });
             },
@@ -4330,7 +4344,7 @@ impl TweakToolApp {
                     s.timer_locked = false;
                 }
                 let result = journal
-                    .restore_snapshot(&snapshot_path, &keys)
+                    .restore_snapshot_with_report(&snapshot_path, &keys)
                     .map_err(|e| e.to_string());
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::SnapshotRestoreComplete {
@@ -4379,7 +4393,7 @@ impl TweakToolApp {
                     s.active_games.clear();
                     s.timer_locked = false;
                 }
-                let result = journal.revert(&[]).map_err(|e| e.to_string());
+                let result = journal.revert_with_report(&[]).map_err(|e| e.to_string());
                 let timer = query_timer_resolution();
                 let _ = tx.send(WorkerMessage::RestoreComplete { result, timer });
             },
@@ -14561,7 +14575,7 @@ mod tests {
         let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
             snapshot_filename: "snapshot_20261210_184210.json".to_string(),
             requested_keys: vec!["timerres".to_string()],
-            result: Ok(()),
+            result: Ok(RevertReport::default()),
             timer: query_timer_resolution(),
         });
         app.poll_worker_results(None);
@@ -17342,7 +17356,10 @@ mod tests {
         let stale_gen = app.snapshots_generation;
 
         let _ = app.worker_tx.send(WorkerMessage::RestoreComplete {
-            result: Ok(2),
+            result: Ok(RevertReport {
+                restored_count: 2,
+                manual_appx_pending: false,
+            }),
             timer: query_timer_resolution(),
         });
         app.poll_worker_results(Some(&ctx));
@@ -17387,7 +17404,7 @@ mod tests {
         let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
             snapshot_filename: "snapshot_20261210_184210.json".to_string(),
             requested_keys: vec!["timerres".to_string()],
-            result: Ok(()),
+            result: Ok(RevertReport::default()),
             timer: query_timer_resolution(),
         });
         app.poll_worker_results(Some(&ctx));
@@ -17934,7 +17951,10 @@ mod tests {
         // Ok(_) clears last_batch_result, worker-produced flag, modal, and pending_restart_keys.
         app.is_busy = true;
         let _ = app.worker_tx.send(WorkerMessage::RestoreComplete {
-            result: Ok(2),
+            result: Ok(RevertReport {
+                restored_count: 2,
+                manual_appx_pending: false,
+            }),
             timer: query_timer_resolution(),
         });
         app.poll_worker_results(None);
@@ -17945,6 +17965,48 @@ mod tests {
         assert!(!app.last_batch_result_is_worker_produced);
         assert!(!app.show_batch_results_modal);
         assert!(app.pending_restart_keys.is_empty());
+    }
+
+    #[test]
+    fn test_full_restore_notifies_when_provisioned_apps_need_manual_review() {
+        let mut app = TweakToolApp::new_without_background_workers();
+        app.set_lang(AppLang::English);
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::RestoreComplete {
+            result: Ok(RevertReport {
+                restored_count: 2,
+                manual_appx_pending: true,
+            }),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        let message = app.status_message.as_str();
+        assert!(message.contains("Partial restore"));
+        assert!(message.contains("manual review"));
+    }
+
+    #[test]
+    fn test_named_restore_notifies_when_provisioned_apps_need_manual_review() {
+        let mut app = TweakToolApp::new_without_background_workers();
+        app.set_lang(AppLang::English);
+        app.is_busy = true;
+        let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
+            snapshot_filename: "snapshot_fixture.json".to_string(),
+            requested_keys: Vec::new(),
+            result: Ok(RevertReport {
+                restored_count: 2,
+                manual_appx_pending: true,
+            }),
+            timer: query_timer_resolution(),
+        });
+        app.poll_worker_results(None);
+
+        assert!(!app.is_busy);
+        assert!(app.status_is_error);
+        assert!(app.status_message.contains("Partial restore"));
+        assert!(app.status_message.contains("manual review"));
     }
 
     #[test]
@@ -17996,7 +18058,7 @@ mod tests {
         let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
             snapshot_filename: "snapshot_20261211_103012.json".to_string(),
             requested_keys: Vec::new(),
-            result: Ok(()),
+            result: Ok(RevertReport::default()),
             timer: query_timer_resolution(),
         });
         app.poll_worker_results(None);
@@ -18039,7 +18101,7 @@ mod tests {
         let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
             snapshot_filename: "snapshot_20261210_184210.json".to_string(),
             requested_keys: vec!["timerres".to_string()],
-            result: Ok(()),
+            result: Ok(RevertReport::default()),
             timer: query_timer_resolution(),
         });
         app.poll_worker_results(None);
@@ -18056,7 +18118,7 @@ mod tests {
         let _ = app.worker_tx.send(WorkerMessage::SnapshotRestoreComplete {
             snapshot_filename: "snapshot_20261212_090000.json".to_string(),
             requested_keys: vec!["fast_startup".to_string()],
-            result: Ok(()),
+            result: Ok(RevertReport::default()),
             timer: query_timer_resolution(),
         });
         app.poll_worker_results(None);
