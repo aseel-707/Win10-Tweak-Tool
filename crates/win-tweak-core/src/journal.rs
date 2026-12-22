@@ -2966,9 +2966,11 @@ impl Journal {
         keys: &[String],
         startup_dir: &Path,
     ) -> Result<()> {
-        Self::require_complete_snapshot_restore(
-            self.restore_snapshot_inner(snapshot_path, keys, Some(startup_dir))?,
-        )
+        Self::require_complete_snapshot_restore(self.restore_snapshot_inner(
+            snapshot_path,
+            keys,
+            Some(startup_dir),
+        )?)
     }
 
     fn require_complete_snapshot_restore(report: RevertReport) -> Result<()> {
@@ -3014,19 +3016,19 @@ impl Journal {
         if !outcome.errors.is_empty() {
             return Err(TweakError::Journal(outcome.errors.join("; ")));
         }
-        let manual_appx_pending = keys.is_empty()
-            && !self.is_dry_run()
-            && outcome.snapshot.status != "Restored"
-            && {
+        let manual_appx_pending =
+            keys.is_empty() && !self.is_dry_run() && outcome.snapshot.status != "Restored" && {
                 let done: HashSet<&str> = outcome
                     .snapshot
                     .restored_keys
                     .iter()
                     .map(String::as_str)
                     .collect();
-                outcome.snapshot.appx.values().any(|entry| {
-                    entry.is_provisioned && is_entry_pending(&entry.owners, &done)
-                })
+                outcome
+                    .snapshot
+                    .appx
+                    .values()
+                    .any(|entry| entry.is_provisioned && is_entry_pending(&entry.owners, &done))
             };
         Ok(RevertReport {
             restored_count: outcome.newly_restored_keys.len(),

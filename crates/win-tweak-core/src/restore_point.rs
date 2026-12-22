@@ -62,13 +62,14 @@ fn has_disabled_indicator(text_lower: &str) -> bool {
 }
 
 fn has_throttle_indicator(text_lower: &str) -> bool {
-    text_lower.contains("-2147216616")
-        || text_lower.contains("80042318")
-        || text_lower.contains("systemrestorepointcreationfrequency")
+    text_lower.contains("systemrestorepointcreationfrequency")
         || text_lower.contains("1440")
         || text_lower.contains("24 hours")
         || text_lower.contains("24-hour")
-        || text_lower.contains("frequency")
+        || text_lower.contains("24 ساعة")
+        || text_lower.contains("already been created recently")
+        || text_lower.contains("vor kurzem bereits ein punkt erstellt")
+        || text_lower.contains("frequency limit reached")
 }
 
 /// Pure classifier for `Checkpoint-Computer` stdout/stderr output.
@@ -97,11 +98,17 @@ fn parse_checkpoint_output(stdout: &str, stderr: &str) -> RestorePointResult {
         return RestorePointResult::SkippedDisabled;
     }
 
-    if has_warn || is_throttled {
+    if is_throttled {
         return RestorePointResult::Throttled;
     }
 
-    if stdout.contains("STATUS:CREATED") {
+    // Only a known throttle can proceed without a fresh checkpoint. Unknown
+    // warnings must not tell the GUI that a usable recent checkpoint exists.
+    if has_warn || !stderr.trim().is_empty() {
+        return RestorePointResult::Failed;
+    }
+
+    if stdout.trim() == "STATUS:CREATED" {
         return RestorePointResult::Created;
     }
 
@@ -160,6 +167,9 @@ impl RestorePointBackend for WindowsRestorePointBackend {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
+        if !output.status.success() {
+            return Ok(RestorePointResult::Failed);
+        }
         Ok(parse_checkpoint_output(&stdout, &stderr))
     }
 }
@@ -327,7 +337,19 @@ mod tests {
             "WARNING: Ein neuer Systemwiederherstellungspunkt konnte nicht erstellt werden.\r\n";
         assert_eq!(
             parse_checkpoint_output("STATUS:CREATED\r\n", stderr),
-            RestorePointResult::Throttled
+            RestorePointResult::Failed
+        );
+    }
+
+    #[test]
+    fn test_unknown_checkpoint_warning_cannot_authorize_apply() {
+        assert_eq!(
+            parse_checkpoint_output("STATUS:WARN:provider unavailable", ""),
+            RestorePointResult::Failed
+        );
+        assert_eq!(
+            parse_checkpoint_output("STATUS:CREATED", "provider unavailable"),
+            RestorePointResult::Failed
         );
     }
 

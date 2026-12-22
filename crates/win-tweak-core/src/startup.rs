@@ -426,7 +426,8 @@ where
         &item.command_kind
     };
     let expected = Value::String(item.command.clone());
-    let validate_source = |current: Option<(String, Value)>| match current {
+    let validate_source = |current: Option<(String, Value)>| {
+        match current {
         Some((current_kind, current_value))
             if current_kind.eq_ignore_ascii_case(kind) && current_value == expected =>
         {
@@ -436,6 +437,7 @@ where
             "Startup registry source changed or disappeared: {}. Refresh the startup list before retrying.",
             item.name
         ))),
+    }
     };
 
     // A Run command must be a string, with or without expansion.

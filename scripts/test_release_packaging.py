@@ -16,9 +16,13 @@ class ReleasePackagingTests(unittest.TestCase):
     def test_local_gui_and_cli_build_profiles_match_release_pipeline(self):
         script = (ROOT / "scripts/release.ps1").read_text(encoding="utf-8")
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        for args in ("--profile release-gui", "--release"):
-            self.assertIn(args, script)
-            self.assertIn(args, workflow)
+        for command in (
+                "cargo build --profile release-gui --locked -p win-tweak-tool -p win-tweak-gui",
+                "cargo build --release --locked -p win-tweak-cli",
+                "cargo run --profile release-gui --locked -p win-tweak-gui "
+                "--features worker-panic-smoke --example worker_panic_smoke"):
+            self.assertIn(command, script)
+            self.assertIn(command, workflow)
         self.assertIn("'target\\release-gui'", script)
         self.assertIn("'target\\release'", script)
 

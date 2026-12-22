@@ -1167,7 +1167,10 @@ mod tests {
         assert!(state.entries[0].matched);
         assert_eq!(state.entries[1].current, None);
         assert!(!state.entries[1].matched);
-        assert_eq!(state.entries[2].current.as_deref(), Some("DHCP (Automatic)"));
+        assert_eq!(
+            state.entries[2].current.as_deref(),
+            Some("DHCP (Automatic)")
+        );
         assert!(state.detail.unwrap().contains("Wi-Fi: Invalid static DNS"));
     }
 
@@ -1228,7 +1231,10 @@ mod tests {
                     congestionprovider: Some("cubic".to_string()),
                 }),
                 Ok("381b4222-f694-41f0-9685-ff5bb260df2e".to_string()),
-                Ok(vec![("Ethernet".to_string(), Ok(vec!["1.1.1.1".to_string()]))]),
+                Ok(vec![(
+                    "Ethernet".to_string(),
+                    Ok(vec!["1.1.1.1".to_string()]),
+                )]),
                 Ok(Some("Yes".to_string())),
             )
         };
