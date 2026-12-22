@@ -30,8 +30,10 @@ pub struct ServiceSnapshotEntry {
 #[serde(rename_all = "PascalCase")]
 pub struct DnsSnapshotEntry {
     pub interface_alias: String,
+    #[serde(default)]
     pub interface_guid: String,
     pub address_family: String,
+    #[serde(default)]
     pub automatic: bool,
     pub server_addresses: Vec<String>,
     #[serde(default)]

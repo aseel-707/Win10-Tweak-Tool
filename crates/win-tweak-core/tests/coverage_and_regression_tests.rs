@@ -1053,6 +1053,86 @@ fn test_best_effort_cleanup_skips_locked_file_and_completes_batch_with_warning_n
 }
 
 #[test]
+fn test_best_effort_cleanup_tolerates_concurrent_dir_changes_and_explorer_cache_removals() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use win_tweak_core::cleaner::{
+        clear_explorer_caches_best_effort, clear_safe_directory_best_effort,
+    };
+
+    let tmp = tempdir().unwrap();
+    let work_dir = tmp.path().join("live_temp");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let stop_dir = Arc::new(AtomicBool::new(false));
+    let stop_dir_bg = Arc::clone(&stop_dir);
+    let work_dir_bg = work_dir.clone();
+
+    let dir_worker = std::thread::spawn(move || {
+        let mut tick: u32 = 0;
+        while !stop_dir_bg.load(Ordering::Relaxed) {
+            let sub = work_dir_bg.join(format!("volatile_{}", tick % 6));
+            let _ = fs::create_dir_all(&sub);
+            let nested_file = sub.join(format!("entry_{}.tmp", tick % 4));
+            let _ = fs::write(&nested_file, b"volatile_data");
+            let root_file = work_dir_bg.join(format!("top_{}.tmp", tick % 6));
+            let _ = fs::write(&root_file, b"top_data");
+            if tick % 2 == 0 {
+                let _ = fs::remove_file(&nested_file);
+                let _ = fs::remove_file(&root_file);
+                let _ = fs::remove_dir(&sub);
+            }
+            tick = tick.wrapping_add(1);
+        }
+    });
+
+    for _ in 0..20 {
+        let res = clear_safe_directory_best_effort(&work_dir);
+        assert!(
+            res.is_ok(),
+            "Concurrent directory changes must not abort best-effort cleanup: {:?}",
+            res
+        );
+    }
+
+    stop_dir.store(true, Ordering::Relaxed);
+    dir_worker.join().unwrap();
+
+    let local_root = tmp.path().join("local_appdata");
+    let explorer_dir = local_root.join(r"Microsoft\Windows\Explorer");
+    fs::create_dir_all(&explorer_dir).unwrap();
+
+    let stop_exp = Arc::new(AtomicBool::new(false));
+    let stop_exp_bg = Arc::clone(&stop_exp);
+    let explorer_bg = explorer_dir.clone();
+
+    let exp_worker = std::thread::spawn(move || {
+        let mut tick: u32 = 0;
+        while !stop_exp_bg.load(Ordering::Relaxed) {
+            let icon_cache = explorer_bg.join(format!("iconcache_{}.db", tick % 6));
+            let thumb_cache = explorer_bg.join(format!("thumbcache_{}.db", tick % 6));
+            let _ = fs::write(&icon_cache, b"icon");
+            let _ = fs::write(&thumb_cache, b"thumb");
+            let _ = fs::remove_file(&icon_cache);
+            let _ = fs::remove_file(&thumb_cache);
+            tick = tick.wrapping_add(1);
+        }
+    });
+
+    for _ in 0..20 {
+        let res = clear_explorer_caches_best_effort(&local_root);
+        assert!(
+            res.is_ok(),
+            "Concurrent Explorer cache removals must not abort best-effort cleanup: {:?}",
+            res
+        );
+    }
+
+    stop_exp.store(true, Ordering::Relaxed);
+    exp_worker.join().unwrap();
+}
+
+#[test]
 fn test_best_effort_cleanup_rejects_reparse_point_and_protected_path() {
     use win_tweak_core::cleaner::{
         clear_explorer_caches_best_effort, clear_safe_directory_best_effort,

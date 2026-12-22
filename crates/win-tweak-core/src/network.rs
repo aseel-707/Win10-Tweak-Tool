@@ -242,22 +242,37 @@ pub fn get_active_network_interfaces() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Read-only query of configured static IPv4 DNS servers for every active physical adapter.
-/// Returns `(interface_alias, servers)` pairs where an empty `servers` vec means DHCP/automatic.
-pub(crate) fn query_active_adapter_dns() -> Result<Vec<(String, Vec<String>)>> {
-    let interfaces = active_interfaces()?;
-    let mut results = Vec::with_capacity(interfaces.len());
-    for iface in interfaces {
-        let reg_path = format!(
-            r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{{{}}}",
-            iface.guid
-        );
-        let (_, configured) =
-            crate::registry::reg_get_raw_with_key_status(&reg_path, "NameServer")?;
-        let servers = configured_ipv4_servers(configured).unwrap_or_default();
-        results.push((iface.alias, servers));
-    }
-    Ok(results)
+pub(crate) type AdapterDnsList = Vec<(String, std::result::Result<Vec<String>, String>)>;
+
+/// A successful empty list means DHCP/automatic; a failed read or parse is
+/// retained per adapter so it cannot be mistaken for DHCP.
+pub(crate) fn query_active_adapter_dns() -> Result<AdapterDnsList> {
+    Ok(query_active_adapter_dns_with(
+        active_interfaces()?,
+        |path| crate::registry::reg_get_raw_with_key_status(path, "NameServer"),
+    ))
+}
+
+fn query_active_adapter_dns_with(
+    interfaces: Vec<ActiveInterface>,
+    mut read: impl FnMut(&str) -> Result<(bool, Option<(String, serde_json::Value)>)>,
+) -> AdapterDnsList {
+    interfaces
+        .into_iter()
+        .map(|iface| {
+            let servers = read(&ipv4_interface_reg_path(iface.guid))
+                .and_then(|(exists, configured)| {
+                    if !exists {
+                        return Err(TweakError::Network(
+                            "IPv4 adapter registry key disappeared".into(),
+                        ));
+                    }
+                    configured_ipv4_servers(configured)
+                })
+                .map_err(|e| e.to_string());
+            (iface.alias, servers)
+        })
+        .collect()
 }
 
 fn active_interfaces() -> Result<Vec<ActiveInterface>> {
@@ -1461,6 +1476,35 @@ mod dns_baseline_tests {
         assert_eq!(parse("1.1.1.1, 8.8.8.8").unwrap(), ["1.1.1.1", "8.8.8.8"]);
         assert!(parse("invalid").is_err());
         assert!(validate_ipv4_dns(false, &[]).is_err());
+    }
+
+    #[test]
+    fn adapter_dns_probe_preserves_valid_adapters_and_read_errors() {
+        let interfaces: Vec<_> = (1..=6)
+            .map(|index| ActiveInterface {
+                alias: format!("adapter{index}"),
+                guid: uuid::Uuid::from_u128(u128::from(index)),
+                index,
+            })
+            .collect();
+        let mut reads = vec![
+            Ok((true, Some(("String".into(), json!("1.1.1.1, 1.0.0.1"))))),
+            Ok((true, Some(("String".into(), json!("invalid"))))),
+            Ok((true, None)),
+            Ok((true, Some(("DWord".into(), json!(1))))),
+            Ok((false, None)),
+            Err(TweakError::Network("read failed".into())),
+        ]
+        .into_iter();
+        let results = query_active_adapter_dns_with(interfaces, |_| reads.next().unwrap());
+        assert_eq!(results.len(), 6);
+        assert_eq!(
+            results[0].1.as_ref().unwrap(),
+            &["1.1.1.1".to_string(), "1.0.0.1".to_string()]
+        );
+        assert!(results[1].1.is_err());
+        assert!(results[2].1.as_ref().unwrap().is_empty());
+        assert!(results[3..].iter().all(|(_, servers)| servers.is_err()));
     }
 
     #[test]
