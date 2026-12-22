@@ -263,11 +263,102 @@ pub struct RevertReport {
     pub manual_appx_pending: bool,
 }
 
+/// Structured result returned by [`Journal::restore_snapshot_with_outcome`] and
+/// [`Journal::revert_with_outcome`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RestoreOutcome {
+    pub restored_keys: Vec<String>,
+    pub restored_count: usize,
+    pub skipped_irreversible_keys: Vec<String>,
+    pub manual_appx_pending: bool,
+}
+
+impl RestoreOutcome {
+    pub fn as_revert_report(&self) -> RevertReport {
+        RevertReport {
+            restored_count: self.restored_count,
+            manual_appx_pending: self.manual_appx_pending,
+        }
+    }
+}
+
 struct RestoreSnapshotOutcome {
     snapshot: Snapshot,
     newly_restored_keys: Vec<String>,
     errors: Vec<String>,
     skipped_provisioned: bool,
+}
+
+/// Partitions a selective rollback `keys` slice against `snapshot` into
+/// `(restorable_keys, skipped_irreversible_keys)`.
+///
+/// - When `keys` is empty, returns `(Vec::new(), Vec::new())` to preserve full-snapshot
+///   restore semantics.
+/// - Non-journalable keys (`AlwaysNonJournalable` and `ConditionalIrreversible`) are kept
+///   in `restorable_keys` when pending in `snapshot.options` with captured baseline entries
+///   (e.g., partial-rollback baselines or AppX entries), and moved to
+///   `skipped_irreversible_keys` otherwise (deduplicated, in deterministic first-seen order).
+/// - Reversible and unknown keys are kept in `restorable_keys` so validation still rejects
+///   missing, already-restored, or unknown keys.
+/// - If `keys` is non-empty and zero restorable keys remain, returns an explicit error
+///   instead of falling through to `&[]` full-snapshot restore.
+fn partition_snapshot_restore_keys(
+    snapshot: &Snapshot,
+    keys: &[String],
+) -> Result<(Vec<String>, Vec<String>)> {
+    if keys.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut restorable = Vec::new();
+    let mut skipped = Vec::new();
+    for key in keys {
+        match crate::probe::classify_rollback_key(key) {
+            crate::probe::RollbackKeyKind::AlwaysNonJournalable
+            | crate::probe::RollbackKeyKind::ConditionalIrreversible => {
+                let captured_in_snapshot = snapshot.options.contains(key)
+                    && (snapshot.version != 3 || snapshot.key_has_captured_entries(key));
+                if captured_in_snapshot {
+                    if !restorable.contains(key) {
+                        restorable.push(key.clone());
+                    }
+                } else if !skipped.contains(key) {
+                    skipped.push(key.clone());
+                }
+            }
+            crate::probe::RollbackKeyKind::Journaled => {
+                if !restorable.contains(key) {
+                    restorable.push(key.clone());
+                }
+            }
+        }
+    }
+
+    if restorable.is_empty() {
+        return Err(TweakError::Journal(format!(
+            "No restorable keys selected; skipped non-journalable key(s): {}",
+            skipped.join(", ")
+        )));
+    }
+
+    Ok((restorable, skipped))
+}
+
+/// Deduplicates a selective `revert` `keys` slice in deterministic first-seen order before
+/// scanning snapshots.
+///
+/// Non-journalable keys (`AlwaysNonJournalable` and `ConditionalIrreversible`) remain in the
+/// scan set so any snapshot that captured a rollback baseline for them (e.g., AppX entries or
+/// partial-rollback baselines) is still restored; any non-journalable keys not found in any
+/// snapshot are moved to `skipped_irreversible_keys` after scanning.
+fn dedup_revert_keys(keys: &[String]) -> Vec<String> {
+    let mut remaining = Vec::with_capacity(keys.len());
+    for key in keys {
+        if !remaining.contains(key) {
+            remaining.push(key.clone());
+        }
+    }
+    remaining
 }
 
 struct RestoreFlagGuard<'a>(&'a AtomicBool);
@@ -2650,7 +2741,9 @@ impl Journal {
             ));
         }
 
-        for key in keys {
+        let (restorable_keys, _skipped_keys) = partition_snapshot_restore_keys(snapshot, keys)?;
+
+        for key in &restorable_keys {
             if !snapshot.options.contains(key)
                 || snapshot.restored_keys.contains(key)
                 || (snapshot.version == 3
@@ -2958,6 +3051,17 @@ impl Journal {
         keys: &[String],
     ) -> Result<RevertReport> {
         self.restore_snapshot_inner(snapshot_path, keys, None)
+            .map(|outcome| outcome.as_revert_report())
+    }
+
+    /// Structured restore outcome including restored keys, skipped non-journalable keys,
+    /// and any irreversible provisioned package work.
+    pub fn restore_snapshot_with_outcome(
+        &self,
+        snapshot_path: &Path,
+        keys: &[String],
+    ) -> Result<RestoreOutcome> {
+        self.restore_snapshot_inner(snapshot_path, keys, None)
     }
 
     pub fn restore_snapshot_with_startup_dir(
@@ -2966,11 +3070,19 @@ impl Journal {
         keys: &[String],
         startup_dir: &Path,
     ) -> Result<()> {
-        Self::require_complete_snapshot_restore(self.restore_snapshot_inner(
-            snapshot_path,
-            keys,
-            Some(startup_dir),
-        )?)
+        Self::require_complete_snapshot_restore(
+            self.restore_snapshot_with_startup_dir_report(snapshot_path, keys, startup_dir)?
+                .as_revert_report(),
+        )
+    }
+
+    pub fn restore_snapshot_with_startup_dir_report(
+        &self,
+        snapshot_path: &Path,
+        keys: &[String],
+        startup_dir: &Path,
+    ) -> Result<RestoreOutcome> {
+        self.restore_snapshot_inner(snapshot_path, keys, Some(startup_dir))
     }
 
     fn require_complete_snapshot_restore(report: RevertReport) -> Result<()> {
@@ -2987,7 +3099,7 @@ impl Journal {
         snapshot_path: &Path,
         keys: &[String],
         startup_dir_override: Option<&Path>,
-    ) -> Result<RevertReport> {
+    ) -> Result<RestoreOutcome> {
         if self.is_active() {
             return Err(TweakError::Journal(
                 "Finish the active transaction before restoring.".to_string(),
@@ -3005,10 +3117,26 @@ impl Journal {
         } else {
             None
         };
+        let snapshot =
+            Self::read_snapshot_with_optional_session(verified_dir.as_ref(), snapshot_path)?;
+        if snapshot.version < 2 || snapshot.version > 3 {
+            return Err(TweakError::Journal(
+                "Invalid configuration snapshot version.".to_string(),
+            ));
+        }
+        if !keys.is_empty() && snapshot.version != 3 {
+            return Err(TweakError::Journal(
+                "Legacy snapshots support full restoration only. Selective restoration requires a v3 snapshot.".to_string(),
+            ));
+        }
+        let (restorable_keys, skipped_irreversible_keys) =
+            partition_snapshot_restore_keys(&snapshot, keys)?;
+        let ownerless_was_pending = snapshot.has_pending_ownerless_reversible();
+
         let outcome = self.restore_snapshot_unlocked(
             snapshot_path,
-            None,
-            keys,
+            Some(snapshot),
+            &restorable_keys,
             startup_dir_override,
             None,
             verified_dir.as_ref(),
@@ -3016,6 +3144,12 @@ impl Journal {
         if !outcome.errors.is_empty() {
             return Err(TweakError::Journal(outcome.errors.join("; ")));
         }
+        let ownerless_restored = usize::from(
+            keys.is_empty()
+                && ownerless_was_pending
+                && (outcome.snapshot.ownerless_reversible_restored || self.is_dry_run()),
+        );
+        let restored_count = outcome.newly_restored_keys.len().max(ownerless_restored);
         let manual_appx_pending =
             keys.is_empty() && !self.is_dry_run() && outcome.snapshot.status != "Restored" && {
                 let done: HashSet<&str> = outcome
@@ -3030,8 +3164,10 @@ impl Journal {
                     .values()
                     .any(|entry| entry.is_provisioned && is_entry_pending(&entry.owners, &done))
             };
-        Ok(RevertReport {
-            restored_count: outcome.newly_restored_keys.len(),
+        Ok(RestoreOutcome {
+            restored_keys: outcome.newly_restored_keys,
+            restored_count,
+            skipped_irreversible_keys,
             manual_appx_pending,
         })
     }
@@ -3635,11 +3771,24 @@ impl Journal {
 
     pub fn revert_with_report(&self, keys: &[String]) -> Result<RevertReport> {
         self.revert_inner(keys, None)
+            .map(|outcome| outcome.as_revert_report())
+    }
+
+    pub fn revert_with_outcome(&self, keys: &[String]) -> Result<RestoreOutcome> {
+        self.revert_inner(keys, None)
     }
 
     pub fn revert_with_startup_dir(&self, keys: &[String], startup_dir: &Path) -> Result<usize> {
+        self.revert_with_startup_dir_report(keys, startup_dir)
+            .map(|outcome| outcome.restored_count)
+    }
+
+    pub fn revert_with_startup_dir_report(
+        &self,
+        keys: &[String],
+        startup_dir: &Path,
+    ) -> Result<RestoreOutcome> {
         self.revert_inner(keys, Some(startup_dir))
-            .map(|report| report.restored_count)
     }
 
     fn has_untrusted_legacy_user_backups() -> bool {
@@ -3696,7 +3845,7 @@ impl Journal {
         &self,
         keys: &[String],
         startup_dir_override: Option<&Path>,
-    ) -> Result<RevertReport> {
+    ) -> Result<RestoreOutcome> {
         let verified_dir = if !self.is_dry_run() {
             Some(crate::snapshot_security::VerifiedJournalDir::open(
                 &self.snapshot_dir,
@@ -3710,7 +3859,9 @@ impl Journal {
             None
         };
 
-        let mut remaining = keys.to_vec();
+        let mut remaining = dedup_revert_keys(keys);
+        let mut skipped_irreversible_keys: Vec<String> = Vec::new();
+        let mut restored_keys: Vec<String> = Vec::new();
         let mut restored_count = 0;
 
         let mut files = Self::collect_rollback_snapshot_paths(
@@ -3869,6 +4020,11 @@ impl Journal {
                     snapshot: Box::new(outcome.snapshot),
                 });
             }
+            for k in &outcome.newly_restored_keys {
+                if !restored_keys.contains(k) {
+                    restored_keys.push(k.clone());
+                }
+            }
             restored_count += outcome.newly_restored_keys.len().max(ownerless_restored);
             remaining.retain(|k| !outcome.newly_restored_keys.contains(k));
             revert_errors.extend(outcome.errors);
@@ -3881,7 +4037,29 @@ impl Journal {
             return Err(TweakError::Journal(revert_errors.join("; ")));
         }
 
+        if !remaining.is_empty() {
+            let mut unfound_reversible = Vec::new();
+            for key in remaining {
+                if crate::probe::classify_rollback_key(&key)
+                    != crate::probe::RollbackKeyKind::Journaled
+                {
+                    if !skipped_irreversible_keys.contains(&key) {
+                        skipped_irreversible_keys.push(key);
+                    }
+                } else {
+                    unfound_reversible.push(key);
+                }
+            }
+            remaining = unfound_reversible;
+        }
+
         if !remaining.is_empty() || restored_count == 0 {
+            if remaining.is_empty() && !keys.is_empty() && !skipped_irreversible_keys.is_empty() {
+                return Err(TweakError::Journal(format!(
+                    "No restorable keys selected; skipped non-journalable key(s): {}",
+                    skipped_irreversible_keys.join(", ")
+                )));
+            }
             let legacy_note = if Self::has_untrusted_legacy_user_backups() {
                 " Legacy snapshots in %USERPROFILE%\\WindowsTweakTool_Backup are ignored for security and require explicit administrator review or re-baselining."
             } else {
@@ -3904,8 +4082,10 @@ impl Journal {
             return Err(TweakError::Journal(msg));
         }
 
-        Ok(RevertReport {
+        Ok(RestoreOutcome {
+            restored_keys,
             restored_count,
+            skipped_irreversible_keys,
             manual_appx_pending,
         })
     }
@@ -6571,5 +6751,51 @@ mod power_rollback_tests {
                 "Expected {label} error message, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn test_partition_snapshot_restore_keys_retains_always_non_journalable_with_captured_baseline()
+    {
+        let mut snap = Snapshot {
+            version: 3,
+            status: "CompletedWithErrors".to_string(),
+            options: vec!["cleanup".to_string()],
+            ..Default::default()
+        };
+        snap.file_moves.insert(
+            "move1".to_string(),
+            crate::models::FileMoveSnapshotEntry {
+                source: r"C:\Users\Demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\irrev_partial.lnk".to_string(),
+                destination: r"C:\Users\Demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\irrev_partial.lnk.disabled".to_string(),
+                owners: vec!["cleanup".to_string()],
+            },
+        );
+
+        let keys = vec!["cleanup".to_string()];
+        let (restorable, skipped) = partition_snapshot_restore_keys(&snap, &keys)
+            .expect("captured baseline for cleanup must be restorable, not skipped");
+        assert_eq!(restorable, vec!["cleanup".to_string()]);
+        assert!(skipped.is_empty());
+
+        // When cleanup has NO captured baseline in the snapshot, it must be skipped.
+        let mut snap_without_cleanup = Snapshot {
+            version: 3,
+            status: "Completed".to_string(),
+            options: vec!["startup".to_string()],
+            ..Default::default()
+        };
+        snap_without_cleanup.file_moves.insert(
+            "move1".to_string(),
+            crate::models::FileMoveSnapshotEntry {
+                source: r"C:\Users\Demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\demo.lnk".to_string(),
+                destination: r"C:\Users\Demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\demo.lnk.disabled".to_string(),
+                owners: vec!["startup".to_string()],
+            },
+        );
+        let mixed = vec!["startup".to_string(), "cleanup".to_string()];
+        let (restorable, skipped) =
+            partition_snapshot_restore_keys(&snap_without_cleanup, &mixed).unwrap();
+        assert_eq!(restorable, vec!["startup".to_string()]);
+        assert_eq!(skipped, vec!["cleanup".to_string()]);
     }
 }
