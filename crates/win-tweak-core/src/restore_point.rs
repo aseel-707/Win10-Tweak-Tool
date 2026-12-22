@@ -375,7 +375,10 @@ mod tests {
 
         // A VSS writer infrastructure error is not a frequency limit.
         assert_eq!(
-            parse_checkpoint_output("STATUS:FAILED:-2147212520:CheckpointComputer:0x80042318", ""),
+            parse_checkpoint_output(
+                "STATUS:FAILED:-2147212520:CheckpointComputer:0x80042318",
+                ""
+            ),
             RestorePointResult::Failed
         );
 
@@ -409,6 +412,46 @@ mod tests {
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_script_handles_real_warning_stream_from_harmless_stub() {
+        // Replace the command name before PowerShell sees the script. Even if
+        // the fixture failed to load, no real Windows checkpoint can execute.
+        let fixture = CHECKPOINT_PS_SCRIPT.replace("Checkpoint-Computer", "Invoke-WttFixture");
+        assert!(!fixture.contains("Checkpoint-Computer"));
+        let runner = r#"
+function Invoke-WttFixture {
+    [CmdletBinding()] param([string]$Description, [string]$RestorePointType)
+    if ($script:mode -eq 'throttle') { Write-Warning 'SystemRestorePointCreationFrequency: 1440 minutes' }
+    if ($script:mode -eq 'unknown') { Write-Warning 'provider unavailable' }
+    if ($script:mode -eq 'error') { throw 'fixture error' }
+}
+$run = [ScriptBlock]::Create($env:WTT_TEST_CHECKPOINT_SCRIPT)
+foreach ($modeName in @('success','throttle','unknown','error')) { $script:mode = $modeName; & $run }
+"#;
+        let output = crate::system32_command("powershell.exe")
+            .unwrap()
+            .env("WTT_TEST_CHECKPOINT_SCRIPT", fixture)
+            .args(["-NoProfile", "-NonInteractive", "-Command", runner])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let results: Vec<_> = stdout
+            .lines()
+            .map(|line| parse_checkpoint_output(line, ""))
+            .collect();
+        assert_eq!(
+            results,
+            [
+                RestorePointResult::Created,
+                RestorePointResult::Throttled,
+                RestorePointResult::Failed,
+                RestorePointResult::Failed
+            ],
+            "{stdout}"
         );
     }
 
