@@ -30,7 +30,7 @@ class ReleasePackagingTests(unittest.TestCase):
     def test_windows_powershell_can_parse_scripts(self):
         parser = (
             "$ErrorActionPreference='Stop'; foreach($p in "
-            "@('scripts/release.ps1','scripts/package-portable.ps1')) {"
+            "@('scripts/release.ps1','scripts/package-portable.ps1','scripts/file-sha256.ps1')) {"
             "$tokens=$null; $errors=$null;"
             "[void][System.Management.Automation.Language.Parser]::ParseFile("
             "(Resolve-Path $p).Path,[ref]$tokens,[ref]$errors);"
@@ -47,24 +47,27 @@ class ReleasePackagingTests(unittest.TestCase):
                             "-p", "win-tweak-tool"], cwd=ROOT, check=True)
             exe = ROOT / "target/release-gui/win-tweak-tool.exe"
             self.assertTrue(exe.is_file(), f"Missing release-gui executable: {exe}")
-            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive",
-                            "-ExecutionPolicy", "Bypass", "-File",
-                            str(ROOT / "scripts/package-portable.ps1"),
-                            "-BinaryPath", str(exe), "-OutputDir", str(tmp)],
-                           cwd=ROOT, check=True)
-            (archive,) = tmp.glob("*.zip")
-            with ZipFile(archive) as files:
-                self.assertEqual(set(files.namelist()), {
-                    "win-tweak-tool.exe", "BUILD-INFO.txt", "LICENSE", "START-HERE.md"})
-                self.assertEqual(files.read("win-tweak-tool.exe"), exe.read_bytes())
-                extracted = files.extract("win-tweak-tool.exe", tmp / "unpacked")
-                version = subprocess.check_output([extracted, "--version"], cwd=tmp)
-                self.assertTrue(version.strip(), "Extracted GUI binary did not report a version")
-                sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT).strip()
-                self.assertIn(b"Source HEAD: " + sha + b"\n", files.read("BUILD-INFO.txt"))
-            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-            self.assertEqual(Path(str(archive) + ".sha256").read_text().strip(),
-                             f"{digest}  {archive.name}")
+            for shell in ("powershell.exe", "pwsh.exe"):
+                with self.subTest(shell=shell):
+                    out = tmp / shell
+                    subprocess.run([shell, "-NoProfile", "-NonInteractive",
+                                    "-ExecutionPolicy", "Bypass", "-File",
+                                    str(ROOT / "scripts/package-portable.ps1"),
+                                    "-BinaryPath", str(exe), "-OutputDir", str(out)],
+                                   cwd=ROOT, check=True)
+                    (archive,) = out.glob("*.zip")
+                    with ZipFile(archive) as files:
+                        self.assertEqual(set(files.namelist()), {
+                            "win-tweak-tool.exe", "BUILD-INFO.txt", "LICENSE", "START-HERE.md"})
+                        self.assertEqual(files.read("win-tweak-tool.exe"), exe.read_bytes())
+                        extracted = files.extract("win-tweak-tool.exe", out / "unpacked")
+                        version = subprocess.check_output([extracted, "--version"], cwd=tmp)
+                        self.assertTrue(version.strip(), "Extracted GUI binary did not report a version")
+                        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT).strip()
+                        self.assertIn(b"Source HEAD: " + sha + b"\n", files.read("BUILD-INFO.txt"))
+                    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                    self.assertEqual(Path(str(archive) + ".sha256").read_text().strip(),
+                                     f"{digest}  {archive.name}")
 
 
 if __name__ == "__main__":

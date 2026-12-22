@@ -7,6 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'file-sha256.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 $versionMatch = Select-String -LiteralPath (Join-Path $root 'crates/win-tweak-tool/Cargo.toml') -Pattern '^version = "([0-9]+\.[0-9]+\.[0-9]+)"$'
 if (-not $versionMatch) { throw 'Could not determine package version.' }
@@ -49,7 +50,7 @@ try {
         $archive.Dispose()
     }
 
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+    $hash = Get-PortableFileSha256 -LiteralPath $zip
     [System.IO.File]::WriteAllText("$zip.sha256", "$hash  $zipName`n", $utf8)
     Write-Output $zip
 } finally {

@@ -2,6 +2,7 @@
 # Never applies tweaks, never modifies the repository root, and never needs elevation. Windows PowerShell 5.1 compatible.
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'file-sha256.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -43,7 +44,7 @@ foreach ($binName in $binaries) {
     $staged = Join-Path $distDir $binName
     Copy-Item -Path $src -Destination $staged -Force
 
-    $hash = (Get-FileHash -Algorithm SHA256 -Path $staged).Hash.ToLowerInvariant()
+    $hash = Get-PortableFileSha256 -LiteralPath $staged
     $line = "$hash  $binName"
     $sumLines += $line
 
@@ -61,7 +62,7 @@ foreach ($entry in (Get-Content -Path $sumsPath)) {
     }
     $expectedHash = $Matches[1]
     $fileName = $Matches[2]
-    $actualHash = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $distDir $fileName)).Hash.ToLowerInvariant()
+    $actualHash = Get-PortableFileSha256 -LiteralPath (Join-Path $distDir $fileName)
     if ($actualHash -ne $expectedHash) {
         throw "Checksum mismatch for ${fileName}: expected $expectedHash, got $actualHash"
     }
