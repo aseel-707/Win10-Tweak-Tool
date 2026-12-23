@@ -1279,7 +1279,7 @@ struct DohBatchOutput {
     err: std::collections::HashMap<usize, String>,
 }
 
-const DOH_RESTORE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @($env:WTT_DOH_RESTORE_JSON | ConvertFrom-Json); foreach ($item in $items) { try { $current = Get-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -ErrorAction SilentlyContinue; if ($item.exists) { if ($null -ne $current) { Set-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -DohTemplate ([string]$item.doh_template) -AllowFallbackToUdp ([bool]$item.allow_fallback_to_udp) -AutoUpgrade ([bool]$item.auto_upgrade) -ErrorAction Stop | Out-Null } else { Add-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -DohTemplate ([string]$item.doh_template) -AllowFallbackToUdp ([bool]$item.allow_fallback_to_udp) -AutoUpgrade ([bool]$item.auto_upgrade) -ErrorAction Stop | Out-Null } } elseif ($null -ne $current) { Remove-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -ErrorAction Stop | Out-Null } Write-Output ('OK:{0}' -f $item.idx) } catch { $msg = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim(); Write-Output ('ERR:{0}|{1}' -f $item.idx, $msg) } }";
+const DOH_RESTORE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @(($env:WTT_DOH_RESTORE_JSON | ConvertFrom-Json)); foreach ($item in $items) { try { $current = Get-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -ErrorAction SilentlyContinue; if ($item.exists) { if ($null -ne $current) { Set-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -DohTemplate ([string]$item.doh_template) -AllowFallbackToUdp ([bool]$item.allow_fallback_to_udp) -AutoUpgrade ([bool]$item.auto_upgrade) -ErrorAction Stop | Out-Null } else { Add-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -DohTemplate ([string]$item.doh_template) -AllowFallbackToUdp ([bool]$item.allow_fallback_to_udp) -AutoUpgrade ([bool]$item.auto_upgrade) -ErrorAction Stop | Out-Null } } elseif ($null -ne $current) { Remove-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -ErrorAction Stop | Out-Null } Write-Output ('OK:{0}' -f $item.idx) } catch { $msg = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim(); Write-Output ('ERR:{0}|{1}' -f $item.idx, $msg) } }";
 
 fn parse_doh_batch_output(stdout: &str) -> DohBatchOutput {
     let mut parsed = DohBatchOutput::default();
@@ -2386,6 +2386,8 @@ mod dns_baseline_tests {
 
     #[test]
     fn doh_restore_ps_script_checks_presence_and_handles_absent_entries() {
+        assert!(DOH_RESTORE_PS_SCRIPT
+            .contains("$items = @(($env:WTT_DOH_RESTORE_JSON | ConvertFrom-Json));"));
         assert!(DOH_RESTORE_PS_SCRIPT.contains(
             "$current = Get-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -ErrorAction SilentlyContinue"
         ));
