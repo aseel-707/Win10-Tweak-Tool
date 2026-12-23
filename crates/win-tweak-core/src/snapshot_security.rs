@@ -43,6 +43,9 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
+/// Folder under `%ProgramData%` that belongs to this app.
+const APP_DATA_DIR_NAME: &str = "WindowsTweakTool";
+
 /// Protected DACL for backup directories: SYSTEM (Full, OI/CI) + Administrators (Full, OI/CI).
 const SDDL_ADMIN_ONLY_DIR: PCWSTR = w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
 
@@ -257,7 +260,7 @@ pub fn resolve_program_data_dir() -> Result<PathBuf> {
 pub fn default_backup_dir() -> PathBuf {
     resolve_program_data_dir()
         .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"))
-        .join("WindowsTweakTool")
+        .join(APP_DATA_DIR_NAME)
         .join("Backups")
 }
 
@@ -905,6 +908,58 @@ pub(crate) fn create_protected_dir_all(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Moves an untrusted backup directory aside and creates a fresh protected one in its place.
+///
+/// Running the app without elevation creates `%ProgramData%\WindowsTweakTool\Backups` owned by the
+/// user, which elevated runs must not trust. Nothing in it is read, trusted or deleted: it is only
+/// renamed. The app's own `WindowsTweakTool` folder is moved as a whole when it is untrusted too,
+/// because its owner could otherwise swap `Backups` later.
+///
+/// Returns guards for the new verified directory and the path the old one was moved to.
+pub(crate) fn replace_untrusted_backup_dir(dir: &Path) -> Result<(Vec<SafeHandle>, PathBuf)> {
+    validate_path_syntax(dir)?;
+    // Reject reparse points in `dir` and its ancestors; the handles must be closed to rename.
+    drop(lock_local_directory(dir)?);
+    drop(open_dir_handle_for_security_check(dir)?);
+
+    let app_root = dir
+        .parent()
+        .filter(|root| root.file_name().is_some_and(|n| n == APP_DATA_DIR_NAME));
+    let target = match app_root {
+        Some(root) => {
+            let handle = open_dir_handle_for_security_check(root)?;
+            if verify_handle_admin_only_security(handle.0, true, root).is_err() {
+                root
+            } else {
+                dir
+            }
+        }
+        None => dir,
+    };
+
+    let mut name = target
+        .file_name()
+        .ok_or_else(|| TweakError::Safety(format!("Backup path has no name: {:?}", target)))?
+        .to_os_string();
+    name.push(format!(
+        ".untrusted-{}-{}",
+        chrono::Local::now().format("%Y%m%d_%H%M%S"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let moved_to = target.with_file_name(name);
+    fs::rename(target, &moved_to)?;
+
+    let guards = create_protected_dir_all(dir)
+        .and_then(|()| verify_directory_for_journal(dir))
+        .map_err(|e| {
+            TweakError::Safety(format!(
+                "Moved untrusted backups to {:?}, but could not create a protected folder: {e}",
+                moved_to
+            ))
+        })?;
+    Ok((guards, moved_to))
+}
+
 /// Creates a new WAL sidecar file with `CREATE_NEW`, `FILE_FLAG_OPEN_REPARSE_POINT`,
 /// standard Windows share flags, and (when elevated) a protected Admin/SYSTEM-only DACL.
 pub(crate) fn create_protected_wal_file(path: &Path) -> Result<fs::File> {
@@ -1276,5 +1331,46 @@ mod tests {
         let start = ptr as usize;
         let res = unsafe { verify_ace_entry(ptr, start, start + oversized_sid.0.len(), 0, label) };
         assert!(matches!(res, Err(TweakError::Safety(_))));
+    }
+
+    #[test]
+    fn test_replace_untrusted_backup_dir_keeps_old_files_and_creates_trusted_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(APP_DATA_DIR_NAME);
+        let dir = root.join("Backups");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("snapshot_old.json"), "old").unwrap();
+        assert!(verify_admin_only_directory_security(&dir).is_err());
+
+        let (guards, moved_to) = replace_untrusted_backup_dir(&dir).unwrap();
+        drop(guards);
+
+        // The whole app folder is untrusted, so it moves as one piece with its files intact.
+        assert_eq!(moved_to.parent(), Some(tmp.path()));
+        assert_eq!(
+            fs::read_to_string(moved_to.join("Backups").join("snapshot_old.json")).unwrap(),
+            "old"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        if crate::is_elevated() {
+            verify_admin_only_directory_security(&dir).unwrap();
+            verify_admin_only_directory_security(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_replace_untrusted_backup_dir_never_moves_a_foreign_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("SomeoneElse");
+        let dir = parent.join("Backups");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(parent.join("keep.txt"), "keep").unwrap();
+
+        let (guards, moved_to) = replace_untrusted_backup_dir(&dir).unwrap();
+        drop(guards);
+
+        assert_eq!(moved_to.parent(), Some(parent.as_path()));
+        assert!(parent.join("keep.txt").is_file());
+        assert!(dir.is_dir());
     }
 }

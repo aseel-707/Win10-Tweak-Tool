@@ -961,6 +961,7 @@ pub struct Journal {
     applied_tcp_params: Mutex<HashMap<String, String>>,
     tweak_verified_reg_writes: std::sync::atomic::AtomicUsize,
     tweak_other_writes: std::sync::atomic::AtomicUsize,
+    moved_untrusted_dir: Mutex<Option<PathBuf>>,
 }
 
 impl Default for Journal {
@@ -975,13 +976,19 @@ impl Journal {
     }
 
     pub fn new(custom_dir: Option<PathBuf>) -> Result<Self> {
+        let is_default = custom_dir.is_none();
         let dir = match custom_dir {
             Some(d) => d,
             None => Self::default_dir(),
         };
 
         if fs::symlink_metadata(&dir).is_ok() {
-            let _guards = crate::snapshot_security::verify_directory_for_journal(&dir)?;
+            // Every read, rollback and transaction verifies the directory again, so an untrusted
+            // default one is left for `start_snapshot` to replace instead of failing here.
+            let verified = crate::snapshot_security::verify_directory_for_journal(&dir);
+            if !(is_default && crate::is_elevated()) {
+                verified?;
+            }
         } else {
             crate::snapshot_security::create_protected_dir_all(&dir)?;
             let _guards = crate::snapshot_security::verify_directory_for_journal(&dir)?;
@@ -1010,7 +1017,51 @@ impl Journal {
             applied_tcp_params: Mutex::new(HashMap::new()),
             tweak_verified_reg_writes: std::sync::atomic::AtomicUsize::new(0),
             tweak_other_writes: std::sync::atomic::AtomicUsize::new(0),
+            moved_untrusted_dir: Mutex::new(None),
         }
+    }
+
+    /// Takes the path an untrusted backup folder was moved to, if a transaction replaced one.
+    pub fn take_moved_untrusted_dir(&self) -> Option<PathBuf> {
+        self.moved_untrusted_dir
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    pub(crate) fn moved_untrusted_dir_note(&self) -> Option<String> {
+        self.moved_untrusted_dir
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|path| {
+                format!(
+                    "The old backup folder was not admin-protected. It was kept at {} and a new protected one was created.",
+                    path.display()
+                )
+            })
+    }
+
+    /// Pins the verified backup directory for a new transaction. An elevated run replaces an
+    /// untrusted default directory; custom directories and rollbacks still fail closed.
+    fn verify_or_replace_snapshot_dir(&self) -> Result<Vec<crate::cleaner::SafeHandle>> {
+        let error = match crate::snapshot_security::verify_directory_for_journal(&self.snapshot_dir)
+        {
+            Ok(guards) => return Ok(guards),
+            Err(error) => error,
+        };
+        if !crate::is_elevated() || self.snapshot_dir != Self::default_dir() {
+            return Err(error);
+        }
+        let (guards, moved_to) = crate::snapshot_security::replace_untrusted_backup_dir(
+            &self.snapshot_dir,
+        )
+        .map_err(|e| TweakError::Safety(format!("{error}. Automatic replacement failed: {e}")))?;
+        *self
+            .moved_untrusted_dir
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(moved_to);
+        Ok(guards)
     }
 
     pub(crate) fn reset_tweak_write_tracking(&self) {
@@ -1088,6 +1139,7 @@ impl Journal {
             applied_tcp_params: Mutex::new(HashMap::new()),
             tweak_verified_reg_writes: std::sync::atomic::AtomicUsize::new(0),
             tweak_other_writes: std::sync::atomic::AtomicUsize::new(0),
+            moved_untrusted_dir: Mutex::new(None),
         }
     }
 
@@ -1248,8 +1300,7 @@ impl Journal {
             ));
         }
 
-        let _dir_guards =
-            crate::snapshot_security::verify_directory_for_journal(&self.snapshot_dir)?;
+        let _dir_guards = self.verify_or_replace_snapshot_dir()?;
         let lock = JournalLock::acquire(&self.snapshot_dir)?;
 
         let now = chrono::Local::now();

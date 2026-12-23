@@ -2921,6 +2921,25 @@ impl TweakToolApp {
                 }
             }
         }
+        if !self.is_busy {
+            if let Some(path) = self.journal.take_moved_untrusted_dir() {
+                self.append_moved_backup_notice(&path);
+            }
+        }
+    }
+
+    /// Tells the user where their old backups went after an untrusted folder was replaced.
+    fn append_moved_backup_notice(&mut self, path: &std::path::Path) {
+        let path = path.display();
+        let (ar, en) = self
+            .status_bilingual
+            .clone()
+            .unwrap_or_else(|| (self.status_message.clone(), self.status_message.clone()));
+        self.set_status(
+            format!("{ar}\nمجلد النسخ القديم لم يكن محمياً، فأُنشئ مجلد جديد محمي وحُفظ القديم في:\n{path}"),
+            format!("{en}\nThe old backup folder was not protected, so a new protected one was created. The old one was kept at:\n{path}"),
+            self.status_is_error,
+        );
     }
 
     fn start_winget_probe(&mut self, ctx: &egui::Context) {
@@ -17112,6 +17131,22 @@ mod tests {
             extract_panic_payload(non_string.as_ref()),
             "unknown panic payload"
         );
+    }
+
+    #[test]
+    fn test_moved_backup_notice_keeps_the_result_and_shows_the_path() {
+        let mut app = TweakToolApp::default();
+        wait_for_worker_idle(&mut app, std::time::Duration::from_secs(60));
+        let path = std::path::Path::new(r"C:\ProgramData\WindowsTweakTool.untrusted-x");
+        for lang in [AppLang::English, AppLang::Arabic] {
+            app.set_lang(lang);
+            app.set_status("تم", "Done", false);
+            app.append_moved_backup_notice(path);
+            let result = raw_text(lang, "تم", "Done");
+            assert!(app.status_message.starts_with(result));
+            assert!(app.status_message.contains("WindowsTweakTool.untrusted-x"));
+            assert!(!app.status_is_error);
+        }
     }
 
     #[test]

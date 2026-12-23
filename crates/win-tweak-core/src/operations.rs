@@ -200,7 +200,7 @@ where
     let mut tx_guard = SnapshotAbortGuard::new(journal);
 
     let mut results = Vec::with_capacity(keys.len());
-    let mut batch_warnings: Vec<String> = Vec::new();
+    let mut batch_warnings: Vec<String> = journal.moved_untrusted_dir_note().into_iter().collect();
     let mut has_failure = false;
     let mut probe_cache = crate::probe::ProbeCache::new();
 
