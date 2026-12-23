@@ -2504,7 +2504,7 @@ mod explorer_tests {
                 let _ = fs::write(&file, b"transient");
                 let root_file = root_bg.join(format!("root_{}.tmp", tick % 8));
                 let _ = fs::write(&root_file, b"transient_root");
-                if tick % 2 == 0 {
+                if tick.is_multiple_of(2) {
                     let _ = fs::remove_file(&file);
                     let _ = fs::remove_file(&root_file);
                     let _ = fs::remove_dir(&sub);

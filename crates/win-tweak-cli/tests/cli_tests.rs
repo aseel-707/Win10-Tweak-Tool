@@ -522,6 +522,10 @@ fn test_cli_list_snapshots_when_backup_dir_missing_creates_nothing() {
     use std::process::Command;
 
     let scratch = tempdir().unwrap();
+    // The backup directory is a Windows known folder that no environment variable can redirect,
+    // so a machine where the tool has been used legitimately reports its own snapshots.
+    let backup_dir = win_tweak_core::snapshot_security::default_backup_dir();
+    let existed_before = backup_dir.exists();
     let out = Command::new(env!("CARGO_BIN_EXE_win-tweak-cli"))
         .args(["--list-snapshots", "--json"])
         .env("USERPROFILE", scratch.path())
@@ -530,7 +534,10 @@ fn test_cli_list_snapshots_when_backup_dir_missing_creates_nothing() {
     assert_eq!(out.status.code(), Some(0));
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["Success"], true);
-    assert_eq!(report["Count"], 0);
+    if !existed_before {
+        assert_eq!(report["Count"], 0);
+    }
+    assert_eq!(backup_dir.exists(), existed_before);
     assert!(!scratch.path().join("WindowsTweakTool_Backup").exists());
 }
 

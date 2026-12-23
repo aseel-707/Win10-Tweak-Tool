@@ -138,6 +138,28 @@ fn build_presets() -> HashMap<String, PresetInfo> {
     );
 
     map.insert(
+        "LowRam".to_string(),
+        PresetInfo {
+            id: "lowram".to_string(),
+            name_ar: "خفيف على الرام".to_string(),
+            name_en: "Low RAM".to_string(),
+            description_ar: "إيقاف ما يعمل بالخلفية لتقليل استهلاك الذاكرة.".to_string(),
+            description_en: "Stops background activity to lower memory use.".to_string(),
+            accent_color: "#14B8A6".to_string(),
+            keys: vec![
+                "background".into(),
+                "edge_purge".into(),
+                "copilot".into(),
+                "xboxoverlays".into(),
+                "gamedvr_capture".into(),
+                "services".into(),
+                "visual_effects_perf".into(),
+                "ramopt".into(),
+            ],
+        },
+    );
+
+    map.insert(
         "Privacy".to_string(),
         PresetInfo {
             id: "privacy".to_string(),
@@ -1150,6 +1172,17 @@ mod tests {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn test_low_ram_preset_is_valid_and_keeps_windows_search() {
+        let catalog: Vec<&str> = crate::catalog::catalog_slice()
+            .iter()
+            .map(|t| t.key)
+            .collect();
+        let keys = &super::presets_map()["LowRam"].keys;
+        super::validate_keys(keys, &catalog, false).expect("LowRam must be usable from the CLI");
+        assert!(!keys.iter().any(|k| k == "aggressive"));
+    }
 
     #[test]
     fn test_profile_volume_uses_only_verified_local_identity() {

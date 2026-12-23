@@ -1077,7 +1077,7 @@ fn test_best_effort_cleanup_tolerates_concurrent_dir_changes_and_explorer_cache_
             let _ = fs::write(&nested_file, b"volatile_data");
             let root_file = work_dir_bg.join(format!("top_{}.tmp", tick % 6));
             let _ = fs::write(&root_file, b"top_data");
-            if tick % 2 == 0 {
+            if tick.is_multiple_of(2) {
                 let _ = fs::remove_file(&nested_file);
                 let _ = fs::remove_file(&root_file);
                 let _ = fs::remove_dir(&sub);

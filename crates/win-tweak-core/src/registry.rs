@@ -432,6 +432,16 @@ pub fn reg_key_exists(path: &str) -> bool {
     }
 }
 
+/// Returns `true` when the key exists but this process is not allowed to read it.
+pub(crate) fn reg_key_read_denied(path: &str) -> bool {
+    parse_registry_path(path).is_ok_and(|(root, subpath)| {
+        matches!(
+            OwnedRegKey::open(root, &subpath, KEY_READ),
+            Err(ERROR_ACCESS_DENIED)
+        )
+    })
+}
+
 /// Opens the registry key once and returns `(key_existed, Option<(kind, value)>)`.
 pub fn reg_get_raw_with_key_status(
     path: &str,

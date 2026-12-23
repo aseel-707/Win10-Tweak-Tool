@@ -69,7 +69,9 @@ pub(crate) fn landmark_region<R>(
     }
 
     let before_rect = ui.min_rect();
-    let result = ctx.with_accessibility_parent(id, || add_contents(ui));
+    // Scope child ids to this node: `egui` numbers widgets by position, so without a scope a
+    // widget id could migrate to another accessibility parent and crash `accesskit_consumer`.
+    let result = ctx.with_accessibility_parent(id, || ui.push_id(id, add_contents).inner);
     let raw_bounds = ui.min_rect().union(before_rect);
     let clipped = raw_bounds.intersect(ui.clip_rect());
     let bounds = if clipped.is_positive() {
@@ -116,18 +118,17 @@ pub(crate) fn tweak_card_group<R>(
         })
         .is_some();
 
+    let frame = palette.card_frame_for_state(ui.style(), state);
+    let show_card = |ui: &mut egui::Ui| {
+        frame.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.push_id(id, add_contents).inner
+        })
+    };
     if !a11y_enabled {
-        return egui::Frame::group(ui.style())
-            .rounding(egui::Rounding::same(6.0))
-            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-            .show(ui, add_contents);
+        return show_card(ui);
     }
-
-    let frame_resp = ctx.with_accessibility_parent(id, || {
-        palette
-            .card_frame_for_state(ui.style(), state)
-            .show(ui, add_contents)
-    });
+    let frame_resp = ctx.with_accessibility_parent(id, || show_card(ui));
 
     ctx.accesskit_node_builder(id, |builder| {
         builder.set_bounds(to_accesskit_rect(frame_resp.response.rect));

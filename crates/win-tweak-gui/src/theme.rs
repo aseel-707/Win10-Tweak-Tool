@@ -97,8 +97,8 @@ impl AppTheme {
             AppTheme::System => AppTheme::DarkObsidian.palette(),
             AppTheme::FluentLight => ThemePalette {
                 is_light: true,
-                panel_fill: egui::Color32::from_rgb(243, 243, 243),
-                window_fill: egui::Color32::from_rgb(249, 249, 249),
+                panel_fill: egui::Color32::from_rgb(244, 246, 250),
+                window_fill: egui::Color32::from_rgb(255, 255, 255),
                 card_fill: egui::Color32::from_rgb(255, 255, 255),
                 inner_card_fill: egui::Color32::from_rgb(245, 247, 250),
                 text_primary: egui::Color32::from_rgb(24, 27, 32),
@@ -110,7 +110,7 @@ impl AppTheme {
                 inactive_border: egui::Color32::from_rgb(112, 122, 136),
                 hovered_border: egui::Color32::from_rgb(78, 88, 102),
                 focus_stroke: egui::Color32::from_rgb(0, 95, 184),
-                active_stroke: egui::Color32::WHITE,
+                active_stroke: egui::Color32::from_rgb(0, 95, 184),
                 selection_fill: egui::Color32::from_rgb(105, 144, 199),
                 modal_backdrop: ThemePalette::tint(egui::Color32::from_rgb(15, 23, 42), 115),
                 modal_surface: egui::Color32::from_rgb(249, 249, 249),
@@ -135,27 +135,27 @@ impl AppTheme {
             },
             AppTheme::DarkObsidian => ThemePalette {
                 is_light: false,
-                panel_fill: egui::Color32::from_rgb(13, 17, 23),
-                window_fill: egui::Color32::from_rgb(22, 27, 34),
-                card_fill: egui::Color32::from_rgb(18, 24, 38),
-                inner_card_fill: egui::Color32::from_rgb(13, 17, 23),
-                text_primary: egui::Color32::from_rgb(240, 246, 252),
-                text_muted: egui::Color32::from_rgb(148, 163, 184),
-                active_bg: egui::Color32::from_rgb(16, 185, 129),
-                active_fg: egui::Color32::from_rgb(9, 13, 18),
-                hovered_bg: egui::Color32::from_rgb(33, 38, 45),
-                inactive_bg: egui::Color32::from_rgb(22, 27, 34),
-                inactive_border: egui::Color32::from_rgb(110, 122, 138),
-                hovered_border: egui::Color32::from_rgb(148, 163, 184),
+                panel_fill: egui::Color32::from_rgb(12, 14, 19),
+                window_fill: egui::Color32::from_rgb(18, 21, 28),
+                card_fill: egui::Color32::from_rgb(22, 26, 35),
+                inner_card_fill: egui::Color32::from_rgb(15, 18, 24),
+                text_primary: egui::Color32::from_rgb(236, 240, 246),
+                text_muted: egui::Color32::from_rgb(156, 166, 182),
+                active_bg: egui::Color32::from_rgb(45, 212, 168),
+                active_fg: egui::Color32::from_rgb(5, 20, 16),
+                hovered_bg: egui::Color32::from_rgb(36, 42, 54),
+                inactive_bg: egui::Color32::from_rgb(29, 34, 45),
+                inactive_border: egui::Color32::from_rgb(118, 130, 148),
+                hovered_border: egui::Color32::from_rgb(156, 166, 182),
                 focus_stroke: egui::Color32::from_rgb(56, 189, 248),
-                active_stroke: egui::Color32::from_rgb(9, 13, 18),
+                active_stroke: egui::Color32::from_rgb(56, 189, 248),
                 selection_fill: egui::Color32::from_rgb(58, 98, 150),
                 modal_backdrop: egui::Color32::from_rgba_premultiplied(6, 8, 12, 195),
-                modal_surface: egui::Color32::from_rgb(22, 27, 34),
-                modal_header_fill: egui::Color32::from_rgb(13, 17, 23),
-                modal_border: egui::Color32::from_rgb(110, 122, 138),
-                primary_btn_fill: egui::Color32::from_rgb(16, 185, 129),
-                primary_btn_fg: egui::Color32::from_rgb(9, 13, 18),
+                modal_surface: egui::Color32::from_rgb(18, 21, 28),
+                modal_header_fill: egui::Color32::from_rgb(12, 14, 19),
+                modal_border: egui::Color32::from_rgb(118, 130, 148),
+                primary_btn_fill: egui::Color32::from_rgb(45, 212, 168),
+                primary_btn_fg: egui::Color32::from_rgb(5, 20, 16),
                 warn_btn_fill: egui::Color32::from_rgb(245, 158, 11),
                 warn_btn_fg: egui::Color32::from_rgb(9, 13, 18),
                 danger_fg: egui::Color32::from_rgb(248, 113, 113),
@@ -186,7 +186,7 @@ impl AppTheme {
                 inactive_border: egui::Color32::from_rgb(118, 118, 118),
                 hovered_border: egui::Color32::from_rgb(163, 163, 163),
                 focus_stroke: egui::Color32::from_rgb(0, 255, 136),
-                active_stroke: egui::Color32::from_rgb(0, 0, 0),
+                active_stroke: egui::Color32::from_rgb(0, 255, 136),
                 selection_fill: egui::Color32::from_rgb(47, 99, 75),
                 modal_backdrop: egui::Color32::from_rgba_premultiplied(0, 0, 0, 215),
                 modal_surface: egui::Color32::from_rgb(8, 8, 8),
@@ -299,7 +299,7 @@ impl ThemePalette {
     ///
     /// Selects `egui::Visuals::light()` for light palettes and `egui::Visuals::dark()`
     /// for dark palettes, clears `override_text_color` so per-state `fg_stroke` colors
-    /// (including `active_fg` on `active_bg`) are honored by `egui`, and applies 2.0px
+    /// are honored by `egui`, and applies 2.0px
     /// high-contrast focus strokes for WCAG 2.2 SC 2.4.11 / 2.4.13.
     pub fn to_visuals(&self) -> egui::Visuals {
         let mut visuals = if self.is_light {
@@ -313,11 +313,11 @@ impl ThemePalette {
         visuals.window_fill = self.window_fill;
         visuals.extreme_bg_color = self.inner_card_fill;
         visuals.override_text_color = None;
-        visuals.window_stroke = egui::Stroke::new(1.0_f32, self.inactive_border);
+        visuals.window_stroke = egui::Stroke::new(1.0_f32, self.divider());
 
         visuals.widgets.noninteractive.bg_fill = self.panel_fill;
         visuals.widgets.noninteractive.weak_bg_fill = self.panel_fill;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, self.inactive_border);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, self.divider());
         visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, self.text_primary);
 
         visuals.widgets.inactive.bg_fill = self.inactive_bg;
@@ -330,10 +330,12 @@ impl ThemePalette {
         visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, self.hovered_border);
         visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, self.text_primary);
 
-        visuals.widgets.active.bg_fill = self.active_bg;
-        visuals.widgets.active.weak_bg_fill = self.active_bg;
+        // `RichText::strong()` borrows this state's text color, so it must stay readable on
+        // ordinary surfaces: the pressed state is a tinted surface, not the solid accent.
+        visuals.widgets.active.bg_fill = self.pressed_fill();
+        visuals.widgets.active.weak_bg_fill = self.pressed_fill();
         visuals.widgets.active.bg_stroke = active_stroke;
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, self.active_fg);
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, self.text_primary);
 
         visuals.widgets.open.bg_fill = self.hovered_bg;
         visuals.widgets.open.weak_bg_fill = self.hovered_bg;
@@ -342,9 +344,40 @@ impl ThemePalette {
 
         visuals.selection.bg_fill = self.selection_fill;
         // egui also uses this stroke to outline focused text fields.
-        visuals.selection.stroke = egui::Stroke::new(2.0, self.text_primary);
+        visuals.selection.stroke = egui::Stroke::new(2.0_f32, self.text_primary);
+
+        for widget in [
+            &mut visuals.widgets.noninteractive,
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widget.rounding = egui::Rounding::same(4.0);
+        }
 
         visuals
+    }
+
+    /// Quiet hairline for decorative card edges and separators. Controls keep the
+    /// 3:1 `inactive_border`.
+    pub const fn divider(&self) -> egui::Color32 {
+        blend_srgb(self.panel_fill, self.text_muted, 52)
+    }
+
+    /// Surface behind the header, sidebar, and action bar.
+    pub const fn chrome_fill(&self) -> egui::Color32 {
+        self.window_fill
+    }
+
+    /// Softer outline for buttons, whose fill and label already identify them.
+    pub const fn button_border(&self) -> egui::Color32 {
+        blend_srgb(self.inactive_bg, self.inactive_border, 100)
+    }
+
+    /// Surface of a pressed control.
+    pub const fn pressed_fill(&self) -> egui::Color32 {
+        blend_srgb(self.hovered_bg, self.active_bg, 40)
     }
 
     /// Builds the centralized Fluent type ramp for `egui::Style::text_styles`.
@@ -382,15 +415,32 @@ impl ThemePalette {
     pub fn apply_to_style(&self, style: &mut egui::Style) {
         style.visuals = self.to_visuals();
         style.text_styles = Self::text_styles();
+        style.spacing.icon_width = 16.0;
+        style.spacing.icon_width_inner = 9.0;
+        style.spacing.icon_spacing = 8.0;
+    }
+
+    /// Applies roomy control spacing on desktop windows and egui's tight defaults on compact ones.
+    pub fn apply_spacing(style: &mut egui::Style, compact: bool) {
+        let defaults = egui::style::Spacing::default();
+        if compact {
+            style.spacing.button_padding = defaults.button_padding;
+            style.spacing.item_spacing = defaults.item_spacing;
+            style.spacing.interact_size = defaults.interact_size;
+        } else {
+            style.spacing.button_padding = egui::vec2(9.0, 4.0);
+            style.spacing.item_spacing = egui::vec2(8.0, 5.0);
+            style.spacing.interact_size.y = 24.0;
+        }
     }
 
     /// Standard themed card container frame.
     pub fn card_frame(&self, style: &egui::Style) -> egui::Frame {
         egui::Frame::group(style)
-            .rounding(egui::Rounding::same(8.0))
+            .rounding(egui::Rounding::same(10.0))
             .fill(self.card_fill)
-            .stroke(egui::Stroke::new(1.0_f32, self.inactive_border))
-            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+            .stroke(egui::Stroke::new(1.0_f32, self.divider()))
+            .inner_margin(egui::Margin::symmetric(14.0, 12.0))
     }
 
     /// Returns `(fill, border_color, border_width)` for a tweak card in the given visual state.
@@ -399,16 +449,16 @@ impl ThemePalette {
         state: CardVisualState,
     ) -> (egui::Color32, egui::Color32, f32) {
         match state {
-            CardVisualState::Idle => (self.card_fill, self.inactive_border, 1.0),
+            CardVisualState::Idle => (self.card_fill, self.divider(), 1.0),
             CardVisualState::Queued => (
                 blend_srgb(self.card_fill, self.info_fg, 22),
                 self.info_fg,
                 1.5,
             ),
             CardVisualState::Active => (
-                blend_srgb(self.card_fill, self.success_fg, 22),
-                self.success_fg,
-                1.5,
+                blend_srgb(self.card_fill, self.success_fg, 12),
+                blend_srgb(self.card_fill, self.success_fg, 185),
+                1.0,
             ),
             CardVisualState::Blocked => (
                 blend_srgb(self.card_fill, self.danger_fg, 26),
@@ -439,7 +489,7 @@ impl ThemePalette {
 
     /// Subtle opaque surface fill for the active sidebar navigation tab.
     pub const fn nav_tab_active_fill(&self) -> egui::Color32 {
-        blend_srgb(self.panel_fill, self.active_bg, 34)
+        blend_srgb(self.chrome_fill(), self.active_bg, 34)
     }
 
     /// Distinct warning button surface fill derived from `inactive_bg` and `warning_fg`.
@@ -456,8 +506,8 @@ impl ThemePalette {
     pub fn inner_card_frame(&self) -> egui::Frame {
         egui::Frame::none()
             .fill(self.inner_card_fill)
-            .stroke(egui::Stroke::new(1.0_f32, self.inactive_border))
-            .rounding(egui::Rounding::same(6.0))
+            .stroke(egui::Stroke::new(1.0_f32, self.divider()))
+            .rounding(egui::Rounding::same(8.0))
             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
     }
 

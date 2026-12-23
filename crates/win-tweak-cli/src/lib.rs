@@ -34,6 +34,9 @@ pub struct CliArgs {
     #[arg(long, help = "Apply Balanced everyday tuning preset")]
     pub balanced: bool,
 
+    #[arg(long = "low-ram", help = "Apply Low RAM background-reduction preset")]
+    pub low_ram: bool,
+
     #[arg(long, help = "Apply strict Privacy and telemetry reduction preset")]
     pub privacy: bool,
 
@@ -260,7 +263,7 @@ struct CliUsageError {
     message: String,
 }
 
-const MISSING_ACTION_MESSAGE: &str = "Select an action, preset, tweak, or profile (--safe, --gaming, --performance, --balanced, --privacy, --max, --restore-defaults, --check, --profile <path>, or tweak names).";
+const MISSING_ACTION_MESSAGE: &str = "Select an action, preset, tweak, or profile (--safe, --gaming, --performance, --balanced, --low-ram, --privacy, --max, --restore-defaults, --check, --profile <path>, or tweak names).";
 
 fn emit_usage_error(json: bool, err: &CliUsageError) -> i32 {
     if json {
@@ -282,6 +285,7 @@ fn has_tweak_selectors(args: &CliArgs) -> bool {
         || args.gaming
         || args.performance
         || args.balanced
+        || args.low_ram
         || args.privacy
         || args.max
         || args.profile.is_some()
@@ -487,7 +491,14 @@ fn resolve_cli_action(args: &CliArgs) -> Result<CliAction, CliUsageError> {
 fn collect_selected_keys(args: &CliArgs) -> Result<Vec<String>, i32> {
     let mut selected_keys: Vec<String> = Vec::new();
 
-    if args.safe || args.gaming || args.performance || args.balanced || args.privacy || args.max {
+    if args.safe
+        || args.gaming
+        || args.performance
+        || args.balanced
+        || args.low_ram
+        || args.privacy
+        || args.max
+    {
         let presets = presets_map();
         if args.safe {
             selected_keys.extend(presets["Safe"].keys.clone());
@@ -500,6 +511,9 @@ fn collect_selected_keys(args: &CliArgs) -> Result<Vec<String>, i32> {
         }
         if args.balanced {
             selected_keys.extend(presets["Balanced"].keys.clone());
+        }
+        if args.low_ram {
+            selected_keys.extend(presets["LowRam"].keys.clone());
         }
         if args.privacy {
             selected_keys.extend(presets["Privacy"].keys.clone());
