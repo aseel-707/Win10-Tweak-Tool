@@ -307,6 +307,71 @@ pub fn parse_system_start_options(options: &str) -> (bool, bool) {
     (testsigning, dse_disabled)
 }
 
+/// Evaluates Kernel DMA Protection compliance from live hardware DMA Guard status
+/// and the `DeviceEnumerationPolicy` Group Policy registry value.
+///
+/// Returns `(check_item, score_penalty)`:
+/// - `dma_hw == true`: Compliant (0 penalty); hardware DMA Guard takes precedence.
+/// - `dma_hw == false` and `Some(0)`: Compliant (0 penalty); block all incompatible external DMA devices.
+/// - `dma_hw == false` and `Some(1)`: Compliant (0 penalty); block incompatible external DMA devices while locked.
+/// - `dma_hw == false` and `Some(2)` / unexpected / `None`: Warning (10 penalty).
+pub fn evaluate_kernel_dma_compliance(
+    dma_hw: bool,
+    policy_value: Option<u64>,
+) -> (AntiCheatCheckItem, u32) {
+    let (status, penalty, current_value, current_value_ar, details_ar, details_en) = if dma_hw {
+        (
+            ComplianceStatus::Compliant,
+            0,
+            "Protected (Kernel DMA Guard Active)",
+            "محمي (حماية Kernel DMA Guard نشطة)",
+            "حماية منافذ الذاكرة المباشرة DMA مفعّلة على مستوى النواة والعتاد (IOMMU).",
+            "Kernel DMA Guard protection is active in OS/IOMMU, safeguarding against hardware memory leeches.",
+        )
+    } else {
+        match policy_value {
+            Some(0) => (
+                ComplianceStatus::Compliant,
+                0,
+                "Policy Enforced (DeviceEnumerationPolicy=0, Block All)",
+                "مفروض بالسياسة (DeviceEnumerationPolicy=0، حظر الكل)",
+                "سياسة حظر جميع أجهزة DMA الخارجية غير المتوافقة (DeviceEnumerationPolicy=0) مفعّلة في النظام.",
+                "Kernel DMA enumeration block-all policy (DeviceEnumerationPolicy=0) is enforced via Group Policy.",
+            ),
+            Some(1) => (
+                ComplianceStatus::Compliant,
+                0,
+                "Policy Enforced (DeviceEnumerationPolicy=1, Block While Locked)",
+                "مفروض بالسياسة (DeviceEnumerationPolicy=1، حظر أثناء القفل)",
+                "سياسة حظر أجهزة DMA الخارجية غير المتوافقة أثناء القفل (DeviceEnumerationPolicy=1) مفعّلة في النظام.",
+                "Kernel DMA enumeration policy (DeviceEnumerationPolicy=1) blocks incompatible external DMA devices while the system is locked.",
+            ),
+            _ => (
+                ComplianceStatus::Warning,
+                10,
+                "Not Enforced / Legacy Ports",
+                "غير مفروض / منافذ تقليدية",
+                "حماية DMA غير مفعّلة. يوصى بتفعيل تجميد منافذ DMA الخارجية للأمان التنافسي.",
+                "Kernel DMA protection is not enforced. Recommended for competitive security.",
+            ),
+        }
+    };
+
+    let item = AntiCheatCheckItem {
+        id: "kernel_dma".to_string(),
+        name: "Kernel DMA Protection".to_string(),
+        status,
+        current_value: current_value.to_string(),
+        current_value_ar: current_value_ar.to_string(),
+        requirement: "Recommended to block hardware PCIe DMA cheat leeches.".to_string(),
+        requirement_ar: "موصى به لحظر أجهزة الغش المعتمدة على PCIe DMA.".to_string(),
+        details_ar: details_ar.to_string(),
+        details_en: details_en.to_string(),
+    };
+
+    (item, penalty)
+}
+
 /// Audits system configuration against leading esports Anti-Cheat engines
 pub fn audit_anticheat_compliance() -> AntiCheatComplianceReport {
     audit_anticheat_compliance_with_bcd(&crate::bcd::SharedBcdSnapshot::new())
@@ -544,55 +609,16 @@ pub fn audit_anticheat_compliance_with_bcd(
 
     // 4. Kernel DMA Protection (IOMMU DMA Guard + Group Policy)
     let dma_hw = query_kernel_dma_guard_enabled().unwrap_or(false);
-    let dma_policy = crate::registry::reg_get_raw(
+    let dma_policy_value = crate::registry::reg_get_raw(
         "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Kernel DMA Protection",
         "DeviceEnumerationPolicy",
-    );
-    let dma_pol = matches!(dma_policy, Ok(Some((_, ref v))) if v.as_u64() == Some(0));
-    let dma_protected = dma_hw || dma_pol;
-
-    let dma_status = if dma_protected {
-        ComplianceStatus::Compliant
-    } else {
-        score = score.saturating_sub(10);
-        ComplianceStatus::Warning
-    };
-
-    checks.push(AntiCheatCheckItem {
-        id: "kernel_dma".to_string(),
-        name: "Kernel DMA Protection".to_string(),
-        status: dma_status,
-        current_value: if dma_hw {
-            "Protected (Kernel DMA Guard Active)".to_string()
-        } else if dma_pol {
-            "Policy Enforced (DeviceEnumerationPolicy=0)".to_string()
-        } else {
-            "Not Enforced / Legacy Ports".to_string()
-        },
-        current_value_ar: if dma_hw {
-            "محمي (حماية Kernel DMA Guard نشطة)".to_string()
-        } else if dma_pol {
-            "مفروض بالسياسة (DeviceEnumerationPolicy=0)".to_string()
-        } else {
-            "غير مفروض / منافذ تقليدية".to_string()
-        },
-        requirement: "Recommended to block hardware PCIe DMA cheat leeches.".to_string(),
-        requirement_ar: "موصى به لحظر أجهزة الغش المعتمدة على PCIe DMA.".to_string(),
-        details_ar: if dma_hw {
-            "حماية منافذ الذاكرة المباشرة DMA مفعّلة على مستوى النواة والعتاد (IOMMU).".to_string()
-        } else if dma_pol {
-            "سياسة حظر تعداد أجهزة DMA الخارجية مفعّلة في النظام.".to_string()
-        } else {
-            "حماية DMA غير مفعّلة. يوصى بتفعيل تجميد منافذ DMA الخارجية للأمان التنافسي.".to_string()
-        },
-        details_en: if dma_hw {
-            "Kernel DMA Guard protection is active in OS/IOMMU, safeguarding against hardware memory leeches.".to_string()
-        } else if dma_pol {
-            "Kernel DMA enumeration block policy is enforced via Group Policy.".to_string()
-        } else {
-            "Kernel DMA protection is not enforced. Recommended for competitive security.".to_string()
-        },
-    });
+    )
+    .ok()
+    .flatten()
+    .and_then(|(_, v)| v.as_u64());
+    let (dma_item, dma_penalty) = evaluate_kernel_dma_compliance(dma_hw, dma_policy_value);
+    score = score.saturating_sub(dma_penalty);
+    checks.push(dma_item);
 
     // 5. Core Isolation / HVCI / VBS
     let hvci_kernel = ci_options
@@ -690,5 +716,74 @@ pub fn audit_anticheat_compliance_with_bcd(
         summary_en,
         disclaimer_en,
         disclaimer_ar,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_evaluate_kernel_dma_hw_takes_precedence_over_policy() {
+        for policy in [None, Some(0), Some(1), Some(2), Some(3)] {
+            let (item, penalty) = evaluate_kernel_dma_compliance(true, policy);
+            assert_eq!(item.id, "kernel_dma");
+            assert_eq!(item.status, ComplianceStatus::Compliant);
+            assert_eq!(penalty, 0);
+            assert!(item.current_value.contains("Kernel DMA Guard Active"));
+            assert!(item.current_value_ar.contains("Kernel DMA Guard"));
+            assert!(item.details_en.contains("IOMMU"));
+            assert!(item.details_ar.contains("IOMMU"));
+        }
+    }
+
+    #[test]
+    fn test_evaluate_kernel_dma_policy_zero_and_one_are_compliant_with_distinct_labels() {
+        let (item_zero, penalty_zero) = evaluate_kernel_dma_compliance(false, Some(0));
+        assert_eq!(item_zero.id, "kernel_dma");
+        assert_eq!(item_zero.status, ComplianceStatus::Compliant);
+        assert_eq!(penalty_zero, 0);
+        assert!(item_zero
+            .current_value
+            .contains("DeviceEnumerationPolicy=0"));
+        assert!(item_zero.current_value.contains("Block All"));
+        assert!(item_zero
+            .current_value_ar
+            .contains("DeviceEnumerationPolicy=0"));
+        assert!(item_zero.details_en.contains("DeviceEnumerationPolicy=0"));
+        assert!(item_zero.details_ar.contains("DeviceEnumerationPolicy=0"));
+
+        let (item_one, penalty_one) = evaluate_kernel_dma_compliance(false, Some(1));
+        assert_eq!(item_one.id, "kernel_dma");
+        assert_eq!(item_one.status, ComplianceStatus::Compliant);
+        assert_eq!(penalty_one, 0);
+        assert!(item_one.current_value.contains("DeviceEnumerationPolicy=1"));
+        assert!(item_one.current_value.contains("Block While Locked"));
+        assert!(item_one
+            .current_value_ar
+            .contains("DeviceEnumerationPolicy=1"));
+        assert!(item_one.details_en.contains("DeviceEnumerationPolicy=1"));
+        assert!(item_one.details_en.contains("locked"));
+        assert!(item_one.details_ar.contains("DeviceEnumerationPolicy=1"));
+        assert!(item_one.details_ar.contains("القفل"));
+
+        assert_ne!(item_zero.current_value, item_one.current_value);
+        assert_ne!(item_zero.current_value_ar, item_one.current_value_ar);
+        assert_ne!(item_zero.details_en, item_one.details_en);
+        assert_ne!(item_zero.details_ar, item_one.details_ar);
+    }
+
+    #[test]
+    fn test_evaluate_kernel_dma_unprotected_policies_emit_warning_and_penalty() {
+        for policy in [Some(2), Some(3), None] {
+            let (item, penalty) = evaluate_kernel_dma_compliance(false, policy);
+            assert_eq!(item.id, "kernel_dma");
+            assert_eq!(item.status, ComplianceStatus::Warning);
+            assert_eq!(penalty, 10);
+            assert!(item.current_value.contains("Not Enforced"));
+            assert!(item.current_value_ar.contains("غير مفروض"));
+            assert!(!item.details_en.is_empty());
+            assert!(!item.details_ar.is_empty());
+        }
     }
 }

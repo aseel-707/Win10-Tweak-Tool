@@ -826,3 +826,33 @@ fn test_daemon_live_os_priority_boost_and_restore_on_running_child() {
     assert!(win_tweak_core::daemon::CRITICAL_SYSTEM_PROCESSES.contains(&"audiodg.exe"));
     assert!(win_tweak_core::daemon::CRITICAL_SYSTEM_PROCESSES.contains(&"vgc.exe"));
 }
+
+#[test]
+fn test_harden_dma_dry_run_diff_is_compliant_in_anticheat_audit() {
+    use win_tweak_core::anticheat::evaluate_kernel_dma_compliance;
+    use win_tweak_core::ComplianceStatus;
+
+    let diff = diff_keys(&["harden_dma".to_string()], false)
+        .expect("Dry-run diff for harden_dma should succeed");
+    let dma_item = diff
+        .items
+        .iter()
+        .find(|i| {
+            i.tweak_key == "harden_dma"
+                && i.path.eq_ignore_ascii_case(
+                    r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\Kernel DMA Protection",
+                )
+                && i.name == "DeviceEnumerationPolicy"
+        })
+        .expect("harden_dma must target DeviceEnumerationPolicy");
+
+    let policy_value = dma_item.proposed_value.as_u64();
+    assert_eq!(policy_value, Some(1));
+
+    let (check, penalty) = evaluate_kernel_dma_compliance(false, policy_value);
+    assert_eq!(check.id, "kernel_dma");
+    assert_eq!(check.status, ComplianceStatus::Compliant);
+    assert_eq!(penalty, 0);
+    assert!(check.current_value.contains("DeviceEnumerationPolicy=1"));
+    assert!(check.current_value_ar.contains("DeviceEnumerationPolicy=1"));
+}
