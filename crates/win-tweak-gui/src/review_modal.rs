@@ -183,7 +183,7 @@ fn panel_card_frame(ui: &egui::Ui, palette: ThemePalette) -> egui::Frame {
     egui::Frame::group(ui.style())
         .rounding(egui::Rounding::same(8.0))
         .fill(palette.card_fill)
-        .stroke(egui::Stroke::new(1.0, palette.modal_border))
+        .stroke(egui::Stroke::new(1.0_f32, palette.modal_border))
         .inner_margin(egui::Margin::symmetric(12.0, 10.0))
 }
 
@@ -332,7 +332,7 @@ pub(crate) fn render_pending_restart_banner(
         |ui| {
             egui::Frame::none()
                 .fill(palette.warning_fill)
-                .stroke(egui::Stroke::new(1.0, palette.warning_border))
+                .stroke(egui::Stroke::new(1.0_f32, palette.warning_border))
                 .rounding(egui::Rounding::same(8.0))
                 .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                 .show(ui, |ui| {
@@ -516,7 +516,7 @@ fn render_plan_review_window(
                 egui::Frame::window(&ctx.style())
                     .fill(palette.modal_surface)
                     .rounding(egui::Rounding::same(10.0))
-                    .stroke(egui::Stroke::new(1.0, palette.modal_border))
+                    .stroke(egui::Stroke::new(1.0_f32, palette.modal_border))
                     .inner_margin(egui::Margin::same(0.0)),
             ),
             header_frame: Some(
@@ -535,8 +535,6 @@ fn render_plan_review_window(
             });
         },
         |ui| {
-            ui.separator();
-
             // Compute dynamic body scroll height from remaining modal height minus footer
             let footer_reserved = if is_compact_modal {
                 if is_admin {
@@ -769,6 +767,7 @@ fn render_plan_review_window(
                 .fill(palette.modal_header_fill)
                 .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     let rp_label = tr_text(
                         lang,
                         "إنشاء نقطة استعادة نظام ويندوز قبل التطبيق",
@@ -969,7 +968,7 @@ fn render_plan_warning_banner(
 
     egui::Frame::none()
         .fill(fill)
-        .stroke(egui::Stroke::new(1.0, border))
+        .stroke(egui::Stroke::new(1.0_f32, border))
         .rounding(egui::Rounding::same(8.0))
         .inner_margin(egui::Margin::symmetric(12.0, 9.0))
         .show(ui, |ui| {
@@ -1522,7 +1521,7 @@ fn render_diffs_tab(
                                                                 egui::Frame::none()
                                                                     .fill(palette.success_fill)
                                                                     .stroke(egui::Stroke::new(
-                                                                        1.0,
+                                                                        1.0_f32,
                                                                         palette.success_border,
                                                                     ))
                                                                     .rounding(egui::Rounding::same(
@@ -1767,7 +1766,7 @@ fn render_action_confirm_window(
                 egui::Frame::window(&ctx.style())
                     .fill(palette.modal_surface)
                     .rounding(egui::Rounding::same(10.0))
-                    .stroke(egui::Stroke::new(1.0, palette.modal_border))
+                    .stroke(egui::Stroke::new(1.0_f32, palette.modal_border))
                     .inner_margin(egui::Margin::same(0.0)),
             ),
             header_frame: Some(
@@ -1788,8 +1787,6 @@ fn render_action_confirm_window(
             });
         },
         |ui| {
-            ui.separator();
-
             // Scrollable Body so footer actions always stay inside viewport bounds
             let footer_reserved = if is_admin && (!requires_winget || state.winget_available) {
                 64.0
@@ -1815,7 +1812,7 @@ fn render_action_confirm_window(
                         .show(ui, |ui| {
                             egui::Frame::none()
                                 .fill(palette.warning_fill)
-                                .stroke(egui::Stroke::new(1.0, palette.warning_border))
+                                .stroke(egui::Stroke::new(1.0_f32, palette.warning_border))
                                 .rounding(egui::Rounding::same(8.0))
                                 .inner_margin(egui::Margin::symmetric(12.0, 9.0))
                                 .show(ui, |ui| {
@@ -2078,26 +2075,30 @@ fn render_action_confirm_window(
                 .fill(palette.modal_header_fill)
                 .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                 .show(ui, |ui| {
-                    layout::trailing_controls_row(ui, rtl, |ui| {
-                        let confirm_resp = if can_confirm {
-                            localized_button_styled_fill(
-                                ui,
-                                &confirm_label,
-                                true,
-                                Some(palette.warn_btn_fill),
-                                |rt| rt.strong().color(palette.warn_btn_fg),
-                            )
-                        } else {
-                            localized_button_styled(ui, &confirm_label, false, |rt| rt.strong())
-                        };
-                        if confirm_resp.clicked() && can_confirm {
-                            action = ModalAction::ConfirmAction(state.action.clone());
-                        }
+                    ui.set_min_width(ui.available_width());
+                    // A bare trailing row in a vertical layout would claim the full dialog height.
+                    ui.horizontal(|ui| {
+                        layout::trailing_controls_row(ui, rtl, |ui| {
+                            let confirm_resp = if can_confirm {
+                                localized_button_styled_fill(
+                                    ui,
+                                    &confirm_label,
+                                    true,
+                                    Some(palette.warn_btn_fill),
+                                    |rt| rt.strong().color(palette.warn_btn_fg),
+                                )
+                            } else {
+                                localized_button_styled(ui, &confirm_label, false, |rt| rt.strong())
+                            };
+                            if confirm_resp.clicked() && can_confirm {
+                                action = ModalAction::ConfirmAction(state.action.clone());
+                            }
 
-                        let cancel_label = tr_text(lang, "إلغاء", "Cancel");
-                        if localized_button(ui, &cancel_label).clicked() {
-                            action = ModalAction::Close;
-                        }
+                            let cancel_label = tr_text(lang, "إلغاء", "Cancel");
+                            if localized_button(ui, &cancel_label).clicked() {
+                                action = ModalAction::Close;
+                            }
+                        });
                     });
 
                     if !is_admin {

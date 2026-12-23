@@ -89,6 +89,9 @@ pub fn localized_button(ui: &mut egui::Ui, text: &LocalizedText) -> egui::Respon
     localized_button_styled(ui, text, true, |rt| rt)
 }
 
+/// Corner radius shared by all buttons and navigation tabs.
+const BUTTON_ROUNDING: f32 = 7.0;
+
 /// Renders a styled, optionally enabled button displaying `text.visual` while
 /// exposing `text.logical` to AccessKit and clipboard actions.
 pub fn localized_button_styled(
@@ -110,7 +113,7 @@ pub fn localized_button_styled_fill(
     style: impl FnOnce(egui::RichText) -> egui::RichText,
 ) -> egui::Response {
     let rich = style(egui::RichText::new(text.visual()));
-    let mut button = egui::Button::new(rich);
+    let mut button = egui::Button::new(rich).rounding(egui::Rounding::same(BUTTON_ROUNDING));
     if let Some(bg) = fill {
         button = button.fill(bg);
     }
@@ -152,13 +155,13 @@ fn paint_action_focus(
         let outer = if inner == black { white } else { black };
         ui.painter().rect_stroke(
             response.rect.shrink(1.0),
-            egui::Rounding::same(5.0),
-            egui::Stroke::new(1.0, outer),
+            egui::Rounding::same(BUTTON_ROUNDING - 1.0),
+            egui::Stroke::new(1.0_f32, outer),
         );
         ui.painter().rect_stroke(
             response.rect.shrink(2.0),
-            egui::Rounding::same(4.0),
-            egui::Stroke::new(1.0, inner),
+            egui::Rounding::same(BUTTON_ROUNDING - 2.0),
+            egui::Stroke::new(1.0_f32, inner),
         );
     }
 }
@@ -173,13 +176,13 @@ pub fn localized_primary_button(
     let (fill, stroke, text_color) = if enabled {
         (
             palette.active_bg,
-            egui::Stroke::new(1.5, palette.active_bg),
+            egui::Stroke::new(1.5_f32, palette.active_bg),
             palette.active_fg,
         )
     } else {
         (
             palette.inactive_bg,
-            egui::Stroke::new(1.0, palette.inactive_border),
+            egui::Stroke::new(1.0_f32, palette.button_border()),
             palette.text_muted,
         )
     };
@@ -189,7 +192,7 @@ pub fn localized_primary_button(
     let btn = egui::Button::new(rich)
         .fill(fill)
         .stroke(stroke)
-        .rounding(egui::Rounding::same(6.0));
+        .rounding(egui::Rounding::same(BUTTON_ROUNDING));
     let response = if enabled {
         ui.add(btn)
     } else {
@@ -217,13 +220,13 @@ pub fn localized_warning_button(
     let (fill, stroke, text_color) = if enabled {
         (
             palette.warning_button_fill(),
-            egui::Stroke::new(1.5, palette.warning_fg),
+            egui::Stroke::new(1.5_f32, palette.warning_fg),
             palette.warning_fg,
         )
     } else {
         (
             palette.inactive_bg,
-            egui::Stroke::new(1.0, palette.inactive_border),
+            egui::Stroke::new(1.0_f32, palette.button_border()),
             palette.text_muted,
         )
     };
@@ -233,7 +236,7 @@ pub fn localized_warning_button(
     let btn = egui::Button::new(rich)
         .fill(fill)
         .stroke(stroke)
-        .rounding(egui::Rounding::same(6.0));
+        .rounding(egui::Rounding::same(BUTTON_ROUNDING));
     let response = if enabled {
         ui.add(btn)
     } else {
@@ -261,13 +264,13 @@ pub fn localized_secondary_button(
     let (fill, stroke, text_color) = if enabled {
         (
             palette.inactive_bg,
-            egui::Stroke::new(1.0, palette.inactive_border),
+            egui::Stroke::new(1.0_f32, palette.button_border()),
             palette.text_primary,
         )
     } else {
         (
             palette.inactive_bg,
-            egui::Stroke::new(1.0, palette.inactive_border),
+            egui::Stroke::new(1.0_f32, palette.button_border()),
             palette.text_muted,
         )
     };
@@ -275,7 +278,7 @@ pub fn localized_secondary_button(
     let btn = egui::Button::new(rich)
         .fill(fill)
         .stroke(stroke)
-        .rounding(egui::Rounding::same(6.0));
+        .rounding(egui::Rounding::same(BUTTON_ROUNDING));
     let response = if enabled {
         ui.add(btn)
     } else {
@@ -336,8 +339,17 @@ fn localized_fluent_button_with_icon(
     let (rect, response) = ui.allocate_exact_size(desired_size, sense);
 
     if ui.is_rect_visible(rect) {
+        // Shift the surface toward the label color so hover and press are visible
+        // on accent, warning, and secondary buttons alike.
+        let fill = if response.is_pointer_button_down_on() {
+            crate::theme::blend_srgb(fill, text_color, 44)
+        } else if effective_enabled && response.hovered() {
+            crate::theme::blend_srgb(fill, text_color, 22)
+        } else {
+            fill
+        };
         ui.painter()
-            .rect(rect, egui::Rounding::same(6.0), fill, stroke);
+            .rect(rect, egui::Rounding::same(BUTTON_ROUNDING), fill, stroke);
 
         let inner = rect.shrink2(button_padding);
         let (icon_rect, text_pos) = if is_rtl {
@@ -390,13 +402,13 @@ pub fn localized_primary_button_with_icon(
     let (fill, stroke, text_color) = if enabled {
         (
             palette.active_bg,
-            egui::Stroke::new(1.5, palette.active_bg),
+            egui::Stroke::new(1.5_f32, palette.active_bg),
             palette.active_fg,
         )
     } else {
         (
             palette.inactive_bg,
-            egui::Stroke::new(1.0, palette.inactive_border),
+            egui::Stroke::new(1.0_f32, palette.button_border()),
             palette.text_muted,
         )
     };
@@ -417,13 +429,13 @@ pub fn localized_warning_button_with_icon(
     let (fill, stroke, text_color) = if enabled {
         (
             palette.warning_button_fill(),
-            egui::Stroke::new(1.5, palette.warning_fg),
+            egui::Stroke::new(1.5_f32, palette.warning_fg),
             palette.warning_fg,
         )
     } else {
         (
             palette.inactive_bg,
-            egui::Stroke::new(1.0, palette.inactive_border),
+            egui::Stroke::new(1.0_f32, palette.button_border()),
             palette.text_muted,
         )
     };
@@ -444,13 +456,13 @@ pub fn localized_secondary_button_with_icon(
     let (fill, stroke, text_color) = if enabled {
         (
             palette.inactive_bg,
-            egui::Stroke::new(1.0, palette.inactive_border),
+            egui::Stroke::new(1.0_f32, palette.button_border()),
             palette.text_primary,
         )
     } else {
         (
             palette.inactive_bg,
-            egui::Stroke::new(1.0, palette.inactive_border),
+            egui::Stroke::new(1.0_f32, palette.button_border()),
             palette.text_muted,
         )
     };
@@ -653,15 +665,15 @@ pub fn localized_tab(
             egui::Color32::TRANSPARENT
         };
         let stroke = if response.has_focus() {
-            egui::Stroke::new(2.0, palette.focus_stroke)
+            egui::Stroke::new(2.0_f32, palette.focus_stroke)
         } else if response.hovered() && !selected {
-            egui::Stroke::new(1.0, palette.hovered_border)
+            egui::Stroke::new(1.0_f32, palette.hovered_border)
         } else {
             egui::Stroke::NONE
         };
 
         ui.painter()
-            .rect(rect, egui::Rounding::same(6.0), fill, stroke);
+            .rect(rect, egui::Rounding::same(BUTTON_ROUNDING), fill, stroke);
 
         if selected {
             let pill_v_inset = 5.0_f32.min((rect.height() - 10.0).max(2.0) * 0.5);
@@ -797,14 +809,14 @@ pub fn localized_tab_with_icon(
             egui::Color32::TRANSPARENT
         };
         let stroke = if response.has_focus() {
-            egui::Stroke::new(2.0, palette.focus_stroke)
+            egui::Stroke::new(2.0_f32, palette.focus_stroke)
         } else if response.hovered() && !selected {
-            egui::Stroke::new(1.0, palette.hovered_border)
+            egui::Stroke::new(1.0_f32, palette.hovered_border)
         } else {
             egui::Stroke::NONE
         };
         ui.painter()
-            .rect(rect, egui::Rounding::same(6.0), fill, stroke);
+            .rect(rect, egui::Rounding::same(BUTTON_ROUNDING), fill, stroke);
 
         if selected {
             let pill_v_inset = 5.0_f32.min((rect.height() - 10.0).max(2.0) * 0.5);
@@ -913,8 +925,12 @@ pub fn localized_button_with_icon_styled(
         } else {
             visuals.bg_stroke
         };
-        ui.painter()
-            .rect(rect, visuals.rounding, visuals.weak_bg_fill, stroke);
+        ui.painter().rect(
+            rect,
+            egui::Rounding::same(BUTTON_ROUNDING),
+            visuals.weak_bg_fill,
+            stroke,
+        );
 
         let fallback_color = if effective_enabled {
             visuals.text_color()

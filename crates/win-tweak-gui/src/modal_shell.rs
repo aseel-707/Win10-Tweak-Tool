@@ -195,6 +195,8 @@ impl ModalShell {
             )
             .min_width(size.x)
             .max_width(size.x)
+            // Without this egui budgets its small stock height and squeezes the body.
+            .default_height(size.y)
             .max_height(size.y);
 
         if let Some(frame) = config.window_frame {
@@ -221,7 +223,8 @@ impl ModalShell {
                         header_id_salt,
                         layout::is_rtl(ui.ctx()),
                         |ui| {
-                            render_title(ui);
+                            // Scoped so the title's width cap cannot pull in the close button.
+                            ui.scope(render_title);
                         },
                         |ui| {
                             let resp = localized_icon_button(ui, &close_label);
@@ -234,7 +237,10 @@ impl ModalShell {
                 };
 
                 if let Some(frame) = header_frame {
-                    frame.show(ui, render_header_contents);
+                    frame.show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        render_header_contents(ui);
+                    });
                     ui.separator();
                 } else {
                     render_header_contents(ui);

@@ -943,6 +943,9 @@ impl Drop for SnapshotAbortGuard<'_> {
     }
 }
 
+/// Placeholder shown in previews when the current registry value cannot be read.
+const UNREADABLE_CURRENT_VALUE: &str = "<access denied>";
+
 pub struct Journal {
     snapshot_dir: PathBuf,
     active_snapshot: Mutex<Option<ActiveSnapshot>>,
@@ -1107,7 +1110,15 @@ impl Journal {
             Arc::clone(slot.get_or_insert_with(|| Arc::new(Mutex::new(RegistryReadCache::new()))))
         };
         let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-        guard.get_raw(path, name)
+        match guard.get_raw(path, name) {
+            // Protected keys (e.g. Defender policies) are unreadable without elevation. A preview
+            // must still list the proposed change instead of failing the whole plan.
+            Err(_) if crate::registry::reg_key_read_denied(path) => Ok(Some((
+                "Unreadable".to_string(),
+                Value::String(UNREADABLE_CURRENT_VALUE.to_string()),
+            ))),
+            other => other,
+        }
     }
 
     pub fn is_dry_run(&self) -> bool {
@@ -1437,7 +1448,8 @@ impl Journal {
         let cur_opt = self.dry_run_get_raw(path, name)?;
         let (current_value, will_change) = match cur_opt {
             Some((cur_kind, cur_val)) => {
-                let equiv = Self::values_equivalent(&cur_kind, kind, &cur_val, value);
+                let equiv = cur_kind != "Unreadable"
+                    && Self::values_equivalent(&cur_kind, kind, &cur_val, value);
                 (Some(cur_val), !equiv)
             }
             None => (None, true),
