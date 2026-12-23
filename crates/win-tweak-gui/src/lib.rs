@@ -4910,6 +4910,7 @@ impl TweakToolApp {
                                     "Balanced",
                                     "Gaming",
                                     "Performance",
+                                    "LowRam",
                                     "Privacy",
                                     "Max",
                                 ] {
@@ -11405,6 +11406,7 @@ mod tests {
             "Balanced",
             "Gaming",
             "Performance",
+            "LowRam",
             "Privacy",
             "Max",
         ];
@@ -11412,7 +11414,7 @@ mod tests {
 
         for name in preset_names {
             let out = ctx.run(base_input.clone(), |ctx| app.render_ui(ctx));
-            let pos = find_text_center(&out.shapes, name)
+            let pos = find_text_center(&out.shapes, &presets_map()[name].name_en)
                 .unwrap_or_else(|| panic!("Preset button '{}' must be visible", name));
             let _ = click_at(&ctx, &mut app, size, pos);
             assert!(

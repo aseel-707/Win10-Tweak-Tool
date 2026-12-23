@@ -129,6 +129,7 @@ The tool uses native Win32 APIs for the registry, services, memory monitoring, f
 | `--gaming` | Apply gaming optimizations (IFEO and CPU scheduling priority) |
 | `--performance` | Apply system responsiveness tweaks and the maximum power plan |
 | `--balanced` | Apply the balanced everyday preset |
+| `--low-ram` | Stop background activity to lower memory use |
 | `--privacy` | Reduce privacy leakage and telemetry |
 | `--max` | Maximum debloat and security hardening |
 | `--restore-defaults` | Roll back every recorded change to its original state |
