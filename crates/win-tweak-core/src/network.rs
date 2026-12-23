@@ -1279,7 +1279,7 @@ struct DohBatchOutput {
     err: std::collections::HashMap<usize, String>,
 }
 
-const DOH_RESTORE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @($env:WTT_DOH_RESTORE_JSON | ConvertFrom-Json); foreach ($item in $items) { try { if ($item.exists) { Set-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -DohTemplate ([string]$item.doh_template) -AutoUpgrade ([bool]$item.auto_upgrade) -AllowFallbackToUdp ([bool]$item.allow_fallback_to_udp) -ErrorAction Stop | Out-Null } else { Remove-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -ErrorAction Stop | Out-Null } Write-Output \"OK:$($item.idx)\" } catch { $msg = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim(); Write-Output \"ERR:$($item.idx)|$msg\" } }";
+const DOH_RESTORE_PS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $items = @($env:WTT_DOH_RESTORE_JSON | ConvertFrom-Json); foreach ($item in $items) { try { $current = Get-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -ErrorAction SilentlyContinue; if ($item.exists) { if ($null -ne $current) { Set-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -DohTemplate ([string]$item.doh_template) -AllowFallbackToUdp ([bool]$item.allow_fallback_to_udp) -AutoUpgrade ([bool]$item.auto_upgrade) -ErrorAction Stop | Out-Null } else { Add-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -DohTemplate ([string]$item.doh_template) -AllowFallbackToUdp ([bool]$item.allow_fallback_to_udp) -AutoUpgrade ([bool]$item.auto_upgrade) -ErrorAction Stop | Out-Null } } elseif ($null -ne $current) { Remove-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -ErrorAction Stop | Out-Null } Write-Output ('OK:{0}' -f $item.idx) } catch { $msg = ($_.Exception.Message -replace '[\\r\\n]+', ' ').Trim(); Write-Output ('ERR:{0}|{1}' -f $item.idx, $msg) } }";
 
 fn parse_doh_batch_output(stdout: &str) -> DohBatchOutput {
     let mut parsed = DohBatchOutput::default();
@@ -2382,5 +2382,161 @@ mod dns_baseline_tests {
         assert_eq!(mixed_calls.load(Ordering::SeqCst), 1);
         assert!(matches!(res_mixed[0], Err(TweakError::Safety(_))));
         assert!(res_mixed[1].is_ok());
+    }
+
+    #[test]
+    fn doh_restore_ps_script_checks_presence_and_handles_absent_entries() {
+        assert!(DOH_RESTORE_PS_SCRIPT.contains(
+            "$current = Get-DnsClientDohServerAddress -ServerAddress ([string]$item.server_address) -ErrorAction SilentlyContinue"
+        ));
+        assert!(DOH_RESTORE_PS_SCRIPT.contains("if ($null -ne $current)"));
+        assert!(DOH_RESTORE_PS_SCRIPT.contains("elseif ($null -ne $current)"));
+        assert!(DOH_RESTORE_PS_SCRIPT.contains("Set-DnsClientDohServerAddress"));
+        assert!(DOH_RESTORE_PS_SCRIPT.contains("Add-DnsClientDohServerAddress"));
+        assert!(DOH_RESTORE_PS_SCRIPT.contains("Remove-DnsClientDohServerAddress"));
+        assert!(DOH_RESTORE_PS_SCRIPT.contains("-ErrorAction Stop | Out-Null"));
+        assert!(DOH_RESTORE_PS_SCRIPT.contains("OK:{0}"));
+        assert!(DOH_RESTORE_PS_SCRIPT.contains("ERR:{0}|{1}"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_can_parse_doh_restore_script_without_executing_it() {
+        let output = crate::system32_command("powershell.exe")
+            .unwrap()
+            .env("WTT_TEST_DOH_SCRIPT", DOH_RESTORE_PS_SCRIPT)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:WTT_TEST_DOH_SCRIPT,[ref]$t,[ref]$e); if ($e.Count) { [Console]::Error.WriteLine(($e -join [Environment]::NewLine)); exit 1 }",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_doh_restore_script_is_idempotent_with_harmless_stubs() {
+        let items = vec![
+            DohRestorePayloadItem {
+                idx: 0,
+                server_address: "1.1.1.1",
+                exists: false,
+                doh_template: "",
+                auto_upgrade: false,
+                allow_fallback_to_udp: false,
+            },
+            DohRestorePayloadItem {
+                idx: 1,
+                server_address: "1.0.0.1",
+                exists: false,
+                doh_template: "",
+                auto_upgrade: false,
+                allow_fallback_to_udp: false,
+            },
+            DohRestorePayloadItem {
+                idx: 2,
+                server_address: "8.8.8.8",
+                exists: true,
+                doh_template: "https://dns.google/dns-query",
+                auto_upgrade: true,
+                allow_fallback_to_udp: false,
+            },
+            DohRestorePayloadItem {
+                idx: 3,
+                server_address: "8.8.4.4",
+                exists: true,
+                doh_template: "https://dns.google/dns-query",
+                auto_upgrade: false,
+                allow_fallback_to_udp: true,
+            },
+            DohRestorePayloadItem {
+                idx: 4,
+                server_address: "9.9.9.9",
+                exists: true,
+                doh_template: "https://dns.quad9.net/dns-query",
+                auto_upgrade: true,
+                allow_fallback_to_udp: true,
+            },
+        ];
+        let payload = serde_json::to_string(&items).unwrap();
+
+        let runner = r#"
+$script:present = @{ '1.0.0.1' = $true; '8.8.8.8' = $true; '9.9.9.9' = $true }
+$script:calls = New-Object System.Collections.Generic.List[string]
+function Get-DnsClientDohServerAddress {
+    [CmdletBinding()] param([string]$ServerAddress)
+    if ($script:present.ContainsKey($ServerAddress)) {
+        return [pscustomobject]@{ ServerAddress = $ServerAddress }
+    }
+    return $null
+}
+function Remove-DnsClientDohServerAddress {
+    [CmdletBinding()] param([string]$ServerAddress)
+    $script:calls.Add("REMOVE:$ServerAddress")
+    $null = $script:present.Remove($ServerAddress)
+}
+function Set-DnsClientDohServerAddress {
+    [CmdletBinding()] param([string]$ServerAddress, [string]$DohTemplate, [bool]$AllowFallbackToUdp, [bool]$AutoUpgrade)
+    $script:calls.Add("SET:$ServerAddress|$DohTemplate|$AutoUpgrade|$AllowFallbackToUdp")
+    if ($ServerAddress -eq '9.9.9.9') { throw 'Access denied for 9.9.9.9' }
+}
+function Add-DnsClientDohServerAddress {
+    [CmdletBinding()] param([string]$ServerAddress, [string]$DohTemplate, [bool]$AllowFallbackToUdp, [bool]$AutoUpgrade)
+    $script:calls.Add("ADD:$ServerAddress|$DohTemplate|$AutoUpgrade|$AllowFallbackToUdp")
+    $script:present[$ServerAddress] = $true
+}
+& ([ScriptBlock]::Create($env:WTT_TEST_DOH_SCRIPT))
+foreach ($c in $script:calls) { Write-Output "CALL:$c" }
+"#;
+
+        let output = crate::system32_command("powershell.exe")
+            .unwrap()
+            .env("WTT_DOH_RESTORE_JSON", &payload)
+            .env("WTT_TEST_DOH_SCRIPT", DOH_RESTORE_PS_SCRIPT)
+            .args(["-NoProfile", "-NonInteractive", "-Command", runner])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parsed = parse_doh_batch_output(&stdout);
+        assert!(parsed.ok.contains(&0), "stdout: {stdout}");
+        assert!(parsed.ok.contains(&1), "stdout: {stdout}");
+        assert!(parsed.ok.contains(&2), "stdout: {stdout}");
+        assert!(parsed.ok.contains(&3), "stdout: {stdout}");
+        assert!(!parsed.ok.contains(&4), "stdout: {stdout}");
+        assert_eq!(parsed.ok.len(), 4, "stdout: {stdout}");
+        assert_eq!(
+            parsed.err.get(&4).map(String::as_str),
+            Some("Access denied for 9.9.9.9"),
+            "stdout: {stdout}"
+        );
+        assert_eq!(parsed.err.len(), 1, "stdout: {stdout}");
+
+        let calls: Vec<&str> = stdout
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("CALL:"))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                "REMOVE:1.0.0.1",
+                "SET:8.8.8.8|https://dns.google/dns-query|True|False",
+                "ADD:8.8.4.4|https://dns.google/dns-query|False|True",
+                "SET:9.9.9.9|https://dns.quad9.net/dns-query|True|True",
+            ],
+            "stdout: {stdout}"
+        );
     }
 }
