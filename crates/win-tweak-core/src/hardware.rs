@@ -1,8 +1,13 @@
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::FILETIME;
+use std::collections::HashSet;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+};
 use windows::Win32::System::SystemInformation::{
     GetLogicalProcessorInformationEx, GetSystemFirmwareTable, GlobalMemoryStatusEx, RelationCache,
     RelationProcessorCore, MEMORYSTATUSEX, RSMB, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
@@ -847,6 +852,182 @@ fn query_smbios_memory_summary() -> SmbiosMemorySummary {
     })
 }
 
+const DISPLAY_CLASS_REG_SUBPATH: &str =
+    "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+const DISPLAY_CLASS_REG_PATH: &str =
+    "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+const DEFAULT_GPU_NAME: &str = "Standard Display Adapter";
+const MAX_DISPLAY_SUBKEY_RESIZE_RETRIES: usize = 16;
+const MAX_DISPLAY_SUBKEY_NAME_CHARS: usize = 32_768;
+
+struct DisplayClassRegKey(HKEY);
+
+impl Drop for DisplayClassRegKey {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn is_display_adapter_subkey(name: &str) -> bool {
+    name.len() == 4 && name.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn enumerate_display_adapter_subkeys() -> Vec<String> {
+    let wide_subpath: Vec<u16> = DISPLAY_CLASS_REG_SUBPATH
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut handle = HKEY::default();
+    let open_err = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(wide_subpath.as_ptr()),
+            0,
+            KEY_READ,
+            &mut handle,
+        )
+    };
+    if open_err != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let key = DisplayClassRegKey(handle);
+
+    let mut subkeys = Vec::new();
+    let mut name_buf = vec![0u16; 256];
+    let mut index: u32 = 0;
+
+    loop {
+        let mut retries = 0usize;
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let err = unsafe {
+                RegEnumKeyExW(
+                    key.0,
+                    index,
+                    PWSTR(name_buf.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    PWSTR::null(),
+                    None,
+                    None,
+                )
+            };
+
+            if err == ERROR_SUCCESS {
+                let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                if is_display_adapter_subkey(&name) {
+                    subkeys.push(name);
+                }
+                break;
+            }
+            if err == ERROR_NO_MORE_ITEMS {
+                subkeys.sort();
+                return subkeys;
+            }
+            if err == ERROR_MORE_DATA
+                && retries < MAX_DISPLAY_SUBKEY_RESIZE_RETRIES
+                && name_buf.len() < MAX_DISPLAY_SUBKEY_NAME_CHARS
+            {
+                retries += 1;
+                let new_len = (name_buf.len().saturating_mul(2)).min(MAX_DISPLAY_SUBKEY_NAME_CHARS);
+                name_buf.resize(new_len, 0);
+                continue;
+            }
+            break;
+        }
+
+        if index == u32::MAX {
+            break;
+        }
+        index += 1;
+    }
+
+    subkeys.sort();
+    subkeys
+}
+
+fn is_virtual_or_basic_gpu(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const VIRTUAL_OR_BASIC_PATTERNS: &[&str] = &[
+        "microsoft basic",
+        "basic display",
+        "basic render",
+        "remote display",
+        "remote desktop",
+        "virtual display",
+        "virtual desktop",
+        "indirect display",
+        "parsec",
+        "citrix",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "qemu",
+        "hyper-v",
+        "rdpdd",
+        "rdpudd",
+        "rdp display",
+        "standard vga",
+        "red hat qxl",
+        "virtio gpu",
+        "iddcx",
+        "iddsample",
+        "spacedesk",
+    ];
+    VIRTUAL_OR_BASIC_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+}
+
+fn select_gpu_name<S: AsRef<str>>(candidates: &[S]) -> String {
+    let mut seen = HashSet::new();
+    let mut physical = Vec::new();
+    let mut virtual_or_basic = Vec::new();
+
+    for raw in candidates {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !seen.insert(trimmed.to_ascii_lowercase()) {
+            continue;
+        }
+        if is_virtual_or_basic_gpu(trimmed) {
+            virtual_or_basic.push(trimmed);
+        } else {
+            physical.push(trimmed);
+        }
+    }
+
+    if !physical.is_empty() {
+        physical.join(", ")
+    } else if !virtual_or_basic.is_empty() {
+        virtual_or_basic.join(", ")
+    } else {
+        DEFAULT_GPU_NAME.to_string()
+    }
+}
+
+fn detect_gpu_name() -> String {
+    let subkeys = enumerate_display_adapter_subkeys();
+    let mut descriptions = Vec::with_capacity(subkeys.len());
+
+    for subkey in subkeys {
+        let path = format!("{DISPLAY_CLASS_REG_PATH}\\{subkey}");
+        if let Ok(Some((_, val))) = crate::registry::reg_get_raw(&path, "DriverDesc") {
+            if let Some(desc) = val.as_str() {
+                descriptions.push(desc.to_string());
+            }
+        }
+    }
+
+    select_gpu_name(&descriptions)
+}
+
 pub fn get_hardware_diagnostics() -> HardwareDiagnostics {
     let profile = get_hardware_profile();
     let cpu_name = if profile.cpu.brand_name.is_empty() {
@@ -855,17 +1036,7 @@ pub fn get_hardware_diagnostics() -> HardwareDiagnostics {
         profile.cpu.brand_name.clone()
     };
 
-    let mut gpu_name = "Standard Display Adapter".to_string();
-    if let Ok(Some((_, val))) = crate::registry::reg_get_raw(
-        "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000",
-        "DriverDesc",
-    ) {
-        if let Some(s) = val.as_str() {
-            if !s.trim().is_empty() {
-                gpu_name = s.trim().to_string();
-            }
-        }
-    }
+    let gpu_name = detect_gpu_name();
 
     let trim_val = crate::registry::reg_get_raw(
         "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
@@ -1145,5 +1316,94 @@ mod tests {
         let snap2 = sampler.refresh();
         assert!(snap2.total_memory_bytes > 0);
         assert!((0.0..=100.0).contains(&snap2.cpu_usage_percent));
+    }
+
+    #[test]
+    fn test_is_display_adapter_subkey_filters_numeric_four_digit_names() {
+        assert!(is_display_adapter_subkey("0000"));
+        assert!(is_display_adapter_subkey("0001"));
+        assert!(is_display_adapter_subkey("0012"));
+
+        assert!(!is_display_adapter_subkey("Configuration"));
+        assert!(!is_display_adapter_subkey("Properties"));
+        assert!(!is_display_adapter_subkey("00"));
+        assert!(!is_display_adapter_subkey("000a"));
+        assert!(!is_display_adapter_subkey(""));
+        assert!(!is_display_adapter_subkey("00001"));
+    }
+
+    #[test]
+    fn test_select_gpu_name_discrete_gpu_at_non_zero_subkey() {
+        assert_eq!(
+            select_gpu_name(&["", "NVIDIA GeForce RTX 4080"]),
+            "NVIDIA GeForce RTX 4080"
+        );
+        assert_eq!(
+            select_gpu_name(&["Microsoft Basic Display Adapter", "NVIDIA GeForce RTX 4080"]),
+            "NVIDIA GeForce RTX 4080"
+        );
+    }
+
+    #[test]
+    fn test_select_gpu_name_filters_virtual_and_basic_adapters_when_physical_present() {
+        let candidates = [
+            "Microsoft Basic Display Adapter",
+            "Parsec Virtual Display Adapter",
+            "Citrix Indirect Display Adapter",
+            "VMware SVGA 3D",
+            "AMD Radeon RX 7900 XTX",
+            "Microsoft Remote Display Adapter",
+        ];
+        assert_eq!(select_gpu_name(&candidates), "AMD Radeon RX 7900 XTX");
+    }
+
+    #[test]
+    fn test_select_gpu_name_joins_multiple_physical_gpus() {
+        let candidates = [
+            "Intel(R) UHD Graphics 770",
+            "NVIDIA GeForce RTX 4070",
+            "Parsec Virtual Display Adapter",
+        ];
+        assert_eq!(
+            select_gpu_name(&candidates),
+            "Intel(R) UHD Graphics 770, NVIDIA GeForce RTX 4070"
+        );
+    }
+
+    #[test]
+    fn test_select_gpu_name_deduplicates_case_insensitively_and_trims() {
+        let candidates = [
+            "  NVIDIA GeForce RTX 4070  ",
+            "nvidia geforce rtx 4070",
+            "  AMD Radeon(TM) Graphics\t",
+            "AMD RADEON(TM) GRAPHICS",
+        ];
+        assert_eq!(
+            select_gpu_name(&candidates),
+            "NVIDIA GeForce RTX 4070, AMD Radeon(TM) Graphics"
+        );
+    }
+
+    #[test]
+    fn test_select_gpu_name_virtual_only_fallback() {
+        assert_eq!(
+            select_gpu_name(&[
+                "Microsoft Basic Display Adapter",
+                "Microsoft Remote Display Adapter",
+                "microsoft basic display adapter",
+            ]),
+            "Microsoft Basic Display Adapter, Microsoft Remote Display Adapter"
+        );
+        assert_eq!(select_gpu_name(&["VMware SVGA 3D"]), "VMware SVGA 3D");
+    }
+
+    #[test]
+    fn test_select_gpu_name_empty_or_whitespace_fallback() {
+        let empty: [&str; 0] = [];
+        assert_eq!(select_gpu_name(&empty), "Standard Display Adapter");
+        assert_eq!(
+            select_gpu_name(&["", "   ", "\t\n"]),
+            "Standard Display Adapter"
+        );
     }
 }
